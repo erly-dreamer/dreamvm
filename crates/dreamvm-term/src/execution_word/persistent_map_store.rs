@@ -1813,6 +1813,13 @@ trait FragmentSemanticOwner {
         &self,
         resolved: ResolvedFragmentRoot,
     ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, PersistentMapRejection>;
+
+    fn is_opaque_persistent_map(
+        &self,
+        _resolved: ResolvedFragmentRoot,
+    ) -> Result<bool, PersistentMapRejection> {
+        Ok(false)
+    }
 }
 
 impl FragmentSemanticOwner for PersistentFragmentSemanticEdge {
@@ -1914,6 +1921,14 @@ impl FragmentSemanticOwner for FragmentHeapCopySource {
         resolved: ResolvedFragmentRoot,
     ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, PersistentMapRejection> {
         self.joined_external_identity_semantic_for_store(resolved)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn is_opaque_persistent_map(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<bool, PersistentMapRejection> {
+        self.has_joined_persistent_map(resolved)
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
     }
 }
@@ -7804,6 +7819,7 @@ struct FragmentMapDiscoveryFrame {
 }
 
 fn fragment_object_field_count(
+    owner: &impl FragmentSemanticOwner,
     backing: &FragmentBackingV1,
     object: ResolvedFragmentRoot,
 ) -> Result<usize, PersistentMapRejection> {
@@ -7814,6 +7830,7 @@ fn fragment_object_field_count(
         FragmentObjectShape::NativeRecord => {
             Ok(backing.native_record_projection(object)?.field_count())
         }
+        FragmentObjectShape::HamtMap if owner.is_opaque_persistent_map(object)? => Ok(0),
         FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
             Ok(backing.structural_map_projection(object)?.fields().len())
         }
@@ -8138,7 +8155,8 @@ fn prepare_unreported_canonical_fragment_map_schedule(
         if matches!(
             root.shape(),
             FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
-        ) {
+        ) && !owner.is_opaque_persistent_map(root)?
+        {
             register_fragment_map(&mut maps, &mut map_indices, root, planner_budget)?;
         }
         reserve_semantic_vec_with_budget(
@@ -8151,7 +8169,7 @@ fn prepare_unreported_canonical_fragment_map_schedule(
         dfs.push(FragmentMapDiscoveryFrame {
             object: root,
             next_field: 0,
-            field_count: fragment_object_field_count(backing, root)?,
+            field_count: fragment_object_field_count(owner, backing, root)?,
         });
         while let Some(frame_index) = dfs.len().checked_sub(1) {
             let frame = dfs[frame_index];
@@ -8173,7 +8191,8 @@ fn prepare_unreported_canonical_fragment_map_schedule(
                                 if matches!(
                                     child.shape(),
                                     FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
-                                ) {
+                                ) && !owner.is_opaque_persistent_map(child)?
+                                {
                                     register_fragment_map(
                                         &mut maps,
                                         &mut map_indices,
@@ -8191,7 +8210,9 @@ fn prepare_unreported_canonical_fragment_map_schedule(
                                 dfs.push(FragmentMapDiscoveryFrame {
                                     object: child,
                                     next_field: 0,
-                                    field_count: fragment_object_field_count(backing, child)?,
+                                    field_count: fragment_object_field_count(
+                                        owner, backing, child,
+                                    )?,
                                 });
                             }
                             Some(NestedVisitState::Visiting) => {

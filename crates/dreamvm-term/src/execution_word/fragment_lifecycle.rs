@@ -47,6 +47,7 @@ use super::MAX_EXECUTION_EXTERNAL_OWNER_SLOT;
 use super::StructuralFragmentSealReport;
 use super::persistent_map_store::{
     ModuleLiteralMapLineage, ModuleLiteralMapLineageOwner, ModuleLiteralMapRepresentation,
+    PersistentMapStore,
 };
 use super::structural_fragment::{
     FragmentBinaryProjection, FragmentManifestProjection, FragmentNumericProjection,
@@ -266,6 +267,7 @@ enum FragmentLeaseOwner {
     Resource(Box<[ResourceRef]>),
     Magic(Box<[FragmentMagicOwner]>),
     ExternalIdentity(Box<[FragmentExternalIdentityOwner]>),
+    PersistentMap(Arc<PersistentMapStore>),
 }
 
 #[allow(
@@ -317,13 +319,11 @@ impl ContainedFragmentLeaseOwner {
         Self(Some(FragmentLeaseOwner::Binary(owner)))
     }
 
-    #[cfg(test)]
     fn resource(owner: Box<[ResourceRef]>) -> Self {
         assert_eq!(owner.len(), 1, "one Resource locus owns one manifest entry");
         Self(Some(FragmentLeaseOwner::Resource(owner)))
     }
 
-    #[cfg(test)]
     fn magic(owner: Box<[FragmentMagicOwner]>) -> Self {
         assert_eq!(owner.len(), 1, "one MagicRef locus owns one manifest entry");
         Self(Some(FragmentLeaseOwner::Magic(owner)))
@@ -338,11 +338,16 @@ impl ContainedFragmentLeaseOwner {
         Self(Some(FragmentLeaseOwner::ExternalIdentity(owner)))
     }
 
+    fn persistent_map(owner: Arc<PersistentMapStore>) -> Self {
+        Self(Some(FragmentLeaseOwner::PersistentMap(owner)))
+    }
+
     fn binary_owner(&self) -> Option<&BinaryOwnerLease> {
         match self.0.as_ref().expect("live contained Fragment owner") {
             FragmentLeaseOwner::Binary(owner) => Some(owner),
             FragmentLeaseOwner::Resource(_) => None,
             FragmentLeaseOwner::Magic(_) | FragmentLeaseOwner::ExternalIdentity(_) => None,
+            FragmentLeaseOwner::PersistentMap(_) => None,
         }
     }
 
@@ -356,6 +361,7 @@ impl ContainedFragmentLeaseOwner {
                 Some(owner)
             }
             FragmentLeaseOwner::Magic(_) | FragmentLeaseOwner::ExternalIdentity(_) => None,
+            FragmentLeaseOwner::PersistentMap(_) => None,
         }
     }
 
@@ -363,7 +369,8 @@ impl ContainedFragmentLeaseOwner {
         match self.0.as_ref().expect("live contained Fragment owner") {
             FragmentLeaseOwner::Binary(_)
             | FragmentLeaseOwner::Resource(_)
-            | FragmentLeaseOwner::ExternalIdentity(_) => None,
+            | FragmentLeaseOwner::ExternalIdentity(_)
+            | FragmentLeaseOwner::PersistentMap(_) => None,
             FragmentLeaseOwner::Magic(owners) => {
                 let [owner] = owners.as_ref() else {
                     panic!("one MagicRef locus owns one manifest entry");
@@ -383,7 +390,18 @@ impl ContainedFragmentLeaseOwner {
             }
             FragmentLeaseOwner::Binary(_)
             | FragmentLeaseOwner::Resource(_)
-            | FragmentLeaseOwner::Magic(_) => None,
+            | FragmentLeaseOwner::Magic(_)
+            | FragmentLeaseOwner::PersistentMap(_) => None,
+        }
+    }
+
+    fn persistent_map_owner(&self) -> Option<&Arc<PersistentMapStore>> {
+        match self.0.as_ref().expect("live contained Fragment owner") {
+            FragmentLeaseOwner::PersistentMap(owner) => Some(owner),
+            FragmentLeaseOwner::Binary(_)
+            | FragmentLeaseOwner::Resource(_)
+            | FragmentLeaseOwner::Magic(_)
+            | FragmentLeaseOwner::ExternalIdentity(_) => None,
         }
     }
 
@@ -414,6 +432,7 @@ impl ContainedFragmentLeaseOwner {
                     1,
                 ))
             }
+            FragmentLeaseOwner::PersistentMap(_) => Some((0, 0)),
         }
     }
 
@@ -423,12 +442,20 @@ impl ContainedFragmentLeaseOwner {
     }
 }
 
-/// Move-only owner plan for one canonical binary carrier emitted by the
-/// RegionSet detach transaction.
+/// Move-only owner plan for one manifest carrier emitted by the RegionSet
+/// detach transaction.
 pub(super) struct RegionSetDetachBinaryManifestEntry {
-    owner: BinaryOwnerLease,
+    owner: RegionSetDetachManifestOwner,
     segment: SegmentId,
     lease_word_offset: WordOffset,
+}
+
+enum RegionSetDetachManifestOwner {
+    Binary(BinaryOwnerLease),
+    Resource(Box<[ResourceRef]>),
+    Magic(Box<[FragmentMagicOwner]>),
+    ExternalIdentity(Box<[FragmentExternalIdentityOwner]>),
+    PersistentMap(Arc<PersistentMapStore>),
 }
 
 /// Move-only owner plan for one portable module-literal manifest locus.
@@ -509,7 +536,108 @@ impl RegionSetDetachBinaryManifestEntry {
         lease_word_offset: WordOffset,
     ) -> Self {
         Self {
-            owner,
+            owner: RegionSetDetachManifestOwner::Binary(owner),
+            segment,
+            lease_word_offset,
+        }
+    }
+
+    pub(super) fn resource(
+        owner: ResourceRef,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<Self, ResourceRef> {
+        exact_resource_owner_box(ContainedResourceRef::new(owner))
+            .map(|owner| Self {
+                owner: RegionSetDetachManifestOwner::Resource(owner),
+                segment,
+                lease_word_offset,
+            })
+            .map_err(ContainedResourceRef::into_resource)
+    }
+
+    pub(super) fn magic(
+        identity: Ref,
+        payload: MagicPayload,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<Self, (Ref, MagicPayload)> {
+        exact_magic_owner_box(ContainedFragmentMagicOwner::new(identity, payload))
+            .map(|owner| Self {
+                owner: RegionSetDetachManifestOwner::Magic(owner),
+                segment,
+                lease_word_offset,
+            })
+            .map_err(ContainedFragmentMagicOwner::into_parts)
+    }
+
+    pub(super) fn external_ref(
+        identity: Ref,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<Self, Ref> {
+        Self::external_identity(
+            FragmentExternalIdentityOwner::Ref(identity),
+            segment,
+            lease_word_offset,
+        )
+        .map_err(|owner| match owner {
+            FragmentExternalIdentityOwner::Ref(identity) => identity,
+            _ => unreachable!("the exact constructor preserves identity kind"),
+        })
+    }
+
+    pub(super) fn external_port(
+        identity: Port,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<Self, Port> {
+        Self::external_identity(
+            FragmentExternalIdentityOwner::Port(identity),
+            segment,
+            lease_word_offset,
+        )
+        .map_err(|owner| match owner {
+            FragmentExternalIdentityOwner::Port(identity) => identity,
+            _ => unreachable!("the exact constructor preserves identity kind"),
+        })
+    }
+
+    pub(super) fn external_pid(
+        identity: Pid,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<Self, Pid> {
+        Self::external_identity(
+            FragmentExternalIdentityOwner::Pid(identity),
+            segment,
+            lease_word_offset,
+        )
+        .map_err(|owner| match owner {
+            FragmentExternalIdentityOwner::Pid(identity) => identity,
+            _ => unreachable!("the exact constructor preserves identity kind"),
+        })
+    }
+
+    fn external_identity(
+        owner: FragmentExternalIdentityOwner,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<Self, FragmentExternalIdentityOwner> {
+        exact_external_identity_owner_box(owner).map(|owner| Self {
+            owner: RegionSetDetachManifestOwner::ExternalIdentity(owner),
+            segment,
+            lease_word_offset,
+        })
+    }
+
+    pub(super) const fn persistent_map(
+        owner: Arc<PersistentMapStore>,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Self {
+        Self {
+            owner: RegionSetDetachManifestOwner::PersistentMap(owner),
             segment,
             lease_word_offset,
         }
@@ -535,15 +663,14 @@ impl Drop for ContainedFragmentLeaseOwner {
     }
 }
 
-#[cfg(test)]
 struct ContainedResourceRef(Option<ResourceRef>);
 
-#[cfg(test)]
 impl ContainedResourceRef {
     fn new(resource: ResourceRef) -> Self {
         Self(Some(resource))
     }
 
+    #[cfg(test)]
     fn get(&self) -> &ResourceRef {
         self.0.as_ref().expect("live contained ResourceRef")
     }
@@ -557,7 +684,6 @@ impl ContainedResourceRef {
     }
 }
 
-#[cfg(test)]
 impl Drop for ContainedResourceRef {
     fn drop(&mut self) {
         let Some(resource) = self.0.take() else {
@@ -571,15 +697,14 @@ impl Drop for ContainedResourceRef {
     }
 }
 
-#[cfg(test)]
 struct ContainedFragmentMagicOwner(Option<FragmentMagicOwner>);
 
-#[cfg(test)]
 impl ContainedFragmentMagicOwner {
     fn new(identity: Ref, payload: MagicPayload) -> Self {
         Self(Some(FragmentMagicOwner { identity, payload }))
     }
 
+    #[cfg(test)]
     fn get(&self) -> &FragmentMagicOwner {
         self.0.as_ref().expect("live contained MagicRef owner")
     }
@@ -955,16 +1080,16 @@ pub(super) enum FragmentManifestAcquireRejection {
     Storage,
 }
 
-#[cfg(test)]
 fn exact_resource_owner_box(
     mut owner: ContainedResourceRef,
 ) -> Result<Box<[ResourceRef]>, ContainedResourceRef> {
     let mut owners = Vec::new();
-    if RESOURCE_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
-        || owners.try_reserve_exact(1).is_err()
-        || RESOURCE_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false))
-        || owners.capacity() != 1
-    {
+    #[cfg(test)]
+    let injected = RESOURCE_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
+        || RESOURCE_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false));
+    #[cfg(not(test))]
+    let injected = false;
+    if injected || owners.try_reserve_exact(1).is_err() || owners.capacity() != 1 {
         return Err(owner);
     }
     owners.push(owner.take());
@@ -977,16 +1102,16 @@ fn exact_resource_owner_box(
     Ok(owners.into_boxed_slice())
 }
 
-#[cfg(test)]
 fn exact_magic_owner_box(
     mut owner: ContainedFragmentMagicOwner,
 ) -> Result<Box<[FragmentMagicOwner]>, ContainedFragmentMagicOwner> {
     let mut owners = Vec::new();
-    if MAGIC_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
-        || owners.try_reserve_exact(1).is_err()
-        || MAGIC_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false))
-        || owners.capacity() != 1
-    {
+    #[cfg(test)]
+    let injected = MAGIC_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
+        || MAGIC_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false));
+    #[cfg(not(test))]
+    let injected = false;
+    if injected || owners.try_reserve_exact(1).is_err() || owners.capacity() != 1 {
         return Err(owner);
     }
     owners.push(owner.take());
@@ -1363,6 +1488,13 @@ fn validate_fragment_manifest(
                     None,
                     Some(projection.kind),
                 ),
+                FragmentManifestProjection::PersistentMap(projection) => (
+                    projection.lease_id,
+                    projection.lease_word_offset.get(),
+                    ExternalLeaseKind::PersistentMap,
+                    None,
+                    None,
+                ),
             };
             let Some(index) = usize::try_from(lease_id.get() - 1).ok() else {
                 rejection = Some(FragmentBuildRejection::ManifestLeaseId);
@@ -1437,6 +1569,10 @@ fn validate_fragment_manifest(
                                             .is_none(),
                                     }
                             }),
+                        ExternalLeaseKind::PersistentMap => carrier
+                            .owner
+                            .persistent_map_owner()
+                            .is_some_and(|owner| owner.belongs_to_vm(vm)),
                         _ => false,
                     };
                     if !correct_owner {
@@ -2115,14 +2251,36 @@ impl FragmentVmDomain {
                         FragmentBuildRejection::GenerationExhausted
                     }
                 })?;
+            let (owner, kind) = match entry.owner {
+                RegionSetDetachManifestOwner::Binary(owner) => (
+                    ContainedFragmentLeaseOwner::binary(owner),
+                    ExternalLeaseKind::Binary,
+                ),
+                RegionSetDetachManifestOwner::Resource(owner) => (
+                    ContainedFragmentLeaseOwner::resource(owner),
+                    ExternalLeaseKind::Resource,
+                ),
+                RegionSetDetachManifestOwner::Magic(owner) => (
+                    ContainedFragmentLeaseOwner::magic(owner),
+                    ExternalLeaseKind::Magic,
+                ),
+                RegionSetDetachManifestOwner::ExternalIdentity(owner) => (
+                    ContainedFragmentLeaseOwner::external_identity(owner),
+                    ExternalLeaseKind::ExternalIdentity,
+                ),
+                RegionSetDetachManifestOwner::PersistentMap(owner) => (
+                    ContainedFragmentLeaseOwner::persistent_map(owner),
+                    ExternalLeaseKind::PersistentMap,
+                ),
+            };
             let carrier = FragmentLeaseCarrier {
-                owner: ContainedFragmentLeaseOwner::binary(entry.owner),
+                owner,
                 owner_generation,
                 segment: entry.segment,
                 lease_word_offset: entry.lease_word_offset,
             };
             let metadata = ManifestLeaseMetadata::new(
-                ExternalLeaseKind::Binary,
+                kind,
                 owner_generation,
                 ManifestSegment::new(entry.segment.get() - 1),
             );
@@ -3130,6 +3288,38 @@ impl SealedFragmentBacking {
         Ok(Some(owner))
     }
 
+    fn persistent_map_owner(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<&Arc<PersistentMapStore>>, FragmentBuildRejection> {
+        let Some(projection) = self
+            .fragment_storage
+            .persistent_map_projection(resolved)
+            .map_err(|_| FragmentBuildRejection::ManifestLocus)?
+        else {
+            return Ok(None);
+        };
+        let id = ManifestLeaseId::from_raw_for_fragment_join(projection.lease_id);
+        let lease = self
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.inner.lease(id))
+            .ok_or(FragmentBuildRejection::ManifestLeaseId)?;
+        let carrier = lease.carrier();
+        if lease.metadata().kind() != ExternalLeaseKind::PersistentMap
+            || carrier.segment.get() != resolved.segment()
+            || carrier.lease_word_offset != projection.lease_word_offset
+        {
+            return Err(FragmentBuildRejection::ManifestMetadata);
+        }
+        let owner = carrier
+            .owner
+            .persistent_map_owner()
+            .filter(|owner| owner.belongs_to_vm(self.vm()))
+            .ok_or(FragmentBuildRejection::ManifestMetadata)?;
+        Ok(Some(owner))
+    }
+
     pub(super) fn joined_external_identity_semantic(
         &self,
         resolved: ResolvedFragmentRoot,
@@ -3156,6 +3346,13 @@ impl SealedFragmentBacking {
                     B5ExternalIdentityHandoff::Pid(identity)
                 }
             }))
+    }
+
+    fn clone_persistent_map_for_b5(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<Arc<PersistentMapStore>>, FragmentBuildRejection> {
+        Ok(self.persistent_map_owner(resolved)?.cloned())
     }
 
     pub(super) fn retained_binary_lease_observation(
@@ -3699,6 +3896,66 @@ impl fmt::Debug for OwnedTermCohort {
 }
 
 impl OwnedTermCohort {
+    /// Reserve one exact cohort backing before an owner transition begins.
+    ///
+    /// The returned vector is empty and has exactly `len` slots. Callers use
+    /// it to move every fallible retained-storage decision ahead of a source
+    /// detach. [`Self::from_preallocated`] then adopts the filled storage
+    /// without allocating.
+    #[doc(hidden)]
+    pub fn reserve_exact_storage(len: usize) -> Result<Vec<OwnedTerm>, OwnedTermCohortRejection> {
+        if len == 0 {
+            return Err(OwnedTermCohortRejection::Empty);
+        }
+        if take_owned_term_cohort_storage_fault(OwnedTermCohortStorageFault::Retained) {
+            return Err(OwnedTermCohortRejection::Storage);
+        }
+        let mut exact = Vec::new();
+        exact
+            .try_reserve_exact(len)
+            .map_err(|_| OwnedTermCohortRejection::Storage)?;
+        if exact.capacity() != len {
+            return Err(OwnedTermCohortRejection::Storage);
+        }
+        Ok(exact)
+    }
+
+    /// Adopt one filled exact cohort backing without allocating.
+    ///
+    /// This is the terminal half of [`Self::reserve_exact_storage`]. It keeps
+    /// validation at the ownership boundary while allowing an upper layer to
+    /// preflight every destination cohort before detaching a source graph.
+    #[doc(hidden)]
+    pub fn from_preallocated(terms: Vec<OwnedTerm>) -> Result<Self, OwnedTermCohortRejection> {
+        if terms.is_empty() {
+            return Err(OwnedTermCohortRejection::Empty);
+        }
+        if terms.capacity() != terms.len() {
+            return Err(OwnedTermCohortRejection::Storage);
+        }
+        Self::validate_one_backing(&terms)?;
+        Ok(Self {
+            terms: terms.into_boxed_slice(),
+        })
+    }
+
+    fn validate_one_backing(terms: &[OwnedTerm]) -> Result<(), OwnedTermCohortRejection> {
+        let mut backing = None;
+        for term in terms {
+            let OwnedTermStorage::FragmentRoot(root) = &term.storage else {
+                continue;
+            };
+            if let Some(expected) = backing {
+                if !Arc::ptr_eq(expected, &root.fragment.backing) {
+                    return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
+                }
+            } else {
+                backing = Some(&root.fragment.backing);
+            }
+        }
+        Ok(())
+    }
+
     /// Validate one nonempty cohort and retain it in exact boxed storage.
     ///
     /// Validation clones no owner. Exact retained storage is allocated
@@ -3714,36 +3971,12 @@ impl OwnedTermCohort {
         if terms.is_empty() {
             return Err(OwnedTermCohortRejection::Empty);
         }
-
-        let mut backing = None;
-        for term in &terms {
-            let OwnedTermStorage::FragmentRoot(root) = &term.storage else {
-                continue;
-            };
-            if let Some(expected) = backing {
-                if !Arc::ptr_eq(expected, &root.fragment.backing) {
-                    return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
-                }
-            } else {
-                backing = Some(&root.fragment.backing);
-            }
-        }
+        Self::validate_one_backing(&terms)?;
         let len = terms.len();
-        if take_owned_term_cohort_storage_fault(OwnedTermCohortStorageFault::Retained) {
-            return Err(OwnedTermCohortRejection::Storage);
-        }
-        let mut exact = Vec::new();
-        exact
-            .try_reserve_exact(len)
-            .map_err(|_| OwnedTermCohortRejection::Storage)?;
-        if exact.capacity() != len {
-            return Err(OwnedTermCohortRejection::Storage);
-        }
+        let mut exact = Self::reserve_exact_storage(len)?;
         exact.extend(terms);
         debug_assert_eq!(exact.len(), len);
-        Ok(Self {
-            terms: exact.into_boxed_slice(),
-        })
+        Self::from_preallocated(exact)
     }
 
     /// Number of values installed by the atomic cohort.
@@ -3767,6 +4000,17 @@ impl OwnedTermCohort {
         OwnedTermCohortIter {
             terms: self.terms.into_vec().into_iter(),
         }
+    }
+
+    /// Consume the cohort into its exact preallocated role storage.
+    ///
+    /// This performs no allocation and exists for the purpose-bound fanout
+    /// boundary that clones immutable role owners into storage reserved before
+    /// source detachment.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_exact_terms(self) -> Vec<OwnedTerm> {
+        self.terms.into_vec()
     }
 
     fn into_boxed_terms(self) -> Box<[OwnedTerm]> {
@@ -3877,6 +4121,14 @@ impl Iterator for OwnedTermCohortIter {
 }
 
 impl ExactSizeIterator for OwnedTermCohortIter {}
+
+impl DoubleEndedIterator for OwnedTermCohortIter {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.terms.next_back()
+    }
+}
+
+impl std::iter::FusedIterator for OwnedTermCohortIter {}
 
 impl OwnedTerm {
     /// Borrow the canonical identity of a portable atom.
@@ -5441,6 +5693,28 @@ impl FragmentHeapCopySource {
         root: ResolvedFragmentRoot,
     ) -> Result<Option<B5ExternalIdentityHandoff>, FragmentBuildRejection> {
         self.backing().clone_external_identity_for_b5(root)
+    }
+
+    pub(super) fn clone_persistent_map_for_b5(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<Option<Arc<PersistentMapStore>>, FragmentBuildRejection> {
+        if root.shape() != super::structural_fragment::FragmentObjectShape::HamtMap {
+            return Ok(None);
+        }
+        self.backing().clone_persistent_map_for_b5(root)
+    }
+
+    pub(super) fn has_joined_persistent_map(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<bool, FragmentBuildRejection> {
+        if root.shape() != super::structural_fragment::FragmentObjectShape::HamtMap {
+            return Ok(false);
+        }
+        self.backing()
+            .persistent_map_owner(root)
+            .map(|owner| owner.is_some())
     }
 }
 

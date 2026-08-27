@@ -109,6 +109,7 @@ use super::super::persistent_map_store::{
 #[cfg(test)]
 use super::super::structural_fragment::RegionSetDetachStructuralFault;
 use super::super::structural_fragment::{
+    FRAGMENT_EXTERNAL_IDENTITY_MARKER, FRAGMENT_FUN_METADATA_WORDS, FragmentBigIntSign,
     FragmentObjectShape, FragmentObjectStart, FragmentProjectionRejection, FragmentRootLocation,
     FragmentRootShape, FragmentStorageSealCandidate, ResolvedFragmentRoot,
     StructuralFragmentSealRejection, StructuralFragmentSealReport, StructuralFragmentSegment,
@@ -4821,8 +4822,8 @@ enum RegionSetFragmentDetachFaultPoint {
     ObjectLedgerAllocation,
     RootBackingAllocation,
     SegmentBackingAllocation,
-    BinaryManifestPlanAllocation,
-    AfterBinaryOwnerClone(usize),
+    ManifestPlanAllocation,
+    AfterManifestOwnerClone(usize),
     StructuralObjectIndexAllocation,
     StructuralColorAllocation,
     StructuralWorklistAllocation,
@@ -17722,10 +17723,33 @@ enum RegionSetDetachCoordinate {
         space: DirectSpace,
         index: usize,
     },
-    LocalRef {
+    Descriptor {
         slot_index: usize,
         slot_generation: DescriptorSlotGeneration,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RegionSetDetachManifestMode {
+    ExternalRef { manifest_id: NonZeroU32 },
+    ExternalPort { manifest_id: NonZeroU32 },
+    ExternalPid { manifest_id: NonZeroU32 },
+    Resource { manifest_id: NonZeroU32 },
+    Magic { manifest_id: NonZeroU32 },
+    PersistentMap { manifest_id: NonZeroU32 },
+}
+
+impl RegionSetDetachManifestMode {
+    const fn id(self) -> NonZeroU32 {
+        match self {
+            Self::ExternalRef { manifest_id }
+            | Self::ExternalPort { manifest_id }
+            | Self::ExternalPid { manifest_id }
+            | Self::Resource { manifest_id }
+            | Self::Magic { manifest_id }
+            | Self::PersistentMap { manifest_id } => manifest_id,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -17755,13 +17779,14 @@ struct RegionSetDetachNode {
     fragment_span: usize,
     offset: WordOffset,
     binary: Option<RegionSetDetachBinaryMode>,
+    manifest: Option<RegionSetDetachManifestMode>,
 }
 
 impl RegionSetDetachNode {
     fn direct_coordinate(&self) -> Result<(DirectSpace, usize), RegionSetFragmentDetachRejection> {
         match self.coordinate {
             RegionSetDetachCoordinate::Direct { space, index } => Ok((space, index)),
-            RegionSetDetachCoordinate::LocalRef { .. } => {
+            RegionSetDetachCoordinate::Descriptor { .. } => {
                 Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
             }
         }
@@ -17772,6 +17797,7 @@ struct RegionSetDetachTraversal {
     nodes: Vec<RegionSetDetachNode>,
     index: HashMap<RegionSetDetachCoordinate, usize>,
     binary_carriers: HashMap<RegionSetDetachBinaryLeaseKey, usize>,
+    manifest_lease_count: usize,
     work_peak_len: usize,
     work_capacity: usize,
 }
@@ -17913,28 +17939,11 @@ fn encode_detached_execution_word(
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             let slot_index = usize::try_from(reference.owner_slot() - 1)
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            let (slot, plan, record) = source
+            let (slot, _, _) = source
                 .record_pointer(slot_index)
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            if plan.kind != DescriptorRecordKind::ResidentRef {
-                return Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
-                    detach_descriptor_family(plan.kind),
-                ));
-            }
-            // SAFETY: the validated slot kind and exact record extent select
-            // one initialized ordinary Ref descriptor.
-            let descriptor = unsafe { &*record.cast::<ResidentRefDescriptor>().as_ptr() };
-            if !descriptor
-                .identity
-                .internal_domain()
-                .is_some_and(|vm| source.marker().belongs_to_vm(vm))
-            {
-                return Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
-                    MigrationTermFamily::Ref,
-                ));
-            }
             let ordinal = *index
-                .get(&RegionSetDetachCoordinate::LocalRef {
+                .get(&RegionSetDetachCoordinate::Descriptor {
                     slot_index,
                     slot_generation: slot.generation,
                 })
@@ -17993,6 +18002,248 @@ fn validate_detach_binary_lease_key(
         .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
 }
 
+fn next_detach_manifest_id(
+    manifest_lease_count: &mut usize,
+) -> Result<NonZeroU32, RegionSetFragmentDetachRejection> {
+    let next = manifest_lease_count
+        .checked_add(1)
+        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+    let id = u32::try_from(next)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+    *manifest_lease_count = next;
+    Ok(id)
+}
+
+struct RegionSetDetachDescriptorPlan<'owner> {
+    shape: FragmentObjectShape,
+    fragment_span: usize,
+    manifest: Option<RegionSetDetachManifestMode>,
+    children: &'owner [ExecutionWord],
+}
+
+fn detach_descriptor_plan<'source, 'owner>(
+    source: &'source LiveB5Source<'owner>,
+    slot_index: usize,
+    slot_generation: DescriptorSlotGeneration,
+    manifest_lease_count: &mut usize,
+) -> Result<RegionSetDetachDescriptorPlan<'source>, RegionSetFragmentDetachRejection> {
+    let (slot, plan, record) = source
+        .record_pointer(slot_index)
+        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+    if slot.generation != slot_generation {
+        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+    }
+    let none = &[];
+    match plan.kind {
+        DescriptorRecordKind::ResidentBigInt => {
+            // SAFETY: the qualified slot and exact record kind select one
+            // initialized BigInt descriptor for the lifetime of `source`.
+            let descriptor = unsafe { &*record.cast::<ResidentBigIntDescriptor>().as_ptr() };
+            descriptor
+                .validate()
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            Ok(RegionSetDetachDescriptorPlan {
+                shape: FragmentObjectShape::BigInt,
+                fragment_span: descriptor
+                    .limbs
+                    .len()
+                    .checked_add(2)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                manifest: None,
+                children: none,
+            })
+        }
+        DescriptorRecordKind::ResidentFloat => {
+            // SAFETY: the qualified slot and exact record kind select one
+            // initialized Float descriptor for the lifetime of `source`.
+            let descriptor = unsafe { &*record.cast::<ResidentFloatDescriptor>().as_ptr() };
+            descriptor
+                .validate()
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            Ok(RegionSetDetachDescriptorPlan {
+                shape: FragmentObjectShape::Float,
+                fragment_span: 2,
+                manifest: None,
+                children: none,
+            })
+        }
+        DescriptorRecordKind::ResidentRef => {
+            // SAFETY: the qualified slot and exact record kind select one
+            // initialized ordinary Ref descriptor for the lifetime of `source`.
+            let descriptor = unsafe { &*record.cast::<ResidentRefDescriptor>().as_ptr() };
+            let local = descriptor
+                .identity
+                .internal_domain()
+                .is_some_and(|vm| source.marker().belongs_to_vm(vm));
+            Ok(RegionSetDetachDescriptorPlan {
+                shape: FragmentObjectShape::Ref,
+                fragment_span: if local {
+                    descriptor
+                        .identity
+                        .ids()
+                        .len()
+                        .checked_add(1)
+                        .ok_or(RegionSetFragmentDetachRejection::Capacity)?
+                } else {
+                    3
+                },
+                manifest: if local {
+                    None
+                } else {
+                    Some(RegionSetDetachManifestMode::ExternalRef {
+                        manifest_id: next_detach_manifest_id(manifest_lease_count)?,
+                    })
+                },
+                children: none,
+            })
+        }
+        DescriptorRecordKind::ResidentPort => {
+            // SAFETY: the qualified slot and exact record kind select one
+            // initialized Port descriptor for the lifetime of `source`.
+            let descriptor = unsafe { &*record.cast::<ResidentPortDescriptor>().as_ptr() };
+            let local = descriptor
+                .identity
+                .internal_domain()
+                .is_some_and(|vm| source.marker().belongs_to_vm(vm));
+            Ok(RegionSetDetachDescriptorPlan {
+                shape: FragmentObjectShape::Port,
+                fragment_span: if local { 2 } else { 3 },
+                manifest: if local {
+                    None
+                } else {
+                    Some(RegionSetDetachManifestMode::ExternalPort {
+                        manifest_id: next_detach_manifest_id(manifest_lease_count)?,
+                    })
+                },
+                children: none,
+            })
+        }
+        DescriptorRecordKind::ResidentPid => {
+            // SAFETY: the qualified slot and exact record kind select one
+            // initialized Pid descriptor for the lifetime of `source`.
+            let descriptor = unsafe { &*record.cast::<ResidentPidDescriptor>().as_ptr() };
+            let local = descriptor
+                .identity
+                .internal_domain()
+                .is_some_and(|vm| source.marker().belongs_to_vm(vm));
+            Ok(RegionSetDetachDescriptorPlan {
+                shape: FragmentObjectShape::Pid,
+                fragment_span: if local { 3 } else { 3 },
+                manifest: if local {
+                    None
+                } else {
+                    Some(RegionSetDetachManifestMode::ExternalPid {
+                        manifest_id: next_detach_manifest_id(manifest_lease_count)?,
+                    })
+                },
+                children: none,
+            })
+        }
+        DescriptorRecordKind::ResidentMagicRef => {
+            // SAFETY: the qualified slot and exact record kind select one
+            // initialized MagicRef descriptor for the lifetime of `source`.
+            let descriptor = unsafe { &*record.cast::<ResidentMagicRefDescriptor>().as_ptr() };
+            descriptor
+                .validate_marker(source.marker())
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            Ok(RegionSetDetachDescriptorPlan {
+                shape: FragmentObjectShape::MagicRef,
+                fragment_span: 2,
+                manifest: Some(RegionSetDetachManifestMode::Magic {
+                    manifest_id: next_detach_manifest_id(manifest_lease_count)?,
+                }),
+                children: none,
+            })
+        }
+        DescriptorRecordKind::ResidentResource => Ok(RegionSetDetachDescriptorPlan {
+            shape: FragmentObjectShape::Resource,
+            fragment_span: 2,
+            manifest: Some(RegionSetDetachManifestMode::Resource {
+                manifest_id: next_detach_manifest_id(manifest_lease_count)?,
+            }),
+            children: none,
+        }),
+        DescriptorRecordKind::ResidentFun => {
+            // SAFETY: the qualified slot and exact record kind select one
+            // initialized dormant Fun descriptor for the lifetime of `source`.
+            let descriptor = unsafe { &*record.cast::<ResidentFunDescriptor>().as_ptr() };
+            descriptor
+                .validate_marker(source.marker())
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            Ok(RegionSetDetachDescriptorPlan {
+                shape: FragmentObjectShape::Fun,
+                fragment_span: descriptor
+                    .children
+                    .len()
+                    .checked_add(FRAGMENT_FUN_METADATA_WORDS + 1)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                manifest: None,
+                children: &descriptor.children.slots,
+            })
+        }
+        DescriptorRecordKind::ResidentFlatMap => {
+            // SAFETY: the qualified slot and exact record kind select one
+            // initialized FlatMap descriptor for the lifetime of `source`.
+            let descriptor = unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() };
+            descriptor
+                .validate()
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            Ok(RegionSetDetachDescriptorPlan {
+                shape: FragmentObjectShape::FlatMap,
+                fragment_span: descriptor
+                    .children
+                    .len()
+                    .checked_add(1)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                manifest: None,
+                children: &descriptor.children.slots,
+            })
+        }
+        DescriptorRecordKind::ResidentNativeRecord => {
+            // SAFETY: the qualified slot and exact record kind select one
+            // initialized NativeRecord descriptor for the lifetime of `source`.
+            let descriptor = unsafe { &*record.cast::<ResidentNativeRecordDescriptor>().as_ptr() };
+            descriptor
+                .validate()
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            Ok(RegionSetDetachDescriptorPlan {
+                shape: FragmentObjectShape::NativeRecord,
+                fragment_span: descriptor
+                    .field_names
+                    .len()
+                    .checked_add(descriptor.children.len())
+                    .and_then(|span| span.checked_add(4))
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                manifest: None,
+                children: &descriptor.children.slots,
+            })
+        }
+        DescriptorRecordKind::HamtMap => {
+            // SAFETY: the qualified slot and exact record kind select one
+            // initialized immutable HAMT descriptor.
+            let descriptor = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
+            descriptor
+                .validate_vm(source.marker())
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            Ok(RegionSetDetachDescriptorPlan {
+                shape: FragmentObjectShape::HamtMap,
+                fragment_span: 3,
+                manifest: Some(RegionSetDetachManifestMode::PersistentMap {
+                    manifest_id: next_detach_manifest_id(manifest_lease_count)?,
+                }),
+                children: none,
+            })
+        }
+        DescriptorRecordKind::ResidentBinaryLease | DescriptorRecordKind::ResidentMatchContext => {
+            Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
+                detach_descriptor_family(plan.kind),
+            ))
+        }
+    }
+}
+
 fn trace_region_set_detach_cohort(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
@@ -18012,6 +18263,7 @@ fn trace_region_set_detach_cohort(
     let mut nodes = Vec::new();
     let mut index = HashMap::new();
     let mut binary_carriers = HashMap::new();
+    let mut manifest_lease_count = 0_usize;
     let mut next_word_offset = 0_usize;
 
     while let Some((word, location)) = work.pop() {
@@ -18029,33 +18281,22 @@ fn trace_region_set_detach_cohort(
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                 let slot_index = usize::try_from(reference.owner_slot() - 1)
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                let (slot, plan, record) = source
+                let (slot, _, _) = source
                     .record_pointer(slot_index)
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                if plan.kind != DescriptorRecordKind::ResidentRef {
-                    return Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
-                        detach_descriptor_family(plan.kind),
-                    ));
-                }
-                // SAFETY: the validated slot kind and exact record extent
-                // select one initialized ordinary Ref descriptor.
-                let descriptor = unsafe { &*record.cast::<ResidentRefDescriptor>().as_ptr() };
-                if !descriptor
-                    .identity
-                    .internal_domain()
-                    .is_some_and(|vm| source.marker().belongs_to_vm(vm))
-                {
-                    return Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
-                        MigrationTermFamily::Ref,
-                    ));
-                }
-                let coordinate = RegionSetDetachCoordinate::LocalRef {
+                let coordinate = RegionSetDetachCoordinate::Descriptor {
                     slot_index,
                     slot_generation: slot.generation,
                 };
                 if index.contains_key(&coordinate) {
                     continue;
                 }
+                let descriptor = detach_descriptor_plan(
+                    source,
+                    slot_index,
+                    slot.generation,
+                    &mut manifest_lease_count,
+                )?;
                 reserve_detach_vec(
                     &mut nodes,
                     1,
@@ -18073,27 +18314,40 @@ fn trace_region_set_detach_cohort(
                         .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
                 )
                 .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?;
-                let fragment_span = descriptor
-                    .identity
-                    .ids()
-                    .len()
-                    .checked_add(1)
-                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
                 let ordinal = nodes.len();
                 nodes.push(RegionSetDetachNode {
                     coordinate,
-                    shape: FragmentObjectShape::Ref,
+                    shape: descriptor.shape,
                     source_span: 0,
-                    fragment_span,
+                    fragment_span: descriptor.fragment_span,
                     offset,
                     binary: None,
+                    manifest: descriptor.manifest,
                 });
                 if index.insert(coordinate, ordinal).is_some() {
                     return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
                 }
                 next_word_offset = next_word_offset
-                    .checked_add(fragment_span)
+                    .checked_add(descriptor.fragment_span)
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+
+                for (child_index, child) in descriptor.children.iter().copied().enumerate().rev() {
+                    reserve_detach_vec(
+                        &mut work,
+                        1,
+                        faults,
+                        RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
+                    )?;
+                    work.push((
+                        child,
+                        RelocationWordLocation::DescriptorChild {
+                            one_based_slot: NonZeroU32::new(reference.owner_slot())
+                                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
+                            index: child_index,
+                        },
+                    ));
+                }
+                work_peak_len = work_peak_len.max(work.len());
             }
             DecodedExecutionWord::Direct(reference) => {
                 let (space, source_index, _) = source
@@ -18149,11 +18403,8 @@ fn trace_region_set_detach_cohort(
                                         RegionSetFragmentDetachRejection::AllocationFailure
                                     })?;
                                 }
-                                let manifest_id = u32::try_from(binary_carriers.len())
-                                    .ok()
-                                    .and_then(|count| count.checked_add(1))
-                                    .and_then(NonZeroU32::new)
-                                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                                let manifest_id =
+                                    next_detach_manifest_id(&mut manifest_lease_count)?;
                                 if binary_carriers.insert(key, ordinal).is_some() {
                                     return Err(
                                         RegionSetFragmentDetachRejection::OwnerStorageInvariant,
@@ -18171,6 +18422,7 @@ fn trace_region_set_detach_cohort(
                     fragment_span: direct.fragment_span,
                     offset,
                     binary,
+                    manifest: None,
                 });
                 index.insert(coordinate, ordinal);
                 next_word_offset = next_word_offset
@@ -18218,6 +18470,7 @@ fn trace_region_set_detach_cohort(
         nodes,
         index,
         binary_carriers,
+        manifest_lease_count,
         work_peak_len,
         work_capacity: work.capacity(),
     })
@@ -18236,6 +18489,7 @@ fn detach_region_set_root_batch(
         nodes,
         index,
         binary_carriers,
+        manifest_lease_count,
         work_peak_len,
         work_capacity,
     } = traversal;
@@ -18404,8 +18658,18 @@ fn detach_region_set_root_batch(
                     _ => return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
                 }
             }
-            FragmentObjectShape::Ref => {
-                let RegionSetDetachCoordinate::LocalRef {
+            FragmentObjectShape::Float
+            | FragmentObjectShape::BigInt
+            | FragmentObjectShape::Ref
+            | FragmentObjectShape::Port
+            | FragmentObjectShape::Pid
+            | FragmentObjectShape::Fun
+            | FragmentObjectShape::FlatMap
+            | FragmentObjectShape::HamtMap
+            | FragmentObjectShape::NativeRecord
+            | FragmentObjectShape::Resource
+            | FragmentObjectShape::MagicRef => {
+                let RegionSetDetachCoordinate::Descriptor {
                     slot_index,
                     slot_generation,
                 } = node.coordinate
@@ -18415,85 +18679,638 @@ fn detach_region_set_root_batch(
                 let (slot, plan, record) = source
                     .record_pointer(slot_index)
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                if slot.generation != slot_generation
-                    || plan.kind != DescriptorRecordKind::ResidentRef
-                {
+                if slot.generation != slot_generation {
                     return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
                 }
-                // SAFETY: the qualified slot and exact record kind select one
-                // initialized ordinary Ref descriptor.
-                let descriptor = unsafe { &*record.cast::<ResidentRefDescriptor>().as_ptr() };
-                if !descriptor
-                    .identity
-                    .internal_domain()
-                    .is_some_and(|vm| source.marker().belongs_to_vm(vm))
-                {
-                    return Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
-                        MigrationTermFamily::Ref,
-                    ));
-                }
-                words.push(
-                    FragmentStorageWord::from_region_set_header(
-                        ObjectKind::Ref,
-                        u64::try_from(descriptor.identity.ids().len())
-                            .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
-                    )
-                    .map_err(RegionSetFragmentDetachRejection::Word)?,
-                );
-                for id in descriptor.identity.ids() {
-                    words.push(FragmentStorageWord::from_region_set_scalar(u64::from(*id)));
+                match (node.shape, plan.kind) {
+                    (FragmentObjectShape::Float, DescriptorRecordKind::ResidentFloat) => {
+                        // SAFETY: the exact checked descriptor kind selects
+                        // one initialized finite Float descriptor.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentFloatDescriptor>().as_ptr() };
+                        descriptor
+                            .validate()
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        words.push(
+                            FragmentStorageWord::from_region_set_header(ObjectKind::Float, 1)
+                                .map_err(RegionSetFragmentDetachRejection::Word)?,
+                        );
+                        words.push(FragmentStorageWord::from_region_set_scalar(descriptor.bits));
+                    }
+                    (FragmentObjectShape::BigInt, DescriptorRecordKind::ResidentBigInt) => {
+                        // SAFETY: the exact checked descriptor kind selects
+                        // one initialized normalized BigInt descriptor.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentBigIntDescriptor>().as_ptr() };
+                        descriptor
+                            .validate()
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        let payload = descriptor
+                            .limbs
+                            .len()
+                            .checked_add(1)
+                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                        words.push(
+                            FragmentStorageWord::from_region_set_header(
+                                ObjectKind::BigInt,
+                                u64::try_from(payload)
+                                    .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                            )
+                            .map_err(RegionSetFragmentDetachRejection::Word)?,
+                        );
+                        let sign = match descriptor.sign {
+                            ResidentBigIntSign::Positive => FragmentBigIntSign::Positive,
+                            ResidentBigIntSign::Negative => FragmentBigIntSign::Negative,
+                        };
+                        words.push(FragmentStorageWord::from_region_set_scalar(sign as u64));
+                        words.extend(
+                            descriptor
+                                .limbs
+                                .iter()
+                                .copied()
+                                .map(FragmentStorageWord::from_region_set_scalar),
+                        );
+                    }
+                    (FragmentObjectShape::Ref, DescriptorRecordKind::ResidentRef) => {
+                        // SAFETY: the exact checked descriptor kind selects
+                        // one initialized ordinary Ref descriptor.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentRefDescriptor>().as_ptr() };
+                        match node.manifest {
+                            Some(RegionSetDetachManifestMode::ExternalRef { manifest_id }) => {
+                                words.push(
+                                    FragmentStorageWord::from_region_set_header(ObjectKind::Ref, 2)
+                                        .map_err(RegionSetFragmentDetachRejection::Word)?,
+                                );
+                                words.push(FragmentStorageWord::from_region_set_scalar(
+                                    FRAGMENT_EXTERNAL_IDENTITY_MARKER,
+                                ));
+                                words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                                    manifest_id.get(),
+                                )));
+                            }
+                            None => {
+                                words.push(
+                                    FragmentStorageWord::from_region_set_header(
+                                        ObjectKind::Ref,
+                                        u64::try_from(descriptor.identity.ids().len()).map_err(
+                                            |_| RegionSetFragmentDetachRejection::Capacity,
+                                        )?,
+                                    )
+                                    .map_err(RegionSetFragmentDetachRejection::Word)?,
+                                );
+                                words.extend(descriptor.identity.ids().iter().copied().map(|id| {
+                                    FragmentStorageWord::from_region_set_scalar(u64::from(id))
+                                }));
+                            }
+                            _ => {
+                                return Err(
+                                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                                );
+                            }
+                        }
+                    }
+                    (FragmentObjectShape::Port, DescriptorRecordKind::ResidentPort) => {
+                        // SAFETY: the exact checked descriptor kind selects
+                        // one initialized Port descriptor.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentPortDescriptor>().as_ptr() };
+                        match node.manifest {
+                            Some(RegionSetDetachManifestMode::ExternalPort { manifest_id }) => {
+                                words.push(
+                                    FragmentStorageWord::from_region_set_header(
+                                        ObjectKind::Port,
+                                        2,
+                                    )
+                                    .map_err(RegionSetFragmentDetachRejection::Word)?,
+                                );
+                                words.push(FragmentStorageWord::from_region_set_scalar(
+                                    FRAGMENT_EXTERNAL_IDENTITY_MARKER,
+                                ));
+                                words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                                    manifest_id.get(),
+                                )));
+                            }
+                            None => {
+                                words.push(
+                                    FragmentStorageWord::from_region_set_header(
+                                        ObjectKind::Port,
+                                        1,
+                                    )
+                                    .map_err(RegionSetFragmentDetachRejection::Word)?,
+                                );
+                                words.push(FragmentStorageWord::from_region_set_scalar(
+                                    descriptor.identity.id(),
+                                ));
+                            }
+                            _ => {
+                                return Err(
+                                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                                );
+                            }
+                        }
+                    }
+                    (FragmentObjectShape::Pid, DescriptorRecordKind::ResidentPid) => {
+                        // SAFETY: the exact checked descriptor kind selects
+                        // one initialized Pid descriptor.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentPidDescriptor>().as_ptr() };
+                        match node.manifest {
+                            Some(RegionSetDetachManifestMode::ExternalPid { manifest_id }) => {
+                                words.push(
+                                    FragmentStorageWord::from_region_set_header(ObjectKind::Pid, 2)
+                                        .map_err(RegionSetFragmentDetachRejection::Word)?,
+                                );
+                                words.push(FragmentStorageWord::from_region_set_scalar(
+                                    FRAGMENT_EXTERNAL_IDENTITY_MARKER,
+                                ));
+                                words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                                    manifest_id.get(),
+                                )));
+                            }
+                            None => {
+                                words.push(
+                                    FragmentStorageWord::from_region_set_header(ObjectKind::Pid, 2)
+                                        .map_err(RegionSetFragmentDetachRejection::Word)?,
+                                );
+                                words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                                    descriptor.identity.id(),
+                                )));
+                                words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                                    descriptor.identity.serial(),
+                                )));
+                            }
+                            _ => {
+                                return Err(
+                                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                                );
+                            }
+                        }
+                    }
+                    (FragmentObjectShape::Fun, DescriptorRecordKind::ResidentFun) => {
+                        // SAFETY: the exact checked descriptor kind selects
+                        // one initialized dormant Fun descriptor.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentFunDescriptor>().as_ptr() };
+                        descriptor
+                            .validate_marker(source.marker())
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        let payload = descriptor
+                            .children
+                            .len()
+                            .checked_add(FRAGMENT_FUN_METADATA_WORDS)
+                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                        words.push(
+                            FragmentStorageWord::from_region_set_header(
+                                ObjectKind::Fun,
+                                u64::try_from(payload)
+                                    .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                            )
+                            .map_err(RegionSetFragmentDetachRejection::Word)?,
+                        );
+                        words.push(FragmentStorageWord::from_region_set_scalar(
+                            match descriptor.kind {
+                                FunKind::Local => 0,
+                                FunKind::External => 1,
+                            },
+                        ));
+                        for atom in [&descriptor.module, &descriptor.function] {
+                            words.push(
+                                FragmentStorageWord::from_region_set_immediate(
+                                    ExecutionWord::atom(atom.index()).map_err(|error| {
+                                        RegionSetFragmentDetachRejection::Word(error.into())
+                                    })?,
+                                )
+                                .map_err(RegionSetFragmentDetachRejection::Word)?,
+                            );
+                        }
+                        for scalar in [
+                            u64::from(descriptor.arity),
+                            u64::from(descriptor.fun_label),
+                            u64::from(descriptor.index),
+                            u64::from(descriptor.old_index as u32),
+                            u64::from(descriptor.old_uniq),
+                        ] {
+                            words.push(FragmentStorageWord::from_region_set_scalar(scalar));
+                        }
+                        match descriptor.new_uniq {
+                            Some(bytes) => {
+                                words.push(FragmentStorageWord::from_region_set_scalar(1));
+                                let mut low = [0_u8; 8];
+                                let mut high = [0_u8; 8];
+                                low.copy_from_slice(&bytes[..8]);
+                                high.copy_from_slice(&bytes[8..]);
+                                words.push(FragmentStorageWord::from_region_set_scalar(
+                                    u64::from_le_bytes(low),
+                                ));
+                                words.push(FragmentStorageWord::from_region_set_scalar(
+                                    u64::from_le_bytes(high),
+                                ));
+                            }
+                            None => words.extend([
+                                FragmentStorageWord::from_region_set_scalar(0),
+                                FragmentStorageWord::from_region_set_scalar(0),
+                                FragmentStorageWord::from_region_set_scalar(0),
+                            ]),
+                        }
+                        match descriptor.creator.as_ref() {
+                            Some(creator) => {
+                                words.push(FragmentStorageWord::from_region_set_scalar(1));
+                                words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                                    creator.id(),
+                                )));
+                                words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                                    creator.serial(),
+                                )));
+                            }
+                            None => words.extend([
+                                FragmentStorageWord::from_region_set_scalar(0),
+                                FragmentStorageWord::from_region_set_scalar(0),
+                                FragmentStorageWord::from_region_set_scalar(0),
+                            ]),
+                        }
+                        let one_based_slot = NonZeroU32::new(
+                            u32::try_from(slot_index)
+                                .ok()
+                                .and_then(|index| index.checked_add(1))
+                                .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                        )
+                        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                        for (child_index, child) in
+                            descriptor.children.slots.iter().copied().enumerate()
+                        {
+                            words.push(encode_detached_execution_word(
+                                &source,
+                                &nodes,
+                                &index,
+                                segment,
+                                child,
+                                RelocationWordLocation::DescriptorChild {
+                                    one_based_slot,
+                                    index: child_index,
+                                },
+                            )?);
+                        }
+                    }
+                    (FragmentObjectShape::FlatMap, DescriptorRecordKind::ResidentFlatMap) => {
+                        // SAFETY: the exact checked descriptor kind selects
+                        // one initialized FlatMap descriptor.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() };
+                        descriptor
+                            .validate()
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        words.push(
+                            FragmentStorageWord::from_region_set_header(
+                                ObjectKind::FlatMap,
+                                u64::try_from(descriptor.children.len())
+                                    .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                            )
+                            .map_err(RegionSetFragmentDetachRejection::Word)?,
+                        );
+                        let one_based_slot = NonZeroU32::new(
+                            u32::try_from(slot_index)
+                                .ok()
+                                .and_then(|index| index.checked_add(1))
+                                .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                        )
+                        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                        for (child_index, child) in
+                            descriptor.children.slots.iter().copied().enumerate()
+                        {
+                            words.push(encode_detached_execution_word(
+                                &source,
+                                &nodes,
+                                &index,
+                                segment,
+                                child,
+                                RelocationWordLocation::DescriptorChild {
+                                    one_based_slot,
+                                    index: child_index,
+                                },
+                            )?);
+                        }
+                    }
+                    (
+                        FragmentObjectShape::NativeRecord,
+                        DescriptorRecordKind::ResidentNativeRecord,
+                    ) => {
+                        // SAFETY: the exact checked descriptor kind selects
+                        // one initialized NativeRecord descriptor.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentNativeRecordDescriptor>().as_ptr() };
+                        descriptor
+                            .validate()
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        let payload = descriptor
+                            .field_names
+                            .len()
+                            .checked_add(descriptor.children.len())
+                            .and_then(|len| len.checked_add(3))
+                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                        words.push(
+                            FragmentStorageWord::from_region_set_header(
+                                ObjectKind::NativeRecord,
+                                u64::try_from(payload)
+                                    .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                            )
+                            .map_err(RegionSetFragmentDetachRejection::Word)?,
+                        );
+                        for atom in [&descriptor.module, &descriptor.name] {
+                            words.push(
+                                FragmentStorageWord::from_region_set_immediate(
+                                    ExecutionWord::atom(atom.index()).map_err(|error| {
+                                        RegionSetFragmentDetachRejection::Word(error.into())
+                                    })?,
+                                )
+                                .map_err(RegionSetFragmentDetachRejection::Word)?,
+                            );
+                        }
+                        words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                            descriptor.is_exported,
+                        )));
+                        for atom in &descriptor.field_names {
+                            words.push(
+                                FragmentStorageWord::from_region_set_immediate(
+                                    ExecutionWord::atom(atom.index()).map_err(|error| {
+                                        RegionSetFragmentDetachRejection::Word(error.into())
+                                    })?,
+                                )
+                                .map_err(RegionSetFragmentDetachRejection::Word)?,
+                            );
+                        }
+                        let one_based_slot = NonZeroU32::new(
+                            u32::try_from(slot_index)
+                                .ok()
+                                .and_then(|index| index.checked_add(1))
+                                .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                        )
+                        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                        for (child_index, child) in
+                            descriptor.children.slots.iter().copied().enumerate()
+                        {
+                            words.push(encode_detached_execution_word(
+                                &source,
+                                &nodes,
+                                &index,
+                                segment,
+                                child,
+                                RelocationWordLocation::DescriptorChild {
+                                    one_based_slot,
+                                    index: child_index,
+                                },
+                            )?);
+                        }
+                    }
+                    (FragmentObjectShape::HamtMap, DescriptorRecordKind::HamtMap) => {
+                        let Some(RegionSetDetachManifestMode::PersistentMap { manifest_id }) =
+                            node.manifest
+                        else {
+                            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                        };
+                        words.push(
+                            FragmentStorageWord::from_region_set_header(ObjectKind::HamtMap, 2)
+                                .map_err(RegionSetFragmentDetachRejection::Word)?,
+                        );
+                        words.push(FragmentStorageWord::from_region_set_scalar(
+                            crate::execution_word::structural_fragment::FRAGMENT_PERSISTENT_MAP_MARKER,
+                        ));
+                        words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                            manifest_id.get(),
+                        )));
+                    }
+                    (FragmentObjectShape::Resource, DescriptorRecordKind::ResidentResource) => {
+                        let Some(RegionSetDetachManifestMode::Resource { manifest_id }) =
+                            node.manifest
+                        else {
+                            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                        };
+                        words.push(
+                            FragmentStorageWord::from_region_set_header(ObjectKind::Resource, 1)
+                                .map_err(RegionSetFragmentDetachRejection::Word)?,
+                        );
+                        words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                            manifest_id.get(),
+                        )));
+                    }
+                    (FragmentObjectShape::MagicRef, DescriptorRecordKind::ResidentMagicRef) => {
+                        let Some(RegionSetDetachManifestMode::Magic { manifest_id }) =
+                            node.manifest
+                        else {
+                            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                        };
+                        words.push(
+                            FragmentStorageWord::from_region_set_header(ObjectKind::MagicRef, 1)
+                                .map_err(RegionSetFragmentDetachRejection::Word)?,
+                        );
+                        words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                            manifest_id.get(),
+                        )));
+                    }
+                    _ => {
+                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                    }
                 }
             }
-            _ => unreachable!("the bounded inverse copier admits the selected source families"),
         }
     }
     if words.len() != word_count || starts.len() != object_count {
         return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
     }
 
-    let manifest_lease_count = binary_carriers.len();
     let mut manifest_entries = Vec::new();
     if manifest_lease_count != 0 {
-        faults.check(RegionSetFragmentDetachFaultPoint::BinaryManifestPlanAllocation)?;
+        faults.check(RegionSetFragmentDetachFaultPoint::ManifestPlanAllocation)?;
         manifest_entries
             .try_reserve_exact(manifest_lease_count)
             .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     }
     for (node_ordinal, node) in nodes.iter().enumerate() {
-        let Some(RegionSetDetachBinaryMode::Carrier { key, manifest_id }) = node.binary else {
-            continue;
+        let entry = match (node.binary, node.manifest) {
+            (Some(RegionSetDetachBinaryMode::Carrier { key, manifest_id }), None) => {
+                if binary_carriers.get(&key).copied() != Some(node_ordinal) {
+                    return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                }
+                let (slot, plan, record) = source
+                    .record_pointer(key.slot_index)
+                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                if slot.generation != key.slot_generation
+                    || plan.kind != DescriptorRecordKind::ResidentBinaryLease
+                {
+                    return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                }
+                // SAFETY: the exact checked descriptor kind and immutable
+                // slot locator select one initialized BinaryLease record.
+                let descriptor =
+                    unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
+                descriptor
+                    .validate()
+                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                let lease_word_offset = node
+                    .offset
+                    .get()
+                    .checked_add(4)
+                    .and_then(|offset| WordOffset::new(offset).ok())
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                (
+                    manifest_id,
+                    RegionSetDetachBinaryManifestEntry::new(
+                        descriptor.owner.clone_exact(),
+                        segment,
+                        lease_word_offset,
+                    ),
+                )
+            }
+            (None, Some(mode)) => {
+                let RegionSetDetachCoordinate::Descriptor {
+                    slot_index,
+                    slot_generation,
+                } = node.coordinate
+                else {
+                    return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                };
+                let (slot, plan, record) = source
+                    .record_pointer(slot_index)
+                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                if slot.generation != slot_generation {
+                    return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                }
+                let lease_field = match mode {
+                    RegionSetDetachManifestMode::ExternalRef { .. }
+                    | RegionSetDetachManifestMode::ExternalPort { .. }
+                    | RegionSetDetachManifestMode::ExternalPid { .. } => 2,
+                    RegionSetDetachManifestMode::Resource { .. }
+                    | RegionSetDetachManifestMode::Magic { .. } => 1,
+                    RegionSetDetachManifestMode::PersistentMap { .. } => 2,
+                };
+                let lease_word_offset = node
+                    .offset
+                    .get()
+                    .checked_add(lease_field)
+                    .and_then(|offset| WordOffset::new(offset).ok())
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                let entry = match (mode, plan.kind) {
+                    (
+                        RegionSetDetachManifestMode::ExternalRef { .. },
+                        DescriptorRecordKind::ResidentRef,
+                    ) => {
+                        // SAFETY: the exact checked kind selects one Ref.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentRefDescriptor>().as_ptr() };
+                        RegionSetDetachBinaryManifestEntry::external_ref(
+                            descriptor.identity.clone(),
+                            segment,
+                            lease_word_offset,
+                        )
+                        .map_err(|owner| {
+                            drop(owner);
+                            RegionSetFragmentDetachRejection::AllocationFailure
+                        })?
+                    }
+                    (
+                        RegionSetDetachManifestMode::ExternalPort { .. },
+                        DescriptorRecordKind::ResidentPort,
+                    ) => {
+                        // SAFETY: the exact checked kind selects one Port.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentPortDescriptor>().as_ptr() };
+                        RegionSetDetachBinaryManifestEntry::external_port(
+                            descriptor.identity.clone(),
+                            segment,
+                            lease_word_offset,
+                        )
+                        .map_err(|owner| {
+                            drop(owner);
+                            RegionSetFragmentDetachRejection::AllocationFailure
+                        })?
+                    }
+                    (
+                        RegionSetDetachManifestMode::ExternalPid { .. },
+                        DescriptorRecordKind::ResidentPid,
+                    ) => {
+                        // SAFETY: the exact checked kind selects one Pid.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentPidDescriptor>().as_ptr() };
+                        RegionSetDetachBinaryManifestEntry::external_pid(
+                            descriptor.identity.clone(),
+                            segment,
+                            lease_word_offset,
+                        )
+                        .map_err(|owner| {
+                            drop(owner);
+                            RegionSetFragmentDetachRejection::AllocationFailure
+                        })?
+                    }
+                    (
+                        RegionSetDetachManifestMode::Resource { .. },
+                        DescriptorRecordKind::ResidentResource,
+                    ) => {
+                        // SAFETY: the exact checked kind selects one Resource.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentResourceDescriptor>().as_ptr() };
+                        RegionSetDetachBinaryManifestEntry::resource(
+                            descriptor.resource.clone(),
+                            segment,
+                            lease_word_offset,
+                        )
+                        .map_err(|owner| {
+                            drop(owner);
+                            RegionSetFragmentDetachRejection::AllocationFailure
+                        })?
+                    }
+                    (
+                        RegionSetDetachManifestMode::Magic { .. },
+                        DescriptorRecordKind::ResidentMagicRef,
+                    ) => {
+                        // SAFETY: the exact checked kind selects one MagicRef.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentMagicRefDescriptor>().as_ptr() };
+                        RegionSetDetachBinaryManifestEntry::magic(
+                            descriptor.identity.clone(),
+                            descriptor.payload.clone(),
+                            segment,
+                            lease_word_offset,
+                        )
+                        .map_err(|parts| {
+                            drop(parts);
+                            RegionSetFragmentDetachRejection::AllocationFailure
+                        })?
+                    }
+                    (
+                        RegionSetDetachManifestMode::PersistentMap { .. },
+                        DescriptorRecordKind::HamtMap,
+                    ) => {
+                        // SAFETY: the exact checked kind selects one immutable
+                        // persistent-map Store descriptor.
+                        let descriptor = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
+                        descriptor
+                            .validate_vm(source.marker())
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        RegionSetDetachBinaryManifestEntry::persistent_map(
+                            Arc::clone(&descriptor.store),
+                            segment,
+                            lease_word_offset,
+                        )
+                    }
+                    _ => {
+                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                    }
+                };
+                (mode.id(), entry)
+            }
+            (None, None)
+            | (
+                Some(RegionSetDetachBinaryMode::Inline | RegionSetDetachBinaryMode::Alias { .. }),
+                None,
+            ) => continue,
+            _ => return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
         };
-        if binary_carriers.get(&key).copied() != Some(node_ordinal)
-            || usize::try_from(manifest_id.get()).ok() != Some(manifest_entries.len() + 1)
-        {
+        let (manifest_id, entry) = entry;
+        if usize::try_from(manifest_id.get()).ok() != Some(manifest_entries.len() + 1) {
             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
         }
-        let (slot, plan, record) = source
-            .record_pointer(key.slot_index)
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        if slot.generation != key.slot_generation
-            || plan.kind != DescriptorRecordKind::ResidentBinaryLease
-        {
-            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-        }
-        // SAFETY: the exact checked descriptor kind and immutable slot locator
-        // select one initialized BinaryLease record in the published source.
-        let descriptor = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
-        descriptor
-            .validate()
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let lease_word_offset = node
-            .offset
-            .get()
-            .checked_add(4)
-            .and_then(|offset| WordOffset::new(offset).ok())
-            .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
-        manifest_entries.push(RegionSetDetachBinaryManifestEntry::new(
-            descriptor.owner.clone_exact(),
-            segment,
-            lease_word_offset,
-        ));
-        faults.check(RegionSetFragmentDetachFaultPoint::AfterBinaryOwnerClone(
+        manifest_entries.push(entry);
+        faults.check(RegionSetFragmentDetachFaultPoint::AfterManifestOwnerClone(
             manifest_entries.len(),
         ))?;
     }
@@ -18536,28 +19353,11 @@ fn detach_region_set_root_batch(
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                 let slot_index = usize::try_from(reference.owner_slot() - 1)
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                let (slot, plan, record) = source
+                let (slot, _, _) = source
                     .record_pointer(slot_index)
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                if plan.kind != DescriptorRecordKind::ResidentRef {
-                    return Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
-                        detach_descriptor_family(plan.kind),
-                    ));
-                }
-                // SAFETY: the validated slot kind and exact record extent
-                // select one initialized ordinary Ref descriptor.
-                let descriptor = unsafe { &*record.cast::<ResidentRefDescriptor>().as_ptr() };
-                if !descriptor
-                    .identity
-                    .internal_domain()
-                    .is_some_and(|vm| source.marker().belongs_to_vm(vm))
-                {
-                    return Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
-                        MigrationTermFamily::Ref,
-                    ));
-                }
                 (
-                    RegionSetDetachCoordinate::LocalRef {
+                    RegionSetDetachCoordinate::Descriptor {
                         slot_index,
                         slot_generation: slot.generation,
                     },
@@ -25116,6 +25916,258 @@ mod tests {
         receiver.close();
     }
 
+    fn inverse_detach_round_trip(
+        domain: &Domain,
+        fragment: SealedUniqueFragment,
+    ) -> (RegionSetOwner, Box<[ExecutionWord]>) {
+        let source = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = source
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let installed = source
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "the source family fixture must install: {:?}",
+                    failure.rejection
+                )
+            });
+        let source_before = owner_projection_state(&installed.owner);
+        let source_identity = installed.owner.root_scan_identity(&domain.lease).unwrap();
+        let detached = installed
+            .owner
+            .detach_fragment_root_batch(&domain.lease, &installed.exported_roots)
+            .unwrap();
+        assert_eq!(owner_projection_state(&installed.owner), source_before);
+        for root in installed.exported_roots.iter().copied() {
+            installed
+                .owner
+                .shallow_validate_root_word(&source_identity, root)
+                .unwrap();
+        }
+        let root_count = installed.exported_roots.len();
+        installed.owner.close();
+
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let received = receiver
+            .install_fragment_root_batch(
+                &domain.lease,
+                Box::new([]),
+                detached.fragment,
+                root_count,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        (receiver, received.exported_roots)
+    }
+
+    fn root_descriptor_reference(
+        owner: &RegionSetOwner,
+        root: ExecutionWord,
+    ) -> DescriptorReference {
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("the fixture root must remain a resident descriptor");
+        };
+        owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn production_b5_inverse_detach_round_trips_every_descriptor_family() {
+        let domain = Domain::new();
+        let fixtures = HamtFragmentDomain::new(&domain.vm);
+
+        let (numeric, roots) =
+            inverse_detach_round_trip(&domain, fixtures.sealed_alias_numeric_graph());
+        assert_eq!(roots.len(), 5);
+        assert_eq!(roots[0], roots[1]);
+        assert!(matches!(
+            roots[3].decode().unwrap(),
+            DecodedExecutionWord::External(_)
+        ));
+        assert!(matches!(
+            roots[4].decode().unwrap(),
+            DecodedExecutionWord::External(_)
+        ));
+        match numeric
+            .project_descriptor(
+                numeric
+                    .descriptor_reference(NonZeroU32::new(1).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        {
+            ResidentDescriptorView::Float(value) => {
+                assert_eq!(value.bits, (-0.0_f64).to_bits());
+            }
+            _ => panic!("the round-trip must preserve Float descriptor kind"),
+        }
+        match numeric
+            .project_descriptor(
+                numeric
+                    .descriptor_reference(NonZeroU32::new(2).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        {
+            ResidentDescriptorView::BigInt(value) => {
+                assert_eq!(value.sign, ResidentBigIntSign::Negative);
+                assert_eq!(value.limbs.as_ref(), &[9, 1]);
+            }
+            _ => panic!("the round-trip must preserve BigInt descriptor kind"),
+        }
+        numeric.close();
+
+        let (local_identity, roots) =
+            inverse_detach_round_trip(&domain, fixtures.sealed_local_identity_graph());
+        assert_eq!(roots.len(), 6);
+        assert_eq!(roots[0], roots[1]);
+        assert_resident_ref(
+            &local_identity,
+            roots[2],
+            &Ref::from_internal(
+                domain.vm.clone(),
+                &[(1 << 18) - 1, (1 << 16) | (1 << 17), u32::MAX, 0x43, 0],
+            ),
+        );
+        assert_resident_port(
+            &local_identity,
+            roots[3],
+            &domain.vm.mint_port((1 << 60) - 1).unwrap(),
+        );
+        assert_resident_pid(
+            &local_identity,
+            roots[4],
+            &domain.vm.mint_pid((1 << 28) - 1, u32::MAX).unwrap(),
+        );
+        local_identity.close();
+
+        let (external_fragment, probe, lease, node, creation) =
+            fixtures.sealed_external_identity_graph();
+        let (external_identity, roots) = inverse_detach_round_trip(&domain, external_fragment);
+        assert!(probe.upgrade().is_none());
+        assert_eq!(roots[0], roots[1]);
+        for root in &roots[2..] {
+            let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+                panic!("external identities remain resident descriptors");
+            };
+            match external_identity
+                .project_descriptor(
+                    external_identity
+                        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+            {
+                ResidentDescriptorView::Ref(value) => {
+                    assert_eq!(value.identity.node_atom().as_str(), node.as_str());
+                    assert_eq!(value.identity.creation(), creation);
+                }
+                ResidentDescriptorView::Port(value) => {
+                    assert_eq!(value.identity.node_atom().as_str(), node.as_str());
+                    assert_eq!(value.identity.creation(), creation);
+                }
+                ResidentDescriptorView::Pid(value) => {
+                    assert_eq!(value.identity.node_atom().as_str(), node.as_str());
+                    assert_eq!(value.identity.creation(), creation);
+                }
+                _ => panic!("the external identity descriptor kind is closed"),
+            }
+        }
+        drop(lease);
+        external_identity.close();
+
+        let (fun_fragment, fun_probe) = fixtures.sealed_fun_with_aliased_tuple();
+        let (fun_owner, roots) = inverse_detach_round_trip(&domain, fun_fragment);
+        assert!(fun_probe.upgrade().is_none());
+        assert_eq!(roots.len(), 2);
+        let local = fun_owner
+            .project_fun_descriptor(root_descriptor_reference(&fun_owner, roots[0]))
+            .unwrap();
+        assert_eq!(local.kind, FunKind::Local);
+        assert_eq!(local.environment[0], local.environment[1]);
+        let external = fun_owner
+            .project_fun_descriptor(root_descriptor_reference(&fun_owner, roots[1]))
+            .unwrap();
+        assert_eq!(external.kind, FunKind::External);
+        assert!(external.environment.is_empty());
+        fun_owner.close();
+
+        let (flat_fragment, flat_probe) = fixtures.sealed_flat_map(&[(3, 5), (7, 11)]);
+        let (flat_owner, roots) = inverse_detach_round_trip(&domain, flat_fragment);
+        assert!(flat_probe.upgrade().is_none());
+        match flat_owner
+            .project_descriptor(root_descriptor_reference(&flat_owner, roots[0]))
+            .unwrap()
+        {
+            ResidentDescriptorView::FlatMap(map) => {
+                assert_eq!(map.pair_count, 2);
+                assert_eq!(map.children.len(), 4);
+            }
+            _ => panic!("the round-trip must preserve FlatMap descriptor kind"),
+        }
+        flat_owner.close();
+
+        let (record_owner, roots) =
+            inverse_detach_round_trip(&domain, fixtures.sealed_native_record_graph());
+        assert_eq!(roots.len(), 4);
+        assert_eq!(roots[0], roots[1]);
+        match record_owner
+            .project_descriptor(root_descriptor_reference(&record_owner, roots[0]))
+            .unwrap()
+        {
+            ResidentDescriptorView::NativeRecord(record) => {
+                assert!(record.is_exported);
+                assert_eq!(record.field_names.len(), 3);
+                assert_eq!(record.children.slots[0], record.children.slots[2]);
+            }
+            _ => panic!("the round-trip must preserve NativeRecord descriptor kind"),
+        }
+        record_owner.close();
+
+        let (resource_ref, close_calls, drops) = resource_fixture(None);
+        let resource_alias = resource_ref.clone();
+        let (resource_owner, roots) =
+            inverse_detach_round_trip(&domain, fixtures.sealed_resource(resource_ref, 2));
+        assert_eq!(roots[0], roots[1]);
+        match resource_owner
+            .project_descriptor(root_descriptor_reference(&resource_owner, roots[0]))
+            .unwrap()
+        {
+            ResidentDescriptorView::Resource(resource) => {
+                assert!(resource.resource.ptr_eq(&resource_alias));
+            }
+            _ => panic!("the round-trip must preserve Resource owner identity"),
+        }
+        resource_owner.close();
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(resource_alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let magic_identity = domain.vm.mint_ref([149, 151, 157]).unwrap();
+        let (magic_payload, saves, magic_drops) = tracked_magic_payload(None);
+        let (magic_owner, roots) = inverse_detach_round_trip(
+            &domain,
+            fixtures.sealed_magic(magic_identity.clone(), magic_payload, 2),
+        );
+        assert_eq!(roots[0], roots[1]);
+        match magic_owner
+            .project_descriptor(root_descriptor_reference(&magic_owner, roots[0]))
+            .unwrap()
+        {
+            ResidentDescriptorView::MagicRef(magic) => {
+                assert_eq!(magic.identity, magic_identity);
+            }
+            _ => panic!("the round-trip must preserve MagicRef identity"),
+        }
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
+        magic_owner.close();
+        assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn production_b5_detach_does_not_observe_unselected_hamt_descriptors() {
         let domain = Domain::new();
@@ -25151,6 +26203,186 @@ mod tests {
         assert_eq!(Arc::strong_count(&store), 2);
         installed.owner.close();
         assert_eq!(Arc::strong_count(&store), 1);
+    }
+
+    #[test]
+    fn production_b5_inverse_detach_preserves_hamt_store_lineage_and_rollback() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let (fragment_key, fragment_probe) = fragments.tuple_root(&[211, 223, 227]);
+        let nested_store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                vec![(persistent_small(5), persistent_small(7))],
+            )
+            .unwrap(),
+        );
+        let nested_value = PersistentRoot::from_nested_store_edge(
+            PersistentNestedStoreEdge::from_shared(Arc::clone(&nested_store)),
+        );
+        let mut pairs = (0_i64..128)
+            .map(|value| (persistent_small(value), persistent_small(value + 1000)))
+            .collect::<Vec<_>>();
+        pairs.push((fragment_key, nested_value));
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap(),
+        );
+        let store_before = store.observe().unwrap();
+        let census_before = store.external_lease_census().unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+        let roots = [external_word(1), external_word(1)];
+        let owner_before = owner_projection_state(&owner);
+        let root_identity = owner.root_scan_identity(&domain.lease).unwrap();
+        assert_eq!(Arc::strong_count(&store), 2);
+
+        for (fault, expected) in [
+            (
+                RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
+                RegionSetFragmentDetachRejection::AllocationFailure,
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::ReachableNodeAllocation,
+                RegionSetFragmentDetachRejection::AllocationFailure,
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::ReachableIndexAllocation,
+                RegionSetFragmentDetachRejection::AllocationFailure,
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::WordBackingAllocation,
+                RegionSetFragmentDetachRejection::AllocationFailure,
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::ObjectLedgerAllocation,
+                RegionSetFragmentDetachRejection::AllocationFailure,
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::ManifestPlanAllocation,
+                RegionSetFragmentDetachRejection::AllocationFailure,
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::AfterManifestOwnerClone(1),
+                RegionSetFragmentDetachRejection::AllocationFailure,
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::RootBackingAllocation,
+                RegionSetFragmentDetachRejection::AllocationFailure,
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::SegmentBackingAllocation,
+                RegionSetFragmentDetachRejection::AllocationFailure,
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::StructuralObjectIndexAllocation,
+                RegionSetFragmentDetachRejection::Structural(
+                    StructuralFragmentSealRejection::TemporaryAllocation,
+                ),
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::StructuralColorAllocation,
+                RegionSetFragmentDetachRejection::Structural(
+                    StructuralFragmentSealRejection::TemporaryAllocation,
+                ),
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::StructuralWorklistAllocation,
+                RegionSetFragmentDetachRejection::Structural(
+                    StructuralFragmentSealRejection::TemporaryAllocation,
+                ),
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::StructuralSealedSegmentAllocation,
+                RegionSetFragmentDetachRejection::Structural(
+                    StructuralFragmentSealRejection::TemporaryAllocation,
+                ),
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::StructuralStartIndexAllocation,
+                RegionSetFragmentDetachRejection::Structural(
+                    StructuralFragmentSealRejection::TemporaryAllocation,
+                ),
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::StructuralCounterOverflow,
+                RegionSetFragmentDetachRejection::Structural(
+                    StructuralFragmentSealRejection::CounterOverflow,
+                ),
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::LifecycleManifestAllocation,
+                RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::ManifestStorage),
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::LifecycleAfterJoin,
+                RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::DomainClosed),
+            ),
+            (
+                RegionSetFragmentDetachFaultPoint::LifecycleSealPublication,
+                RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::VmTerminal),
+            ),
+        ] {
+            assert_eq!(
+                owner
+                    .detach_fragment_root_batch_with_fault(&domain.lease, &roots, fault)
+                    .unwrap_err(),
+                expected
+            );
+            assert_eq!(owner_projection_state(&owner), owner_before);
+            assert_eq!(Arc::strong_count(&store), 2);
+            assert_eq!(store.observe().unwrap(), store_before);
+            assert_eq!(store.external_lease_census().unwrap(), census_before);
+            for root in roots {
+                owner
+                    .shallow_validate_root_word(&root_identity, root)
+                    .unwrap();
+            }
+        }
+
+        let detached = owner
+            .detach_fragment_root_batch(&domain.lease, &roots)
+            .unwrap();
+        assert_eq!(Arc::strong_count(&store), 3);
+        assert!(fragment_probe.upgrade().is_some());
+        owner.close();
+        assert_eq!(Arc::strong_count(&store), 2);
+
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let received = receiver
+            .install_fragment_root_batch(
+                &domain.lease,
+                Box::new([]),
+                detached.fragment,
+                roots.len(),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        assert_eq!(received.exported_roots[0], received.exported_roots[1]);
+        let descriptor = receiver
+            .project_hamt_descriptor(root_descriptor_reference(
+                &receiver,
+                received.exported_roots[0],
+            ))
+            .unwrap();
+        assert!(Arc::ptr_eq(&descriptor.store, &store));
+        assert_eq!(descriptor.store.observe().unwrap(), store_before);
+        assert_eq!(
+            descriptor.store.external_lease_census().unwrap(),
+            census_before
+        );
+        assert_eq!(Arc::strong_count(&store), 2);
+        assert_eq!(Arc::strong_count(&nested_store), 2);
+        drop(store);
+        receiver.close();
+        assert_eq!(Arc::strong_count(&nested_store), 1);
+        assert!(fragment_probe.upgrade().is_none());
+
+        let foreign = Domain::new();
+        let foreign_store = persistent_store(&foreign);
+        assert!(matches!(
+            RegionSetOwner::build(&domain.lease, hamt_only_input(&foreign_store, 1, 1)),
+            Err(B5BuildRejection::ForeignPersistentMapStore { one_based_slot: 1 })
+        ));
+        assert_eq!(Arc::strong_count(&foreign_store), 1);
     }
 
     #[test]
@@ -25198,11 +26430,11 @@ mod tests {
                 RegionSetFragmentDetachRejection::AllocationFailure,
             ),
             (
-                RegionSetFragmentDetachFaultPoint::BinaryManifestPlanAllocation,
+                RegionSetFragmentDetachFaultPoint::ManifestPlanAllocation,
                 RegionSetFragmentDetachRejection::AllocationFailure,
             ),
             (
-                RegionSetFragmentDetachFaultPoint::AfterBinaryOwnerClone(1),
+                RegionSetFragmentDetachFaultPoint::AfterManifestOwnerClone(1),
                 RegionSetFragmentDetachRejection::AllocationFailure,
             ),
             (

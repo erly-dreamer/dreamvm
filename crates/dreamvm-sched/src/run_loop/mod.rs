@@ -600,9 +600,10 @@ impl BeamSlotDriver<'_> {
                     let status = active.with_process(&pid, |process| process.status.clone());
                     match status {
                         Some(ProcessStatus::TrapWaiting) => {
-                            let interrupt = active
+                            let owner_service = active
                                 .with_process(&pid, |process| {
                                     process.has_pending_trap_interrupt_exit()
+                                        || process.has_pending_process_liveness_barrier()
                                 })
                                 .unwrap_or(false);
                             active.with_resident_ops(|residents| {
@@ -613,10 +614,22 @@ impl BeamSlotDriver<'_> {
                                 // can cancel the parked code operation through
                                 // the exact resident terminal path before a
                                 // ready completion becomes visible.
-                                if interrupt {
+                                if owner_service {
                                     residents.queue_wakeup(pid.clone());
                                 }
                             });
+                        }
+                        Some(ProcessStatus::Hibernated) => {
+                            let owner_service = active
+                                .with_process(&pid, |process| {
+                                    process.has_pending_process_liveness_barrier()
+                                })
+                                .unwrap_or(false);
+                            if owner_service {
+                                active.with_resident_ops(|residents| {
+                                    residents.queue_wakeup(pid.clone());
+                                });
+                            }
                         }
                         Some(ProcessStatus::Suspended) => {
                             // Suspension withholds ordinary BEAM dispatch, not
@@ -6239,6 +6252,116 @@ mod suspended_signal_service_tests {
         sched
             .test_with_resident(pid, |process| process.reductions)
             .unwrap_or(0)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn poll_liveness(
+        wait: &mut dreamvm_resources::ProcessLivenessWait,
+    ) -> std::task::Poll<bool> {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        std::future::Future::poll(std::pin::Pin::new(wait), &mut context)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn trap_waiting_liveness_barrier_drains_without_resuming_trap() {
+        let mut sched = new_scheduler();
+        let target = park_receiver(&mut sched, "alive_trap_target");
+        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        sched
+            .test_with_resident_mut_preserving_membership(&target, |process| {
+                process.status = ProcessStatus::TrapWaiting;
+                process.pending_trap = Some(Box::pin(std::future::pending()));
+                process.push_signal(Signal::IsProcessAlive { ack });
+            })
+            .expect("target is resident");
+        sched.wake_for_signal(target.clone());
+
+        sched.drain_resident_signal_wakeups();
+
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
+        sched
+            .test_with_resident(&target, |process| {
+                assert_eq!(process.status, ProcessStatus::TrapWaiting);
+                assert!(process.pending_trap.is_some());
+            })
+            .expect("the barrier does not retire the target");
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn suspended_liveness_barrier_is_owner_served_without_bytecode() {
+        let mut sched = new_scheduler();
+        let target = park_receiver(&mut sched, "alive_suspended_target");
+        let suspender = sched.test_admit_resident(SpawnOpts::default());
+        assert_eq!(
+            sched.test_with_resident_ops(|residents| {
+                residents.suspend_target(&suspender, &target)
+            }),
+            1
+        );
+        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        sched
+            .test_with_resident_mut_preserving_membership(&target, |process| {
+                process.push_signal(Signal::IsProcessAlive { ack });
+            })
+            .expect("target is resident");
+        sched.wake_for_signal(target.clone());
+
+        sched.drain_resident_signal_wakeups();
+
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn fatal_signal_prefix_retires_liveness_barrier_as_false() {
+        let mut sched = new_scheduler();
+        let target = park_receiver(&mut sched, "alive_fatal_target");
+        let from = sched.test_admit_resident(SpawnOpts::default());
+        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        sched
+            .test_with_resident_mut_preserving_membership(&target, |process| {
+                process.status = ProcessStatus::TrapWaiting;
+                process.pending_trap = Some(Box::pin(std::future::pending()));
+                process.push_signal(Signal::Exit {
+                    from,
+                    reason: ExitReason::Kill,
+                    link_exit: false,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+                process.push_signal(Signal::IsProcessAlive { ack });
+            })
+            .expect("target is resident");
+        sched.wake_for_signal(target.clone());
+
+        sched.drain_resident_signal_wakeups();
+
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(false));
+        assert!(!sched.test_contains_resident(&target));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn hibernated_liveness_barrier_is_served_off_lane() {
+        let mut sched = new_scheduler();
+        let target = park_receiver(&mut sched, "alive_hibernated_target");
+        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        sched
+            .test_with_resident_mut_preserving_membership(&target, |process| {
+                process.status = ProcessStatus::Hibernated;
+                process.push_signal(Signal::IsProcessAlive { ack });
+            })
+            .expect("target is resident");
+        sched.wake_for_signal(target.clone());
+
+        sched.drain_resident_signal_wakeups();
+
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Hibernated));
     }
 
     fn tuple_tag(term: &Term) -> Option<String> {

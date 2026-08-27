@@ -2,14 +2,27 @@
 
 use dreamvm_node_substrate::{SupervisedHostTaskOutcome, SupervisedHostTaskRole};
 use dreamvm_process::{ExitReason, ProcessStatus, RegName};
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+use dreamvm_term::Pid as DreamPid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprView, Term};
 
 use crate::{CrossSchedSignal, Scheduler};
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type SchedulerExitValue = Term;
+#[cfg(feature = "term-heap-kernel-migration")]
+type SchedulerExitValue = OwnedTerm;
 
 impl Scheduler {
     /// Release owned resources while preserving the process's exit reason for
     /// classic-inet socket monitors.
-    pub(super) fn close_owned_ports_with_reason(&mut self, pid: &DreamPid, reason: &Term) {
+    pub(super) fn close_owned_ports_with_reason(
+        &mut self,
+        pid: &DreamPid,
+        reason: &SchedulerExitValue,
+    ) {
         // Off-slot terminal selection already withdrew the exact resident body
         // into its close transaction. The supplied PID is that selected
         // resident's identity; resolving it through the Store again would fail
@@ -25,11 +38,17 @@ impl Scheduler {
         // the VM delivery inbox.
         self.env.inet_monitor_registry.remove_watcher(&term_pid);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if let Ok(closed_ports) = self
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let closed_ports = self
                 .io
                 .port_table
-                .close_ports_for_owner(&term_pid, &handle, reason)
-            {
+                .close_ports_for_owner(&term_pid, &handle, reason);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let closed_ports = self
+                .io
+                .port_table
+                .close_ports_for_owner_owned_reason(&term_pid, &handle, reason);
+            if let Ok(closed_ports) = closed_ports {
                 for (port, _) in closed_ports {
                     let _ = self.kernel.services.unregister_port(&port);
                 }
@@ -40,7 +59,16 @@ impl Scheduler {
             // signals go out first, matching OTP's arrival order.
             //
             // Release every socket owned by the dying process.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             dreamvm_bif_inet::close_owned_sockets_for_owner_with_reason(
+                &self.env.tcp_registry,
+                &self.env.inet_monitor_registry,
+                &term_pid,
+                &handle,
+                reason,
+            );
+            #[cfg(feature = "term-heap-kernel-migration")]
+            dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
                 &self.env.tcp_registry,
                 &self.env.inet_monitor_registry,
                 &term_pid,
@@ -52,7 +80,16 @@ impl Scheduler {
                 &term_pid,
                 &handle,
             );
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             dreamvm_bif_inet::close_owned_udp_for_owner_with_reason(
+                &self.env.udp_registry,
+                &self.env.inet_monitor_registry,
+                &term_pid,
+                &handle,
+                reason,
+            );
+            #[cfg(feature = "term-heap-kernel-migration")]
+            dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
                 &self.env.udp_registry,
                 &self.env.inet_monitor_registry,
                 &term_pid,
@@ -182,7 +219,10 @@ impl Scheduler {
     /// publish an application-controller node-down result for `run_one` to
     /// surface at the next dispatch boundary.
     pub(crate) fn terminate_process_immediately(&mut self, pid: &DreamPid, reason: ExitReason) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let reason_term = reason.term_clone(&self.env.atom_table);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let reason_term = reason.owned_signal_reason(false);
         // The parked signal fold may already have transitioned the exact
         // resident to Exiting. Liveness lookup deliberately excludes that
         // state, but physical Store presence is the authority needed here:
@@ -210,7 +250,10 @@ impl Scheduler {
         pid: &DreamPid,
         event_reason: ExitReason,
     ) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let reason_term = event_reason.term_clone(&self.env.atom_table);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let reason_term = event_reason.owned_signal_reason(false);
         let selected = match self
             .kernel
             .select_hosted_exit_completion(pid, event_reason)
@@ -247,14 +290,17 @@ impl Scheduler {
             crate::process_kernel::ResidentTerminalStart::Deferred => return,
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let reason_term = selected.reason().term_clone(&self.env.atom_table);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let reason_term = selected.reason().owned_signal_reason(false);
         self.finish_selected_process_immediately(pid, reason_term, selected);
     }
 
     pub(super) fn finish_selected_process_immediately(
         &mut self,
         pid: &DreamPid,
-        reason_term: Term,
+        reason_term: SchedulerExitValue,
         selected: crate::process_kernel::SelectedResidentTerminal,
     ) {
         let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
@@ -296,8 +342,13 @@ impl Scheduler {
             std::panic::resume_unwind(payload);
         }
         if self.io.pending_node_termination.is_none() {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.io.pending_node_termination =
                 node_down.as_ref().map(dreamvm_term::OffHeapTerm::detach);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                self.io.pending_node_termination = node_down;
+            }
         }
     }
 
@@ -306,12 +357,17 @@ impl Scheduler {
     pub(super) fn apply_application_controller_exit_policy(
         &mut self,
         exited_pid: &DreamPid,
-        reason_term: &Term,
-    ) -> Option<Term> {
+        reason_term: &SchedulerExitValue,
+    ) -> Option<SchedulerExitValue> {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let reason_atom = match reason_term.view() {
             ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
             _ => None,
         };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let reason_atom = reason_term
+            .as_portable_atom()
+            .map(|atom| atom.as_str().to_owned());
 
         // The real OTP `application_controller` gen_server (booted via the
         // KernelProcess path -- ADR 0012) makes its OWN start-type node-down
@@ -353,12 +409,15 @@ impl Scheduler {
     /// teardown clause fires) and the master is woken if parked. OTP:
     /// `application_controller:terminate/2` (`application_controller.erl:1263`).
     pub(crate) fn deliver_node_teardown(&mut self) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let shutdown = Term::atom_indexed(
             self.env
                 .atom_table
                 .intern("shutdown")
                 .expect("atom table cap"),
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let shutdown = OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown"));
         let controller_name = self
             .env
             .atom_table
@@ -434,10 +493,14 @@ impl Scheduler {
                 }
             }
 
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let routed_reason = dreamvm_term::OffHeapTerm::detach(&shutdown);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let routed_reason = shutdown.clone();
             let routed_exit = CrossSchedSignal::Exit {
                 target: master.clone(),
                 from: from.clone(),
-                reason: dreamvm_term::OffHeapTerm::detach(&shutdown),
+                reason: routed_reason,
                 link_exit: false,
                 priority: false,
             };

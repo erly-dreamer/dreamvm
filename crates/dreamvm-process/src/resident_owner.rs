@@ -34,6 +34,8 @@ use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Port as DreamPort, Ref as DreamR
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::MsgToken;
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::ResidentSignalPublicationRecipe;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::SendError;
 use crate::{Process, ProcessState, ProcessStatus, TrapFuture};
@@ -88,6 +90,19 @@ pub trait ResidentOwner {
     /// Queue a BEAM runner abandoned by an exiting fiber for scheduler-side
     /// cancellation.
     fn queue_fiber_apply_cancel(&mut self, runner: Pid);
+
+    /// Stage one selected signal recipe on the target's stable producer and
+    /// nominate its exact owner after publication.
+    ///
+    /// The recipe is already heap-independent. This operation never installs
+    /// it directly in a resident inbox; the target scheduler remains the sole
+    /// destination-heap and root-inventory authority.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn stage_resident_signal_recipe(
+        &mut self,
+        target: &Pid,
+        recipe: ResidentSignalPublicationRecipe,
+    ) -> bool;
 
     /// Take the custom DOWN tag retained for one monitor ref.
     ///

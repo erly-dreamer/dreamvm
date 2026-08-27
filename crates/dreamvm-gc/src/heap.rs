@@ -24,6 +24,104 @@ use std::collections::HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use std::time::Instant;
 
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+std::thread_local! {
+    static FAIL_NEXT_GUARDED_ROOT_SCRATCH: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod guarded_owned_cohort_tests {
+    use core::convert::Infallible;
+
+    use dreamvm_term::{OwnedTerm, OwnedTermCohort, VmIdentityDomain, VmIdentityRuntimeOwner};
+
+    use super::*;
+
+    fn portable_small(value: i64) -> Option<OwnedTermCohort> {
+        Some(
+            OwnedTermCohort::new(vec![OwnedTerm::portable_small(value).unwrap()])
+                .expect("one portable immediate is a valid cohort"),
+        )
+    }
+
+    #[test]
+    fn guarded_source_survives_admission_and_scratch_rejection_then_moves_once() {
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm);
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let mut output = heap.with_term_scope(|scope| scope.nil());
+
+        let mut admission_rejected = portable_small(17);
+        let failure = heap.with_term_scope(|mut scope| {
+            match scope.prepare_guarded_owned_term_cohort_install(
+                &lease,
+                &mut admission_rejected,
+                |_| -> Result<AtomIndex, Infallible> {
+                    unreachable!("a portable small resolves no atom")
+                },
+                core::slice::from_mut(&mut output),
+                |_admission| Err::<Rootset<'_>, _>("holder unavailable"),
+            ) {
+                Ok(_) => panic!("the rejected holder cannot prepare an installer"),
+                Err(failure) => failure,
+            }
+        });
+        assert!(matches!(
+            failure,
+            ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory("holder unavailable")
+        ));
+        assert!(admission_rejected.is_some());
+
+        let mut scratch_rejected = portable_small(17);
+        FAIL_NEXT_GUARDED_ROOT_SCRATCH.with(|fail| fail.set(true));
+        let failure = heap.with_term_scope(|mut scope| {
+            match scope.prepare_guarded_owned_term_cohort_install(
+                &lease,
+                &mut scratch_rejected,
+                |_| -> Result<AtomIndex, Infallible> {
+                    unreachable!("a portable small resolves no atom")
+                },
+                core::slice::from_mut(&mut output),
+                |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            ) {
+                Ok(_) => panic!("the rejected scratch cannot prepare an installer"),
+                Err(failure) => failure,
+            }
+        });
+        assert!(matches!(
+            failure,
+            ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure
+        ));
+        assert!(scratch_rejected.is_some());
+
+        let installed = heap.with_term_scope(|mut scope| {
+            let installer = scope
+                .prepare_guarded_owned_term_cohort_install(
+                    &lease,
+                    &mut scratch_rejected,
+                    |_| -> Result<AtomIndex, Infallible> {
+                        unreachable!("a portable small resolves no atom")
+                    },
+                    core::slice::from_mut(&mut output),
+                    |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                )
+                .expect("the admitted retry prepares once");
+            assert!(scratch_rejected.is_none());
+            installer.install()
+        });
+        assert!(installed.is_ok());
+        assert_eq!(
+            heap.with_term_scope(|mut scope| {
+                scope.with_term_ref(output, |term| term.as_small()).unwrap()
+            }),
+            Some(17)
+        );
+    }
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -148,6 +246,101 @@ pub enum ProcessOwnedTermCohortDetachFailure {
     /// The final ordered roles could not publish as one exact cohort.
     Cohort(OwnedTermCohortRejection),
 }
+
+/// Why one preallocated owner-exit fanout could not detach its source roles.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ProcessOwnedTermFanoutDetachFailure {
+    /// At least one source role is required.
+    EmptySources,
+    /// At least one destination cohort is required.
+    EmptyDestinations,
+    /// One destination requested more ordered roles than the source provides.
+    DestinationArity {
+        /// Destination ordinal in caller-defined publication order.
+        destination: usize,
+        /// Requested prefix length for this destination.
+        requested: usize,
+        /// Available ordered source roles.
+        available: usize,
+    },
+    /// Exact destination or outer fanout storage could not be reserved.
+    Scratch,
+    /// The one source cohort could not be detached.
+    Detach(ProcessOwnedTermCohortDetachFailure),
+    /// A preallocated destination failed the one-backing cohort law.
+    Cohort {
+        /// Destination ordinal in caller-defined publication order.
+        destination: usize,
+        /// Exact cohort rejection.
+        rejection: OwnedTermCohortRejection,
+    },
+}
+
+/// One exact destination-ordered fanout of immutable owned-term cohorts.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "every owned-term cohort must publish or retire"]
+pub struct OwnedTermFanout {
+    cohorts: Box<[OwnedTermCohort]>,
+}
+
+/// Allocation-free consuming iteration over an owner-exit fanout.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct OwnedTermFanoutIntoIter {
+    cohorts: std::vec::IntoIter<OwnedTermCohort>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OwnedTermFanout {
+    /// Number of destination cohorts in exact publication order.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cohorts.len()
+    }
+
+    /// The constructor rejects an empty destination set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Consume the fanout in exact caller-defined destination order.
+    #[must_use]
+    pub fn into_cohorts(self) -> OwnedTermFanoutIntoIter {
+        OwnedTermFanoutIntoIter {
+            cohorts: self.cohorts.into_vec().into_iter(),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Iterator for OwnedTermFanoutIntoIter {
+    type Item = OwnedTermCohort;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.cohorts.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.cohorts.size_hint()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl DoubleEndedIterator for OwnedTermFanoutIntoIter {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.cohorts.next_back()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ExactSizeIterator for OwnedTermFanoutIntoIter {}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::iter::FusedIterator for OwnedTermFanoutIntoIter {}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum ProcessOwnedTermProjection {
@@ -500,10 +693,8 @@ impl ProcessTermScope<'_> {
         compound_roots
             .try_reserve_exact(root_count)
             .map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
-        let mut outputs = Vec::new();
-        outputs
-            .try_reserve_exact(root_count)
-            .map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
+        let mut outputs = OwnedTermCohort::reserve_exact_storage(root_count)
+            .map_err(ProcessOwnedTermCohortDetachFailure::Cohort)?;
         for (index, root) in roots.iter().copied().enumerate() {
             let projection = self
                 .heap
@@ -586,7 +777,97 @@ impl ProcessTermScope<'_> {
                 observed: expected.saturating_add(1),
             });
         }
-        OwnedTermCohort::new(outputs).map_err(ProcessOwnedTermCohortDetachFailure::Cohort)
+        OwnedTermCohort::from_preallocated(outputs)
+            .map_err(ProcessOwnedTermCohortDetachFailure::Cohort)
+    }
+
+    /// Detach ordered source roles once and clone their immutable owners into
+    /// preallocated destination cohorts.
+    ///
+    /// Each destination arity selects the prefix `roots[..arity]`. This makes
+    /// `[reason, trace_label]` serve reason-only and reason-plus-trace exit
+    /// destinations without a second source detach. Repeated roots remain
+    /// distinct semantic roles. Destination order is caller-defined and is
+    /// preserved by [`OwnedTermFanout::into_cohorts`].
+    ///
+    /// Every destination vector and the outer fanout vector are reserved
+    /// before the source cohort detaches. Any error leaves every source word
+    /// valid and publishes no destination carrier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an empty-source, empty-destination, arity, scratch, source
+    /// detach, or cohort validation failure.
+    pub fn detach_owned_term_fanout(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        destination_arities: &[core::num::NonZeroUsize],
+    ) -> Result<OwnedTermFanout, ProcessOwnedTermFanoutDetachFailure> {
+        if roots.is_empty() {
+            return Err(ProcessOwnedTermFanoutDetachFailure::EmptySources);
+        }
+        if destination_arities.is_empty() {
+            return Err(ProcessOwnedTermFanoutDetachFailure::EmptyDestinations);
+        }
+
+        let mut destinations = Vec::new();
+        destinations
+            .try_reserve_exact(destination_arities.len())
+            .map_err(|_| ProcessOwnedTermFanoutDetachFailure::Scratch)?;
+        if destinations.capacity() != destination_arities.len() {
+            return Err(ProcessOwnedTermFanoutDetachFailure::Scratch);
+        }
+        for (destination, arity) in destination_arities.iter().copied().enumerate() {
+            let requested = arity.get();
+            if requested > roots.len() {
+                return Err(ProcessOwnedTermFanoutDetachFailure::DestinationArity {
+                    destination,
+                    requested,
+                    available: roots.len(),
+                });
+            }
+            let storage =
+                OwnedTermCohort::reserve_exact_storage(requested).map_err(|rejection| {
+                    ProcessOwnedTermFanoutDetachFailure::Cohort {
+                        destination,
+                        rejection,
+                    }
+                })?;
+            destinations.push(storage);
+        }
+
+        let mut cohorts = Vec::new();
+        cohorts
+            .try_reserve_exact(destination_arities.len())
+            .map_err(|_| ProcessOwnedTermFanoutDetachFailure::Scratch)?;
+        if cohorts.capacity() != destination_arities.len() {
+            return Err(ProcessOwnedTermFanoutDetachFailure::Scratch);
+        }
+
+        let source = self
+            .detach_owned_term_cohort(lease, roots)
+            .map_err(ProcessOwnedTermFanoutDetachFailure::Detach)?
+            .into_exact_terms();
+        for (destination, (arity, mut storage)) in destination_arities
+            .iter()
+            .copied()
+            .zip(destinations)
+            .enumerate()
+        {
+            storage.extend(source[..arity.get()].iter().cloned());
+            let cohort = OwnedTermCohort::from_preallocated(storage).map_err(|rejection| {
+                ProcessOwnedTermFanoutDetachFailure::Cohort {
+                    destination,
+                    rejection,
+                }
+            })?;
+            cohorts.push(cohort);
+        }
+        debug_assert_eq!(cohorts.len(), destination_arities.len());
+        Ok(OwnedTermFanout {
+            cohorts: cohorts.into_boxed_slice(),
+        })
     }
 
     /// Prepare one complete stopped root inventory for atomic Fragment import.
@@ -1332,6 +1613,120 @@ impl ProcessTermScope<'_> {
             prepared,
             output_slots,
         })
+    }
+
+    /// Prepare one guarded staged-signal cohort after complete root admission.
+    ///
+    /// Unlike the general owned-cohort entry point, this purpose-specific
+    /// scheduler seam leaves `owned` in its caller-owned option until holder
+    /// admission and exact root scratch have succeeded. A temporary holder or
+    /// allocation failure can therefore restore the same move-only signal at
+    /// the stable producer front. Qualification consumes the source only after
+    /// those retryable steps, so its failures remain one-way source failures.
+    #[doc(hidden)]
+    pub fn prepare_guarded_owned_term_cohort_install<
+        'heap,
+        'roots,
+        'outputs,
+        InventoryError,
+        ResolveError,
+    >(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        owned: &mut Option<OwnedTermCohort>,
+        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        output_slots: &'outputs mut [ExecutionWord],
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionOwnedTermCohortInstaller<'heap, 'roots, 'outputs>,
+        ProcessRegionOwnedTermCohortInstallPreparationFailure<InventoryError, ResolveError>,
+    > {
+        let expected = owned.as_ref().map_or(0, OwnedTermCohort::len);
+        if expected != output_slots.len() {
+            return Err(
+                ProcessRegionOwnedTermCohortInstallPreparationFailure::OutputArity {
+                    expected,
+                    observed: output_slots.len(),
+                },
+            );
+        }
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots = build(&mut admission)
+            .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory)?;
+        drop(admission);
+
+        #[cfg(test)]
+        if FAIL_NEXT_GUARDED_ROOT_SCRATCH.with(|fail| fail.replace(false)) {
+            return Err(
+                ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+
+        let prepared = owned
+            .take()
+            .expect("a guarded signal source remains owned until admission")
+            .prepare_same_vm_process_cohort_install(resolve_atom)
+            .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm)?;
+        Ok(ProcessRegionOwnedTermCohortInstaller {
+            inner: ProcessRegionFragmentInstaller {
+                heap: self.heap,
+                lease,
+                roots,
+                root_words: root_words.into_boxed_slice(),
+                _thread_bound: core::marker::PhantomData,
+            },
+            prepared,
+            output_slots,
+        })
+    }
+
+    /// Admit complete roots for one rootless resident-inbox publication.
+    ///
+    /// This purpose-bound seam performs no collection, allocation, or source
+    /// transit. It exists so an identity signal retains the same complete
+    /// owner-qualified inventory through its allocation-free publication as a
+    /// rooted message or signal installation.
+    #[doc(hidden)]
+    pub fn admit_guarded_resident_inbox_roots<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<Rootset<'roots>, ProcessRegionFragmentInstallPreparationFailure<InventoryError>>
+    {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionFragmentInstallPreparationFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        build(&mut admission).map_err(ProcessRegionFragmentInstallPreparationFailure::Inventory)
     }
 
     /// Prepare one independently backed owned-value import batch and complete

@@ -1783,6 +1783,18 @@ raw Term root list, an aggregate mailbox root list, or a second RegionSet scan.
 The default collector transition, dynamic native statepoints, remaining
 root-bearing publishers, and final all-holder closure are still open.
 
+The selected stable-producer consumer currently admits rootless identity
+signals. One exact resident lease reserves and prevalidates the inbox
+transition, then publishes through the process-owned postcommit terminal. The
+guarded front stays live through publication. A permanent failure closes
+producer admission, retires the current source and staged suffix outside the
+producer lock, and carries scalar `system_limit` into the selected exit
+authority. The canonical atom is materialized only when a recipient needs a
+BEAM term. Pending-spawn work waits for activation, and an unexpected rooted
+front remains parked without a retry loop. Routed ready-link delivery is the
+current production consumer; selected message and exit producers must add the
+rooted installation vertical.
+
 The selected inbox maintains O(1) counts for resident message payloads and
 live sequence-trace labels. Its single process-owned visitor yields those
 `ExecutionWord` slots in provider order and also visits admitted resident

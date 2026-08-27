@@ -68,6 +68,8 @@ pub enum ExternalLeaseKind {
     Literal,
     /// One exact ordinary External Pid, Port, or Ref identity owner.
     ExternalIdentity,
+    /// One exact immutable persistent-map Store.
+    PersistentMap,
     /// A detached legacy owner retained during family migration.
     DetachedLegacy,
 }
@@ -240,12 +242,14 @@ struct DomainCounters {
     acquired_magic: AtomicU64,
     acquired_literal: AtomicU64,
     acquired_external_identity: AtomicU64,
+    acquired_persistent_map: AtomicU64,
     acquired_legacy: AtomicU64,
     released_binary: AtomicU64,
     released_resource: AtomicU64,
     released_magic: AtomicU64,
     released_literal: AtomicU64,
     released_external_identity: AtomicU64,
+    released_persistent_map: AtomicU64,
     released_legacy: AtomicU64,
     ownership_transitions: AtomicU64,
     aborted_builders: AtomicU64,
@@ -298,6 +302,8 @@ pub struct ManifestKindCounts {
     pub literal: u64,
     /// Ordinary External Pid, Port, and Ref identity leases.
     pub external_identity: u64,
+    /// Immutable persistent-map Store leases.
+    pub persistent_map: u64,
     /// Detached legacy leases.
     pub detached_legacy: u64,
 }
@@ -310,6 +316,7 @@ impl ManifestKindCounts {
             ExternalLeaseKind::Magic => &mut self.magic,
             ExternalLeaseKind::Literal => &mut self.literal,
             ExternalLeaseKind::ExternalIdentity => &mut self.external_identity,
+            ExternalLeaseKind::PersistentMap => &mut self.persistent_map,
             ExternalLeaseKind::DetachedLegacy => &mut self.detached_legacy,
         };
         *slot = slot.saturating_add(1);
@@ -323,6 +330,7 @@ impl ManifestKindCounts {
             .saturating_add(self.magic)
             .saturating_add(self.literal)
             .saturating_add(self.external_identity)
+            .saturating_add(self.persistent_map)
             .saturating_add(self.detached_legacy)
     }
 
@@ -335,6 +343,7 @@ impl ManifestKindCounts {
             external_identity: self
                 .external_identity
                 .checked_sub(released.external_identity)?,
+            persistent_map: self.persistent_map.checked_sub(released.persistent_map)?,
             detached_legacy: self.detached_legacy.checked_sub(released.detached_legacy)?,
         })
     }
@@ -467,6 +476,7 @@ impl ExternalManifestDomain {
             ExternalLeaseKind::Magic => &counters.acquired_magic,
             ExternalLeaseKind::Literal => &counters.acquired_literal,
             ExternalLeaseKind::ExternalIdentity => &counters.acquired_external_identity,
+            ExternalLeaseKind::PersistentMap => &counters.acquired_persistent_map,
             ExternalLeaseKind::DetachedLegacy => &counters.acquired_legacy,
         };
         counters.add(counter, 1);
@@ -491,6 +501,9 @@ impl ExternalManifestDomain {
                 &counters.released_external_identity,
                 counts.external_identity,
             );
+        }
+        if counts.persistent_map != 0 {
+            counters.add(&counters.released_persistent_map, counts.persistent_map);
         }
         if counts.detached_legacy != 0 {
             counters.add(&counters.released_legacy, counts.detached_legacy);
@@ -548,6 +561,7 @@ impl ExternalManifestDomain {
                 magic: counters.acquired_magic.load(Ordering::Relaxed),
                 literal: counters.acquired_literal.load(Ordering::Relaxed),
                 external_identity: counters.acquired_external_identity.load(Ordering::Relaxed),
+                persistent_map: counters.acquired_persistent_map.load(Ordering::Relaxed),
                 detached_legacy: counters.acquired_legacy.load(Ordering::Relaxed),
             },
             released: ManifestKindCounts {
@@ -556,6 +570,7 @@ impl ExternalManifestDomain {
                 magic: counters.released_magic.load(Ordering::Relaxed),
                 literal: counters.released_literal.load(Ordering::Relaxed),
                 external_identity: counters.released_external_identity.load(Ordering::Relaxed),
+                persistent_map: counters.released_persistent_map.load(Ordering::Relaxed),
                 detached_legacy: counters.released_legacy.load(Ordering::Relaxed),
             },
             ownership_transitions: counters.ownership_transitions.load(Ordering::Relaxed),
@@ -2212,6 +2227,7 @@ mod tests {
                 }
                 ExternalLeaseKind::Literal
                 | ExternalLeaseKind::ExternalIdentity
+                | ExternalLeaseKind::PersistentMap
                 | ExternalLeaseKind::DetachedLegacy => {
                     panic!("term-layer proof covers binary, resource, and magic")
                 }

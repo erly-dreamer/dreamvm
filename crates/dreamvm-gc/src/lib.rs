@@ -131,12 +131,13 @@ pub use heap::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use heap::{
-    ProcessBuiltTerm, ProcessBuiltTermCohort, ProcessBuiltTermCohortIter,
-    ProcessBuiltTupleProjectionRejection, ProcessDetachedIoReplyShape,
+    OwnedTermFanout, OwnedTermFanoutIntoIter, ProcessBuiltTerm, ProcessBuiltTermCohort,
+    ProcessBuiltTermCohortIter, ProcessBuiltTupleProjectionRejection, ProcessDetachedIoReplyShape,
     ProcessDetachedMessageRootBatch, ProcessOwnedTermCohortDetachFailure,
-    ProcessOwnedTermDetachFailure, ProcessRegionCollectionFailure,
-    ProcessRegionFragmentInstallCommit, ProcessRegionFragmentInstallPreparationFailure,
-    ProcessRegionFragmentInstaller, ProcessRegionModuleLiteralBatchInstallCommit,
+    ProcessOwnedTermDetachFailure, ProcessOwnedTermFanoutDetachFailure,
+    ProcessRegionCollectionFailure, ProcessRegionFragmentInstallCommit,
+    ProcessRegionFragmentInstallPreparationFailure, ProcessRegionFragmentInstaller,
+    ProcessRegionModuleLiteralBatchInstallCommit,
     ProcessRegionModuleLiteralBatchInstallPreparationFailure,
     ProcessRegionModuleLiteralBatchInstaller, ProcessRegionModuleLiteralInstallPreparationFailure,
     ProcessRegionModuleLiteralInstaller, ProcessRegionModuleLiteralTermBuildCommit,

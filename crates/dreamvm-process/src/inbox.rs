@@ -25,13 +25,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_gc::{
     ProcessDetachedMessageRootBatch, ProcessRegionFragmentInstallPreparationFailure,
-    ProcessRegionOwnedTermCohortInstallPreparationFailure, ProcessTermScope, Rootset,
+    ProcessRegionOwnedTermCohortInstallPreparationFailure, ProcessRegionRootAdmission,
+    ProcessTermScope, Rootset,
 };
 use dreamvm_term::Ref;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    ExecutionWord, OwnedTermCohort, RegionRootValidationRejection, RegionSetFragmentInstallFailure,
-    SchedulerTermLease,
+    ExecutionWord, OwnedTerm, OwnedTermCohort, RegionSetFragmentInstallFailure, SchedulerTermLease,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
@@ -180,7 +180,7 @@ fn message_gc_root_count(token: &ResidentInboxMsgToken) -> usize {
 /// fills that label into the publication candidate's second word slot. This
 /// metadata cannot manufacture a resident value or inspect an installed word.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct ResidentSeqTraceMetadata {
     serial_prev: i64,
@@ -315,6 +315,59 @@ impl ResidentSeqTraceMetadata {
         let _: &bool = strict_monotonic_timestamp;
         let _: &Option<dreamvm_term::Pid> = sender;
     }
+
+    fn into_wire_parts(self, owner: dreamvm_term::Pid) -> (i64, i64, dreamvm_term::Pid, i64) {
+        let ts_bits = if self.timestamp {
+            0x08
+        } else if self.strict_monotonic_timestamp {
+            0x10
+        } else if self.monotonic_timestamp {
+            0x20
+        } else {
+            0
+        };
+        let flags = (if self.send { 0x01 } else { 0 })
+            | (if self.recv { 0x02 } else { 0 })
+            | (if self.print { 0x04 } else { 0 })
+            | ts_bits;
+        (
+            flags,
+            self.serial_curr,
+            self.sender.unwrap_or(owner),
+            self.serial_prev,
+        )
+    }
+}
+
+/// Move-only selected sequential-trace token awaiting wire conversion.
+///
+/// The arbitrary label remains an owned term. Distribution consumes it beside
+/// these scalar fields and builds the canonical five-tuple at the connection;
+/// no source resident tuple or legacy term is manufactured.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct OwnedSeqTraceToken {
+    label: OwnedTerm,
+    metadata: ResidentSeqTraceMetadata,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OwnedSeqTraceToken {
+    pub(crate) fn new(label: OwnedTerm, metadata: ResidentSeqTraceMetadata) -> Self {
+        Self { label, metadata }
+    }
+
+    /// Consume the exact wire roles without exposing the owned label graph.
+    #[doc(hidden)]
+    pub fn into_wire_parts(
+        self,
+        owner: dreamvm_term::Pid,
+    ) -> (OwnedTerm, i64, i64, dreamvm_term::Pid, i64) {
+        let Self { label, metadata } = self;
+        let (flags, serial, sender, last_count) = metadata.into_wire_parts(owner);
+        (label, flags, serial, sender, last_count)
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -345,6 +398,10 @@ impl ResidentSeqTraceToken {
         self.metadata.serial_curr = clock;
         self.metadata.serial_prev = lastcnt;
         self.metadata.sender = Some(sender);
+    }
+
+    pub(crate) fn fanout_parts(&self) -> (ExecutionWord, ResidentSeqTraceMetadata) {
+        (self.label, ResidentSeqTraceMetadata::snapshot(self))
     }
 
     #[cfg(test)]
@@ -465,6 +522,7 @@ pub struct ResidentSignalPublicationRecipe {
 #[derive(Clone, Copy, Debug)]
 enum ResidentSignalExitKind {
     Normal,
+    SystemLimit,
     Kill,
     Abnormal,
 }
@@ -555,6 +613,7 @@ enum PreparedOneRootSignal {
 #[derive(Debug)]
 enum PreparedScalarExitReason {
     Normal,
+    SystemLimit,
     Kill,
 }
 
@@ -623,6 +682,138 @@ impl PreparedSignalTarget {
         };
         storage
     }
+
+    fn into_recipe_kind(self) -> ResidentSignalRecipeKind {
+        match self {
+            Self::Zero { storage: _, signal } => match signal {
+                Signal::Exit {
+                    from,
+                    reason,
+                    link_exit,
+                    normal_kills,
+                    trace_token: None,
+                    priority,
+                } => ResidentSignalRecipeKind::Exit {
+                    from,
+                    reason: match reason {
+                        ExitReason::Normal => ResidentSignalExitKind::Normal,
+                        ExitReason::SystemLimit => ResidentSignalExitKind::SystemLimit,
+                        ExitReason::Kill => ResidentSignalExitKind::Kill,
+                        ExitReason::Abnormal(_) => {
+                            unreachable!("a zero-root exit cannot retain an abnormal reason")
+                        }
+                    },
+                    link_exit,
+                    normal_kills,
+                    trace: None,
+                    priority,
+                },
+                Signal::PortExit { from, reason } => ResidentSignalRecipeKind::PortExit {
+                    from,
+                    reason: match reason {
+                        ExitReason::Normal => ResidentSignalExitKind::Normal,
+                        ExitReason::SystemLimit => ResidentSignalExitKind::SystemLimit,
+                        ExitReason::Kill => ResidentSignalExitKind::Kill,
+                        ExitReason::Abnormal(_) => {
+                            unreachable!("a zero-root port exit cannot retain an abnormal reason")
+                        }
+                    },
+                },
+                _ => unreachable!("a zero-root prepared target retains its exact scalar signal"),
+            },
+            Self::One {
+                storage: _,
+                purpose,
+            } => match purpose {
+                PreparedOneRootSignal::ExitReason {
+                    from,
+                    link_exit,
+                    normal_kills,
+                    priority,
+                } => ResidentSignalRecipeKind::Exit {
+                    from,
+                    reason: ResidentSignalExitKind::Abnormal,
+                    link_exit,
+                    normal_kills,
+                    trace: None,
+                    priority,
+                },
+                PreparedOneRootSignal::ExitTrace {
+                    from,
+                    reason,
+                    link_exit,
+                    normal_kills,
+                    metadata,
+                    priority,
+                } => ResidentSignalRecipeKind::Exit {
+                    from,
+                    reason: match reason {
+                        PreparedScalarExitReason::Normal => ResidentSignalExitKind::Normal,
+                        PreparedScalarExitReason::SystemLimit => {
+                            ResidentSignalExitKind::SystemLimit
+                        }
+                        PreparedScalarExitReason::Kill => ResidentSignalExitKind::Kill,
+                    },
+                    link_exit,
+                    normal_kills,
+                    trace: Some(metadata),
+                    priority,
+                },
+                PreparedOneRootSignal::PortExitReason { from } => {
+                    ResidentSignalRecipeKind::PortExit {
+                        from,
+                        reason: ResidentSignalExitKind::Abnormal,
+                    }
+                }
+                PreparedOneRootSignal::Down { ref_id, object } => {
+                    ResidentSignalRecipeKind::Down { ref_id, object }
+                }
+                PreparedOneRootSignal::SystemTask { requester, kind } => {
+                    ResidentSignalRecipeKind::SystemTask { requester, kind }
+                }
+                PreparedOneRootSignal::AliasMessage {
+                    alias,
+                    token,
+                    priority,
+                } => ResidentSignalRecipeKind::AliasMessage {
+                    alias,
+                    token: match token {
+                        PreparedScalarMessageToken::Preserve => ResidentStagedSeqTrace::Preserve,
+                        PreparedScalarMessageToken::Reset => ResidentStagedSeqTrace::Reset,
+                    },
+                    priority,
+                },
+            },
+            Self::Two {
+                storage: _,
+                purpose,
+            } => match purpose {
+                PreparedTwoRootSignal::ExitReasonAndTrace {
+                    from,
+                    link_exit,
+                    normal_kills,
+                    metadata,
+                    priority,
+                } => ResidentSignalRecipeKind::Exit {
+                    from,
+                    reason: ResidentSignalExitKind::Abnormal,
+                    link_exit,
+                    normal_kills,
+                    trace: Some(metadata),
+                    priority,
+                },
+                PreparedTwoRootSignal::AliasMessageAndTrace {
+                    alias,
+                    metadata,
+                    priority,
+                } => ResidentSignalRecipeKind::AliasMessage {
+                    alias,
+                    token: ResidentStagedSeqTrace::Live(metadata),
+                    priority,
+                },
+            },
+        }
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -655,6 +846,7 @@ impl PreparedOneRootSignal {
                 from,
                 reason: match reason {
                     PreparedScalarExitReason::Normal => ExitReason::Normal,
+                    PreparedScalarExitReason::SystemLimit => ExitReason::SystemLimit,
                     PreparedScalarExitReason::Kill => ExitReason::Kill,
                 },
                 link_exit,
@@ -801,6 +993,26 @@ impl ResidentSignalPublicationRecipe {
             from,
             trace_roots,
             ResidentSignalExitKind::Normal,
+            trace,
+            link_exit,
+            normal_kills,
+            priority,
+        )
+    }
+
+    /// Prepare scalar `system_limit` containment and its optional trace label.
+    pub(crate) fn system_limit_exit(
+        from: dreamvm_term::Pid,
+        trace_roots: Option<OwnedTermCohort>,
+        trace: Option<ResidentSeqTraceMetadata>,
+        link_exit: bool,
+        normal_kills: bool,
+        priority: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::exit(
+            from,
+            trace_roots,
+            ResidentSignalExitKind::SystemLimit,
             trace,
             link_exit,
             normal_kills,
@@ -968,6 +1180,17 @@ impl ResidentSignalPublicationRecipe {
                         priority,
                     },
                 },
+                (ResidentSignalExitKind::SystemLimit, None) => PreparedSignalTarget::Zero {
+                    storage,
+                    signal: Signal::Exit {
+                        from,
+                        reason: ExitReason::SystemLimit,
+                        link_exit,
+                        normal_kills,
+                        trace_token: None,
+                        priority,
+                    },
+                },
                 (ResidentSignalExitKind::Kill, None) => PreparedSignalTarget::Zero {
                     storage,
                     signal: Signal::Exit {
@@ -999,6 +1222,19 @@ impl ResidentSignalPublicationRecipe {
                         priority,
                     },
                 },
+                (ResidentSignalExitKind::SystemLimit, Some(metadata)) => {
+                    PreparedSignalTarget::One {
+                        storage,
+                        purpose: PreparedOneRootSignal::ExitTrace {
+                            from,
+                            reason: PreparedScalarExitReason::SystemLimit,
+                            link_exit,
+                            normal_kills,
+                            metadata,
+                            priority,
+                        },
+                    }
+                }
                 (ResidentSignalExitKind::Kill, Some(metadata)) => PreparedSignalTarget::One {
                     storage,
                     purpose: PreparedOneRootSignal::ExitTrace {
@@ -1027,6 +1263,13 @@ impl ResidentSignalPublicationRecipe {
                     signal: Signal::PortExit {
                         from,
                         reason: ExitReason::Normal,
+                    },
+                },
+                ResidentSignalExitKind::SystemLimit => PreparedSignalTarget::Zero {
+                    storage,
+                    signal: Signal::PortExit {
+                        from,
+                        reason: ExitReason::SystemLimit,
                     },
                 },
                 ResidentSignalExitKind::Kill => PreparedSignalTarget::Zero {
@@ -1498,6 +1741,31 @@ impl ResidentSignalPublicationPreparationError {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+enum ResidentIdentitySignalPublicationPreparationError {
+    Reservation {
+        rejection: ResidentInboxPublicationReservationRejection,
+        signal: Signal,
+    },
+    Allocation {
+        signal: Signal,
+    },
+    CounterOverflow {
+        signal: Signal,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentIdentitySignalPublicationPreparationError {
+    fn into_parts(self) -> (Option<ResidentInboxPublicationReservationRejection>, Signal) {
+        match self {
+            Self::Reservation { rejection, signal } => (Some(rejection), signal),
+            Self::Allocation { signal } | Self::CounterOverflow { signal } => (None, signal),
+        }
+    }
+}
+
 /// Allocation-complete, unpublished resident mailbox transaction.
 ///
 /// The destination owner mints both inert slots through [`crate::ResidentOps`].
@@ -1607,36 +1875,212 @@ impl PreparedSchedulerResidentInboxPostcommitPublication<'_> {
     }
 }
 
+/// Temporary reason a guarded staged front could not enter its destination.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentInboxPublicationRetry<InventoryError> {
+    /// The complete holder inventory was temporarily unavailable.
+    Inventory(InventoryError),
+    /// Exact root scratch could not be reserved before source transit.
+    RootScratchAllocation,
+}
+
+/// One brand-validated selected staged entry awaiting its holder inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum PrevalidatedResidentStagedPublication {
+    /// Detached mailbox payload and token cohort.
+    Message(PrevalidatedResidentInboxPublication),
+    /// Destination-built resident signal recipe.
+    Signal(PrevalidatedResidentSignalPublication),
+    /// Rootless identity-only signal.
+    Identity(PrevalidatedResidentSignalPublication),
+}
+
+/// Failure before one selected staged front enters source transit.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ResidentStagedPublicationPreparationFailure {
+    /// A permanent brand, counter, or source invariant rejected the entry.
+    Fatal(StagedEntry),
+}
+
+/// Why a native holder could not consume one selected staged front.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ResidentRootlessStagedPublicationPreparationFailure {
+    /// A rooted message or recipe remains ordered until a rooted holder runs.
+    Rooted,
+    /// A permanent brand, counter, or source invariant rejected the entry.
+    Fatal,
+}
+
 /// Precommit failure from the sole scheduler-owned resident inbox installer.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]
-pub enum ResidentInboxPublicationInstallFailure {
-    /// The complete destination inventory could not prepare a Fragment import.
-    MessagePreparation(
-        ProcessRegionFragmentInstallPreparationFailure<RegionRootValidationRejection>,
-    ),
-    /// The complete destination inventory or owned signal cohort rejected.
-    SignalPreparation(
-        ProcessRegionOwnedTermCohortInstallPreparationFailure<
-            RegionRootValidationRejection,
-            dreamvm_atom_table::AtomTableError,
-        >,
-    ),
-    /// The prepared source rejected before the RegionSet swap.
+pub enum ResidentInboxPublicationInstallFailure<InventoryError> {
+    /// No source entered transit; restore this exact message at producer front.
+    RetryMessage {
+        /// Exact temporary blocker.
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        /// Original staged owner with its reservation cancelled.
+        message: ResidentStagedMessage,
+    },
+    /// No source entered transit; restore this exact signal at producer front.
+    RetrySignal {
+        /// Exact temporary blocker.
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        /// Original staged recipe with its reservation cancelled.
+        recipe: ResidentSignalPublicationRecipe,
+    },
+    /// The message source or term domain was permanently invalid.
+    MessagePreparation,
+    /// The signal source, arity, atom, or term domain was permanently invalid.
+    SignalPreparation,
+    /// The prepared source rejected after entering its one-way transit.
     Install(RegionSetFragmentInstallFailure),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn restore_prevalidated_message(
+    credit: ResidentInboxPublicationCredit,
+    cohort: dreamvm_term::RegionSetDetachedMailboxCohort,
+    token: ResidentInboxMsgToken,
+    priority: bool,
+) -> ResidentStagedMessage {
+    drop(credit);
+    let token = match token {
+        ResidentInboxMsgToken::Undefined => ResidentStagedSeqTrace::Preserve,
+        ResidentInboxMsgToken::Nil => ResidentStagedSeqTrace::Reset,
+        ResidentInboxMsgToken::Token(token) => ResidentStagedSeqTrace::Live(token.metadata),
+    };
+    ResidentStagedMessage {
+        cohort,
+        token,
+        priority,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn restore_prevalidated_signal(
+    credit: ResidentSignalPublicationCredit,
+    roots: Option<OwnedTermCohort>,
+    target: PreparedSignalTarget,
+) -> ResidentSignalPublicationRecipe {
+    drop(credit);
+    ResidentSignalPublicationRecipe {
+        roots,
+        kind: target.into_recipe_kind(),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn restore_prepared_message(
+    publication: PreparedResidentInboxPublication,
+) -> ResidentStagedMessage {
+    let PreparedResidentInboxPublication {
+        credit,
+        cohort,
+        payload: _,
+        token,
+        priority,
+        _thread_bound: _,
+    } = publication;
+    restore_prevalidated_message(credit, cohort, token, priority)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn restore_prepared_signal(
+    publication: PreparedResidentSignalPublication,
+) -> ResidentSignalPublicationRecipe {
+    let PreparedResidentSignalPublication {
+        credit,
+        roots,
+        target,
+        _thread_bound: _,
+    } = publication;
+    restore_prevalidated_signal(credit, roots, target)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn restore_identity_signal(
+    credit: ResidentSignalPublicationCredit,
+    roots: Option<OwnedTermCohort>,
+    target: PreparedSignalTarget,
+) -> Signal {
+    drop(credit);
+    assert!(
+        roots.is_none(),
+        "an identity publication retains no term roots"
+    );
+    let PreparedSignalTarget::Zero { storage: _, signal } = target else {
+        unreachable!("an identity publication retains one scalar target")
+    };
+    signal
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrevalidatedResidentStagedPublication {
+    /// Recover the exact uninstalled producer entry.
+    #[doc(hidden)]
+    pub fn into_staged_entry(self) -> StagedEntry {
+        match self {
+            Self::Message(publication) => {
+                let PrevalidatedResidentInboxPublication {
+                    credit,
+                    cohort,
+                    payload: _,
+                    token,
+                    priority,
+                    _thread_bound: _,
+                } = publication;
+                StagedEntry::ResidentMessage(restore_prevalidated_message(
+                    credit, cohort, token, priority,
+                ))
+            }
+            Self::Signal(publication) => {
+                let PrevalidatedResidentSignalPublication {
+                    credit,
+                    roots,
+                    target,
+                    _thread_bound: _,
+                } = publication;
+                StagedEntry::Signal(Box::new(StagedSignal::from_resident_recipe(
+                    restore_prevalidated_signal(credit, roots, target),
+                )))
+            }
+            Self::Identity(publication) => {
+                let PrevalidatedResidentSignalPublication {
+                    credit,
+                    roots,
+                    target,
+                    _thread_bound: _,
+                } = publication;
+                StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(
+                    restore_identity_signal(credit, roots, target),
+                )))
+            }
+        }
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PrevalidatedResidentInboxPublication {
     /// Install the coupled payload and label under one complete root inventory.
-    pub fn install_for_scheduler_terminal(
+    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
         self,
         heap: &mut ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
-        roots: Rootset<'_>,
-    ) -> Result<SchedulerResidentInboxPostcommitPublication, ResidentInboxPublicationInstallFailure>
-    {
+        admit: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        SchedulerResidentInboxPostcommitPublication,
+        ResidentInboxPublicationInstallFailure<InventoryError>,
+    > {
         let Self {
             mut credit,
             cohort,
@@ -1649,14 +2093,24 @@ impl PrevalidatedResidentInboxPublication {
             ResidentInboxMsgToken::Token(token) => Some(&mut token.label),
             ResidentInboxMsgToken::Undefined | ResidentInboxMsgToken::Nil => None,
         };
-        let installer = heap
-            .prepare_fragment_root_install(lease, |admission| {
-                for word in roots.iter().copied() {
-                    admission.admit(word)?;
-                }
-                Ok::<_, RegionRootValidationRejection>(roots)
-            })
-            .map_err(ResidentInboxPublicationInstallFailure::MessagePreparation)?;
+        let installer = match heap.prepare_fragment_root_install(lease, admit) {
+            Ok(installer) => installer,
+            Err(ProcessRegionFragmentInstallPreparationFailure::Inventory(failure)) => {
+                return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                    failure: ResidentInboxPublicationRetry::Inventory(failure),
+                    message: restore_prevalidated_message(credit, cohort, token, priority),
+                });
+            }
+            Err(ProcessRegionFragmentInstallPreparationFailure::RootScratchAllocationFailure) => {
+                return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                    message: restore_prevalidated_message(credit, cohort, token, priority),
+                });
+            }
+            Err(ProcessRegionFragmentInstallPreparationFailure::TermDomain(_)) => {
+                return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
+            }
+        };
         let commit = installer
             .install_prepared_mailbox_cohort(cohort, &mut payload, live_label)
             .map_err(ResidentInboxPublicationInstallFailure::Install)?;
@@ -1678,15 +2132,79 @@ impl PrevalidatedResidentInboxPublication {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PrevalidatedResidentSignalPublication {
+    /// Recover one rootless identity signal which never entered publication.
+    #[doc(hidden)]
+    pub fn into_identity_staged_entry(self) -> StagedEntry {
+        let Self {
+            credit,
+            roots,
+            target,
+            _thread_bound: _,
+        } = self;
+        drop(credit);
+        assert!(
+            roots.is_none(),
+            "an identity publication retains no term roots"
+        );
+        let PreparedSignalTarget::Zero { storage: _, signal } = target else {
+            unreachable!("an identity publication retains one scalar target")
+        };
+        StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(signal)))
+    }
+
+    pub(crate) fn into_rootless_scheduler_postcommit(
+        self,
+    ) -> Result<SchedulerResidentInboxPostcommitPublication, Self> {
+        let Self {
+            mut credit,
+            roots,
+            target,
+            _thread_bound: _,
+        } = self;
+        match (roots, target) {
+            (
+                None,
+                PreparedSignalTarget::Zero {
+                    mut storage,
+                    signal,
+                },
+            ) => {
+                *storage = signal;
+                credit.reservation.arm_postcommit();
+                Ok(SchedulerResidentInboxPostcommitPublication {
+                    kind: SchedulerResidentInboxPostcommitKind::Signal {
+                        credit,
+                        signal: storage,
+                    },
+                    retirement_incident: false,
+                    _thread_bound: std::marker::PhantomData,
+                })
+            }
+            (roots, target) => Err(Self {
+                credit,
+                roots,
+                target,
+                _thread_bound: std::marker::PhantomData,
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrevalidatedResidentSignalPublication {
     /// Install zero, one, or two signal roles under one complete inventory.
-    pub fn install_for_scheduler_terminal(
+    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
         self,
         heap: &mut ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
-        roots: Rootset<'_>,
         atoms: &dreamvm_atom_table::AtomTable,
-    ) -> Result<SchedulerResidentInboxPostcommitPublication, ResidentInboxPublicationInstallFailure>
-    {
+        admit: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        SchedulerResidentInboxPostcommitPublication,
+        ResidentInboxPublicationInstallFailure<InventoryError>,
+    > {
         let Self {
             mut credit,
             roots: owned,
@@ -1698,26 +2216,61 @@ impl PrevalidatedResidentSignalPublication {
         let owner_nil = heap.nil();
         let mut outputs = [owner_nil; 2];
         if let Some(owned) = owned {
-            let installer = heap
-                .prepare_same_vm_owned_term_cohort_install(
-                    lease,
-                    owned,
-                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-                    &mut outputs[..root_count],
-                    |admission| {
-                        for word in roots.iter().copied() {
-                            admission.admit(word)?;
-                        }
-                        Ok::<_, RegionRootValidationRejection>(roots)
-                    },
-                )
-                .map_err(ResidentInboxPublicationInstallFailure::SignalPreparation)?;
+            let mut owned = Some(owned);
+            let installer = match heap.prepare_guarded_owned_term_cohort_install(
+                lease,
+                &mut owned,
+                |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                &mut outputs[..root_count],
+                admit,
+            ) {
+                Ok(installer) => installer,
+                Err(ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory(failure)) => {
+                    return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                        failure: ResidentInboxPublicationRetry::Inventory(failure),
+                        recipe: restore_prevalidated_signal(
+                            credit,
+                            owned.take(),
+                            target,
+                        ),
+                    });
+                }
+                Err(
+                    ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure,
+                ) => {
+                    return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                        failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                        recipe: restore_prevalidated_signal(
+                            credit,
+                            owned.take(),
+                            target,
+                        ),
+                    });
+                }
+                Err(
+                    ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain(_)
+                    | ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm(_)
+                    | ProcessRegionOwnedTermCohortInstallPreparationFailure::OutputArity { .. },
+                ) => return Err(ResidentInboxPublicationInstallFailure::SignalPreparation),
+            };
             let commit = installer
                 .install()
                 .map_err(ResidentInboxPublicationInstallFailure::Install)?;
             retirement_incident = commit.retirement_incident;
         } else {
-            drop(roots);
+            match heap.admit_guarded_resident_inbox_roots(lease, admit) {
+                Ok(roots) => drop(roots),
+                Err(ProcessRegionFragmentInstallPreparationFailure::Inventory(failure)) => {
+                    return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                        failure: ResidentInboxPublicationRetry::Inventory(failure),
+                        recipe: restore_prevalidated_signal(credit, None, target),
+                    });
+                }
+                Err(
+                    ProcessRegionFragmentInstallPreparationFailure::TermDomain(_)
+                    | ProcessRegionFragmentInstallPreparationFailure::RootScratchAllocationFailure,
+                ) => return Err(ResidentInboxPublicationInstallFailure::SignalPreparation),
+            }
         }
         let signal = target.install(outputs);
         credit.reservation.arm_postcommit();
@@ -1726,6 +2279,20 @@ impl PrevalidatedResidentSignalPublication {
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
         })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrevalidatedResidentStagedPublication {
+    pub(crate) fn into_rootless_scheduler_postcommit(
+        self,
+    ) -> Result<SchedulerResidentInboxPostcommitPublication, Self> {
+        let Self::Identity(publication) = self else {
+            return Err(self);
+        };
+        publication
+            .into_rootless_scheduler_postcommit()
+            .map_err(Self::Identity)
     }
 }
 
@@ -2272,6 +2839,10 @@ enum StagedSignalKind {
     },
     #[cfg(feature = "term-heap-kernel-migration")]
     Resident(ResidentSignalPublicationRecipe),
+    #[cfg(feature = "term-heap-kernel-migration")]
+    IsProcessAlive {
+        ack: dreamvm_resources::ProcessLivenessAck,
+    },
     DeferredMessage {
         id: u64,
     },
@@ -2359,6 +2930,10 @@ impl StagedSignalKind {
             Self::Resident(recipe) => {
                 let _: &ResidentSignalPublicationRecipe = recipe;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::IsProcessAlive { ack } => {
+                let _: &dreamvm_resources::ProcessLivenessAck = ack;
+            }
             Self::DeferredMessage { id } => {
                 let _: &u64 = id;
             }
@@ -2386,6 +2961,15 @@ impl StagedSignal {
         Self(StagedSignalKind::Resident(recipe))
     }
 
+    /// Reconstitute one temporarily blocked owner-side recipe at producer
+    /// front. Only the scheduler's guarded consumer may call this after a
+    /// retryable destination rejection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn from_resident_recipe_for_scheduler(recipe: ResidentSignalPublicationRecipe) -> Self {
+        Self::from_resident_recipe(recipe)
+    }
+
     /// Recover one staged resident purpose without projecting its cohort.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -2403,6 +2987,9 @@ impl StagedSignal {
     pub fn into_resident_signal(self) -> ResidentStagedSignal {
         match self.0 {
             StagedSignalKind::Resident(recipe) => ResidentStagedSignal::Recipe(recipe),
+            StagedSignalKind::IsProcessAlive { ack } => {
+                ResidentStagedSignal::Identity(Signal::IsProcessAlive { ack })
+            }
             StagedSignalKind::Monitor {
                 ref_id,
                 by,
@@ -2458,6 +3045,7 @@ impl StagedSignal {
             Signal::SetGroupLeader { new_leader } => {
                 StagedSignalKind::SetGroupLeader { new_leader }
             }
+            Signal::IsProcessAlive { ack } => StagedSignalKind::IsProcessAlive { ack },
             Signal::DeferredMessage { id } => StagedSignalKind::DeferredMessage { id },
             Signal::Exit { .. }
             | Signal::PortExit { .. }
@@ -2732,7 +3320,258 @@ pub struct InboxProducer {
     nif_send_reservations_drained: Condvar,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+impl StagedSignal {
+    fn is_resident_recipe(&self) -> bool {
+        matches!(self.0, StagedSignalKind::Resident(_))
+    }
+}
+
+/// One owner-side FIFO drain which keeps later producers behind its front.
+///
+/// The guard takes the admitted batch while retaining the producer lock. A
+/// temporary destination failure can therefore restore the current entry and
+/// untouched suffix without allocating and without letting a later arrival
+/// overtake either. Successful entries are retired from the guard one at a
+/// time. An unreturnable source failure explicitly retires the suffix before
+/// the destination enters its fatal terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct GuardedResidentStagedDrain<'producer> {
+    producer: &'producer InboxProducer,
+    staged: std::sync::MutexGuard<'producer, Vec<StagedEntry>>,
+    reversed: Vec<StagedEntry>,
+}
+
+/// One unwind-safe staged front claim.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct GuardedResidentStagedFront<'drain, 'producer> {
+    drain: &'drain mut GuardedResidentStagedDrain<'producer>,
+    entry: Option<StagedEntry>,
+}
+
+/// Prepared rootless publication which restores its claimed source on unwind.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct GuardedResidentRootlessStagedPublication<'drain, 'producer> {
+    front: Option<GuardedResidentStagedFront<'drain, 'producer>>,
+    publication: Option<PrevalidatedResidentSignalPublication>,
+    #[cfg(test)]
+    reject_postcommit: bool,
+}
+
+/// Result of reserving one guarded rootless producer front.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ResidentRootlessStagedFrontPreparation<'drain, 'producer> {
+    /// The source and destination reservation remain joined until publication.
+    Prepared(GuardedResidentRootlessStagedPublication<'drain, 'producer>),
+    /// A rooted source remains armed at the exact FIFO front.
+    Rooted(GuardedResidentStagedFront<'drain, 'producer>),
+    /// A permanent reservation or validation failure retains the exact front.
+    Fatal(GuardedResidentStagedFront<'drain, 'producer>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl GuardedResidentStagedFront<'_, '_> {
+    fn is_rootless_identity(&self) -> bool {
+        matches!(
+            self.entry.as_ref(),
+            Some(StagedEntry::Signal(signal)) if !signal.is_resident_recipe()
+        )
+    }
+
+    fn take_rootless_identity_after_prevalidation(&mut self) -> Signal {
+        let entry = self
+            .entry
+            .take()
+            .expect("an active staged-front claim retains one entry");
+        let StagedEntry::Signal(signal) = entry else {
+            unreachable!("the prevalidated rootless source remains a signal")
+        };
+        let ResidentStagedSignal::Identity(signal) = signal.into_resident_signal() else {
+            unreachable!("the prevalidated rootless source remains identity-only")
+        };
+        signal
+    }
+
+    /// Commit a successfully installed and published source.
+    fn commit(self) {
+        assert!(
+            self.entry.is_none(),
+            "a staged front cannot commit before source transit"
+        );
+    }
+
+    /// Seal admission and retire the current source plus untouched suffix.
+    pub fn seal_admission_and_retire(mut self) -> Vec<StagedEntry> {
+        let current = self
+            .entry
+            .take()
+            .expect("fatal containment retains its current source");
+        self.drain
+            .seal_admission_and_retire_current_and_suffix(current)
+    }
+
+    /// Seal admission after the installer has irreversibly retired the source.
+    pub fn seal_admission_after_source_transit(self) -> Vec<StagedEntry> {
+        assert!(
+            self.entry.is_none(),
+            "source transit begins only after the guarded source moves"
+        );
+        self.drain.seal_admission_and_retire_suffix()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl GuardedResidentRootlessStagedPublication<'_, '_> {
+    /// Publish the prevalidated identity signal and retire its exact source.
+    ///
+    /// A rejected postcommit conversion returns the still-armed transaction.
+    /// Dropping that transaction restores the source at the producer front.
+    pub fn publish_into(mut self, inbox: &mut Inbox) -> Result<bool, Self> {
+        #[cfg(test)]
+        if self.reject_postcommit {
+            return Err(self);
+        }
+        let publication = self
+            .publication
+            .take()
+            .expect("an armed rootless transaction retains one publication");
+        let postcommit = match publication.into_rootless_scheduler_postcommit() {
+            Ok(postcommit) => postcommit,
+            Err(publication) => {
+                self.publication = Some(publication);
+                return Err(self);
+            }
+        };
+        let retired = inbox
+            .prepare_scheduler_resident_inbox_postcommit(postcommit)
+            .publish();
+        self.front
+            .take()
+            .expect("an armed rootless transaction retains its source claim")
+            .commit();
+        Ok(retired)
+    }
+
+    /// Seal admission after a postcommit conversion rejects the exact source.
+    pub fn seal_admission_and_retire(mut self) -> Vec<StagedEntry> {
+        let publication = self
+            .publication
+            .take()
+            .expect("an armed rootless transaction retains one publication");
+        let entry = publication.into_identity_staged_entry();
+        let mut front = self
+            .front
+            .take()
+            .expect("an armed rootless transaction retains its source claim");
+        assert!(
+            front.entry.replace(entry).is_none(),
+            "one failed rootless transaction restores exactly one source"
+        );
+        front.seal_admission_and_retire()
+    }
+
+    #[cfg(test)]
+    fn force_postcommit_rejection_for_test(&mut self) {
+        self.reject_postcommit = true;
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for GuardedResidentRootlessStagedPublication<'_, '_> {
+    fn drop(&mut self) {
+        let Some(publication) = self.publication.take() else {
+            return;
+        };
+        let entry = publication.into_identity_staged_entry();
+        let front = self
+            .front
+            .as_mut()
+            .expect("an armed rootless publication retains its source claim");
+        assert!(
+            front.entry.replace(entry).is_none(),
+            "one rootless transaction restores exactly one source"
+        );
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for GuardedResidentStagedFront<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            self.drain.reversed.push(entry);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'producer> GuardedResidentStagedDrain<'producer> {
+    /// Claim the next exact FIFO entry while retaining unwind restoration.
+    pub fn claim_front<'drain>(
+        &'drain mut self,
+    ) -> Option<GuardedResidentStagedFront<'drain, 'producer>> {
+        self.reversed.pop().map(|entry| GuardedResidentStagedFront {
+            drain: self,
+            entry: Some(entry),
+        })
+    }
+
+    /// Seal producer admission and move the current source and suffix out.
+    fn seal_admission_and_retire_current_and_suffix(
+        &mut self,
+        current: StagedEntry,
+    ) -> Vec<StagedEntry> {
+        self.producer.closed.store(true, Ordering::Relaxed);
+        self.reversed.push(current);
+        self.reversed.reverse();
+        std::mem::take(&mut self.reversed)
+    }
+
+    fn seal_admission_and_retire_suffix(&mut self) -> Vec<StagedEntry> {
+        self.producer.closed.store(true, Ordering::Relaxed);
+        self.reversed.reverse();
+        std::mem::take(&mut self.reversed)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for GuardedResidentStagedDrain<'_> {
+    fn drop(&mut self) {
+        if self.reversed.is_empty() {
+            return;
+        }
+        self.reversed.reverse();
+        debug_assert!(self.staged.is_empty());
+        *self.staged = std::mem::take(&mut self.reversed);
+        let messages = self
+            .staged
+            .iter()
+            .filter(|entry| matches!(entry, StagedEntry::ResidentMessage(_)))
+            .count();
+        let signals = self.staged.len().saturating_sub(messages);
+        self.producer
+            .staged_messages
+            .store(messages, Ordering::Release);
+        self.producer
+            .staged_signals
+            .store(signals, Ordering::Release);
+        self.producer
+            .staged_len
+            .store(self.staged.len(), Ordering::Release);
+    }
+}
+
 impl InboxProducer {
+    /// Whether one admitted stable-producer entry awaits owner consumption.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_staged(&self) -> bool {
+        self.staged_len.load(Ordering::Acquire) != 0
+    }
+
     /// Compile-time ownership contract for the cross-scheduler staging owner.
     pub(crate) fn assert_detached_root_contract(&self) {
         let Self {
@@ -2901,7 +3740,8 @@ impl InboxProducer {
     /// resident word or Fragment coordinate enters the producer.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn stage_resident_message_batch(&self, message: ResidentStagedMessage) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn stage_resident_message_batch(&self, message: ResidentStagedMessage) -> bool {
         let mut guard = self
             .staged
             .lock()
@@ -2918,8 +3758,28 @@ impl InboxProducer {
     /// Stage one complete resident signal purpose while owner admission is open.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn stage_resident_signal_recipe(&self, recipe: ResidentSignalPublicationRecipe) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn stage_resident_signal_recipe(
+        &self,
+        recipe: ResidentSignalPublicationRecipe,
+    ) -> bool {
         self.stage_detached_signal(StagedSignal::from_resident_recipe(recipe))
+    }
+
+    /// Stage one rootless ordered liveness barrier while owner admission is
+    /// open.
+    ///
+    /// This deliberately stays purpose-specific. Selected signal producers
+    /// otherwise require a typed detached recipe; exposing generic identity
+    /// staging here would recreate the legacy signal escape hatch.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn try_stage_process_liveness(
+        &self,
+        ack: dreamvm_resources::ProcessLivenessAck,
+    ) -> bool {
+        self.stage_detached_signal(StagedSignal::from_identity_signal(Signal::IsProcessAlive {
+            ack,
+        }))
     }
 
     /// Stage a signal for the owning process. High-priority routing (a direct
@@ -3017,6 +3877,31 @@ impl InboxProducer {
         self.staged_messages.store(0, Ordering::Release);
         self.staged_signals.store(0, Ordering::Release);
         std::mem::take(&mut *guard)
+    }
+
+    /// Fence and take one selected owner-side staged batch.
+    ///
+    /// The returned guard retains the producer mutex through destination
+    /// publication. This is intentionally narrower than a generic dequeue:
+    /// only the scheduler owner may combine it with a complete resident root
+    /// transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn begin_guarded_resident_drain(&self) -> GuardedResidentStagedDrain<'_> {
+        let mut staged = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.staged_len.store(0, Ordering::Release);
+        self.staged_messages.store(0, Ordering::Release);
+        self.staged_signals.store(0, Ordering::Release);
+        let mut reversed = std::mem::take(&mut *staged);
+        reversed.reverse();
+        GuardedResidentStagedDrain {
+            producer: self,
+            staged,
+            reversed,
+        }
     }
 
     /// Close new relationship and NIF-send admission.
@@ -3603,13 +4488,168 @@ impl Inbox {
         })
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_resident_identity_signal_publication_from_signal(
+        &mut self,
+        signal: Signal,
+    ) -> Result<PreparedResidentSignalPublication, ResidentIdentitySignalPublicationPreparationError>
+    {
+        let Some(after_signal_count) = self.signal_count.checked_add(1) else {
+            return Err(
+                ResidentIdentitySignalPublicationPreparationError::CounterOverflow { signal },
+            );
+        };
+        let reservation = match self.publication_identity.reserve() {
+            Ok(reservation) => reservation,
+            Err(rejection) => {
+                return Err(
+                    ResidentIdentitySignalPublicationPreparationError::Reservation {
+                        rejection,
+                        signal,
+                    },
+                );
+            }
+        };
+        let lane = if is_high_priority(&signal) {
+            if self.high_prio.try_reserve(1).is_err() {
+                return Err(
+                    ResidentIdentitySignalPublicationPreparationError::Allocation { signal },
+                );
+            }
+            ResidentSignalPublicationLane::HighPriority
+        } else {
+            if self.entries.try_reserve(1).is_err() {
+                return Err(
+                    ResidentIdentitySignalPublicationPreparationError::Allocation { signal },
+                );
+            }
+            ResidentSignalPublicationLane::Normal
+        };
+        let snapshot = self.publication_snapshot();
+        let Some(final_state) = snapshot.after_signal(lane, after_signal_count) else {
+            return Err(
+                ResidentIdentitySignalPublicationPreparationError::CounterOverflow { signal },
+            );
+        };
+        Ok(PreparedResidentSignalPublication {
+            credit: ResidentSignalPublicationCredit {
+                reservation: reservation.seal(snapshot),
+                lane,
+                after_signal_count,
+                final_state,
+            },
+            roots: None,
+            target: PreparedSignalTarget::Zero {
+                storage: PreparedSignalTarget::storage(),
+                signal,
+            },
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_staged_publication(
+        &mut self,
+        placeholder: ExecutionWord,
+        entry: StagedEntry,
+    ) -> Result<PrevalidatedResidentStagedPublication, ResidentStagedPublicationPreparationFailure>
+    {
+        match entry {
+            StagedEntry::ResidentMessage(message) => {
+                let prepared = match self.prepare_resident_message_publication(placeholder, message)
+                {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        return Err(ResidentStagedPublicationPreparationFailure::Fatal(
+                            StagedEntry::ResidentMessage(error.into_message()),
+                        ));
+                    }
+                };
+                if self
+                    .validate_resident_message_publication(&prepared)
+                    .is_err()
+                {
+                    return Err(ResidentStagedPublicationPreparationFailure::Fatal(
+                        StagedEntry::ResidentMessage(restore_prepared_message(prepared)),
+                    ));
+                }
+                Ok(PrevalidatedResidentStagedPublication::Message(
+                    self.prevalidate_resident_message_publication(prepared)
+                        .expect("the unchanged prepared message remains validated"),
+                ))
+            }
+            StagedEntry::Signal(signal) => {
+                let (prepared, identity) = match signal.into_resident_signal() {
+                    ResidentStagedSignal::Recipe(recipe) => {
+                        match self.prepare_resident_signal_publication(placeholder, recipe) {
+                            Ok(prepared) => (prepared, false),
+                            Err(error) => {
+                                return Err(ResidentStagedPublicationPreparationFailure::Fatal(
+                                    StagedEntry::Signal(Box::new(
+                                        StagedSignal::from_resident_recipe(error.into_recipe()),
+                                    )),
+                                ));
+                            }
+                        }
+                    }
+                    ResidentStagedSignal::Identity(signal) => {
+                        match self.prepare_resident_identity_signal_publication_from_signal(signal)
+                        {
+                            Ok(prepared) => (prepared, true),
+                            Err(error) => {
+                                let (_, signal) = error.into_parts();
+                                return Err(ResidentStagedPublicationPreparationFailure::Fatal(
+                                    StagedEntry::Signal(Box::new(
+                                        StagedSignal::from_identity_signal(signal),
+                                    )),
+                                ));
+                            }
+                        }
+                    }
+                };
+                if self
+                    .validate_resident_signal_publication(&prepared)
+                    .is_err()
+                {
+                    let entry = if identity {
+                        let PreparedResidentSignalPublication {
+                            credit,
+                            roots,
+                            target,
+                            _thread_bound: _,
+                        } = prepared;
+                        StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(
+                            restore_identity_signal(credit, roots, target),
+                        )))
+                    } else {
+                        StagedEntry::Signal(Box::new(StagedSignal::from_resident_recipe(
+                            restore_prepared_signal(prepared),
+                        )))
+                    };
+                    return Err(ResidentStagedPublicationPreparationFailure::Fatal(entry));
+                }
+                let publication = self
+                    .prevalidate_resident_signal_publication(prepared)
+                    .expect("the unchanged prepared signal remains validated");
+                Ok(if identity {
+                    PrevalidatedResidentStagedPublication::Identity(publication)
+                } else {
+                    PrevalidatedResidentStagedPublication::Signal(publication)
+                })
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            StagedEntry::Message { .. } => unreachable!(),
+        }
+    }
+}
+
+impl Inbox {
     /// Validate one message credit before any root or source enters transit.
     #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub(crate) fn prevalidate_resident_message_publication(
+    fn validate_resident_message_publication(
         &self,
-        publication: PreparedResidentInboxPublication,
-    ) -> Result<PrevalidatedResidentInboxPublication, ResidentInboxPublicationCreditRejection> {
+        publication: &PreparedResidentInboxPublication,
+    ) -> Result<(), ResidentInboxPublicationCreditRejection> {
         publication.credit.reservation.validate(
             self,
             publication.credit.final_state,
@@ -3622,7 +4662,17 @@ impl Inbox {
                         .snapshot
                         .after_message(publication.priority, publication.credit.after_counts)
                 }),
-        )?;
+        )
+    }
+
+    /// Validate one message credit before any root or source enters transit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub(crate) fn prevalidate_resident_message_publication(
+        &self,
+        publication: PreparedResidentInboxPublication,
+    ) -> Result<PrevalidatedResidentInboxPublication, ResidentInboxPublicationCreditRejection> {
+        self.validate_resident_message_publication(&publication)?;
         let PreparedResidentInboxPublication {
             credit,
             cohort,
@@ -3643,26 +4693,39 @@ impl Inbox {
 
     /// Validate one signal credit before any root or source enters transit.
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_resident_signal_credit(
+        &self,
+        credit: &ResidentSignalPublicationCredit,
+    ) -> Result<(), ResidentInboxPublicationCreditRejection> {
+        credit.reservation.validate(
+            self,
+            credit.final_state,
+            credit.reservation.rollback.and_then(|rollback| {
+                rollback
+                    .snapshot
+                    .after_signal(credit.lane, credit.after_signal_count)
+            }),
+        )
+    }
+
+    /// Validate one signal credit before any root or source enters transit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_resident_signal_publication(
+        &self,
+        publication: &PreparedResidentSignalPublication,
+    ) -> Result<(), ResidentInboxPublicationCreditRejection> {
+        self.validate_resident_signal_credit(&publication.credit)
+    }
+
+    /// Validate one signal credit before any root or source enters transit.
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub(crate) fn prevalidate_resident_signal_publication(
         &self,
         publication: PreparedResidentSignalPublication,
     ) -> Result<PrevalidatedResidentSignalPublication, ResidentInboxPublicationCreditRejection>
     {
-        publication.credit.reservation.validate(
-            self,
-            publication.credit.final_state,
-            publication
-                .credit
-                .reservation
-                .rollback
-                .and_then(|rollback| {
-                    rollback.snapshot.after_signal(
-                        publication.credit.lane,
-                        publication.credit.after_signal_count,
-                    )
-                }),
-        )?;
+        self.validate_resident_signal_publication(&publication)?;
         let PreparedResidentSignalPublication {
             credit,
             roots,
@@ -5134,6 +6197,19 @@ impl Inbox {
             return false;
         }
         has_pending_trap_interrupt_exit_over(self.signal_iter(), trap_exit)
+    }
+
+    /// Whether the ingested signal FIFO contains an ordered liveness barrier.
+    ///
+    /// Scheduler callers use this only after the stable producer has been
+    /// ingested by its routed wake. The scan therefore observes the same FIFO
+    /// that the parked signal fold will consume.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn has_pending_process_liveness_barrier(&self) -> bool {
+        self.signal_count != 0
+            && self
+                .signal_iter()
+                .any(|signal| matches!(signal, Signal::IsProcessAlive { ack } if ack.is_pending()))
     }
 
     /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`
@@ -6612,9 +7688,94 @@ mod tests {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Inbox {
+    pub(crate) fn prepare_selected_rootless_staged_publication<'drain, 'producer>(
+        &mut self,
+        front: GuardedResidentStagedFront<'drain, 'producer>,
+    ) -> ResidentRootlessStagedFrontPreparation<'drain, 'producer> {
+        self.prepare_selected_rootless_staged_publication_with(front, |_| {})
+    }
+
+    fn prepare_selected_rootless_staged_publication_with<'drain, 'producer>(
+        &mut self,
+        mut front: GuardedResidentStagedFront<'drain, 'producer>,
+        before_validate: impl FnOnce(&mut Self),
+    ) -> ResidentRootlessStagedFrontPreparation<'drain, 'producer> {
+        if !front.is_rootless_identity() {
+            return ResidentRootlessStagedFrontPreparation::Rooted(front);
+        }
+
+        let Some(after_signal_count) = self.signal_count.checked_add(1) else {
+            return ResidentRootlessStagedFrontPreparation::Fatal(front);
+        };
+        let reservation = match self.publication_identity.reserve() {
+            Ok(reservation) => reservation,
+            Err(_) => return ResidentRootlessStagedFrontPreparation::Fatal(front),
+        };
+        if self.entries.try_reserve(1).is_err() {
+            return ResidentRootlessStagedFrontPreparation::Fatal(front);
+        }
+        let storage = PreparedSignalTarget::storage();
+        let lane = ResidentSignalPublicationLane::Normal;
+        let snapshot = self.publication_snapshot();
+        let Some(final_state) = snapshot.after_signal(lane, after_signal_count) else {
+            return ResidentRootlessStagedFrontPreparation::Fatal(front);
+        };
+        let credit = ResidentSignalPublicationCredit {
+            reservation: reservation.seal(snapshot),
+            lane,
+            after_signal_count,
+            final_state,
+        };
+        before_validate(self);
+        let credit_valid = credit.reservation.validate(
+            self,
+            credit.final_state,
+            credit.reservation.rollback.and_then(|rollback| {
+                rollback
+                    .snapshot
+                    .after_signal(credit.lane, credit.after_signal_count)
+            }),
+        );
+        if credit_valid.is_err() {
+            return ResidentRootlessStagedFrontPreparation::Fatal(front);
+        }
+
+        let signal = front.take_rootless_identity_after_prevalidation();
+        let publication = PrevalidatedResidentSignalPublication {
+            credit,
+            roots: None,
+            target: PreparedSignalTarget::Zero { storage, signal },
+            _thread_bound: std::marker::PhantomData,
+        };
+        ResidentRootlessStagedFrontPreparation::Prepared(GuardedResidentRootlessStagedPublication {
+            front: Some(front),
+            publication: Some(publication),
+            #[cfg(test)]
+            reject_postcommit: false,
+        })
+    }
+}
+
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod migration_tests {
     use super::*;
+
+    fn link_signal(from: dreamvm_term::Pid) -> Signal {
+        Signal::Link { from }
+    }
+
+    fn staged_identity_pid(entry: StagedEntry) -> dreamvm_term::Pid {
+        let StagedEntry::Signal(signal) = entry else {
+            panic!("the fixture stages only identity signals")
+        };
+        let ResidentStagedSignal::Identity(Signal::Link { from }) = signal.into_resident_signal()
+        else {
+            panic!("the fixture stages only link signals")
+        };
+        from
+    }
 
     fn scalar_signal_recipe() -> ResidentSignalPublicationRecipe {
         let domain = dreamvm_term::VmIdentityDomain::new();
@@ -6622,6 +7783,283 @@ mod migration_tests {
             domain.mint_port(1).expect("fixture port"),
         )
         .expect("a normal port exit has no resident roots")
+    }
+
+    #[test]
+    fn guarded_drain_restores_current_and_suffix_before_later_arrivals() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let first = domain.mint_pid(1, 0).expect("first fixture pid");
+        let second = domain.mint_pid(2, 0).expect("second fixture pid");
+        let later = domain.mint_pid(3, 0).expect("later fixture pid");
+        assert!(producer.stage_relationship_signal(link_signal(first.clone())));
+        assert!(producer.stage_relationship_signal(link_signal(second.clone())));
+
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("the first entry is claimed");
+        drop(front);
+        drop(drain);
+        assert!(producer.stage_relationship_signal(link_signal(later.clone())));
+
+        let observed: Vec<_> = inbox
+            .take_staged()
+            .into_iter()
+            .map(staged_identity_pid)
+            .collect();
+        assert_eq!(observed, vec![first, second, later]);
+    }
+
+    #[test]
+    fn guarded_drain_drop_and_unwind_restore_every_unconsumed_entry() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let first = domain.mint_pid(4, 0).expect("first fixture pid");
+        let second = domain.mint_pid(5, 0).expect("second fixture pid");
+        assert!(producer.stage_relationship_signal(link_signal(first.clone())));
+        assert!(producer.stage_relationship_signal(link_signal(second.clone())));
+
+        let mut inbox = inbox;
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut drain = producer.begin_guarded_resident_drain();
+            let front = drain.claim_front().expect("the first entry is claimed");
+            let ResidentRootlessStagedFrontPreparation::Prepared(_publication) =
+                inbox.prepare_selected_rootless_staged_publication(front)
+            else {
+                panic!("the identity source prevalidates")
+            };
+            panic!("exercise unwind after source transit")
+        }));
+        assert!(panic.is_err());
+        let observed: Vec<_> = inbox
+            .take_staged()
+            .into_iter()
+            .map(staged_identity_pid)
+            .collect();
+        assert_eq!(observed, vec![first, second]);
+    }
+
+    #[test]
+    fn guarded_fatal_retirement_drops_the_exact_suffix() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let first = domain.mint_pid(6, 0).expect("first fixture pid");
+        let second = domain.mint_pid(7, 0).expect("second fixture pid");
+        assert!(producer.stage_relationship_signal(link_signal(first)));
+        assert!(producer.stage_relationship_signal(link_signal(second)));
+
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain
+            .claim_front()
+            .expect("the failed current entry is claimed");
+        let retired = front.seal_admission_and_retire();
+        drop(drain);
+        assert_eq!(retired.len(), 2);
+        assert!(producer.staged.try_lock().is_ok());
+        drop(retired);
+        assert!(inbox.take_staged().is_empty());
+        assert!(!producer.has_staged());
+        let late = domain.mint_pid(8, 0).expect("late fixture pid");
+        assert!(!producer.stage_relationship_signal(link_signal(late)));
+    }
+
+    #[test]
+    fn rootless_native_publication_reserves_validates_and_publishes_once() {
+        let mut inbox = Inbox::new();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let from = domain.mint_pid(20, 0).expect("fixture pid");
+        let producer = inbox.producer();
+        assert!(producer.stage_relationship_signal(link_signal(from.clone())));
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one identity signal is staged");
+        let ResidentRootlessStagedFrontPreparation::Prepared(prepared) =
+            inbox.prepare_selected_rootless_staged_publication(front)
+        else {
+            panic!("an identity signal is the native rootless subset")
+        };
+        let Ok(retired) = prepared.publish_into(&mut inbox) else {
+            panic!("the rootless publication commits")
+        };
+        assert!(!retired);
+        drop(drain);
+        let Some(Signal::Link { from: observed }) = inbox.next_signal() else {
+            panic!("the exact rootless signal publishes once")
+        };
+        assert_eq!(observed, from);
+        assert!(inbox.next_signal().is_none());
+    }
+
+    #[test]
+    fn rootless_reservation_failure_keeps_the_guarded_source_intact() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let from = domain.mint_pid(21, 0).expect("fixture pid");
+        assert!(producer.stage_relationship_signal(link_signal(from.clone())));
+        let held = inbox
+            .publication_identity
+            .reserve()
+            .expect("hold the sole publication epoch");
+
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one identity source is staged");
+        let ResidentRootlessStagedFrontPreparation::Fatal(front) =
+            inbox.prepare_selected_rootless_staged_publication(front)
+        else {
+            panic!("the held epoch rejects a second reservation")
+        };
+        drop(front);
+        drop(drain);
+        drop(held);
+        let [restored] = inbox
+            .take_staged()
+            .try_into()
+            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one source is restored"));
+        assert_eq!(staged_identity_pid(restored), from);
+    }
+
+    #[test]
+    fn rootless_prevalidation_failure_keeps_the_guarded_source_intact() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let from = domain.mint_pid(22, 0).expect("fixture pid");
+        assert!(producer.stage_relationship_signal(link_signal(from.clone())));
+
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one identity source is staged");
+        let ResidentRootlessStagedFrontPreparation::Fatal(front) = inbox
+            .prepare_selected_rootless_staged_publication_with(front, |destination| {
+                destination.removals = destination.removals.saturating_add(1);
+            })
+        else {
+            panic!("a changed destination snapshot rejects prevalidation")
+        };
+        drop(front);
+        drop(drain);
+        let [restored] = inbox
+            .take_staged()
+            .try_into()
+            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one source is restored"));
+        assert_eq!(staged_identity_pid(restored), from);
+    }
+
+    #[test]
+    fn rootless_postcommit_rejection_restores_the_transited_source() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let from = domain.mint_pid(23, 0).expect("fixture pid");
+        assert!(producer.stage_relationship_signal(link_signal(from.clone())));
+
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one identity source is staged");
+        let ResidentRootlessStagedFrontPreparation::Prepared(mut publication) =
+            inbox.prepare_selected_rootless_staged_publication(front)
+        else {
+            panic!("the identity source prevalidates")
+        };
+        publication.force_postcommit_rejection_for_test();
+        let Err(rejected) = publication.publish_into(&mut inbox) else {
+            panic!("the corrupted postcommit shape is rejected")
+        };
+        drop(rejected);
+        drop(drain);
+        let [restored] = inbox
+            .take_staged()
+            .try_into()
+            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one source is restored"));
+        assert_eq!(staged_identity_pid(restored), from);
+        assert!(inbox.next_signal().is_none());
+    }
+
+    #[test]
+    fn selected_system_limit_exit_stays_scalar_until_exact_atom_materialization() {
+        let mut inbox = Inbox::new();
+        let from = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(24, 0)
+            .expect("fixture pid");
+        let recipe = ResidentSignalPublicationRecipe::system_limit_exit(
+            from.clone(),
+            None,
+            None,
+            true,
+            false,
+            false,
+        )
+        .expect("system_limit carries no resident root");
+        let prepared = inbox
+            .prepare_resident_signal_publication(nil_word(), recipe)
+            .expect("reserve one scalar exit");
+        let PrevalidatedResidentSignalPublication {
+            mut credit,
+            roots,
+            target,
+            _thread_bound: _,
+        } = inbox
+            .prevalidate_resident_signal_publication(prepared)
+            .expect("the unchanged exit prevalidates");
+        assert!(roots.is_none());
+        let signal = target.install([nil_word(); 2]);
+        credit.reservation.arm_postcommit();
+        inbox
+            .prepare_scheduler_resident_inbox_postcommit(
+                SchedulerResidentInboxPostcommitPublication {
+                    kind: SchedulerResidentInboxPostcommitKind::Signal { credit, signal },
+                    retirement_incident: false,
+                    _thread_bound: std::marker::PhantomData,
+                },
+            )
+            .publish();
+
+        let Some(Signal::Exit {
+            from: observed,
+            reason,
+            ..
+        }) = inbox.next_signal()
+        else {
+            panic!("the exact exit signal is published")
+        };
+        assert_eq!(observed, from);
+        assert_eq!(
+            reason
+                .selected_scalar_atom()
+                .expect("system_limit is scalar")
+                .as_str(),
+            "system_limit"
+        );
+    }
+
+    #[test]
+    fn native_rootless_preparation_restores_a_recipe_front() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        assert!(
+            producer
+                .stage_detached_signal(StagedSignal::from_resident_recipe(scalar_signal_recipe(),))
+        );
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one recipe is staged");
+        let ResidentRootlessStagedFrontPreparation::Rooted(front) =
+            inbox.prepare_selected_rootless_staged_publication(front)
+        else {
+            panic!("a recipe remains ordered for a rooted holder")
+        };
+        drop(front);
+        drop(drain);
+        let [entry] = inbox
+            .take_staged()
+            .try_into()
+            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one recipe is restored"));
+        let StagedEntry::Signal(signal) = entry else {
+            panic!("the restored front remains a signal")
+        };
+        assert!(matches!(
+            signal.into_resident_signal(),
+            ResidentStagedSignal::Recipe(_)
+        ));
     }
 
     fn nil_word() -> ExecutionWord {
@@ -6769,6 +8207,100 @@ mod migration_tests {
         assert!(producer.stage_relationship_signal(Signal::Link { from }));
         let staged = inbox.take_staged();
         assert!(matches!(staged.as_slice(), [StagedEntry::Signal(_)]));
+    }
+
+    fn poll_liveness(wait: &mut dreamvm_resources::ProcessLivenessWait) -> std::task::Poll<bool> {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        std::future::Future::poll(std::pin::Pin::new(wait), &mut context)
+    }
+
+    #[test]
+    fn stable_producer_orders_relationship_before_liveness_barrier() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let from = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(1, 0)
+            .expect("fixture pid");
+        assert!(producer.stage_relationship_signal(Signal::Link { from: from.clone() }));
+        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        assert!(producer.try_stage_process_liveness(ack));
+
+        let mut staged = inbox.take_staged().into_iter();
+        let Some(StagedEntry::Signal(link)) = staged.next() else {
+            panic!("the relationship keeps the first producer position")
+        };
+        assert!(matches!(
+            link.into_resident_signal(),
+            ResidentStagedSignal::Identity(Signal::Link { from: actual }) if actual == from
+        ));
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Pending);
+
+        let Some(StagedEntry::Signal(barrier)) = staged.next() else {
+            panic!("the liveness barrier keeps the second producer position")
+        };
+        let ResidentStagedSignal::Identity(Signal::IsProcessAlive { ack }) =
+            barrier.into_resident_signal()
+        else {
+            panic!("the second producer entry is the rootless barrier")
+        };
+        ack.complete(true);
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
+        assert!(staged.next().is_none());
+    }
+
+    #[test]
+    fn resident_message_is_visible_before_a_later_liveness_barrier() {
+        let mut inbox = Inbox::new();
+        let message = message_postcommit(&mut inbox, 7, false);
+        assert!(
+            !inbox
+                .prepare_scheduler_resident_inbox_postcommit(message)
+                .publish()
+        );
+
+        let producer = inbox.producer();
+        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        assert!(producer.try_stage_process_liveness(ack));
+        let [entry] = inbox
+            .take_staged()
+            .try_into()
+            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one liveness barrier is staged"));
+        let StagedEntry::Signal(barrier) = entry else {
+            panic!("the sole staged entry is a signal")
+        };
+        let ResidentStagedSignal::Identity(Signal::IsProcessAlive { ack }) =
+            barrier.into_resident_signal()
+        else {
+            panic!("the staged entry is the rootless barrier")
+        };
+        inbox.push_signal(Signal::IsProcessAlive { ack });
+
+        assert_eq!(inbox.entry_kinds(), vec!['m', 's']);
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Pending);
+        let Some(Signal::IsProcessAlive { ack }) = inbox.next_signal() else {
+            panic!("the signal drain reaches the barrier after message visibility")
+        };
+        ack.complete(true);
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
+    }
+
+    #[test]
+    fn closed_producer_rejects_liveness_without_stranding_waiter() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        drop(inbox.close_and_take_staged());
+        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        assert!(!producer.try_stage_process_liveness(ack));
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(false));
+    }
+
+    #[test]
+    fn settled_liveness_barrier_is_inert_owner_work() {
+        let mut inbox = Inbox::new();
+        let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        wait.fail_closed();
+        inbox.push_signal(Signal::IsProcessAlive { ack });
+        assert!(!inbox.has_pending_process_liveness_barrier());
     }
 
     #[test]

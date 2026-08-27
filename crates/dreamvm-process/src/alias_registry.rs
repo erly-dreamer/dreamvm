@@ -17,7 +17,11 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use dreamvm_term::{Pid, Ref, Term, VmIdentityDomain};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
+use dreamvm_term::{Pid, Ref, VmIdentityDomain};
 
 /// The shared handle every sibling `ProcessTable` holds. Cloning it is a cheap
 /// `Arc::clone`; all clones observe one another's writes under the lock.
@@ -51,8 +55,11 @@ pub fn new_shared(domain: VmIdentityDomain) -> SharedAliasRegistry {
 /// behind an `Arc<RwLock<_>>` ([`SharedAliasRegistry`]); the reply channels this
 /// wraps (e.g. `tokio::sync::oneshot::Sender`) are themselves `Send + Sync`.
 pub struct CompletionSender {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     send:
         Box<dyn FnOnce(Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>) + Send + Sync>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    send: Box<dyn FnOnce(Result<OwnedTerm, OwnedTerm>) + Send + Sync>,
     /// Local call-monitor bookkeeping. Keeping the target beside its one-shot
     /// route avoids a second alias-keyed map in [`AliasRegistry`].
     monitor_target: Option<Pid>,
@@ -67,16 +74,33 @@ impl CompletionSender {
             send,
             monitor_target,
         } = self;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: *const Box<
             dyn FnOnce(Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>) + Send + Sync,
         > = send;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: *const Box<dyn FnOnce(Result<OwnedTerm, OwnedTerm>) + Send + Sync> = send;
         let _: &Option<Pid> = monitor_target;
     }
 
     /// Wrap a non-blocking, one-shot send closure. The scheduler / host layer
     /// builds this around its reply channel (e.g. `tokio::sync::oneshot::Sender`)
     /// so the runtime dependency never reaches this crate.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn new(send: impl FnOnce(dreamvm_term::OffHeapTerm) + Send + Sync + 'static) -> Self {
+        Self {
+            send: Box::new(move |result| {
+                if let Ok(reply) = result {
+                    send(reply);
+                }
+            }),
+            monitor_target: None,
+        }
+    }
+
+    /// Wrap a selected one-shot destination-owned completion route.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn new_owned(send: impl FnOnce(OwnedTerm) + Send + Sync + 'static) -> Self {
         Self {
             send: Box::new(move |result| {
                 if let Ok(reply) = result {
@@ -94,6 +118,7 @@ impl CompletionSender {
     /// `{Tag, Reply}` or `{'DOWN', MonitorRef, process, Server, Reason}`. Eval
     /// routes use [`Self::new`] because their transient runner owns a different
     /// outcome protocol and cannot produce a server-down completion.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn new_monitored(
         send: impl FnOnce(Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>)
         + Send
@@ -106,16 +131,41 @@ impl CompletionSender {
         }
     }
 
+    /// Wrap a selected monitored completion route with exact owned outcomes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn new_monitored_owned(
+        send: impl FnOnce(Result<OwnedTerm, OwnedTerm>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            send: Box::new(send),
+            monitor_target: None,
+        }
+    }
+
     /// Hand the reply term to the channel. Non-blocking; a dropped receiver (the
     /// caller gave up) is a silent no-op, matching BEAM's drop of a reply to a
     /// departed process.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn send(self, term: Term) {
         (self.send)(Ok(dreamvm_term::OffHeapTerm::detach(&term)))
     }
 
+    /// Hand one selected owned reply to the destination route.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_owned(self, term: OwnedTerm) {
+        (self.send)(Ok(term))
+    }
+
     /// Complete a monitored off-VM call with the server's BEAM exit reason.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn server_down(self, reason: Term) {
         (self.send)(Err(dreamvm_term::OffHeapTerm::detach(&reason)))
+    }
+
+    /// Complete a selected monitored route with one exact owned reason.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn server_down_owned(self, reason: OwnedTerm) {
+        (self.send)(Err(reason))
     }
 }
 
@@ -446,6 +496,21 @@ impl AliasRegistry {
                 AliasTarget::Pid(o) => o != owner,
                 AliasTarget::Channel(_) => true,
             });
+    }
+
+    /// Consume every monitored channel alias watching `target`.
+    ///
+    /// The caller invokes the returned senders after releasing the registry
+    /// lock. User-owned wakeups therefore never run while the node-global alias
+    /// table is locked.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn channel_monitor_count(&self, target: &Pid) -> usize {
+        let Some(target_key) = self.pid_key(target) else {
+            return 0;
+        };
+        self.channel_monitors_by_target
+            .get(&target_key)
+            .map_or(0, |(_, aliases)| aliases.len())
     }
 
     /// Consume every monitored channel alias watching `target`.

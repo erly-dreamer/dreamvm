@@ -1,0 +1,158 @@
+//! Source guards for the selected stable-producer consumer.
+
+#[test]
+fn selected_staged_delivery_has_one_inventory_owned_terminal() {
+    let source = include_str!("../src/process_kernel.rs");
+    let consumer = source
+        .split_once("Consume the selected stable producer")
+        .expect("selected stable-producer consumer must remain present")
+        .1
+        .split_once("Publish one selected heap-independent value")
+        .expect("selected consumer must precede direct publication")
+        .0;
+
+    assert!(consumer.contains("prepare_running_resident_inbox"));
+    assert!(consumer.contains("install_and_publish_running_resident_inbox"));
+    assert!(consumer.contains("contain_failed_resident_staged_front"));
+    assert!(consumer.contains("ResidentStagedDrainTransaction::Parked"));
+    assert!(consumer.contains("front.take_for_preparation()"));
+    assert!(consumer.contains("front.commit()"));
+    assert!(consumer.contains("front.seal_admission_and_retire(entry)"));
+    assert!(!consumer.contains("ResidentStagedDrainTransaction::Retry"));
+    assert!(!source.contains("ResidentStagedDrainOutcome::Retry"));
+    assert!(!consumer.contains(".inbox.push_signal("));
+    assert!(!consumer.contains(".next()"));
+    assert!(!consumer.contains("ExitReason::Kill"));
+    assert!(!consumer.contains("OffHeapTerm"));
+    assert!(source.contains("struct InstalledRunningResidentInboxPublication"));
+    assert!(source.contains("impl InstalledRunningResidentInboxPublication"));
+    assert_eq!(
+        source
+            .matches("pub(crate) fn drain_selected_resident_staging(")
+            .count(),
+        1,
+        "selected staging has one production consumer"
+    );
+    assert!(!source.contains("drain_selected_resident_staging_with_rooted_overlay"));
+}
+
+#[test]
+fn selected_owner_exit_is_prepared_before_external_cleanup_and_close() {
+    let kernel = include_str!("../src/process_kernel.rs");
+    let prepare = kernel
+        .split_once("pub(crate) fn prepare_selected_resident_terminal(")
+        .expect("selected owner-exit preparation remains present")
+        .1
+        .split_once("pub(crate) fn finish_prepared_selected_resident_terminal(")
+        .expect("selected preparation precedes its commit")
+        .0;
+    assert!(prepare.contains("prepare_selected_owner_exit("));
+    assert!(prepare.contains("detach_owned_term_fanout("));
+    assert!(prepare.contains("error.into_parts()"));
+    assert!(prepare.contains("SelectedResidentTerminalPrepareFailure"));
+    assert!(!prepare.contains("finish_prepared_resident_terminal("));
+
+    let finish = kernel
+        .split_once("pub(crate) fn finish_prepared_selected_resident_terminal(")
+        .expect("selected owner-exit commit remains present")
+        .1
+        .split_once("pub(crate) fn exit_process(")
+        .expect("selected owner-exit commit precedes direct exit")
+        .0;
+    assert!(finish.contains("commit_selected_owner_exit("));
+    assert!(finish.contains("finish_prepared_resident_terminal("));
+    assert!(!finish.contains("dreamvm_process::exit_process("));
+}
+
+#[test]
+fn selected_preparation_validates_every_staged_variant_before_install() {
+    let source = include_str!("../../dreamvm-process/src/inbox.rs");
+    let preparation = source
+        .split_once("prepare_selected_staged_publication")
+        .expect("selected staged preparation must remain present")
+        .1
+        .split_once("prepare_selected_rootless_staged_publication")
+        .expect("rooted preparation must precede the native subset")
+        .0;
+
+    assert!(preparation.contains("StagedEntry::ResidentMessage"));
+    assert!(preparation.contains("ResidentStagedSignal::Recipe"));
+    assert!(preparation.contains("ResidentStagedSignal::Identity"));
+    assert!(preparation.contains("prevalidate_resident_message_publication"));
+    assert!(preparation.contains("prevalidate_resident_signal_publication"));
+    let prepared = source
+        .split_once("pub enum PrevalidatedResidentStagedPublication")
+        .expect("the exact prepared carrier remains present")
+        .1
+        .split_once("pub enum ResidentStagedPublicationPreparationFailure")
+        .expect("the prepared carrier precedes its failure")
+        .0;
+    assert!(prepared.contains("Message("));
+    assert!(prepared.contains("Signal("));
+    assert!(prepared.contains("Identity("));
+    assert!(!source.contains("fn stage_resident_message_batch("));
+    assert!(!source.contains("fn stage_resident_signal_recipe("));
+}
+
+#[test]
+fn guarded_front_and_activation_are_event_driven() {
+    let process = include_str!("../../dreamvm-process/src/inbox.rs");
+    assert!(process.contains("pub struct GuardedResidentStagedFront"));
+    assert!(process.contains("seal_admission_and_retire_current_and_suffix"));
+    assert!(process.contains("self.drain.reversed.push(entry)"));
+    assert!(process.contains("self.producer.closed.store(true"));
+
+    let drain = include_str!("../src/run_loop/drain.rs");
+    assert!(drain.contains("ResidentStagedDrainOutcome::PendingSpawn"));
+    assert!(drain.contains("ResidentStagedDrainOutcome::Parked"));
+    assert!(drain.contains("resident_has_staged_ingress(&pid)"));
+    assert!(!drain.contains("ResidentStagedDrainOutcome::Retry"));
+
+    let fiber = include_str!("../src/fiber.rs");
+    assert!(fiber.contains("if self.kernel.resident_has_staged_ingress(pid)"));
+    let kernel = include_str!("../src/process_kernel.rs");
+    assert_eq!(
+        kernel
+            .matches("if self.resident_has_staged_ingress(pid)")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn selected_process_root_schema_maps_every_exact_role() {
+    let roots = include_str!("../src/root_inventory.rs");
+    for role in [
+        "ActiveSeqTraceLabel",
+        "InboxMessage",
+        "InboxSeqTraceLabel",
+        "InboxSignalExitReason",
+        "InboxSignalSeqTraceLabel",
+        "InboxSignalDownReason",
+        "InboxSignalSystemTaskRequestId",
+        "InboxSignalAliasMessage",
+        "InboxSignalAliasSeqTraceLabel",
+        "DeferredMessage",
+        "PendingProcessDictionaryKey",
+        "PendingProcessDictionaryValue",
+        "IoOption",
+    ] {
+        assert!(
+            roots.contains(&format!("ProcessExecutionRootKind::{role}")),
+            "selected root schema lost {role}"
+        );
+        assert!(
+            roots.contains(&format!("RootCategory::{role}")),
+            "selected root category lost {role}"
+        );
+    }
+    let visitor = roots
+        .split_once("fn visit_process<'roots>(\n    process: ProcessRootScope<'roots>,\n    sink:")
+        .expect("the selected process visitor remains present")
+        .1
+        .split_once("#[cfg(all(test")
+        .expect("the selected process visitor precedes tests")
+        .0;
+    assert!(visitor.contains("sink.root(category, slot)"));
+    assert!(!visitor.contains("match kind {}"));
+}

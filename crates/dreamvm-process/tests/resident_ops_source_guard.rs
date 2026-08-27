@@ -16,6 +16,28 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn rust_source_occurrences(path: &Path, needle: &str) -> usize {
+    let mut occurrences = 0;
+    for entry in fs::read_dir(path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
+    {
+        let entry = entry.expect("workspace source directory entry must remain readable");
+        let child = entry.path();
+        if child.is_dir() {
+            if matches!(
+                child.file_name().and_then(|name| name.to_str()),
+                Some(".git" | "target")
+            ) {
+                continue;
+            }
+            occurrences += rust_source_occurrences(&child, needle);
+        } else if child.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+            occurrences += read(&child).matches(needle).count();
+        }
+    }
+    occurrences
+}
+
 #[test]
 fn process_bif_function_pointer_names_only_resident_ops() {
     let source = read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/process_bif.rs"));
@@ -180,52 +202,44 @@ fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
     assert!(!residents.contains("publish_exact_current_resident_message"));
     assert!(!residents.contains("publish_exact_current_resident_signal"));
 
-    let terminal = function_body(&scheduler, "fn install_and_publish_running_resident_inbox(");
-    let prevalidate = terminal
-        .find("prevalidate_scheduler_resident_message")
-        .expect("the terminal validates credit before root inventory");
-    let inventory = terminal
-        .find(".with_running_root_inventory(")
-        .expect("the terminal enters the complete running inventory");
-    let install = terminal
-        .find("install_for_scheduler_terminal(")
-        .expect("the terminal performs the purpose-specific heap install");
-    let publish = terminal
-        .find("prepare_scheduler_resident_inbox_postcommit(postcommit)")
-        .expect("the same terminal binds the postcommit token to its exact inbox");
-    let finish = terminal[publish..]
-        .find(".publish()")
-        .map(|offset| publish + offset)
-        .expect("the borrow-bound terminal publishes without another owner lookup");
-    let success = terminal
-        .rfind("Ok(retirement_incident)")
-        .expect("only the postpublication incident escapes");
-    assert!(
-        prevalidate < inventory
-            && inventory < install
-            && install < publish
-            && publish < finish
-            && finish < success
-    );
-    assert_eq!(
-        scheduler
-            .matches("prepare_scheduler_resident_inbox_postcommit(postcommit)")
-            .count(),
-        1,
-        "one private scheduler terminal owns postcommit publication"
-    );
-    assert_eq!(
-        scheduler
-            .matches(".install_for_scheduler_terminal(")
-            .count(),
-        2,
-        "only the message and signal arms of the private terminal may install"
-    );
-    assert_eq!(
-        terminal.matches("install_for_scheduler_terminal(").count(),
-        2,
-        "both purpose arms remain inside the same mandatory terminal"
-    );
+    assert!(inbox.contains("pub fn into_identity_staged_entry("));
+    let consumer = function_body(&scheduler, "pub(crate) fn drain_selected_resident_staging(");
+    for required in [
+        "prepare_running_rootless_resident_inbox(front)",
+        "ResidentRootlessStagedFrontPreparation::Prepared(publication)",
+        "publish_running_rootless_resident_inbox(publication)",
+        "front.seal_admission_and_retire()",
+        "publication.seal_admission_and_retire()",
+        "drop(drain)",
+        "contain_failed_resident_staged_front(",
+        "self.exit_process(target, ExitReason::SystemLimit)",
+    ] {
+        assert!(
+            consumer.contains(required),
+            "the guarded resident consumer lost a terminal step: {required}"
+        );
+    }
+    for forbidden in [
+        "RootCountPlan",
+        "RunningRootInventory",
+        "install_and_publish_running_resident_inbox",
+        "with_active_beam",
+        "with_taskless_gc_scope",
+        "ProcessTermScope",
+        "ResidentSignalRoot",
+        "owner_minted_resident_abnormal",
+        "ProcessLiveness",
+        "IsProcessAlive",
+    ] {
+        assert!(
+            !consumer.contains(forbidden),
+            "rooted authority escaped into the rootless consumer: {forbidden}"
+        );
+    }
+    assert!(!consumer.contains("ResidentStagedDrainTransaction::Retry"));
+    assert!(!consumer.contains("ResidentStagedDrainOutcome::Retry"));
+    assert!(process.contains("pub fn prepare_running_rootless_resident_inbox<'drain, 'producer>("));
+    assert!(process.contains("pub fn publish_running_rootless_resident_inbox<'drain, 'producer>("));
     assert_eq!(
         process
             .matches("pub fn prepare_scheduler_resident_inbox_postcommit(")
@@ -310,12 +324,21 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
     assert!(residents.contains("pub fn detach_exact_current_preserving_message("));
     assert!(residents.contains("pub fn detach_exact_current_resetting_message("));
     assert!(!heap_detach.contains("MsgToken"));
-    assert!(inbox.contains(
-        "pub fn stage_resident_message_batch(&self, message: ResidentStagedMessage) -> bool"
-    ));
-    let stage = function_body(&inbox, "pub fn stage_resident_message_batch(");
-    assert!(!stage.contains("MsgToken"));
-    assert!(!stage.contains("ProcessDetachedMessageRootBatch"));
+    for method in [
+        "stage_resident_message_batch",
+        "stage_resident_signal_recipe",
+    ] {
+        assert!(inbox.contains(&format!("pub(crate) fn {method}(")));
+        assert!(!inbox.contains(&format!("pub fn {method}(")));
+        assert_eq!(
+            rust_source_occurrences(&workspace_root(), &format!(".{method}(")),
+            0,
+            "rooted staging stays crate-private and inactive until its consumer lands"
+        );
+    }
+    assert!(inbox.contains("fn stage_relationship_signal("));
+    let relationship = function_body(&inbox, "fn stage_relationship_signal(");
+    assert!(relationship.contains("StagedSignal::from_identity_signal(signal)"));
 
     let prepared = function_body(&inbox, "pub struct PreparedResidentInboxPublication");
     assert!(prepared.contains("cohort: dreamvm_term::RegionSetDetachedMailboxCohort"));

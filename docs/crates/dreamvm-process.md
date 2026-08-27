@@ -694,12 +694,27 @@ opaque `YieldingRootId` values instead of owning execution-word fields or a
 root visitor. The interpreter's generational slab owns their resident words
 and contributes only occupied slots to the complete root inventory.
 
-The selected process types do not complete every publisher. Root-bearing
-staged signals still require the named upper scheduler install transaction,
-and direct, staged, exit, distribution, timer, socket, native-inbox, spawn, and
-remaining raw `ResidentOwner` routes must each join the same holder law before
-the feature is a complete production cut. No fallback claim treats these
-process-local protocols as all-holder or scheduler authority.
+The stable `InboxProducer` now has a selected owner-side consumer for rootless
+identity signals. Its guarded front restores automatically on unwind and stays
+live through reservation, prevalidation, and publication. A permanent failure
+closes producer admission and retires the current source plus its suffix
+outside the producer lock. The drain passes scalar `system_limit` into the
+selected exit authority, which materializes the canonical atom only when a
+recipient needs a BEAM term. Beam, taskless, fiber, and Rust-host holders use
+the same rootless terminal. Holder activation nominates admitted producer work
+instead of posting a retry loop.
+
+The routed native-child ready link is the first selected producer. It stages
+the link through the observed parent's stable producer, posts the paired exact
+wake, and lets the parent owner publish and fold that identity signal. Rooted
+message and recipe staging remains outside this consumer until selected send
+and exit routes supply complete detached owners and destination root admission.
+
+The selected process types do not complete every publisher. Direct, exit,
+distribution, timer, socket, native-inbox, and remaining raw
+`ResidentOwner` routes must each join the same holder law before the feature is
+a complete production cut. No fallback claim treats these process-local
+protocols as all-holder or scheduler authority.
 
 `RegionSetOwner` lives only inside `ProcessHeap`; it is never an additive field
 in `Process`, a `ProcessRareState` member, a scheduler side table, or a

@@ -190,6 +190,7 @@ impl FragmentObjectShape {
 const FRAGMENT_BINARY_INLINE_BITS_LIMIT: u64 = 512;
 const FRAGMENT_BINARY_LEASED_PAYLOAD_WORDS: usize = 4;
 pub(super) const FRAGMENT_EXTERNAL_IDENTITY_MARKER: u64 = 1 << 60;
+pub(super) const FRAGMENT_PERSISTENT_MAP_MARKER: u64 = 1 << 59;
 pub(super) const FRAGMENT_FUN_METADATA_WORDS: usize = 14;
 
 /// Value-only view of one dormant fun carrier.
@@ -278,11 +279,18 @@ pub(super) struct FragmentExternalIdentityProjection {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct FragmentPersistentMapProjection {
+    pub(super) lease_id: NonZeroU32,
+    pub(super) lease_word_offset: WordOffset,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum FragmentManifestProjection<'backing> {
     Binary(FragmentBinaryProjection<'backing>),
     Resource(FragmentResourceProjection),
     Magic(FragmentMagicProjection),
     ExternalIdentity(FragmentExternalIdentityProjection),
+    PersistentMap(FragmentPersistentMapProjection),
 }
 
 /// Closed sign code in one immutable Fragment bignum payload.
@@ -933,7 +941,12 @@ fn exact_boxed_shape_and_span(
             FragmentObjectShape::NativeRecord
         }
         ObjectKind::FlatMap if payload.len() % 2 == 0 => FragmentObjectShape::FlatMap,
-        ObjectKind::HamtMap if payload.len() % 2 == 0 => FragmentObjectShape::HamtMap,
+        ObjectKind::HamtMap
+            if fragment_persistent_map_payload(payload, offset).is_ok()
+                || payload.len() % 2 == 0 =>
+        {
+            FragmentObjectShape::HamtMap
+        }
         ObjectKind::Binary | ObjectKind::BitBinary => {
             match fragment_binary_payload(header.kind(), payload, offset).ok()? {
                 FragmentBinaryProjection::Inline { kind, .. }
@@ -985,6 +998,33 @@ fn fragment_external_identity_payload(
         .ok_or(FragmentProjectionRejection::MalformedObject)?;
     Ok(FragmentExternalIdentityProjection {
         kind,
+        lease_id,
+        lease_word_offset,
+    })
+}
+
+fn fragment_persistent_map_payload(
+    payload: &[FragmentStorageWord],
+    object_offset: usize,
+) -> Result<FragmentPersistentMapProjection, FragmentProjectionRejection> {
+    let [marker, lease_word] = payload else {
+        return Err(FragmentProjectionRejection::MalformedObject);
+    };
+    if marker.scalar_payload_bits() != FRAGMENT_PERSISTENT_MAP_MARKER {
+        return Err(FragmentProjectionRejection::MalformedObject);
+    }
+    let raw_id = u32::try_from(lease_word.scalar_payload_bits())
+        .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
+    if raw_id > MAX_EXECUTION_EXTERNAL_OWNER_SLOT {
+        return Err(FragmentProjectionRejection::MalformedObject);
+    }
+    let lease_id = NonZeroU32::new(raw_id).ok_or(FragmentProjectionRejection::MalformedObject)?;
+    let lease_word_offset = u64::try_from(object_offset)
+        .ok()
+        .and_then(|offset| offset.checked_add(2))
+        .and_then(|offset| WordOffset::new(offset).ok())
+        .ok_or(FragmentProjectionRejection::MalformedObject)?;
+    Ok(FragmentPersistentMapProjection {
         lease_id,
         lease_word_offset,
     })
@@ -1457,7 +1497,8 @@ impl FragmentBackingV1 {
                     | FragmentObjectShape::MagicRef
                     | FragmentObjectShape::Ref
                     | FragmentObjectShape::Port
-                    | FragmentObjectShape::Pid),
+                    | FragmentObjectShape::Pid
+                    | FragmentObjectShape::HamtMap),
                 ) = segment.exact_start_shape(offset_word)
                 else {
                     continue;
@@ -1487,6 +1528,12 @@ impl FragmentBackingV1 {
                             continue;
                         };
                         FragmentManifestProjection::ExternalIdentity(projection)
+                    }
+                    FragmentObjectShape::HamtMap => {
+                        let Some(projection) = self.persistent_map_projection(resolved)? else {
+                            continue;
+                        };
+                        FragmentManifestProjection::PersistentMap(projection)
                     }
                     _ => unreachable!("manifest visitor is closed"),
                 };
@@ -1701,6 +1748,18 @@ impl FragmentBackingV1 {
                             .map_err(|_| FragmentProjectionRejection::MalformedObject)?,
                     )
                     .ok_or(FragmentProjectionRejection::MalformedObject)?;
+                if resolved.shape == FragmentObjectShape::HamtMap
+                    && fragment_persistent_map_payload(
+                        segment
+                            .words
+                            .get(first..end)
+                            .ok_or(FragmentProjectionRejection::MalformedObject)?,
+                        offset,
+                    )
+                    .is_ok()
+                {
+                    return Err(FragmentProjectionRejection::NotTermContainer);
+                }
                 segment
                     .words
                     .get(first..end)
@@ -1845,6 +1904,26 @@ impl FragmentBackingV1 {
             return Err(FragmentProjectionRejection::MalformedObject);
         }
         Ok(FragmentStructuralMapProjection { fields })
+    }
+
+    pub(super) fn persistent_map_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<FragmentPersistentMapProjection>, FragmentProjectionRejection> {
+        let resolved = self
+            .resolve_location(resolved.location)
+            .filter(|current| current.shape == FragmentObjectShape::HamtMap)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let segment = self.segment_for(resolved)?;
+        let offset = usize::try_from(resolved.word_offset())
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let payload = boxed_payload(segment, offset, ObjectKind::HamtMap)?;
+        if payload.first().map(|word| word.scalar_payload_bits())
+            != Some(FRAGMENT_PERSISTENT_MAP_MARKER)
+        {
+            return Ok(None);
+        }
+        fragment_persistent_map_payload(payload, offset).map(Some)
     }
 
     pub(super) fn identity_projection(
@@ -3230,6 +3309,22 @@ fn scan_object_layout(
             }
             let field_count = usize::try_from(header.payload_words())
                 .map_err(|_| StructuralFragmentSealRejection::ObjectCoverage)?;
+            let span = field_count
+                .checked_add(1)
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            if object.shape == FragmentObjectShape::HamtMap {
+                let end = start
+                    .checked_add(span)
+                    .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+                let payload = segment
+                    .words
+                    .get(start + 1..end)
+                    .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+                if fragment_persistent_map_payload(payload, start).is_ok() {
+                    add(&mut report.published_words_scanned, usize_u64(field_count)?)?;
+                    return Ok((start + 1, 0, span));
+                }
+            }
             if matches!(
                 object.shape,
                 FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
@@ -3237,9 +3332,6 @@ fn scan_object_layout(
             {
                 return Err(StructuralFragmentSealRejection::MalformedWord);
             }
-            let span = field_count
-                .checked_add(1)
-                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
             (start + 1, field_count, span)
         }
         FragmentObjectShape::Float

@@ -47,8 +47,12 @@ impl ResidentSignalRoot {
         Self { word }
     }
 
-    fn word_mut(&mut self) -> &mut ExecutionWord {
+    pub(crate) fn word_mut(&mut self) -> &mut ExecutionWord {
         &mut self.word
+    }
+
+    pub(crate) fn word(&self) -> ExecutionWord {
+        self.word
     }
 }
 
@@ -388,6 +392,16 @@ pub enum Signal {
         kind: SystemTaskKind,
     },
 
+    /// Ordered liveness barrier for selected `erlang:is_process_alive/1`.
+    ///
+    /// Draining this rootless acknowledgement after every older signal proves
+    /// that the target survived the prefix observed by the caller.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    IsProcessAlive {
+        /// Unique waiter completion. Dropping it reports target death.
+        ack: dreamvm_resources::ProcessLivenessAck,
+    },
+
     /// An alias-tagged message signal (`AliasRef ! Msg`, the OTP 24+
     /// `[alias|Ref]` reply target). The RECEIVER-SIDE half of DREAM's
     /// alias-message model: the alias-active decision is deferred to the
@@ -544,6 +558,10 @@ impl Signal {
                 let _: &Pid = requester;
                 let _: &SystemTaskKind = kind;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::IsProcessAlive { ack } => {
+                let _: &dreamvm_resources::ProcessLivenessAck = ack;
+            }
             Self::AliasMsg {
                 alias,
                 msg,
@@ -609,6 +627,7 @@ impl Signal {
             | Self::Unlink { .. }
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
+            | Self::IsProcessAlive { .. }
             | Self::DeferredMessage { .. } => {}
         }
     }
@@ -663,6 +682,7 @@ impl Signal {
             | Self::Unlink { .. }
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
+            | Self::IsProcessAlive { .. }
             | Self::DeferredMessage { .. } => {}
         }
     }
@@ -775,7 +795,11 @@ pub(crate) fn pending_fatal_exit_over<'a>(
         if let Signal::PortExit { reason, .. } = sig {
             match reason {
                 ExitReason::Normal => {}
+                #[cfg(feature = "term-heap-kernel-migration")]
+                ExitReason::SystemLimit if !trap_exit => return true,
                 ExitReason::Abnormal(_) | ExitReason::Kill if !trap_exit => return true,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                ExitReason::SystemLimit => {}
                 ExitReason::Abnormal(_) | ExitReason::Kill => {}
             }
             continue;
@@ -797,6 +821,12 @@ pub(crate) fn pending_fatal_exit_over<'a>(
                     }
                 }
                 // Abnormal exit: fatal unless trapped.
+                #[cfg(feature = "term-heap-kernel-migration")]
+                ExitReason::SystemLimit => {
+                    if !trap_exit {
+                        return true;
+                    }
+                }
                 ExitReason::Abnormal(_) => {
                     if !trap_exit {
                         return true;
@@ -859,6 +889,8 @@ pub(crate) fn has_pending_observable_exit_over<'a>(
                 // trap_exit becomes a message). A fatal one would kill the
                 // process before any later signal, so this is also the last
                 // signal that matters -- returning here is correct.
+                #[cfg(feature = "term-heap-kernel-migration")]
+                ExitReason::SystemLimit => return true,
                 ExitReason::Abnormal(_) | ExitReason::Kill => return true,
             }
         }
@@ -904,6 +936,8 @@ pub(crate) fn has_pending_trap_interrupt_exit_over<'a>(
         if !trap_exit
             && match reason {
                 ExitReason::Normal => *normal_kills,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                ExitReason::SystemLimit => true,
                 ExitReason::Abnormal(_) | ExitReason::Kill => true,
             }
         {

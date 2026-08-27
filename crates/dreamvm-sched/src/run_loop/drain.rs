@@ -445,6 +445,23 @@ impl Scheduler {
         // reuse one allocation instead of reallocating pending_wakeups from zero.
         let mut pending = self.kernel.take_pending_wakeups();
         for pid in pending.drain(..) {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            match self.kernel.drain_selected_resident_staging(&pid) {
+                crate::process_kernel::ResidentStagedDrainOutcome::Missing
+                | crate::process_kernel::ResidentStagedDrainOutcome::Retired
+                | crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
+                | crate::process_kernel::ResidentStagedDrainOutcome::Parked => continue,
+                crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                    retirement_incident,
+                } => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::staged_delivery",
+                            "staged delivery committed after contained owner retirement panic"
+                        );
+                    }
+                }
+            }
             let Some((status, wake_eligible)) = self.kernel.with_resident(&pid, |process| {
                 (process.status.clone(), process.wake_eligible())
             }) else {
@@ -540,9 +557,28 @@ impl Scheduler {
                         .unwrap_or(false);
                     if interrupt {
                         self.interrupt_trap_with_exit_signal(&pid);
+                    } else if self
+                        .kernel
+                        .with_resident(&pid, |process| {
+                            process.has_pending_process_liveness_barrier()
+                        })
+                        .unwrap_or(false)
+                    {
+                        self.service_parked_process_liveness(&pid);
                     }
                     // With no interrupting exit, ordinary signals
                     // and trapped linked exits are observed after I/O resumes.
+                }
+                ProcessStatus::Hibernated => {
+                    if self
+                        .kernel
+                        .with_resident(&pid, |process| {
+                            process.has_pending_process_liveness_barrier()
+                        })
+                        .unwrap_or(false)
+                    {
+                        self.service_parked_process_liveness(&pid);
+                    }
                 }
                 // Running: already in a slot -- signal will be drained at its
                 //   next LoopRec boundary; no re-enqueue needed.
@@ -604,6 +640,30 @@ impl Scheduler {
         }
         self.serve_suspended_system_gc(pid);
         self.serve_suspended_system_code_checks(pid, pid);
+    }
+
+    /// Serve an ordered liveness barrier for a process whose continuation must
+    /// remain parked.
+    ///
+    /// The routed wake has already ingested the target's stable producer. The
+    /// ordinary signal fold therefore observes every prior message and signal
+    /// before the barrier. It neither polls nor cancels a pending trap and it
+    /// never enters bytecode. A bounded deferred-message build republishes its
+    /// own wake, retaining the barrier for the next owner-service turn.
+    fn service_parked_process_liveness(&mut self, pid: &DreamPid) {
+        let should_serve = self
+            .kernel
+            .with_resident(pid, |process| {
+                matches!(
+                    process.status,
+                    ProcessStatus::TrapWaiting | ProcessStatus::Hibernated
+                ) && process.has_pending_process_liveness_barrier()
+            })
+            .unwrap_or(false);
+        if !should_serve {
+            return;
+        }
+        let _ = self.fold_parked_signals(pid);
     }
 
     /// Fold every signal queued for the off-slot resident `pid` through the
@@ -1493,16 +1553,40 @@ impl Scheduler {
     }
 
     fn apply_staged_delivery_wake(&mut self, target: DreamPid) {
-        let Some(key) = self.local_pid_key(&target) else {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            match self.kernel.drain_selected_resident_staging(&target) {
+                crate::process_kernel::ResidentStagedDrainOutcome::Missing
+                | crate::process_kernel::ResidentStagedDrainOutcome::Retired
+                | crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
+                | crate::process_kernel::ResidentStagedDrainOutcome::Parked => return,
+                crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                    retirement_incident,
+                } => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::staged_delivery",
+                            "staged delivery committed after contained owner retirement panic"
+                        );
+                    }
+                }
+            }
+            self.kernel.queue_wakeup(target);
             return;
-        };
-        #[cfg(feature = "fault-inject")]
-        dreamvm_resources::fault_inject::point(
-            dreamvm_resources::fault_inject::Point::BeforeWakeIngest,
-        );
-        self.kernel
-            .with_resident_ops(|residents| residents.ingest(&key));
-        self.kernel.queue_wakeup(target);
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let Some(key) = self.local_pid_key(&target) else {
+                return;
+            };
+            #[cfg(feature = "fault-inject")]
+            dreamvm_resources::fault_inject::point(
+                dreamvm_resources::fault_inject::Point::BeforeWakeIngest,
+            );
+            self.kernel
+                .with_resident_ops(|residents| residents.ingest(&key));
+            self.kernel.queue_wakeup(target);
+        }
     }
 
     /// Apply one raw scheduler-control or compatibility record.

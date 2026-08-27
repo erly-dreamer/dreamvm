@@ -76,6 +76,14 @@ pub enum ExitReason {
     /// Otherwise it is silently consumed.
     Normal,
 
+    /// Runtime containment after a selected resident exhausts an exact bound.
+    ///
+    /// This scalar carries no resident root. The selected exit authority
+    /// materializes the canonical `system_limit` atom only when a receiving
+    /// process needs the reason as a BEAM term.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SystemLimit,
+
     /// Abnormal exit with an arbitrary reason term.
     ///
     /// Propagates to linked processes; bypassed by `trap_exit`.
@@ -99,12 +107,39 @@ pub enum ExitReason {
 }
 
 impl ExitReason {
+    /// Visit the resident root retained by one arbitrary selected reason.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_root_mut(&mut self) -> Option<&mut dreamvm_term::ExecutionWord> {
+        match self {
+            Self::Abnormal(reason) => Some(reason.word_mut()),
+            Self::Normal | Self::SystemLimit | Self::Kill => None,
+        }
+    }
+
+    /// Return the exact canonical atom for a rootless selected exit reason.
+    ///
+    /// The owner exit walk carries this identity until a recipient needs a
+    /// BEAM term. Arbitrary abnormal reasons remain resident roots and return
+    /// `None`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_scalar_atom(&self) -> Option<erly_symbols::Atom> {
+        match self {
+            Self::Normal => Some(erly_symbols::Atom::known("normal")),
+            Self::SystemLimit => Some(erly_symbols::Atom::known("system_limit")),
+            Self::Kill => Some(erly_symbols::Atom::known("killed")),
+            Self::Abnormal(_) => None,
+        }
+    }
+
     /// Compile-time ownership contract for an exit reason retained in a
     /// process inbox. Legacy ingress detaches `Abnormal`; migration ingress
     /// installs it in the receiver heap before publication.
     pub(crate) fn assert_gc_field_contract(&self) {
         match self {
             Self::Normal | Self::Kill => {}
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::SystemLimit => {}
             Self::Abnormal(reason) => {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Term = reason;

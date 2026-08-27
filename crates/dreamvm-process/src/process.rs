@@ -59,17 +59,22 @@ type ProcessBuild = Process;
 
 use crate::inbox::Inbox;
 #[cfg(feature = "term-heap-kernel-migration")]
+use crate::inbox::ResidentRootlessStagedFrontPreparation;
+#[cfg(feature = "term-heap-kernel-migration")]
 use crate::inbox::{
     PreparedResidentInboxPublication, PreparedResidentSignalPublication,
     PreparedSchedulerResidentInboxPostcommitPublication, PrevalidatedResidentInboxPublication,
-    PrevalidatedResidentSignalPublication, ResidentInboxPublicationCreditRejection,
-    ResidentInboxPublicationPreparationError, ResidentSeqTraceToken,
-    ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
-    ResidentStagedMessage, SchedulerResidentInboxPostcommitPublication,
+    PrevalidatedResidentSignalPublication, PrevalidatedResidentStagedPublication,
+    ResidentInboxPublicationCreditRejection, ResidentInboxPublicationPreparationError,
+    ResidentSeqTraceToken, ResidentSignalPublicationPreparationError,
+    ResidentSignalPublicationRecipe, ResidentStagedMessage,
+    ResidentStagedPublicationPreparationFailure, SchedulerResidentInboxPostcommitPublication,
 };
 use crate::pending::PendingMessageTracker;
 use crate::pending_work_limits::PendingWorkLimits;
 use crate::signal_queue::Signal;
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::signals::ExitReason;
 
 // ---------------------------------------------------------------------------
 // MailboxAwaitState -- the native selective-receive park state
@@ -4500,6 +4505,15 @@ pub struct Process {
     /// resume (the old `TrapResult = Term` channel could only return a value).
     pub pending_trap: Option<TrapFuture>,
 
+    /// Exact reason parked while the scheduler retries selected owner-exit
+    /// carrier preparation.
+    ///
+    /// The scheduler owns the attachment half in its resident record. Keeping
+    /// the reason here makes an arbitrary resident word part of the ordinary
+    /// process root census while the Exiting process remains undispatchable.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_owner_exit_reason: Option<ExitReason>,
+
     /// Whether this trap depends on mailbox or signal arrivals.
     ///
     /// Set for `NativeOutcome::AwaitMailbox` and for fiber parks whose next
@@ -4688,11 +4702,13 @@ pub enum ProcessExecutionRootKind {
     PendingProcessDictionaryValue,
     /// Process-local I/O option value.
     IoOption,
+    /// Arbitrary reason parked for one scheduler owner-exit retry.
+    PendingOwnerExitReason,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessExecutionRootKind {
-    const COUNT: usize = 13;
+    const COUNT: usize = 14;
 
     const fn ordinal(self) -> usize {
         match self {
@@ -4709,6 +4725,7 @@ impl ProcessExecutionRootKind {
             Self::PendingProcessDictionaryKey => 10,
             Self::PendingProcessDictionaryValue => 11,
             Self::IoOption => 12,
+            Self::PendingOwnerExitReason => 13,
         }
     }
 }
@@ -4996,7 +5013,56 @@ impl Drop for AppliedSpawnParent<'_> {
     }
 }
 
+/// One selected sequence-trace exit hop prepared without source mutation.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PreparedResidentSeqTraceExit {
+    token: ResidentSeqTraceToken,
+    clock: i64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSeqTraceExit {
+    pub(crate) fn fanout_parts(&self) -> (ExecutionWord, crate::inbox::ResidentSeqTraceMetadata) {
+        self.token.fanout_parts()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 impl Process {
+    /// Reserve and validate one rootless native stable-producer front.
+    #[doc(hidden)]
+    pub fn prepare_running_rootless_resident_inbox<'drain, 'producer>(
+        &mut self,
+        front: crate::GuardedResidentStagedFront<'drain, 'producer>,
+    ) -> ResidentRootlessStagedFrontPreparation<'drain, 'producer> {
+        self.inbox
+            .prepare_selected_rootless_staged_publication(front)
+    }
+
+    /// Publish one prevalidated rootless native stable-producer front.
+    #[doc(hidden)]
+    pub fn publish_running_rootless_resident_inbox<'drain, 'producer>(
+        &mut self,
+        publication: crate::GuardedResidentRootlessStagedPublication<'drain, 'producer>,
+    ) -> Result<bool, crate::GuardedResidentRootlessStagedPublication<'drain, 'producer>> {
+        publication.publish_into(&mut self.inbox)
+    }
+}
+
+impl Process {
+    /// Reserve and validate one selected stable-producer front.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_running_resident_inbox(
+        &mut self,
+        placeholder: ExecutionWord,
+        entry: crate::StagedEntry,
+    ) -> Result<PrevalidatedResidentStagedPublication, ResidentStagedPublicationPreparationFailure>
+    {
+        self.inbox
+            .prepare_selected_staged_publication(placeholder, entry)
+    }
+
     /// Reserve the exact inner-mailbox slot and counters for one unpublished
     /// resident message.
     ///
@@ -5005,7 +5071,7 @@ impl Process {
     /// payload and optional live label in the exact process heap.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub(crate) fn prepare_resident_message_publication(
+    pub fn prepare_resident_message_publication(
         &mut self,
         placeholder: ExecutionWord,
         message: ResidentStagedMessage,
@@ -5028,7 +5094,7 @@ impl Process {
     /// Reserve one exact resident signal publication and its inert role slots.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub(crate) fn prepare_resident_signal_publication(
+    pub fn prepare_resident_signal_publication(
         &mut self,
         placeholder: ExecutionWord,
         recipe: ResidentSignalPublicationRecipe,
@@ -5268,6 +5334,14 @@ impl Process {
             );
             counts.set(ProcessExecutionRootKind::IoOption, rare.io_opts.len());
         }
+        counts.set(
+            ProcessExecutionRootKind::PendingOwnerExitReason,
+            usize::from(
+                self.pending_owner_exit_reason
+                    .as_ref()
+                    .is_some_and(|reason| matches!(reason, ExitReason::Abnormal(_))),
+            ),
+        );
         counts
     }
 
@@ -5307,6 +5381,32 @@ impl Process {
         Ok(output)
     }
 
+    /// Prepare one selected exit trace token without advancing process state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_resident_seq_trace_for_exit(
+        &self,
+    ) -> Option<PreparedResidentSeqTraceExit> {
+        let token = self.flags.seq_trace_token.as_ref()?;
+        let (prior_clock, lastcnt) = self.rare_opt().map_or((0, 0), |rare| {
+            (rare.seq_trace_clock, rare.seq_trace_lastcnt)
+        });
+        let clock = prior_clock.saturating_add(1);
+        Some(PreparedResidentSeqTraceExit {
+            token: token.prepared_for_send(self.pid.clone(), clock, lastcnt),
+            clock,
+        })
+    }
+
+    /// Commit the prepared selected exit token after reason fanout succeeds.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_resident_seq_trace_for_exit(
+        &mut self,
+        prepared: PreparedResidentSeqTraceExit,
+    ) {
+        self.rare_mut().seq_trace_clock = prepared.clock;
+        self.flags.seq_trace_token = Some(prepared.token);
+    }
+
     /// Visit every process-owned execution-word holder selected in this slice.
     ///
     /// The visitor covers the active sequential-trace label, resident inbox,
@@ -5327,6 +5427,7 @@ impl Process {
         let inbox = &mut self.inbox;
         let active_seq_trace_token = &mut self.flags.seq_trace_token;
         let rare = &mut self.rare;
+        let pending_owner_exit_reason = &mut self.pending_owner_exit_reason;
         let mut visited = ProcessExecutionRootCounts::zero();
         if let Some(token) = active_seq_trace_token {
             visit(
@@ -5361,6 +5462,13 @@ impl Process {
                 visited.increment(ProcessExecutionRootKind::IoOption);
             }
         }
+        if let Some(slot) = pending_owner_exit_reason
+            .as_mut()
+            .and_then(ExitReason::selected_root_mut)
+        {
+            visit(ProcessExecutionRootKind::PendingOwnerExitReason, slot);
+            visited.increment(ProcessExecutionRootKind::PendingOwnerExitReason);
+        }
         assert_eq!(
             expected, visited,
             "selected process execution-word root categories drifted from their visitor"
@@ -5368,6 +5476,23 @@ impl Process {
         ProcessSelectedExecutionRootCensus {
             inbox: inbox_authority,
         }
+    }
+
+    /// Park one exact selected owner-exit reason in the process root census.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_pending_owner_exit_reason(&mut self, reason: ExitReason) {
+        assert!(
+            self.pending_owner_exit_reason.replace(reason).is_none(),
+            "one resident parks at most one selected owner-exit reason"
+        );
+    }
+
+    /// Recover the exact selected owner-exit reason for one bounded retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn take_pending_owner_exit_reason(&mut self) -> ExitReason {
+        self.pending_owner_exit_reason
+            .take()
+            .expect("a pending owner-exit attachment retains its exact reason")
     }
 
     /// Materialize the default sequential-trace token without changing the
@@ -5833,6 +5958,8 @@ impl Process {
             pinned_code_gen: None,
             group_leader: None,
             pending_trap: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_owner_exit_reason: None,
             trap_wants_mailbox: false,
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             mailbox_await: None,
@@ -6297,6 +6424,19 @@ impl Process {
             .has_pending_trap_interrupt_exit(self.flags.trap_exit)
     }
 
+    /// Whether owner-served signal work owes an ordered liveness answer.
+    #[doc(hidden)]
+    pub fn has_pending_process_liveness_barrier(&self) -> bool {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.inbox.has_pending_process_liveness_barrier()
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            false
+        }
+    }
+
     /// Whether a queued exit signal would TERMINATE this process at its next
     /// drain (as opposed to merely being observed as an `{'EXIT', ..}` message
     /// under `trap_exit`). The narrower half of
@@ -6757,7 +6897,38 @@ impl Process {
 
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod migration_tests {
+    use core::convert::Infallible;
+
     use super::*;
+
+    fn publish_signal_recipe(
+        process: &mut Process,
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+        recipe: ResidentSignalPublicationRecipe,
+    ) {
+        let placeholder = heap.with_term_scope(|scope| scope.nil());
+        let prepared = process
+            .prepare_resident_signal_publication(placeholder, recipe)
+            .expect("the fresh inbox reserves the exact signal shape");
+        let prevalidated = process
+            .inbox
+            .prevalidate_resident_signal_publication(prepared)
+            .expect("the unchanged fresh inbox validates its reservation");
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        let postcommit = heap.with_term_scope(|mut scope| {
+            prevalidated
+                .install_for_scheduler_terminal(&mut scope, lease, &atoms, |_admission| {
+                    Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0))
+                })
+                .expect("the empty destination inventory installs the signal")
+        });
+        assert!(
+            !process
+                .prepare_scheduler_resident_inbox_postcommit(postcommit)
+                .publish()
+        );
+    }
 
     fn process_admission() -> (
         ProcessAdmission,
@@ -6835,6 +7006,83 @@ mod migration_tests {
                 ProcessExecutionRootKind::PendingProcessDictionaryKey,
                 ProcessExecutionRootKind::PendingProcessDictionaryValue,
                 ProcessExecutionRootKind::IoOption,
+            ]
+        );
+    }
+
+    #[test]
+    fn one_root_exit_install_keeps_its_exact_process_category() {
+        let fixture = process_admission();
+        let (admission, lease, _term_owner, _runtime_owner) = fixture;
+        let (mut process, mut heap) = admission.into_parts();
+        let roots = OwnedTermCohort::new(vec![OwnedTerm::portable_small(21).unwrap()])
+            .expect("one portable reason is one owned cohort");
+        let recipe = ResidentSignalPublicationRecipe::abnormal_exit(
+            process.pid.clone(),
+            roots,
+            None,
+            true,
+            false,
+            false,
+        )
+        .expect("an abnormal untraced exit owns one reason");
+        publish_signal_recipe(&mut process, &mut heap, &lease, recipe);
+
+        let counts = process.execution_root_counts();
+        assert_eq!(
+            counts.get(ProcessExecutionRootKind::InboxSignalExitReason),
+            1
+        );
+        assert_eq!(counts.total(), 1);
+        let mut roles = Vec::new();
+        process.visit_execution_roots_mut(|kind, _| roles.push(kind));
+        assert_eq!(roles, vec![ProcessExecutionRootKind::InboxSignalExitReason]);
+    }
+
+    #[test]
+    fn two_root_alias_install_keeps_payload_then_trace_categories() {
+        let fixture = process_admission();
+        let (admission, lease, _term_owner, _runtime_owner) = fixture;
+        let (mut process, mut heap) = admission.into_parts();
+        let proof = dreamvm_term::execution_word_proof();
+        let metadata =
+            ResidentSeqTraceToken::fixture(proof.small(99).expect("fixture trace label"), 7, 8)
+                .metadata;
+        let roots = OwnedTermCohort::new(vec![
+            OwnedTerm::portable_small(31).unwrap(),
+            OwnedTerm::portable_small(32).unwrap(),
+        ])
+        .expect("payload and trace label share one cohort");
+        let alias = process
+            .identity_domain
+            .mint_ref([1, 2, 3])
+            .expect("the fixture VM mints one alias identity");
+        let recipe = ResidentSignalPublicationRecipe::alias_message(
+            alias,
+            roots,
+            crate::inbox::ResidentStagedSeqTrace::Live(metadata),
+            false,
+        )
+        .expect("a live-token alias owns payload then trace label");
+        publish_signal_recipe(&mut process, &mut heap, &lease, recipe);
+
+        let counts = process.execution_root_counts();
+        assert_eq!(
+            counts.get(ProcessExecutionRootKind::InboxSignalAliasMessage),
+            1
+        );
+        assert_eq!(
+            counts.get(ProcessExecutionRootKind::InboxSignalAliasSeqTraceLabel),
+            1
+        );
+        assert_eq!(counts.total(), 2);
+        let mut roles = Vec::new();
+        process.visit_execution_roots_mut(|kind, _| roles.push(kind));
+        assert_eq!(
+            roles,
+            vec![
+                ProcessExecutionRootKind::InboxSignalAliasMessage,
+                ProcessExecutionRootKind::InboxSignalAliasSeqTraceLabel,
             ]
         );
     }

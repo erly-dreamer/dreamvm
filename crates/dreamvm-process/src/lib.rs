@@ -183,6 +183,12 @@ pub use inbox::InboxProducer;
 pub use inbox::StagedMsgToken;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use inbox::TakeMatching;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use inbox::{
+    GuardedResidentRootlessStagedPublication, GuardedResidentStagedDrain,
+    GuardedResidentStagedFront, ResidentRootlessStagedFrontPreparation,
+};
 pub use inbox::{Inbox, StagedEntry, StagedSignal};
 #[doc(hidden)]
 pub use inbox::{InboxFragmentRootAuthority, InboxRootKind};
@@ -192,18 +198,25 @@ pub use inbox::{
     InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection,
     InboxMessageTokenPurpose, InboxSeqTraceTokenMetadata,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use inbox::{PrepareExitError, PreparedExitSignals};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use inbox::{
-    PreparedResidentInboxPublication, PreparedResidentSignalPublication,
+    OwnedSeqTraceToken, PreparedResidentInboxPublication, PreparedResidentSignalPublication,
     PreparedSchedulerResidentInboxPostcommitPublication, PrevalidatedResidentInboxPublication,
     PrevalidatedResidentSignalPublication, ResidentInboxPublicationCreditRejection,
     ResidentInboxPublicationInstallFailure, ResidentInboxPublicationPreparationError,
     ResidentInboxPublicationReservationRejection, ResidentSignalPublicationPreparationError,
     ResidentSignalPublicationRecipe, ResidentSignalRecipeRejection, ResidentStagedMessage,
     ResidentStagedSignal, SchedulerResidentInboxPostcommitPublication,
+};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use inbox::{PrepareExitError, PreparedExitSignals};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use inbox::{
+    PrevalidatedResidentStagedPublication, ResidentInboxPublicationRetry,
+    ResidentRootlessStagedPublicationPreparationFailure,
+    ResidentStagedPublicationPreparationFailure,
 };
 #[doc(hidden)]
 pub use inbox_directory::InboxDirectory;
@@ -268,7 +281,8 @@ pub use process::{
 pub use process::{ProcessHeapObservation, ProcessRareState};
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use process_bif::{
-    ProcessBifContext, ProcessBifIndex, SelectedProcessBifFn, SelectedProcessBifRegistration,
+    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedProcessBifFn,
+    SelectedProcessBifRegistration,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 
@@ -357,4 +371,10 @@ pub use table::{
     ProcessStateRootAuthorities, ProcessTableDetachedRootAuthority, ProcessTableRootAuthorities,
     ReservedProcess, ResidentRetirement, ResidentStateClose, RuntimeAdmissionMismatch,
     RuntimePidPublication, RuntimeResidentCandidate, RuntimeResidentPhase,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use table::{
+    PreparedSelectedOwnerExit, SelectedOwnerExitFanoutRequest, SelectedOwnerExitPrepareError,
+    commit_selected_owner_exit, prepare_selected_owner_exit,
 };

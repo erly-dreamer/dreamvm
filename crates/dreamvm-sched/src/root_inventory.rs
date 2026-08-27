@@ -22,8 +22,6 @@ use dreamvm_interp::{
     NativeStatepointRootAuthority, ParkedParentContinuationRootAuthority,
     Process as InterpreterProcess, PublicCallRootAuthority,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_process::ProcessExecutionRootAuthority;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
     DetachedProcessRootAuthority, Inbox, InboxFragmentRootAuthority, InboxRootKind,
@@ -32,6 +30,8 @@ use dreamvm_process::{
 use dreamvm_process::{
     OutboundDistributionRootAuthority, Process, ProcessStateDetachedRootAuthority,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::{ProcessExecutionRootKind, ProcessSelectedExecutionRootCensus};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::ExecutionWord as RootWord;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -126,10 +126,17 @@ define_root_categories! {
     ActiveSeqTraceLabel => (MutableSlots, "active_seq_trace_label"),
     InboxMessage => (MutableSlots, "inbox_message"),
     InboxSeqTraceLabel => (MutableSlots, "inbox_seq_trace_label"),
+    InboxSignalExitReason => (MutableSlots, "inbox_signal_exit_reason"),
+    InboxSignalSeqTraceLabel => (MutableSlots, "inbox_signal_seq_trace_label"),
+    InboxSignalDownReason => (MutableSlots, "inbox_signal_down_reason"),
+    InboxSignalSystemTaskRequestId => (MutableSlots, "inbox_signal_system_task_request_id"),
+    InboxSignalAliasMessage => (MutableSlots, "inbox_signal_alias_message"),
+    InboxSignalAliasSeqTraceLabel => (MutableSlots, "inbox_signal_alias_seq_trace_label"),
     DeferredMessage => (MutableSlots, "deferred_message"),
     PendingProcessDictionaryKey => (MutableSlots, "pending_process_dictionary_key"),
     PendingProcessDictionaryValue => (MutableSlots, "pending_process_dictionary_value"),
     IoOption => (MutableSlots, "io_option"),
+    PendingOwnerExitReason => (MutableSlots, "pending_owner_exit_reason"),
     OpaqueTrapCapture => (TypedZero, "opaque_trap_capture"),
     OpaqueMailboxAwaitCapture => (TypedZero, "opaque_mailbox_await_capture"),
     DetachedProcessBoundary => (TypedZero, "detached_process_boundary"),
@@ -579,8 +586,8 @@ struct ProcessZeroRoots<'roots> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct ProcessZeroRoots<'roots> {
-    complete: ProcessExecutionRootAuthority<'roots>,
+struct ProcessZeroRoots {
+    complete: ProcessSelectedExecutionRootCensus,
 }
 
 enum ExecutionZeroRoots<'roots> {
@@ -594,7 +601,10 @@ enum ExecutionZeroRoots<'roots> {
 /// enumeration. Their owner borrows remain live beside the mutable slots until
 /// the inventory and collector view are dropped.
 pub(crate) struct RetainedZeroRoots<'roots> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     process: ProcessZeroRoots<'roots>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    process: ProcessZeroRoots,
     execution: ExecutionZeroRoots<'roots>,
     table: TableZeroRoots<'roots>,
 }
@@ -1434,7 +1444,59 @@ impl RootCountPlan {
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             let counts = process.execution_root_counts();
-            debug_assert_eq!(counts.total(), 0);
+            self.inbox_roots = counts
+                .get(ProcessExecutionRootKind::InboxMessage)
+                .checked_add(counts.get(ProcessExecutionRootKind::InboxSeqTraceLabel))
+                .expect("selected inbox root count overflowed");
+            for (kind, category) in [
+                (
+                    ProcessExecutionRootKind::ActiveSeqTraceLabel,
+                    RootCategory::ActiveSeqTraceLabel,
+                ),
+                (
+                    ProcessExecutionRootKind::InboxSignalExitReason,
+                    RootCategory::InboxSignalExitReason,
+                ),
+                (
+                    ProcessExecutionRootKind::InboxSignalSeqTraceLabel,
+                    RootCategory::InboxSignalSeqTraceLabel,
+                ),
+                (
+                    ProcessExecutionRootKind::InboxSignalDownReason,
+                    RootCategory::InboxSignalDownReason,
+                ),
+                (
+                    ProcessExecutionRootKind::InboxSignalSystemTaskRequestId,
+                    RootCategory::InboxSignalSystemTaskRequestId,
+                ),
+                (
+                    ProcessExecutionRootKind::InboxSignalAliasMessage,
+                    RootCategory::InboxSignalAliasMessage,
+                ),
+                (
+                    ProcessExecutionRootKind::InboxSignalAliasSeqTraceLabel,
+                    RootCategory::InboxSignalAliasSeqTraceLabel,
+                ),
+                (
+                    ProcessExecutionRootKind::DeferredMessage,
+                    RootCategory::DeferredMessage,
+                ),
+                (
+                    ProcessExecutionRootKind::PendingProcessDictionaryKey,
+                    RootCategory::PendingProcessDictionaryKey,
+                ),
+                (
+                    ProcessExecutionRootKind::PendingProcessDictionaryValue,
+                    RootCategory::PendingProcessDictionaryValue,
+                ),
+                (ProcessExecutionRootKind::IoOption, RootCategory::IoOption),
+                (
+                    ProcessExecutionRootKind::PendingOwnerExitReason,
+                    RootCategory::PendingOwnerExitReason,
+                ),
+            ] {
+                self.counts.record_n(category, counts.get(kind));
+            }
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
@@ -2144,11 +2206,41 @@ fn visit_process<'roots>(
 #[cfg(feature = "term-heap-kernel-migration")]
 fn visit_process<'roots>(
     process: ProcessRootScope<'roots>,
-    _sink: &mut impl RootSink<'roots, RootWord>,
-) -> ProcessZeroRoots<'roots> {
-    let complete = process
-        .process
-        .visit_execution_roots_mut(|kind, _slot| match kind {});
+    sink: &mut impl RootSink<'roots, RootWord>,
+) -> ProcessZeroRoots {
+    let complete = process.process.visit_execution_roots_mut(|kind, slot| {
+        let category = match kind {
+            ProcessExecutionRootKind::ActiveSeqTraceLabel => RootCategory::ActiveSeqTraceLabel,
+            ProcessExecutionRootKind::InboxMessage => RootCategory::InboxMessage,
+            ProcessExecutionRootKind::InboxSeqTraceLabel => RootCategory::InboxSeqTraceLabel,
+            ProcessExecutionRootKind::InboxSignalExitReason => RootCategory::InboxSignalExitReason,
+            ProcessExecutionRootKind::InboxSignalSeqTraceLabel => {
+                RootCategory::InboxSignalSeqTraceLabel
+            }
+            ProcessExecutionRootKind::InboxSignalDownReason => RootCategory::InboxSignalDownReason,
+            ProcessExecutionRootKind::InboxSignalSystemTaskRequestId => {
+                RootCategory::InboxSignalSystemTaskRequestId
+            }
+            ProcessExecutionRootKind::InboxSignalAliasMessage => {
+                RootCategory::InboxSignalAliasMessage
+            }
+            ProcessExecutionRootKind::InboxSignalAliasSeqTraceLabel => {
+                RootCategory::InboxSignalAliasSeqTraceLabel
+            }
+            ProcessExecutionRootKind::DeferredMessage => RootCategory::DeferredMessage,
+            ProcessExecutionRootKind::PendingProcessDictionaryKey => {
+                RootCategory::PendingProcessDictionaryKey
+            }
+            ProcessExecutionRootKind::PendingProcessDictionaryValue => {
+                RootCategory::PendingProcessDictionaryValue
+            }
+            ProcessExecutionRootKind::IoOption => RootCategory::IoOption,
+            ProcessExecutionRootKind::PendingOwnerExitReason => {
+                RootCategory::PendingOwnerExitReason
+            }
+        };
+        sink.root(category, slot);
+    });
     ProcessZeroRoots { complete }
 }
 

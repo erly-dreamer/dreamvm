@@ -732,6 +732,12 @@ impl FragmentCopyPlan {
                 .is_some_and(|representation| {
                     matches!(representation, ModuleLiteralMapRepresentation::Hamt { .. })
                 });
+            let manifest_hamt = frame.root.shape() == FragmentObjectShape::HamtMap
+                && source.has_joined_persistent_map(frame.root).map_err(|_| {
+                    FragmentHeapCopyRejection::MapSemantics(
+                        PersistentMapRejection::InvalidFragmentProjection,
+                    )
+                })?;
             if matches!(
                 frame.root.shape(),
                 FragmentObjectShape::Tuple
@@ -740,6 +746,7 @@ impl FragmentCopyPlan {
                     | FragmentObjectShape::FlatMap
                     | FragmentObjectShape::HamtMap
             ) && !module_literal_hamt
+                && !manifest_hamt
             {
                 let fields = source
                     .storage()
@@ -768,7 +775,7 @@ impl FragmentCopyPlan {
                         }
                     }
                 }
-            } else if module_literal_hamt {
+            } else if module_literal_hamt || manifest_hamt {
                 // The descriptor owns a process-local Store built from the
                 // frozen lineage. Its fields remain reachable through that
                 // Store and must not also become ordinary B5 children.
@@ -1262,84 +1269,95 @@ impl FragmentCopyPlan {
                             )
                         }
                         FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
-                            let projection = source
-                                .storage()
-                                .structural_map_projection(root)
-                                .map_err(FragmentHeapCopyRejection::Projection)?;
-                            let pair_count = projection.pair_count();
-                            if let Some(ModuleLiteralMapRepresentation::Hamt {
-                                state_index,
-                                pair_count: frozen_pair_count,
-                            }) = module_literal_lineage
-                                .and_then(|lineage| lineage.representation(root))
-                            {
-                                if pair_count != frozen_pair_count {
-                                    return Err(FragmentHeapCopyRejection::MapSemantics(
+                            if let Some(store) =
+                                source.clone_persistent_map_for_b5(root).map_err(|_| {
+                                    FragmentHeapCopyRejection::MapSemantics(
                                         PersistentMapRejection::InvalidFragmentProjection,
-                                    ));
-                                }
-                                let store = module_literal_hamt_stores
-                                    .get(&state_index)
-                                    .cloned()
-                                    .ok_or(FragmentHeapCopyRejection::MapSemantics(
-                                    PersistentMapRejection::InvalidFragmentProjection,
-                                ))?;
+                                    )
+                                })?
+                            {
                                 PreparedFragmentDescriptor::Hamt(HamtDescriptor::fresh(store))
                             } else {
-                                let field_count = pair_count
-                                    .checked_mul(2)
-                                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                                let mut source_children = Vec::new();
-                                source_children
-                                    .try_reserve_exact(field_count)
-                                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                                if !has_exact_capacity(&source_children, field_count) {
-                                    return Err(FragmentHeapCopyRejection::Allocation);
+                                let projection = source
+                                    .storage()
+                                    .structural_map_projection(root)
+                                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                                let pair_count = projection.pair_count();
+                                if let Some(ModuleLiteralMapRepresentation::Hamt {
+                                    state_index,
+                                    pair_count: frozen_pair_count,
+                                }) = module_literal_lineage
+                                    .and_then(|lineage| lineage.representation(root))
+                                {
+                                    if pair_count != frozen_pair_count {
+                                        return Err(FragmentHeapCopyRejection::MapSemantics(
+                                            PersistentMapRejection::InvalidFragmentProjection,
+                                        ));
+                                    }
+                                    let store = module_literal_hamt_stores
+                                        .get(&state_index)
+                                        .cloned()
+                                        .ok_or(FragmentHeapCopyRejection::MapSemantics(
+                                            PersistentMapRejection::InvalidFragmentProjection,
+                                        ))?;
+                                    PreparedFragmentDescriptor::Hamt(HamtDescriptor::fresh(store))
+                                } else {
+                                    let field_count = pair_count
+                                        .checked_mul(2)
+                                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                                    let mut source_children = Vec::new();
+                                    source_children
+                                        .try_reserve_exact(field_count)
+                                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                                    if !has_exact_capacity(&source_children, field_count) {
+                                        return Err(FragmentHeapCopyRejection::Allocation);
+                                    }
+                                    for index in 0..pair_count {
+                                        let (key, value) = match module_literal_lineage {
+                                            Some(lineage) => {
+                                                let selected = *lineage
+                                                    .flat_order(root)
+                                                    .and_then(|order| order.get(index))
+                                                    .ok_or(FragmentHeapCopyRejection::MapSemantics(
+                                                        PersistentMapRejection::InvalidFragmentProjection,
+                                                    ))?;
+                                                projection
+                                                    .pair(selected)
+                                                    .ok_or(FragmentHeapCopyRejection::MapSemantics(
+                                                        PersistentMapRejection::InvalidFragmentProjection,
+                                                    ))?
+                                            }
+                                            None => map_schedule
+                                                .as_ref()
+                                                .expect(
+                                                    "generic Fragment copying retains one map schedule",
+                                                )
+                                                .ordered_copy_pair(source, root, index)
+                                                .map_err(FragmentHeapCopyRejection::MapSemantics)?,
+                                        };
+                                        source_children.push(key);
+                                        source_children.push(value);
+                                    }
+                                    let mut destination_children = Vec::new();
+                                    destination_children
+                                        .try_reserve_exact(field_count)
+                                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                                    if !has_exact_capacity(&destination_children, field_count) {
+                                        return Err(FragmentHeapCopyRejection::Allocation);
+                                    }
+                                    PreparedFragmentDescriptor::FlatMap(PreparedFragmentFlatMap {
+                                        pair_count,
+                                        source_children: {
+                                            copy_faults.check_allocation(
+                                                FragmentHeapCopyFaultPoint::BeforeFlatMapSourceChildrenBox,
+                                            )?;
+                                            finish_exact_box(source_children, field_count).map_err(
+                                                |_| FragmentHeapCopyRejection::Allocation,
+                                            )?
+                                        },
+                                        destination_children,
+                                    })
                                 }
-                                for index in 0..pair_count {
-                                    let (key, value) = match module_literal_lineage {
-                                        Some(lineage) => {
-                                            let selected = *lineage
-                                            .flat_order(root)
-                                            .and_then(|order| order.get(index))
-                                            .ok_or(FragmentHeapCopyRejection::MapSemantics(
-                                                PersistentMapRejection::InvalidFragmentProjection,
-                                            ))?;
-                                            projection
-                                                .pair(selected)
-                                                .ok_or(FragmentHeapCopyRejection::MapSemantics(
-                                                PersistentMapRejection::InvalidFragmentProjection,
-                                            ))?
-                                        }
-                                        None => map_schedule
-                                            .as_ref()
-                                            .expect(
-                                                "generic Fragment copying retains one map schedule",
-                                            )
-                                            .ordered_copy_pair(source, root, index)
-                                            .map_err(FragmentHeapCopyRejection::MapSemantics)?,
-                                    };
-                                    source_children.push(key);
-                                    source_children.push(value);
-                                }
-                                let mut destination_children = Vec::new();
-                                destination_children
-                                    .try_reserve_exact(field_count)
-                                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                                if !has_exact_capacity(&destination_children, field_count) {
-                                    return Err(FragmentHeapCopyRejection::Allocation);
-                                }
-                                PreparedFragmentDescriptor::FlatMap(PreparedFragmentFlatMap {
-                                    pair_count,
-                                    source_children: {
-                                        copy_faults.check_allocation(
-                                        FragmentHeapCopyFaultPoint::BeforeFlatMapSourceChildrenBox,
-                                    )?;
-                                        finish_exact_box(source_children, field_count)
-                                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?
-                                    },
-                                    destination_children,
-                                })
                             }
                         }
                         FragmentObjectShape::Resource => {

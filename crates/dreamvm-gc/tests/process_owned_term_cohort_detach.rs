@@ -2,9 +2,11 @@
 
 #![cfg(feature = "term-heap-kernel-migration")]
 
-use core::convert::Infallible;
+use core::{convert::Infallible, num::NonZeroUsize};
 
-use dreamvm_gc::{ProcessHeap, ProcessOwnedTermCohortDetachFailure, Rootset};
+use dreamvm_gc::{
+    ProcessHeap, ProcessOwnedTermCohortDetachFailure, ProcessOwnedTermFanoutDetachFailure, Rootset,
+};
 use dreamvm_term::{
     AtomIndex, PreparedTermBuildPlan, TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner,
     atom_registry,
@@ -123,4 +125,83 @@ fn empty_detach_rejects_without_touching_the_heap() {
         ProcessOwnedTermCohortDetachFailure::Empty
     ));
     assert_eq!(heap.observation(), before);
+}
+
+#[test]
+fn fanout_detaches_once_into_exact_destination_prefixes() {
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut source = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let compound = install_compound(&mut source, &lease);
+    let trace = source.with_term_scope(|scope| {
+        scope
+            .atom(&atom_registry::intern("trace_label"))
+            .expect("the canonical atom fits an execution word")
+    });
+    let roots = [compound, trace];
+    let arities = [
+        NonZeroUsize::new(1).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+        NonZeroUsize::new(1).unwrap(),
+    ];
+
+    let fanout = source
+        .with_term_scope(|mut scope| scope.detach_owned_term_fanout(&lease, &roots, &arities))
+        .unwrap();
+    assert_eq!(fanout.len(), arities.len());
+    source.with_term_scope(|mut scope| {
+        scope
+            .with_term_ref(compound, |term| {
+                assert_eq!(term.tuple_arity().unwrap(), Some(1));
+            })
+            .unwrap();
+    });
+
+    let mut cohorts = fanout.into_cohorts();
+    assert_eq!(cohorts.next().unwrap().len(), 1);
+    let traced = cohorts.next().unwrap();
+    assert_eq!(traced.len(), 2);
+    let mut roles = traced.into_terms();
+    assert!(roles.next().unwrap().as_portable_atom().is_none());
+    assert_eq!(
+        roles
+            .next()
+            .unwrap()
+            .as_portable_atom()
+            .map(|atom| atom.as_str()),
+        Some("trace_label")
+    );
+    assert_eq!(cohorts.next_back().unwrap().len(), 1);
+    assert!(cohorts.next().is_none());
+}
+
+#[test]
+fn fanout_rejects_shape_before_detaching_the_source() {
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut source = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let compound = install_compound(&mut source, &lease);
+    let before = source.observation();
+    let rejection = match source.with_term_scope(|mut scope| {
+        scope.detach_owned_term_fanout(&lease, &[compound], &[NonZeroUsize::new(2).unwrap()])
+    }) {
+        Ok(_) => panic!("an oversized destination prefix must reject"),
+        Err(rejection) => rejection,
+    };
+    assert!(matches!(
+        rejection,
+        ProcessOwnedTermFanoutDetachFailure::DestinationArity {
+            destination: 0,
+            requested: 2,
+            available: 1,
+        }
+    ));
+    assert_eq!(source.observation(), before);
+    source.with_term_scope(|mut scope| {
+        scope
+            .with_term_ref(compound, |term| {
+                assert_eq!(term.tuple_arity().unwrap(), Some(1));
+            })
+            .unwrap();
+    });
 }

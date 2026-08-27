@@ -41,6 +41,13 @@ use dreamvm_process::{
     ProcessState, ProcessStatus, RegName, ResidentCloseClaim, ResidentMessageAdmission,
     ResidentOwner, ResidentRetirement, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use dreamvm_process::{
+    PrevalidatedResidentStagedPublication, ResidentInboxPublicationInstallFailure,
+    ResidentStagedPublicationPreparationFailure, SchedulerResidentInboxPostcommitPublication,
+};
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use dreamvm_process::{ResidentRootlessStagedFrontPreparation, StagedEntry};
 use dreamvm_resources::cross_sched::{
     CrossSchedSignal, MigrationOverride, MigrationOverrideReservationError,
 };
@@ -3125,6 +3132,24 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         self.residents.queue_fiber_apply_cancel(runner);
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn stage_resident_signal_recipe(
+        &mut self,
+        target: &DreamPid,
+        recipe: dreamvm_process::ResidentSignalPublicationRecipe,
+    ) -> bool {
+        if let Some(producer) = self.read_process(target, |process| {
+            process.map(|process| process.inbox.producer())
+        }) {
+            if !producer.stage_resident_signal_recipe(recipe) {
+                return false;
+            }
+            self.residents.queue_wakeup(target.clone());
+            return true;
+        }
+        self.state.stage_nonresident_signal_recipe(target, recipe)
+    }
+
     fn take_monitor_tag(
         &mut self,
         observer: &DreamPid,
@@ -4149,10 +4174,151 @@ pub(crate) struct ResidentMailboxPublicationOutcome {
     pub(crate) retirement_incident: bool,
 }
 
+/// Owner-side result of consuming one selected stable-producer front.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResidentStagedDrainOutcome {
+    /// The exact resident no longer exists.
+    Missing,
+    /// No admitted entries remained after the owner-side drain.
+    Drained {
+        /// At least one committed source retired a contained external owner.
+        retirement_incident: bool,
+    },
+    /// A rooted native front remains parked without a retry wake.
+    Parked,
+    /// The process has not activated its execution and retains the full front.
+    PendingSpawn,
+    /// A one-way source or destination failure retired the exact process.
+    Retired,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum ResidentStagedDrainTransaction {
+    Drained { retirement_incident: bool },
+    Parked,
+    Fatal(ResidentRootlessStagedFatalContainment),
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct ResidentStagedProducerClosed;
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct ResidentStagedSourceRetired;
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct ResidentRootlessStagedFatalContainment {
+    _producer_closed: ResidentStagedProducerClosed,
+    _source_retired: ResidentStagedSourceRetired,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn contain_failed_resident_staged_front(
+    retired: Vec<StagedEntry>,
+) -> ResidentRootlessStagedFatalContainment {
+    drop(retired);
+    ResidentRootlessStagedFatalContainment {
+        _producer_closed: ResidentStagedProducerClosed,
+        _source_retired: ResidentStagedSourceRetired,
+    }
+}
+
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 enum SelectedMailboxPayload {
     Owned(OwnedTerm),
     Build(PreparedTermBuildPlan),
+}
+
+/// Move-only completion of one installed selected stable-producer front.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct InstalledRunningResidentInboxPublication<'roots> {
+    postcommit: SchedulerResidentInboxPostcommitPublication,
+    retained_zero_roots: crate::root_inventory::RetainedZeroRoots<'roots>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl InstalledRunningResidentInboxPublication<'_> {
+    /// Bind the carrier to its withdrawn resident and publish exactly once.
+    fn publish(self, process: &mut dreamvm_process::Process) -> bool {
+        let Self {
+            postcommit,
+            retained_zero_roots,
+        } = self;
+        let retirement_incident = process
+            .prepare_scheduler_resident_inbox_postcommit(postcommit)
+            .publish();
+        drop(retained_zero_roots);
+        retirement_incident
+    }
+}
+
+/// Install and publish one prepared stable-producer front under exact roots.
+///
+/// The prepared variant owns all message, recipe, and identity-specific
+/// validation. Holder code supplies only its complete inventory. The retained
+/// process authority binds and publishes the installed carrier before any
+/// zero-root proof can be dropped.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn install_and_publish_running_resident_inbox<'roots>(
+    publication: PrevalidatedResidentStagedPublication,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &SchedulerTermLease,
+    atom_table: &AtomTable,
+    inventory: RunningRootInventory<'roots>,
+) -> Result<
+    InstalledRunningResidentInboxPublication<'roots>,
+    ResidentInboxPublicationInstallFailure<crate::root_inventory::RootInventoryAdmissionError>,
+> {
+    let mut retained_zero_roots = None;
+    let postcommit = match publication {
+        PrevalidatedResidentStagedPublication::Message(publication) => publication
+            .install_for_scheduler_terminal(heap_scope, term_lease, |admission| {
+                let inventory = inventory.admit(admission)?;
+                let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                retained_zero_roots = Some(zero_roots);
+                Ok(roots)
+            })?,
+        PrevalidatedResidentStagedPublication::Signal(publication) => publication
+            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
+                let inventory = inventory.admit(admission)?;
+                let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                retained_zero_roots = Some(zero_roots);
+                Ok(roots)
+            })?,
+        PrevalidatedResidentStagedPublication::Identity(publication) => publication
+            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
+                let inventory = inventory.admit(admission)?;
+                let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                retained_zero_roots = Some(zero_roots);
+                Ok(roots)
+            })?,
+    };
+    let retained_zero_roots = retained_zero_roots
+        .expect("a resident inbox install admitted its complete destination inventory");
+    Ok(InstalledRunningResidentInboxPublication {
+        postcommit,
+        retained_zero_roots,
+    })
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn recover_running_resident_inbox_front(
+    failure: ResidentInboxPublicationInstallFailure<
+        crate::root_inventory::RootInventoryAdmissionError,
+    >,
+) -> Result<StagedEntry, ()> {
+    match failure {
+        ResidentInboxPublicationInstallFailure::RetryMessage { message, .. } => {
+            Ok(StagedEntry::ResidentMessage(message))
+        }
+        ResidentInboxPublicationInstallFailure::RetrySignal { recipe, .. } => {
+            Ok(StagedEntry::Signal(Box::new(
+                dreamvm_process::StagedSignal::from_resident_recipe_for_scheduler(recipe),
+            )))
+        }
+        ResidentInboxPublicationInstallFailure::MessagePreparation
+        | ResidentInboxPublicationInstallFailure::SignalPreparation
+        | ResidentInboxPublicationInstallFailure::Install(_) => Err(()),
+    }
 }
 
 /// Import one immutable message owner under an already reserved destination.
@@ -4272,6 +4438,135 @@ pub(crate) struct SelectedResidentTerminal {
     prepared: PreparedResidentTerminal,
     reason: ExitReason,
     halted: bool,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    retry: Option<PreparedPendingResident>,
+}
+
+/// Attachment half of one selected owner-exit parked for bounded retry.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingSelectedResidentTerminal {
+    prepared: PreparedResidentTerminal,
+    halted: bool,
+    attempt: u8,
+    retry_not_before_ms: u64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingSelectedResidentTerminal {
+    pub(crate) const fn retry_not_before_ms(&self) -> u64 {
+        self.retry_not_before_ms
+    }
+}
+
+/// Armed lexical claim on one parked selected owner-exit retry.
+///
+/// Drop restores the exact reason, attachment, and reserved index entry before
+/// returning the resident to parked membership. No move-only terminal half can
+/// disappear if a retry driver unwinds between withdrawal and reconstruction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[must_use = "a pending owner-exit claim must commit or restore on drop"]
+pub(crate) struct PendingSelectedOwnerExitClaim<'store> {
+    lease: Option<crate::resident_store::RunLease<'store>>,
+    pending: Option<PendingSelectedResidentTerminal>,
+    reason: Option<ExitReason>,
+    retry: Option<PreparedPendingResident>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingSelectedOwnerExitClaim<'_> {
+    pub(crate) fn commit(mut self) -> (SelectedResidentTerminal, u8) {
+        let pending = self
+            .pending
+            .take()
+            .expect("an armed owner-exit claim retains its attachment");
+        let reason = self
+            .reason
+            .take()
+            .expect("an armed owner-exit claim retains its exact reason");
+        let retry = self
+            .retry
+            .take()
+            .expect("an armed owner-exit claim retains index capacity");
+        let lease = self
+            .lease
+            .take()
+            .expect("an armed owner-exit claim retains its withdrawn resident");
+        lease.finish_parked();
+        (
+            SelectedResidentTerminal {
+                prepared: pending.prepared,
+                reason,
+                halted: pending.halted,
+                retry: Some(retry),
+            },
+            pending.attempt,
+        )
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingSelectedOwnerExitClaim<'_> {
+    fn drop(&mut self) {
+        let Some(mut lease) = self.lease.take() else {
+            return;
+        };
+        if let Some(reason) = self.reason.take() {
+            lease
+                .body_mut()
+                .process
+                .install_pending_owner_exit_reason(reason);
+        }
+        if let Some(pending) = self.pending.take() {
+            assert!(
+                lease
+                    .body_mut()
+                    .pending_owner_exit
+                    .replace(pending)
+                    .is_none(),
+                "one resident parks at most one owner-exit attachment"
+            );
+        }
+        if let Some(retry) = self.retry.take() {
+            lease.commit_pending(retry);
+        }
+        lease.finish_parked();
+    }
+}
+
+/// Selected owner-exit carriers prepared before external cleanup.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PreparedSelectedResidentTerminal {
+    prepared: PreparedResidentTerminal,
+    owner_exit: dreamvm_process::PreparedSelectedOwnerExit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSelectedResidentTerminal {
+    pub(crate) fn reason(&self) -> &OwnedTerm {
+        self.owner_exit.external_reason()
+    }
+
+    pub(crate) fn port_monitors_out(&self) -> &[(DreamRef, dreamvm_process::PortMonitorOut)] {
+        self.owner_exit.port_monitors_out()
+    }
+}
+
+/// Recoverable selected owner-exit preparation rejection.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedResidentTerminalPrepareFailure {
+    terminal: SelectedResidentTerminal,
+    lower: Option<dreamvm_gc::ProcessOwnedTermFanoutDetachFailure>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedResidentTerminalPrepareFailure {
+    pub(crate) fn into_terminal(self) -> SelectedResidentTerminal {
+        self.terminal
+    }
+
+    pub(crate) fn lower(&self) -> Option<&dreamvm_gc::ProcessOwnedTermFanoutDetachFailure> {
+        self.lower.as_ref()
+    }
 }
 
 impl SelectedResidentTerminal {
@@ -4831,6 +5126,13 @@ impl NativeOwnerAbsence<'_> {
         } = self;
         let _: &HostAttachmentStore = host_attachments;
         let _: &NativeFiberRegistry = fibers;
+    }
+
+    fn reborrow(&self) -> NativeOwnerAbsence<'_> {
+        NativeOwnerAbsence {
+            host_attachments: self.host_attachments,
+            fibers: self.fibers,
+        }
     }
 }
 
@@ -7694,6 +7996,302 @@ impl ProcessKernel {
         ))
     }
 
+    /// Consume the selected stable producer under one exact resident owner.
+    ///
+    /// BEAM and taskless destinations admit the complete root inventory before
+    /// installing rooted messages or signal recipes. Native holders consume
+    /// rootless identity entries and leave a rooted FIFO front parked until a
+    /// heap-owning holder transition nominates it again.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn drain_selected_resident_staging(
+        &mut self,
+        target: &DreamPid,
+    ) -> ResidentStagedDrainOutcome {
+        let Some(kind) = self.resident_execution_kind(target) else {
+            return ResidentStagedDrainOutcome::Missing;
+        };
+        if kind == ResidentExecutionKind::PendingSpawn {
+            return ResidentStagedDrainOutcome::PendingSpawn;
+        }
+
+        let transaction = match kind {
+            ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
+                let atom_table = Arc::clone(&self.atom_table);
+                let Ok((state, residents, absence)) = self.split_resident_gc_owner(target) else {
+                    return ResidentStagedDrainOutcome::Parked;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(target)
+                    .expect("a classified staged destination retains Store authority")
+                else {
+                    return ResidentStagedDrainOutcome::Missing;
+                };
+                let term_lease = state.term_domain_lease();
+                let transaction = match kind {
+                    ResidentExecutionKind::Beam => lease
+                        .with_active_beam(|scope| {
+                            let (task, mut heap_scope, mut store_roots, mut resident) =
+                                scope.into_parts();
+                            let producer = resident.process().inbox.producer();
+                            let mut drain = producer.begin_guarded_resident_drain();
+                            let mut retirement_incident = false;
+                            loop {
+                                let Some(mut front) = drain.claim_front() else {
+                                    break ResidentStagedDrainTransaction::Drained {
+                                        retirement_incident,
+                                    };
+                                };
+                                let entry = front.take_for_preparation();
+                                let publication = match resident
+                                    .process_mut()
+                                    .prepare_running_resident_inbox(heap_scope.nil(), entry)
+                                {
+                                    Ok(publication) => publication,
+                                    Err(ResidentStagedPublicationPreparationFailure::Fatal(
+                                        entry,
+                                    )) => {
+                                        let retired = front.seal_admission_and_retire(entry);
+                                        drop(drain);
+                                        break ResidentStagedDrainTransaction::Fatal(
+                                            contain_failed_resident_staged_front(
+                                                retired,
+                                                &mut heap_scope,
+                                                &atom_table,
+                                            ),
+                                        );
+                                    }
+                                };
+                                let x_extent = task.interp.x_regs.len();
+                                let y_extent = task.interp.y_stack.len();
+                                let plan = RootCountPlan::running(
+                                    resident.process(),
+                                    &task.interp,
+                                    x_extent,
+                                    y_extent,
+                                );
+                                let authorities = BeamResidentRootAuthorities {
+                                    state: state.gc_root_authorities(),
+                                    store: store_roots.reborrow(),
+                                };
+                                let mut task_roots = task.split_gc_roots();
+                                let scope = RootScope::split_running(
+                                    resident.process_mut(),
+                                    &mut task_roots,
+                                    TaskNativeOwnerAuthority {
+                                        absence: absence.reborrow(),
+                                    },
+                                    x_extent,
+                                    y_extent,
+                                    authorities,
+                                );
+                                let inventory = RunningRootInventory::new(scope, plan);
+                                match install_and_publish_running_resident_inbox(
+                                    publication,
+                                    &mut heap_scope,
+                                    term_lease,
+                                    &atom_table,
+                                    inventory,
+                                ) {
+                                    Ok(installed) => {
+                                        retirement_incident |=
+                                            installed.publish(resident.process_mut());
+                                        front.commit();
+                                    }
+                                    Err(failure) => {
+                                        let retired =
+                                            match recover_running_resident_inbox_front(failure) {
+                                                Ok(entry) => front.seal_admission_and_retire(entry),
+                                                Err(()) => {
+                                                    front.seal_admission_after_source_transit()
+                                                }
+                                            };
+                                        drop(drain);
+                                        break ResidentStagedDrainTransaction::Fatal(
+                                            contain_failed_resident_staged_front(
+                                                retired,
+                                                &mut heap_scope,
+                                                &atom_table,
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        })
+                        .expect("the classified BEAM resident keeps its execution"),
+                    ResidentExecutionKind::Taskless => lease
+                        .with_taskless_gc_scope(|process, mut heap_scope, mut store_roots| {
+                            let producer = process.inbox.producer();
+                            let mut drain = producer.begin_guarded_resident_drain();
+                            let mut retirement_incident = false;
+                            loop {
+                                let Some(mut front) = drain.claim_front() else {
+                                    break ResidentStagedDrainTransaction::Drained {
+                                        retirement_incident,
+                                    };
+                                };
+                                let entry = front.take_for_preparation();
+                                let publication = match process
+                                    .prepare_running_resident_inbox(heap_scope.nil(), entry)
+                                {
+                                    Ok(publication) => publication,
+                                    Err(ResidentStagedPublicationPreparationFailure::Fatal(
+                                        entry,
+                                    )) => {
+                                        let retired = front.seal_admission_and_retire(entry);
+                                        drop(drain);
+                                        break ResidentStagedDrainTransaction::Fatal(
+                                            contain_failed_resident_staged_front(
+                                                retired,
+                                                &mut heap_scope,
+                                                &atom_table,
+                                            ),
+                                        );
+                                    }
+                                };
+                                let plan = RootCountPlan::taskless(process);
+                                let authorities = TasklessResidentRootAuthorities {
+                                    state: state.gc_root_authorities(),
+                                    store: store_roots.reborrow(),
+                                };
+                                let scope = RootScope::split_taskless(
+                                    process,
+                                    authorities,
+                                    TasklessNativeOwnerAuthority {
+                                        absence: absence.reborrow(),
+                                    },
+                                );
+                                let inventory = RunningRootInventory::new(scope, plan);
+                                match install_and_publish_running_resident_inbox(
+                                    publication,
+                                    &mut heap_scope,
+                                    term_lease,
+                                    &atom_table,
+                                    inventory,
+                                ) {
+                                    Ok(installed) => {
+                                        retirement_incident |= installed.publish(process);
+                                        front.commit();
+                                    }
+                                    Err(failure) => {
+                                        let retired =
+                                            match recover_running_resident_inbox_front(failure) {
+                                                Ok(entry) => front.seal_admission_and_retire(entry),
+                                                Err(()) => {
+                                                    front.seal_admission_after_source_transit()
+                                                }
+                                            };
+                                        drop(drain);
+                                        break ResidentStagedDrainTransaction::Fatal(
+                                            contain_failed_resident_staged_front(
+                                                retired,
+                                                &mut heap_scope,
+                                                &atom_table,
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        })
+                        .expect("the classified taskless resident keeps its execution"),
+                    ResidentExecutionKind::Fiber
+                    | ResidentExecutionKind::RustHost
+                    | ResidentExecutionKind::PendingSpawn => unreachable!(),
+                };
+                lease
+                    .restore_origin()
+                    .expect("a guarded staging drain restores exact resident membership");
+                transaction
+            }
+            ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost => {
+                let atom_table = Arc::clone(&self.atom_table);
+                self.residents
+                    .claim_current_thread()
+                    .expect("the staging consumer runs on its resident owner");
+                let Some(mut lease) = self
+                    .residents
+                    .lease_pid(target)
+                    .expect("a classified native destination retains Store authority")
+                else {
+                    return ResidentStagedDrainOutcome::Missing;
+                };
+                let transaction = lease.with_exact_resident(|mut resident, mut heap_scope| {
+                    let producer = resident.process().inbox.producer();
+                    let mut drain = producer.begin_guarded_resident_drain();
+                    loop {
+                        let Some(mut front) = drain.claim_front() else {
+                            break ResidentStagedDrainTransaction::Drained {
+                                retirement_incident: false,
+                            };
+                        };
+                        let entry = front.take_for_preparation();
+                        let publication = match resident
+                            .process_mut()
+                            .prepare_running_rootless_resident_inbox(entry)
+                        {
+                            Ok(publication) => publication,
+                            Err(ResidentRootlessStagedPublicationPreparationFailure::Rooted(
+                                entry,
+                            )) => {
+                                front.restore_recovered(entry);
+                                drop(front);
+                                break ResidentStagedDrainTransaction::Parked;
+                            }
+                            Err(ResidentRootlessStagedPublicationPreparationFailure::Fatal(
+                                entry,
+                            )) => {
+                                let retired = front.seal_admission_and_retire(entry);
+                                drop(drain);
+                                break ResidentStagedDrainTransaction::Fatal(
+                                    contain_failed_resident_staged_front(
+                                        retired,
+                                        &mut heap_scope,
+                                        &atom_table,
+                                    ),
+                                );
+                            }
+                        };
+                        match resident
+                            .process_mut()
+                            .publish_running_rootless_resident_inbox(publication)
+                        {
+                            Ok(_) => front.commit(),
+                            Err(publication) => {
+                                let retired = front
+                                    .seal_admission_and_retire(publication.into_staged_entry());
+                                drop(drain);
+                                break ResidentStagedDrainTransaction::Fatal(
+                                    contain_failed_resident_staged_front(
+                                        retired,
+                                        &mut heap_scope,
+                                        &atom_table,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                });
+                lease
+                    .restore_origin()
+                    .expect("a native staged drain restores exact resident membership");
+                transaction
+            }
+            ResidentExecutionKind::PendingSpawn => unreachable!(),
+        };
+
+        match transaction {
+            ResidentStagedDrainTransaction::Drained {
+                retirement_incident,
+            } => ResidentStagedDrainOutcome::Drained {
+                retirement_incident,
+            },
+            ResidentStagedDrainTransaction::Parked => ResidentStagedDrainOutcome::Parked,
+            ResidentStagedDrainTransaction::Fatal(containment) => {
+                self.exit_process(target, containment.reason);
+                ResidentStagedDrainOutcome::Retired
+            }
+        }
+    }
+
     /// Publish one selected heap-independent value into an exact local mailbox.
     ///
     /// Capacity and FIFO position are reserved while the destination resident
@@ -8306,6 +8904,10 @@ impl ProcessKernel {
         residents
             .claim_current_thread()
             .map_err(ResidentTerminalPrepareError::Resident)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let retry = residents
+            .prepare_pending_pid(pid, PendingResidentKind::OwnerExit)
+            .map_err(ResidentTerminalPrepareError::Resident)?;
         let Some(mut lease) = residents
             .lease_pid(pid)
             .map_err(ResidentTerminalPrepareError::Resident)?
@@ -8355,6 +8957,8 @@ impl ProcessKernel {
             prepared,
             reason,
             halted: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            retry: Some(retry),
         }))
     }
 
@@ -8390,6 +8994,8 @@ impl ProcessKernel {
             prepared,
             reason: ExitReason::Normal,
             halted: true,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            retry: None,
         }))
     }
 
@@ -8401,6 +9007,11 @@ impl ProcessKernel {
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         self.residents
             .claim_current_thread()
+            .map_err(ResidentTerminalPrepareError::Resident)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let retry = self
+            .residents
+            .prepare_pending_pid(pid, PendingResidentKind::OwnerExit)
             .map_err(ResidentTerminalPrepareError::Resident)?;
         let Some(mut lease) = self
             .residents
@@ -8441,6 +9052,8 @@ impl ProcessKernel {
             prepared,
             reason,
             halted: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            retry: Some(retry),
         }))
     }
 
@@ -8457,6 +9070,11 @@ impl ProcessKernel {
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         self.residents
             .claim_current_thread()
+            .map_err(ResidentTerminalPrepareError::Resident)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let retry = self
+            .residents
+            .prepare_pending_pid(pid, PendingResidentKind::OwnerExit)
             .map_err(ResidentTerminalPrepareError::Resident)?;
         let Some(mut lease) = self
             .residents
@@ -8497,10 +9115,14 @@ impl ProcessKernel {
             prepared,
             reason,
             halted: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            retry: Some(retry),
         }))
     }
 
-    /// Consume a selected terminal through the common owner walk and close.
+    /// Consume a legacy selected terminal through the common owner walk and
+    /// close.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn finish_selected_resident_terminal(&mut self, selected: SelectedResidentTerminal) {
         let SelectedResidentTerminal {
             prepared,
@@ -8544,6 +9166,237 @@ impl ProcessKernel {
         });
         let retirement =
             retirement.expect("the selected current resident remains live until the common walk");
+        if let Err(payload) =
+            finish_prepared_resident_terminal(lease, prepared, host_attachments, fibers, retirement)
+        {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// Prepare every selected owner-exit carrier before external cleanup.
+    ///
+    /// Lower fanout rejection returns the exact selected terminal, including
+    /// its original reason and attachment claim. No directory or relationship
+    /// close is published until the source detach succeeds.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_resident_terminal(
+        &mut self,
+        selected: SelectedResidentTerminal,
+    ) -> Result<PreparedSelectedResidentTerminal, SelectedResidentTerminalPrepareFailure> {
+        let SelectedResidentTerminal {
+            prepared,
+            reason,
+            halted,
+            retry,
+        } = selected;
+        assert!(
+            !halted,
+            "owner-exit preparation does not replace the halt terminal"
+        );
+        let pid = prepared.pid.clone();
+        let Self {
+            state, residents, ..
+        } = self;
+        residents
+            .claim_current_thread()
+            .expect("a selected resident terminal remains on its Store home");
+        let mut lease = residents
+            .lease_pid(&pid)
+            .expect("a selected resident terminal retains Store identity")
+            .expect("a selected resident terminal remains resident until close");
+        assert_eq!(
+            lease.address().directory_generation(),
+            prepared.directory,
+            "a selected resident terminal retains its directory generation"
+        );
+        let owner_exit = lease.with_exact_resident(|resident, mut heap_scope| {
+            let mut context = ResidentCallbackContext {
+                state,
+                residents: ResidentAccess::Current(resident),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            dreamvm_process::prepare_selected_owner_exit(
+                &mut context,
+                &pid,
+                reason,
+                prepared.directory,
+                |term_lease, request| {
+                    let (roots, destination_arities) = request.into_parts();
+                    heap_scope.detach_owned_term_fanout(term_lease, &roots, &destination_arities)
+                },
+            )
+        });
+        lease.finish_parked();
+        match owner_exit {
+            Ok(Some(owner_exit)) => Ok(PreparedSelectedResidentTerminal {
+                prepared,
+                owner_exit,
+            }),
+            Ok(None) => {
+                unreachable!("an exact selected terminal remains visible to owner-exit preparation")
+            }
+            Err(error) => {
+                let (reason, lower) = error.into_parts();
+                Err(SelectedResidentTerminalPrepareFailure {
+                    terminal: SelectedResidentTerminal {
+                        prepared,
+                        reason,
+                        halted,
+                        retry,
+                    },
+                    lower,
+                })
+            }
+        }
+    }
+
+    /// Park one recoverable selected owner-exit without losing either terminal
+    /// half or allocating after preparation failed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn park_selected_owner_exit_retry(
+        &mut self,
+        selected: SelectedResidentTerminal,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    ) -> DreamPid {
+        let SelectedResidentTerminal {
+            prepared,
+            reason,
+            halted,
+            retry,
+        } = selected;
+        assert!(!halted, "the halt terminal never enters owner-exit retry");
+        let retry = retry.expect("a selected owner-exit pre-reserves its retry index");
+        let pid = prepared.pid.clone();
+        self.residents
+            .claim_current_thread()
+            .expect("an owner-exit retry parks on its Store home");
+        let mut lease = self
+            .residents
+            .lease_pid(&pid)
+            .expect("an owner-exit retry retains exact resident identity")
+            .expect("an owner-exit retry retains its resident until commit");
+        assert_eq!(
+            lease.address().directory_generation(),
+            prepared.directory,
+            "an owner-exit retry retains its selected directory generation"
+        );
+        assert!(
+            lease.body().pending_owner_exit.is_none(),
+            "one resident parks at most one owner-exit attachment"
+        );
+        lease
+            .body_mut()
+            .process
+            .install_pending_owner_exit_reason(reason);
+        lease.body_mut().pending_owner_exit = Some(PendingSelectedResidentTerminal {
+            prepared,
+            halted,
+            attempt,
+            retry_not_before_ms,
+        });
+        lease.commit_pending(retry);
+        lease.finish_parked();
+        pid
+    }
+
+    /// Number of exact owner-exit retry holders currently parked.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn pending_owner_exit_retry_len(&self) -> usize {
+        self.residents.pending_len(PendingResidentKind::OwnerExit)
+    }
+
+    /// Earliest absolute owner-exit retry deadline.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn pending_owner_exit_retry_deadline(&self) -> Option<u64> {
+        self.residents.pending_owner_exit_earliest_deadline()
+    }
+
+    /// Claim one due retry while rotating later deadlines behind their FIFO
+    /// peers. The returned guard restores both terminal halves on unwind.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn claim_due_pending_owner_exit(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<PendingSelectedOwnerExitClaim<'_>> {
+        self.residents
+            .claim_current_thread()
+            .expect("owner-exit retries are claimed on their Store home");
+        let candidates = self.residents.pending_len(PendingResidentKind::OwnerExit);
+        for _ in 0..candidates {
+            let (_, deadline) = self
+                .residents
+                .pending_owner_exit_front()
+                .expect("a counted owner-exit retry retains its indexed front");
+            if deadline > now_ms {
+                self.residents.rotate_pending_owner_exit_front();
+                continue;
+            }
+            let (mut lease, retry) = self
+                .residents
+                .claim_pending_owner_exit_front()
+                .expect("a validated owner-exit front remains claimable")
+                .expect("a counted owner-exit retry retains its resident");
+            let pending = lease
+                .body_mut()
+                .pending_owner_exit
+                .take()
+                .expect("an indexed owner-exit retry retains its attachment");
+            let reason = lease.body_mut().process.take_pending_owner_exit_reason();
+            return Some(PendingSelectedOwnerExitClaim {
+                lease: Some(lease),
+                pending: Some(pending),
+                reason: Some(reason),
+                retry: Some(retry),
+            });
+        }
+        None
+    }
+
+    /// Commit one fully prepared selected owner-exit and physical close.
+    ///
+    /// Scheduler-owned ports, ETS objects, resources, and tracing borrow the
+    /// prepared external reason before this method. This terminal publishes
+    /// process relationships and then consumes the exact resident seat.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn finish_prepared_selected_resident_terminal(
+        &mut self,
+        selected: PreparedSelectedResidentTerminal,
+    ) {
+        let PreparedSelectedResidentTerminal {
+            prepared,
+            owner_exit,
+        } = selected;
+        let pid = prepared.pid.clone();
+        let Self {
+            state,
+            residents,
+            host_attachments,
+            fibers,
+            resource_owner_registry,
+            ..
+        } = self;
+        residents
+            .claim_current_thread()
+            .expect("a prepared selected terminal remains on its Store home");
+        let mut lease = residents
+            .lease_pid(&pid)
+            .expect("a prepared selected terminal retains Store identity")
+            .expect("a prepared selected terminal remains resident until close");
+        assert_eq!(
+            lease.address().directory_generation(),
+            prepared.directory,
+            "a prepared selected terminal retains its directory generation"
+        );
+        resource_owner_registry.fire_owner_down(&pid);
+        let retirement = lease.with_exact_resident(|resident, _heap_scope| {
+            let mut context = ResidentCallbackContext {
+                state,
+                residents: ResidentAccess::Current(resident),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            dreamvm_process::commit_selected_owner_exit(&mut context, owner_exit)
+        });
         if let Err(payload) =
             finish_prepared_resident_terminal(lease, prepared, host_attachments, fibers, retirement)
         {
@@ -9320,6 +10173,10 @@ impl ProcessKernel {
         }
         activation.publish();
         lease.finish_parked();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.resident_has_staged_ingress(pid) {
+            self.queue_wakeup(pid.clone());
+        }
         true
     }
 
@@ -9414,6 +10271,10 @@ impl ProcessKernel {
         activation.publish();
         lease.finish_parked();
         self.host_attachments.mark_active_gated(pid, key, gate);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.resident_has_staged_ingress(pid) {
+            self.queue_wakeup(pid.clone());
+        }
         true
     }
 
@@ -11302,6 +12163,8 @@ impl ProcessKernel {
                     requester,
                     kind,
                 } => self.serve_taskless_system_task(pid, requester, request_id, kind),
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Signal::IsProcessAlive { ack } => ack.complete(true),
                 _ => {}
             }
         }
@@ -12231,6 +13094,13 @@ impl ProcessKernel {
         read: impl FnOnce(&dreamvm_process::Process) -> R,
     ) -> Option<R> {
         self.residents.with_resident(pid, read).ok().flatten()
+    }
+
+    /// Whether one selected stable-producer entry awaits this resident.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn resident_has_staged_ingress(&self, pid: &DreamPid) -> bool {
+        self.with_resident(pid, |process| process.inbox.producer().has_staged())
+            .unwrap_or(false)
     }
 
     /// Mutate one resident held by this owner without changing its scheduling
@@ -13445,6 +14315,70 @@ mod tests {
             .claim_resident_home()
             .expect("the unit fixture starts on its final owner thread");
         kernel
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_routed_ready_link_drains_through_taskless_stable_producer() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let mut kernel = claimed_kernel();
+        let parent = kernel.spawn_resident(SpawnOpts::default());
+        let child = kernel.spawn_resident(SpawnOpts::default());
+        let route = kernel
+            .state()
+            .pid_directory_handle()
+            .resolve_route(&parent)
+            .expect("the published parent retains one exact active route");
+        let (raw_sender, _raw_receiver) = Channel::<CrossSchedSignal>::new();
+        kernel
+            .state_mut()
+            .install_cross_sched_outbox(0, vec![raw_sender], Box::new(|_| 0));
+        let (routed_sender, routed_receiver) = Channel::<dreamvm_process::RoutedPidSignal>::new();
+        kernel
+            .state_mut()
+            .install_routed_cross_sched_outbox(vec![routed_sender], Box::new(|_| None));
+
+        assert!(
+            kernel
+                .with_resident_mut(&child, |process| process.try_reserve_ready_link().is_ok())
+                .unwrap_or(false)
+        );
+        assert_eq!(
+            kernel.state().stage_exact_ready_link(&child, route),
+            Some(parent.clone())
+        );
+        kernel
+            .with_resident_mut(&child, |process| {
+                process.rare_mut().links.insert(parent.clone());
+            })
+            .expect("the child retains its reserved ready-link half");
+        assert!(matches!(
+            routed_receiver.drain().as_slice(),
+            [routed]
+                if matches!(
+                    routed.signal(),
+                    CrossSchedSignal::Wake { target } if target == &parent
+                )
+        ));
+        assert!(kernel.resident_has_staged_ingress(&parent));
+        assert_eq!(
+            kernel.drain_selected_resident_staging(&parent),
+            ResidentStagedDrainOutcome::Drained {
+                retirement_incident: false,
+            }
+        );
+        assert!(!kernel.resident_has_staged_ingress(&parent));
+        assert!(kernel.drain_native_process_signals(&parent));
+        assert!(
+            kernel
+                .with_resident(&parent, |process| {
+                    process
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links.contains(&child))
+                })
+                .unwrap_or(false)
+        );
     }
 
     /// Render one resident's BEAM-observable state with PIDs normalised to
