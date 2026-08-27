@@ -279,6 +279,7 @@ macro_rules! cached_atom {
 /// Returns `caller` wrapped as a `Term::Pid`. Never raises.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `self_0` -- returns `BIF_P->common.id`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "self",
@@ -291,6 +292,37 @@ fn bif_self(
     _table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     Ok(Term::pid(caller.clone()))
+}
+
+/// Selected lexical `erlang:self/0` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "self",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_self_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let pid = match process.current_pid() {
+        Some(pid) if pid == caller => pid.clone(),
+        Some(_) | None => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a missing current PID leaves the exception terminal available");
+        }
+    };
+    match call.return_pid(args, pid) {
+        Ok(outcome) => outcome,
+        Err(_) => call
+            .raise(ExceptionSpec::SystemLimit)
+            .expect("a rejected PID build leaves the exception terminal available"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11394,6 +11426,7 @@ mod tests {
     // erlang:self/0
     // -----------------------------------------------------------------------
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn self_returns_caller_pid() {
         let mut pt = make_table();

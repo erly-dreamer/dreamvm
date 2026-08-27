@@ -620,6 +620,19 @@ impl<'build> NativeBuild<'_, 'build> {
         self.inner.atom(value).map(|inner| NativeBuilt { inner })
     }
 
+    /// Stage one canonical process identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when identity storage or recipe allocation
+    /// cannot be prepared for the destination transaction.
+    pub fn pid(
+        &mut self,
+        value: dreamvm_term::Pid,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner.pid(value).map(|inner| NativeBuilt { inner })
+    }
+
     /// Stage canonical nil.
     ///
     /// # Errors
@@ -847,6 +860,23 @@ impl<'call> NativeCall<'call> {
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
         self.return_built(args, &[], move |builder| {
             let value = builder.atom(value)?;
+            builder.select(value)
+        })
+    }
+
+    /// Build and install one canonical process identity as the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same brand, build, terminal-latch, and backend rejection as
+    /// [`Self::return_built`].
+    pub fn return_pid(
+        &mut self,
+        args: BifArgs<'call>,
+        value: dreamvm_term::Pid,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.return_built(args, &[], move |builder| {
+            let value = builder.pid(value)?;
             builder.select(value)
         })
     }
@@ -1662,6 +1692,21 @@ mod tests {
                 .unwrap(),
         );
 
+        let mut pid = RecordingCall::default();
+        assert_returned(
+            NativeCall::from_backend(&brand, &mut pid)
+                .return_pid(
+                    args,
+                    dreamvm_term::Pid::external(erly_symbols::Pid::new(
+                        Atom::known("peer@127.0.0.1"),
+                        19,
+                        0,
+                        23,
+                    )),
+                )
+                .unwrap(),
+        );
+
         let mut boolean = RecordingCall::default();
         assert_returned(
             NativeCall::from_backend(&brand, &mut boolean)
@@ -1690,6 +1735,7 @@ mod tests {
                 .unwrap(),
         );
         assert!(atom.built);
+        assert!(pid.built);
         assert!(boolean.built);
         assert!(small.built);
         assert!(nil.built);
