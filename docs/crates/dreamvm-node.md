@@ -632,6 +632,16 @@ captured and serial-bumped by the scheduler's exit path, onto the reverse
 link-death frames only; the reverse monitor-death frames stay tokenless because
 OTP defines no token-carrying monitor-exit opcode.
 
+The selected narrower form consumes one `OwnedTerm` reason and one optional
+`OwnedSeqTraceToken`. The latter keeps its arbitrary label owned beside scalar
+trace metadata until this destination constructs the canonical five-tuple.
+Reason and token conversion both finish before the first peer dispatch. The
+coordinator then borrows the completed ETF trees across the peer fanout, so a
+codec rejection emits no partial peer set and each matching connection sees
+identical values. Direct pid and alias exits similarly resolve the live peer
+before moving the reason into its connection; an absent peer retires the owner
+without unnecessary conversion.
+
 The scheduler can also report inbound links and monitors that were queued but
 not established before exit. The drive step resolves those exact relationships
 with `noproc` first, then runs the ordinary exit fanout for the connection

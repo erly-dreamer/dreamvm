@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::client::{DistClient, DistCookieResolver};
 use dreamvm_distribution::server::DistServer;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_distribution::term_conv::owned_to_etf;
 use dreamvm_distribution::term_conv::{dream_to_etf, etf_to_dream_in_domain};
 use dreamvm_sched::NativeCallbackHandle;
 
@@ -23,6 +25,8 @@ use dreamvm_distribution::{
     DistLocalMonitorRecipient, DistTlsConfig, NodeDownCause, PeerConnection,
 };
 use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::OwnedSeqTraceToken;
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{
     DistMonitorTarget, ExitReason, MonitorNodesOpts, NodeTypeOpt, OffVmRemoteChannelTarget,
@@ -31,6 +35,8 @@ use dreamvm_process::{
 use dreamvm_resources::{
     DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
 use dreamvm_term::{
     NodeIdentityReservation, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term, VmIdentityDomain,
     VmIdentityIncarnationToken, VmIdentityRuntimeOwner,
@@ -41,6 +47,29 @@ use erly_symbols::{NodeName, Pid as ErlPid};
 use futures_util::future::join_all;
 
 use crate::error::NodeCoordError;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn owned_seq_trace_to_etf(
+    owner: &DreamPid,
+    token: OwnedSeqTraceToken,
+) -> Result<EtfTerm, DistError> {
+    fn scalar(value: i64) -> Result<EtfTerm, DistError> {
+        let owned =
+            OwnedTerm::portable_small(value).map_err(|_| DistError::OwnedTermProjection {
+                reason: "seq-trace scalar exceeds the selected immediate range",
+            })?;
+        owned_to_etf(owned)
+    }
+
+    let (label, flags, serial, sender, last_count) = token.into_wire_parts(owner.clone());
+    Ok(EtfTerm::Tuple(vec![
+        scalar(flags)?,
+        owned_to_etf(label)?,
+        scalar(serial)?,
+        EtfTerm::Pid(sender.to_erly()),
+        scalar(last_count)?,
+    ]))
+}
 
 /// Per-peer inbound-read window for one concurrent `poll_all` cycle.
 ///
@@ -3287,6 +3316,34 @@ impl DreamNode {
         Ok(true)
     }
 
+    /// Consume a selected reason through the live peer that owns `peer_node`.
+    ///
+    /// A missing peer retires the carrier and reports the ordinary best-effort
+    /// `false` result without attempting ETF conversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] when conversion or the wire send
+    /// fails after a live peer is resolved.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn send_spawn_link_exit_owned(
+        &mut self,
+        peer_node: &NodeName,
+        requester: &DreamPid,
+        child: &DreamPid,
+        reason: OwnedTerm,
+    ) -> Result<bool, NodeCoordError> {
+        let Some(peer) = self.pool.get_mut(peer_node) else {
+            return Ok(false);
+        };
+        peer.conn
+            .send_spawn_link_exit_owned(requester, child, reason)
+            .await
+            .map_err(NodeCoordError::Transport)?;
+        Ok(true)
+    }
+
     /// Send `DOP_EXIT2` to the peer owning `target_node` (a remote
     /// `erlang:exit/2`). Returns `false` when the peer is not connected -- the
     /// signal is then silently dropped (OTP `exit/2` always returns `true`;
@@ -3310,6 +3367,35 @@ impl DreamNode {
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
                 .send_exit2(from, to, reason)
+                .await
+                .map_err(NodeCoordError::Transport)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Consume a selected reason into one remote `DOP_EXIT2` operation.
+    ///
+    /// A missing peer retires the owner and reports `false` without converting
+    /// it because the best-effort signal has no destination connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] when conversion or the wire send
+    /// fails after a live peer is resolved.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn send_exit2_owned(
+        &mut self,
+        target_node: &NodeName,
+        from: &DreamPid,
+        to: &DreamPid,
+        reason: OwnedTerm,
+    ) -> Result<bool, NodeCoordError> {
+        if let Some(peer) = self.pool.get_mut(target_node) {
+            peer.conn
+                .send_exit2_owned(from, to, reason)
                 .await
                 .map_err(NodeCoordError::Transport)?;
             Ok(true)
@@ -3343,6 +3429,32 @@ impl DreamNode {
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
                 .send_exit2_alias(from, alias, reason, priority)
+                .await
+                .map_err(NodeCoordError::Transport)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Consume a selected reason into one alias-targeted remote exit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] when conversion or the wire send
+    /// fails after a live peer is resolved.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn send_exit2_alias_owned(
+        &mut self,
+        target_node: &NodeName,
+        from: &DreamPid,
+        alias: &DreamRef,
+        reason: OwnedTerm,
+        priority: bool,
+    ) -> Result<bool, NodeCoordError> {
+        if let Some(peer) = self.pool.get_mut(target_node) {
+            peer.conn
+                .send_exit2_alias_owned(from, alias, reason, priority)
                 .await
                 .map_err(NodeCoordError::Transport)
         } else {
@@ -4222,6 +4334,47 @@ impl DreamNode {
         }
     }
 
+    /// Consume selected reason and seq-trace owners before reverse-exit fanout.
+    ///
+    /// Both carriers become complete ETF values before the first peer sees a
+    /// frame. Every connection therefore observes identical semantic values,
+    /// and a conversion failure cannot leave a partial multi-peer fanout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] for owned conversion or peer
+    /// transport failure. Peer failures do not stop the remaining fanout.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn flush_local_link_exit_owned(
+        &mut self,
+        pid: &DreamPid,
+        reason: OwnedTerm,
+        trace_token: Option<OwnedSeqTraceToken>,
+    ) -> Result<(), NodeCoordError> {
+        let reason_etf = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
+        let token_etf = trace_token
+            .map(|token| owned_seq_trace_to_etf(pid, token))
+            .transpose()
+            .map_err(NodeCoordError::Transport)?;
+
+        let mut first_error: Option<NodeCoordError> = None;
+        for peer in self.pool.values_mut() {
+            if let Err(error) = peer
+                .conn
+                .notify_local_exit(pid, &reason_etf, token_etf.as_ref())
+                .await
+                && first_error.is_none()
+            {
+                first_error = Some(NodeCoordError::Transport(error));
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     /// Send `DOP_EXIT` with reason `noproc` for one queued inbound link and
     /// retire only that connection-table pair.
     ///
@@ -4826,6 +4979,8 @@ mod tests {
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_host_runtime::{HostRuntimeError, PgHostHandle, PgSchedulerWiring};
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    use dreamvm_process::OwnedSeqTraceToken;
     use dreamvm_process::{
         ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable, SpawnOpts, signal_queue::Signal,
     };
@@ -4833,7 +4988,11 @@ mod tests {
         ExternalNodeLease, NodeIdentityReservation, ReprView, VmIdentityDomain,
         VmIdentityLifecycleError,
     };
+    #[cfg(feature = "term-heap-kernel-migration")]
+    use dreamvm_term::{OwnedTerm, Pid as DreamPid, Ref as DreamRef};
     use erly_etf::Term as EtfTerm;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    use erly_symbols::Ref as ErlRef;
     use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 
     use dreamvm_distribution::NodeDownCause;
@@ -5193,6 +5352,268 @@ mod tests {
     fn dream_node(at: &Arc<AtomTable>) -> DreamNode {
         DreamNode::start(node_name("dream@localhost"), "testcookie", Arc::clone(at))
             .expect("DreamNode::start must succeed for a valid node name")
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    async fn attach_selected_test_peer(
+        node: &mut DreamNode,
+        peer: &str,
+        creation: u32,
+    ) -> (NodeName, erly_erldist_tokio::DistConnection) {
+        use erly_erldist_tokio::{
+            AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole, bind_without_epmd,
+        };
+
+        let peer = node_name(peer);
+        let identity = HandshakeIdentity::new(
+            peer.clone(),
+            creation,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let mut listener = bind_without_epmd(
+            &identity,
+            "testcookie",
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions::default(),
+        )
+        .await
+        .unwrap();
+        let address = listener.local_addr();
+        let (accepted, connected) = tokio::join!(
+            listener.accept(),
+            node.dialer.connect_peer_at(&peer, address),
+        );
+        let connection = connected.expect("connect selected node test peer");
+        assert!(node.fold_peer(peer.clone(), connection, PeerDirection::Outbound));
+        (peer, accepted.expect("accept selected node test peer"))
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    async fn next_selected_test_message(
+        connection: &mut erly_erldist_tokio::DistConnection,
+    ) -> erly_erldist::DistMessage {
+        for _ in 0..8 {
+            for event in connection
+                .poll_with_timeout(Duration::from_millis(250))
+                .await
+                .expect("poll selected node test peer")
+            {
+                if let erly_erldist::DistEvent::Message(message) = event {
+                    return *message;
+                }
+            }
+        }
+        panic!("selected node exit did not reach the peer");
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    async fn assert_no_selected_test_message(connection: &mut erly_erldist_tokio::DistConnection) {
+        let events = connection
+            .poll_with_timeout(Duration::from_millis(250))
+            .await
+            .expect("poll selected node test peer for absence");
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, erly_erldist::DistEvent::Message(_))),
+            "owned conversion rejection must precede every peer frame"
+        );
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    fn assert_selected_reverse_exit(
+        message: erly_erldist::DistMessage,
+        from: &DreamPid,
+        to: &DreamPid,
+        reason: &str,
+        trace_token: Option<&EtfTerm>,
+    ) {
+        let erly_erldist::DistMessage::PayloadExit {
+            from: wire_from,
+            to: wire_to,
+            reason: EtfTerm::Atom(wire_reason),
+            trace_token: wire_token,
+        } = message
+        else {
+            panic!("selected reverse link exit must use PayloadExit");
+        };
+        assert_eq!(wire_from, from.to_erly());
+        assert_eq!(wire_to, to.to_erly());
+        assert_eq!(wire_reason.as_str(), reason);
+        assert_eq!(wire_token.as_ref(), trace_token);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[tokio::test]
+    async fn selected_owned_exits_drop_cleanly_without_a_live_peer() {
+        let atoms = atom_table();
+        let mut node = dream_node(&atoms);
+        let local = Atom::known("dream@localhost");
+        let remote = Atom::known("missing@localhost");
+        let target_node = NodeName::parse(remote.as_str()).unwrap();
+        let from = DreamPid::external(ErlPid::new(local, 31, 0, 1));
+        let target = DreamPid::external(ErlPid::new(remote.clone(), 32, 0, 2));
+        let alias = DreamRef::external(ErlRef::new(remote, 2, &[33, 37]).unwrap());
+
+        assert!(
+            !node
+                .send_exit2_owned(
+                    &target_node,
+                    &from,
+                    &target,
+                    OwnedTerm::portable_atom(Atom::known("pid_reason")),
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !node
+                .send_exit2_alias_owned(
+                    &target_node,
+                    &from,
+                    &alias,
+                    OwnedTerm::portable_atom(Atom::known("alias_reason")),
+                    true,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !node
+                .send_spawn_link_exit_owned(
+                    &target_node,
+                    &from,
+                    &target,
+                    OwnedTerm::portable_atom(Atom::known("spawn_reason")),
+                )
+                .await
+                .unwrap()
+        );
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[tokio::test]
+    async fn selected_owned_reverse_exits_convert_before_identical_peer_fanout() {
+        use dreamvm_distribution::DistError;
+
+        let atoms = atom_table();
+        let mut node = dream_node(&atoms);
+        let (peer_a, mut remote_a) =
+            attach_selected_test_peer(&mut node, "owned-exit-a@127.0.0.1", 2).await;
+        let (peer_b, mut remote_b) =
+            attach_selected_test_peer(&mut node, "owned-exit-b@127.0.0.1", 3).await;
+        let local = DreamPid::external(ErlPid::new(
+            Atom::known("dream@localhost"),
+            91,
+            0,
+            node.node_creation(),
+        ));
+        let child_a =
+            DreamPid::external(ErlPid::new(Atom::known("owned-exit-a@127.0.0.1"), 92, 0, 2));
+        let child_b =
+            DreamPid::external(ErlPid::new(Atom::known("owned-exit-b@127.0.0.1"), 93, 0, 3));
+
+        assert!(node.bind_spawn_reply_link(&peer_a, &local, &child_a));
+        assert!(node.bind_spawn_reply_link(&peer_b, &local, &child_b));
+        node.flush_local_link_exit_owned(
+            &local,
+            OwnedTerm::portable_atom(Atom::known("plain_reason")),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_selected_reverse_exit(
+            next_selected_test_message(&mut remote_a).await,
+            &local,
+            &child_a,
+            "plain_reason",
+            None,
+        );
+        assert_selected_reverse_exit(
+            next_selected_test_message(&mut remote_b).await,
+            &local,
+            &child_b,
+            "plain_reason",
+            None,
+        );
+
+        assert!(node.bind_spawn_reply_link(&peer_a, &local, &child_a));
+        assert!(node.bind_spawn_reply_link(&peer_b, &local, &child_b));
+        let trace = EtfTerm::Tuple(vec![
+            EtfTerm::SmallInteger(1),
+            EtfTerm::Atom(Atom::known("trace_label")),
+            EtfTerm::SmallInteger(19),
+            EtfTerm::Pid(local.to_erly()),
+            EtfTerm::SmallInteger(17),
+        ]);
+        let token = OwnedSeqTraceToken::fixture(
+            OwnedTerm::portable_atom(Atom::known("trace_label")),
+            17,
+            19,
+            Some(local.clone()),
+            true,
+        );
+        node.flush_local_link_exit_owned(
+            &local,
+            OwnedTerm::portable_atom(Atom::known("traced_reason")),
+            Some(token),
+        )
+        .await
+        .unwrap();
+        assert_selected_reverse_exit(
+            next_selected_test_message(&mut remote_a).await,
+            &local,
+            &child_a,
+            "traced_reason",
+            Some(&trace),
+        );
+        assert_selected_reverse_exit(
+            next_selected_test_message(&mut remote_b).await,
+            &local,
+            &child_b,
+            "traced_reason",
+            Some(&trace),
+        );
+
+        assert!(node.bind_spawn_reply_link(&peer_a, &local, &child_a));
+        assert!(node.bind_spawn_reply_link(&peer_b, &local, &child_b));
+        let invalid = OwnedSeqTraceToken::fixture(
+            OwnedTerm::portable_atom(Atom::known("invalid_trace_label")),
+            17,
+            i64::MAX,
+            Some(local.clone()),
+            true,
+        );
+        assert!(matches!(
+            node.flush_local_link_exit_owned(
+                &local,
+                OwnedTerm::portable_atom(Atom::known("rejected_reason")),
+                Some(invalid),
+            )
+            .await,
+            Err(NodeCoordError::Transport(
+                DistError::OwnedTermProjection { .. }
+            ))
+        ));
+        assert_no_selected_test_message(&mut remote_a).await;
+        assert_no_selected_test_message(&mut remote_b).await;
+        assert!(
+            node.pool
+                .get(&peer_a)
+                .unwrap()
+                .conn
+                .dist_links
+                .contains(&local, &child_a.to_erly())
+        );
+        assert!(
+            node.pool
+                .get(&peer_b)
+                .unwrap()
+                .conn
+                .dist_links
+                .contains(&local, &child_b.to_erly())
+        );
     }
 
     fn process_table(at: &Arc<AtomTable>) -> ProcessTable {

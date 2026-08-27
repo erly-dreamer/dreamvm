@@ -1140,23 +1140,33 @@ pub(crate) async fn flush_dist_exits(node: &mut DreamNode, pending: Vec<PendingD
         return;
     }
     for entry in pending {
+        let PendingDistExit {
+            target_node,
+            from,
+            to,
+            reason,
+            priority,
+        } = entry;
         // Pid target -> DOP_EXIT2; alias (ref) target -> DOP_ALTACT_SIG_SEND
         // exit. OTP `send_exit_signal_bif` routes both through
         // `erts_dsig_send_exit2`.
-        let result = match entry.to {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let result = match to {
+            DistExitTarget::Pid(to) => node.send_exit2(&target_node, &from, &to, &reason).await,
+            DistExitTarget::Alias(alias) => {
+                node.send_exit2_alias(&target_node, &from, &alias, &reason, priority)
+                    .await
+            }
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let result = match to {
             DistExitTarget::Pid(to) => {
-                node.send_exit2(&entry.target_node, &entry.from, &to, &entry.reason)
+                node.send_exit2_owned(&target_node, &from, &to, reason)
                     .await
             }
             DistExitTarget::Alias(alias) => {
-                node.send_exit2_alias(
-                    &entry.target_node,
-                    &entry.from,
-                    &alias,
-                    &entry.reason,
-                    entry.priority,
-                )
-                .await
+                node.send_exit2_alias_owned(&target_node, &from, &alias, reason, priority)
+                    .await
             }
         };
         match result {
@@ -1164,7 +1174,7 @@ pub(crate) async fn flush_dist_exits(node: &mut DreamNode, pending: Vec<PendingD
             Err(e) => {
                 tracing::debug!(
                     target: "dreamvm_node::dist_exit",
-                    target_node = %entry.target_node,
+                    target_node = %target_node,
                     error = %e,
                     "send_exit2 transport error; remote exit signal not delivered"
                 );
@@ -1227,13 +1237,23 @@ pub(crate) async fn flush_dist_link_exits(node: &mut DreamNode, pending: Vec<Pen
         return;
     }
     for entry in pending {
-        if let Err(e) = node
-            .flush_local_link_exit(&entry.pid, &entry.reason, entry.trace_token.as_ref())
-            .await
-        {
+        let PendingDistLinkExit {
+            pid,
+            reason,
+            trace_token,
+        } = entry;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let result = node
+            .flush_local_link_exit(&pid, &reason, trace_token.as_ref())
+            .await;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let result = node
+            .flush_local_link_exit_owned(&pid, reason, trace_token)
+            .await;
+        if let Err(e) = result {
             tracing::debug!(
                 target: "dreamvm_node::dist_exit",
-                pid = ?entry.pid,
+                pid = ?pid,
                 error = %e,
                 "flush_local_link_exit transport error; reverse DOP_EXIT not delivered to a peer"
             );
