@@ -4229,6 +4229,26 @@ impl<'store> RunLease<'store> {
         }
     }
 
+    /// Retire a startup owner which has already lost to runtime readiness.
+    ///
+    /// No exit reason is consumed because the ready runtime has no pending
+    /// close terminal. A non-ready owner remains installed for the selected
+    /// supplemental owned-reason fanout.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn select_ready_startup_terminal(&mut self) -> bool {
+        let selected = {
+            let Some(cleanup) = self.body_mut().startup_cleanup.as_mut() else {
+                return true;
+            };
+            cleanup.select_ready_runtime_terminal()
+        };
+        if !selected {
+            return false;
+        }
+        self.body_mut().startup_cleanup.take();
+        true
+    }
+
     /// Whether this exact resident's sealed child runtime may be driven.
     ///
     /// Activation installs the runtime before the caller consumes the owner's
@@ -5200,6 +5220,18 @@ impl ActiveBeamResidentScope<'_> {
             }
             Err(()) => false,
         }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn select_ready_startup_terminal(&mut self) -> bool {
+        let Some(cleanup) = self.startup_cleanup.as_mut() else {
+            return true;
+        };
+        if !cleanup.select_ready_runtime_terminal() {
+            return false;
+        }
+        self.startup_cleanup.take();
+        true
     }
 
     fn addresses_pid(&self, pid: &Pid) -> bool {

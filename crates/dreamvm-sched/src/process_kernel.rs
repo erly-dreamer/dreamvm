@@ -4113,6 +4113,8 @@ pub(crate) enum ResidentTerminalPrepareError {
     HostTerminalNotRustHost,
     HostTerminalChanged,
     StartupTerminalChanged,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    StartupOwnedReasonRequired,
 }
 
 /// Result of the callback and startup-selection half of a terminal.
@@ -4492,6 +4494,103 @@ pub(crate) struct PendingSelectedOwnerExitClaim<'store> {
     pending: Option<PendingSelectedResidentTerminal>,
     reason: Option<ExitReason>,
     retry: Option<PreparedPendingResident>,
+}
+
+/// Park one already-selected active terminal while its outer run lease is
+/// still withdrawn.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn park_selected_owner_exit_on_lease(
+    mut lease: RunLease<'_>,
+    selected: SelectedResidentTerminal,
+    attempt: u8,
+    retry_not_before_ms: u64,
+) {
+    let SelectedResidentTerminal {
+        prepared,
+        reason,
+        halted,
+        retry,
+    } = selected;
+    assert!(!halted, "the halt terminal never enters owner-exit retry");
+    let retry = retry.expect("an active selected exit pre-reserves its retry index");
+    assert_eq!(
+        lease.address().directory_generation(),
+        prepared.directory,
+        "the outer active lease retains the selected directory generation"
+    );
+    lease
+        .body_mut()
+        .process
+        .install_pending_owner_exit_reason(reason);
+    lease.body_mut().pending_owner_exit = Some(PendingSelectedResidentTerminal {
+        prepared,
+        halted,
+        attempt,
+        retry_not_before_ms,
+    });
+    lease.commit_pending(retry);
+    lease.finish_parked();
+}
+
+/// Prepare selected owner-exit fanout while the caller's exact lease remains
+/// withdrawn. The active BEAM path has already sealed and folded its stable
+/// prefix under the running task inventory before entering this function.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_selected_owner_exit_on_lease(
+    state: &mut ProcessState,
+    lease: &mut RunLease<'_>,
+    selected: SelectedResidentTerminal,
+) -> Result<PreparedSelectedResidentTerminal, SelectedResidentTerminalPrepareFailure> {
+    let SelectedResidentTerminal {
+        prepared,
+        reason,
+        halted,
+        retry,
+    } = selected;
+    assert!(!halted, "owner-exit preparation does not replace halt");
+    let pid = prepared.pid.clone();
+    assert_eq!(
+        lease.address().directory_generation(),
+        prepared.directory,
+        "a selected active terminal retains its directory generation"
+    );
+    let owner_exit = lease.with_exact_resident(|resident, mut heap_scope| {
+        let mut context = ResidentCallbackContext {
+            state,
+            residents: ResidentAccess::Current(resident),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        dreamvm_process::prepare_selected_owner_exit(
+            &mut context,
+            &pid,
+            reason,
+            prepared.directory,
+            |term_lease, request| {
+                let (roots, destination_arities) = request.into_parts();
+                heap_scope.detach_owned_term_fanout(term_lease, &roots, &destination_arities)
+            },
+        )
+    });
+    match owner_exit {
+        Ok(Some(owner_exit)) => Ok(PreparedSelectedResidentTerminal {
+            prepared,
+            owner_exit,
+        }),
+        Ok(None) => unreachable!("an exact selected terminal remains resident"),
+        Err(error) => {
+            let (reason, lower) = error.into_parts();
+            Err(SelectedResidentTerminalPrepareFailure {
+                terminal: SelectedResidentTerminal {
+                    prepared,
+                    reason,
+                    halted,
+                    retry,
+                },
+                lower,
+                forced_disposition: None,
+            })
+        }
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4913,6 +5012,31 @@ impl PreparedResidentTerminal {
         Ok(ResidentTerminalSelection::Continue)
     }
 
+    /// Select a non-host selected terminal without duplicating its reason.
+    ///
+    /// Native fibers and taskless residents have no callback which can defer.
+    /// Their startup runtime must already have won readiness; a non-ready
+    /// startup and a live Rust host require the supplemental owned-reason
+    /// fanout and are rejected before either status or terminal state changes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn select_exit_selected(
+        &mut self,
+        lease: &mut RunLease<'_>,
+        reason: ExitReason,
+    ) -> Result<ExitReason, ResidentTerminalPrepareError> {
+        if matches!(self.attachment, PreparedTerminalAttachment::RustHost(_)) {
+            return Err(ResidentTerminalPrepareError::UnexpectedHostAttachment);
+        }
+        if !lease.select_ready_startup_terminal() {
+            return Err(ResidentTerminalPrepareError::StartupOwnedReasonRequired);
+        }
+        lease.process_mut().transition_to_exiting(ExitStatusReason {
+            is_normal: reason.is_normal(),
+        });
+        self.startup_selected = true;
+        Ok(reason)
+    }
+
     /// Resume a previously deferred host terminal without calling it again.
     fn select_deferred_completion(
         &mut self,
@@ -5069,6 +5193,34 @@ impl PreparedResidentTerminal {
         }
         self.select_active_startup(resident, reason)?;
         Ok(ResidentTerminalSelection::Continue)
+    }
+
+    /// Select an active BEAM exit without cloning or projecting its reason.
+    ///
+    /// A running BEAM holder cannot also be a Rust host or native fiber. Its
+    /// startup runtime has already won readiness, so that terminal consumes no
+    /// reason. The non-ready startup and live-host roles are prepared by the
+    /// supplemental owned fanout path rather than being fabricated here.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn select_active_exit_selected(
+        &mut self,
+        resident: &mut ActiveBeamResidentScope<'_>,
+        reason: ExitReason,
+    ) -> Result<ExitReason, ResidentTerminalPrepareError> {
+        debug_assert_eq!(resident.process().pid, self.pid);
+        if !matches!(self.attachment, PreparedTerminalAttachment::None) {
+            return Err(ResidentTerminalPrepareError::UnexpectedHostAttachment);
+        }
+        if !resident.select_ready_startup_terminal() {
+            return Err(ResidentTerminalPrepareError::StartupOwnedReasonRequired);
+        }
+        resident
+            .process_mut()
+            .transition_to_exiting(ExitStatusReason {
+                is_normal: reason.is_normal(),
+            });
+        self.startup_selected = true;
+        Ok(reason)
     }
 
     #[cfg(feature = "beam")]
@@ -5722,6 +5874,110 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             authorities,
         );
         Ok(run(lease, RunningRootInventory::new(scope, plan)))
+    }
+
+    /// Fold the sealed stable-producer prefix while the active task still
+    /// contributes its exact running roots.
+    ///
+    /// A recoverable install rejection restores the guarded front. The outer
+    /// selected terminal is then parked and retries through the ordinary
+    /// task-owning BEAM holder. Permanent source failure retires the sealed
+    /// suffix and asks the caller to replace the terminal with `system_limit`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn drain_current_selected_staging(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> bool {
+        let Self {
+            context,
+            store_roots,
+            services: _,
+            hosts,
+            fibers,
+            resource_owners: _,
+            terminal: _,
+        } = self;
+        let ResidentAccess::Current(resident) = &mut context.residents else {
+            unreachable!("an active BEAM prefix fold owns its current resident")
+        };
+        let pid = resident.process().pid.clone();
+        assert!(!hosts.contains(&pid));
+        assert!(!fibers.contains(&pid));
+        let producer = resident.process().inbox.producer();
+        let mut drain = producer.begin_guarded_resident_drain();
+        loop {
+            let Some(front) = drain.claim_front() else {
+                return false;
+            };
+            let mut transaction = match resident
+                .process_mut()
+                .prepare_running_resident_inbox(heap_scope.nil(), front)
+            {
+                dreamvm_process::ResidentStagedFrontPreparation::Prepared(transaction) => {
+                    transaction
+                }
+                dreamvm_process::ResidentStagedFrontPreparation::Fatal(front) => {
+                    let retired = front.seal_admission_and_retire();
+                    drop(drain);
+                    let _ = contain_failed_resident_staged_front(retired);
+                    return true;
+                }
+            };
+            let publication = transaction.take_publication();
+            let x_extent = task.interp.x_regs.len();
+            let y_extent = task.interp.y_stack.len();
+            let plan = RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
+            let authorities = BeamResidentRootAuthorities {
+                state: context.state.gc_root_authorities(),
+                store: store_roots.reborrow(),
+            };
+            let mut task_roots = task.split_gc_roots();
+            let scope = RootScope::split_running(
+                resident.process_mut(),
+                &mut task_roots,
+                TaskNativeOwnerAuthority {
+                    absence: NativeOwnerAbsence {
+                        host_attachments: hosts,
+                        fibers,
+                    },
+                },
+                x_extent,
+                y_extent,
+                authorities,
+            );
+            let inventory = RunningRootInventory::new(scope, plan);
+            match install_and_publish_running_resident_inbox(
+                publication,
+                heap_scope,
+                context.state.term_domain_lease(),
+                context.state.atom_table(),
+                inventory,
+            ) {
+                Ok(installed) => {
+                    let incident = installed.publish(resident.process_mut());
+                    if incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::owner_exit",
+                            "active owner-exit prefix committed after contained retirement panic"
+                        );
+                    }
+                    transaction.commit();
+                }
+                Err(failure) => match recover_running_resident_inbox_front(failure) {
+                    Ok(entry) => {
+                        transaction.restore_retry(entry);
+                        return false;
+                    }
+                    Err(()) => {
+                        let retired = transaction.seal_admission_after_source_transit();
+                        drop(drain);
+                        let _ = contain_failed_resident_staged_front(retired);
+                        return true;
+                    }
+                },
+            }
+        }
     }
 
     /// Detach one running process value under its complete root inventory.
@@ -7034,6 +7290,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(run(heap, scope))
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn exit(
         &mut self,
         reason: ExitReason,
@@ -7066,10 +7323,60 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         self.resource_owners.fire_owner_down(&pid);
         let retirement = dreamvm_process::exit_process(&mut self.context, &pid, reason)
             .expect("the selected current BEAM resident remains live until common exit");
-        *self.terminal = Some(PreparedBeamTerminal {
+        *self.terminal = Some(PreparedBeamTerminal::Legacy {
             prepared,
             retirement,
         });
+        Ok(ResidentTerminalSelection::Continue)
+    }
+
+    /// Select one active BEAM owner exit while the exact task and heap remain
+    /// withdrawn, then retain the move-only terminal for the outer lease.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn exit(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        reason: ExitReason,
+    ) -> Result<ResidentTerminalSelection, ResidentTerminalPrepareError> {
+        assert!(
+            self.terminal.is_none(),
+            "one BEAM slot selects terminal once"
+        );
+        let pid = self.process().pid.clone();
+        let retry = match &mut self.context.residents {
+            ResidentAccess::Current(resident) => resident
+                .prepare_pending_pid(&pid, PendingResidentKind::OwnerExit)
+                .map_err(ResidentTerminalPrepareError::Resident)?,
+            ResidentAccess::Unleased(_) => {
+                unreachable!("an active BEAM terminal owns its current resident")
+            }
+        };
+        let mut prepared = {
+            let ResidentAccess::Current(resident) = &mut self.context.residents else {
+                unreachable!("an active BEAM terminal owns its current resident")
+            };
+            prepare_active_resident_terminal(resident, self.hosts, self.fibers)?
+        };
+        let reason = {
+            let ResidentAccess::Current(resident) = &mut self.context.residents else {
+                unreachable!("an active BEAM terminal owns its current resident")
+            };
+            prepared.select_active_exit_selected(resident, reason)?
+        };
+        *self.terminal = Some(PreparedBeamTerminal::Selected(SelectedResidentTerminal {
+            prepared,
+            reason,
+            halted: false,
+            retry: Some(retry),
+        }));
+        self.process_mut().seal_running_resident_inbox_admission();
+        if self.drain_current_selected_staging(task, heap_scope) {
+            let Some(PreparedBeamTerminal::Selected(selected)) = self.terminal.as_mut() else {
+                unreachable!("the active selected terminal remains installed")
+            };
+            selected.replace_reason(ExitReason::SystemLimit);
+        }
         Ok(ResidentTerminalSelection::Continue)
     }
 
@@ -7523,9 +7830,25 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
 }
 
 #[cfg(feature = "beam")]
-struct PreparedBeamTerminal {
-    prepared: PreparedResidentTerminal,
-    retirement: ResidentRetirement,
+enum PreparedBeamTerminal {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    Legacy {
+        prepared: PreparedResidentTerminal,
+        retirement: ResidentRetirement,
+    },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Selected(SelectedResidentTerminal),
+}
+
+/// One completed BEAM slot plus any selected terminal retained by its outer
+/// withdrawn lease.
+#[cfg(feature = "beam")]
+pub(crate) struct DrivenBeam<R> {
+    pub(crate) value: R,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) prepared_terminal: Option<PreparedSelectedResidentTerminal>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) owner_exit_retry_delay_ms: Option<u64>,
 }
 
 /// Ownership point for DREAM process identity and lifecycle semantics.
@@ -7786,7 +8109,7 @@ impl ProcessKernel {
     pub(crate) fn drive_next_beam<R>(
         &mut self,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
-    ) -> Result<Option<R>, ResidentSeatError> {
+    ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         let Self {
             state,
             residents,
@@ -7862,25 +8185,31 @@ impl ProcessKernel {
                 )
             }
             Err(first_panic) => {
-                if let Some(PreparedBeamTerminal {
-                    prepared,
-                    retirement,
-                }) = terminal
-                {
-                    let _later_panic = finish_prepared_resident_terminal(
-                        lease,
+                match terminal {
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    Some(PreparedBeamTerminal::Legacy {
                         prepared,
-                        host_attachments,
-                        fibers,
                         retirement,
-                    );
-                } else {
-                    drop(lease);
+                    }) => {
+                        let _later_panic = finish_prepared_resident_terminal(
+                            lease,
+                            prepared,
+                            host_attachments,
+                            fibers,
+                            retirement,
+                        );
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    Some(PreparedBeamTerminal::Selected(selected)) => {
+                        park_selected_owner_exit_on_lease(lease, selected, 0, 0);
+                    }
+                    None => drop(lease),
                 }
                 std::panic::resume_unwind(first_panic);
             }
         };
-        if let Some(PreparedBeamTerminal {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        if let Some(PreparedBeamTerminal::Legacy {
             prepared,
             retirement,
         }) = terminal
@@ -7894,7 +8223,64 @@ impl ProcessKernel {
             ) {
                 std::panic::resume_unwind(payload);
             }
-            return Ok(Some(value));
+            return Ok(Some(DrivenBeam { value }));
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(PreparedBeamTerminal::Selected(mut selected)) = terminal {
+            let mut capacity_escalated = false;
+            loop {
+                match prepare_selected_owner_exit_on_lease(state, &mut lease, selected) {
+                    Ok(prepared_terminal) => {
+                        lease.finish_parked();
+                        return Ok(Some(DrivenBeam {
+                            value,
+                            prepared_terminal: Some(prepared_terminal),
+                            owner_exit_retry_delay_ms: None,
+                        }));
+                    }
+                    Err(failure) => {
+                        let disposition = failure.disposition();
+                        selected = failure.into_terminal();
+                        match disposition {
+                            SelectedOwnerExitPrepareDisposition::Retry => {
+                                let delay = 2;
+                                park_selected_owner_exit_on_lease(
+                                    lease,
+                                    selected,
+                                    1,
+                                    dreamvm_timer::now_ms().saturating_add(delay),
+                                );
+                                return Ok(Some(DrivenBeam {
+                                    value,
+                                    prepared_terminal: None,
+                                    owner_exit_retry_delay_ms: Some(delay),
+                                }));
+                            }
+                            SelectedOwnerExitPrepareDisposition::Capacity
+                                if !capacity_escalated =>
+                            {
+                                selected.replace_reason(ExitReason::SystemLimit);
+                                capacity_escalated = true;
+                            }
+                            SelectedOwnerExitPrepareDisposition::HolderUnavailable => {
+                                park_selected_owner_exit_on_lease(lease, selected, 0, u64::MAX);
+                                return Ok(Some(DrivenBeam {
+                                    value,
+                                    prepared_terminal: None,
+                                    owner_exit_retry_delay_ms: None,
+                                }));
+                            }
+                            SelectedOwnerExitPrepareDisposition::Capacity
+                            | SelectedOwnerExitPrepareDisposition::Invariant => {
+                                park_selected_owner_exit_on_lease(lease, selected, 0, u64::MAX);
+                                panic!(
+                                    "active selected owner-exit preparation violated its invariant"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
         match lease.process().status {
             ProcessStatus::Runnable | ProcessStatus::Running => {
@@ -7915,7 +8301,13 @@ impl ProcessKernel {
                 panic!("an Exited BEAM resident must carry its prepared terminal")
             }
         }
-        Ok(Some(value))
+        Ok(Some(DrivenBeam {
+            value,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            prepared_terminal: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            owner_exit_retry_delay_ms: None,
+        }))
     }
 
     #[cfg(feature = "beam")]
@@ -9473,17 +9865,6 @@ impl ProcessKernel {
             });
         }
 
-        let SelectedResidentTerminal {
-            prepared,
-            reason,
-            halted,
-            retry,
-        } = selected;
-        assert!(
-            !halted,
-            "owner-exit preparation does not replace the halt terminal"
-        );
-        let pid = prepared.pid.clone();
         let Self {
             state, residents, ..
         } = self;
@@ -9494,51 +9875,9 @@ impl ProcessKernel {
             .lease_pid(&pid)
             .expect("a selected resident terminal retains Store identity")
             .expect("a selected resident terminal remains resident until close");
-        assert_eq!(
-            lease.address().directory_generation(),
-            prepared.directory,
-            "a selected resident terminal retains its directory generation"
-        );
-        let owner_exit = lease.with_exact_resident(|resident, mut heap_scope| {
-            let mut context = ResidentCallbackContext {
-                state,
-                residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-            };
-            dreamvm_process::prepare_selected_owner_exit(
-                &mut context,
-                &pid,
-                reason,
-                prepared.directory,
-                |term_lease, request| {
-                    let (roots, destination_arities) = request.into_parts();
-                    heap_scope.detach_owned_term_fanout(term_lease, &roots, &destination_arities)
-                },
-            )
-        });
+        let owner_exit = prepare_selected_owner_exit_on_lease(state, &mut lease, selected);
         lease.finish_parked();
-        match owner_exit {
-            Ok(Some(owner_exit)) => Ok(PreparedSelectedResidentTerminal {
-                prepared,
-                owner_exit,
-            }),
-            Ok(None) => {
-                unreachable!("an exact selected terminal remains visible to owner-exit preparation")
-            }
-            Err(error) => {
-                let (reason, lower) = error.into_parts();
-                Err(SelectedResidentTerminalPrepareFailure {
-                    terminal: SelectedResidentTerminal {
-                        prepared,
-                        reason,
-                        halted,
-                        retry,
-                    },
-                    lower,
-                    forced_disposition: None,
-                })
-            }
-        }
+        owner_exit
     }
 
     /// Park one recoverable selected owner-exit without losing either terminal

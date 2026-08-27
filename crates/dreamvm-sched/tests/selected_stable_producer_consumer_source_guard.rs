@@ -44,17 +44,18 @@ fn selected_staged_delivery_has_one_inventory_owned_terminal() {
 fn selected_owner_exit_is_prepared_before_external_cleanup_and_close() {
     let kernel = include_str!("../src/process_kernel.rs");
     let prepare = kernel
-        .split_once("pub(crate) fn prepare_selected_resident_terminal(")
-        .expect("selected owner-exit preparation remains present")
+        .split_once("fn prepare_selected_owner_exit_on_lease(")
+        .expect("the shared withdrawn-lease preparation remains present")
         .1
-        .split_once("pub(crate) fn finish_prepared_selected_resident_terminal(")
-        .expect("selected preparation precedes its commit")
+        .split_once("impl PendingSelectedOwnerExitClaim")
+        .expect("the shared preparation precedes pending claims")
         .0;
     assert!(prepare.contains("prepare_selected_owner_exit("));
     assert!(prepare.contains("detach_owned_term_fanout("));
     assert!(prepare.contains("error.into_parts()"));
     assert!(prepare.contains("SelectedResidentTerminalPrepareFailure"));
     assert!(!prepare.contains("finish_prepared_resident_terminal("));
+    assert!(kernel.contains("prepare_selected_owner_exit_on_lease(state, &mut lease, selected)"));
 
     let finish = kernel
         .split_once("pub(crate) fn finish_prepared_selected_resident_terminal(")
@@ -247,6 +248,46 @@ fn guarded_front_and_terminal_holder_settlement_are_event_driven() {
         .0;
     assert!(claim.contains("if deadline == u64::MAX"));
     assert!(claim.contains("rotate_pending_owner_exit_front"));
+}
+
+#[test]
+fn active_beam_exit_prepares_under_the_outer_withdrawn_lease() {
+    let kernel = include_str!("../src/process_kernel.rs");
+    let active = kernel
+        .split_once("fn drain_current_selected_staging(")
+        .expect("the active BEAM prefix fold remains present")
+        .1
+        .split_once("pub(crate) fn detach_running_owned_term(")
+        .expect("the prefix fold precedes ordinary detach helpers")
+        .0;
+    assert!(active.contains("begin_guarded_resident_drain"));
+    assert!(active.contains("RootCountPlan::running"));
+    assert!(active.contains("RunningRootInventory::new"));
+    assert!(active.contains("install_and_publish_running_resident_inbox"));
+
+    let drive = kernel
+        .split_once("pub(crate) fn drive_next_beam<R>(")
+        .expect("the outer BEAM lease driver remains present")
+        .1
+        .split_once("pub(crate) fn resume_beam_after_autoload(")
+        .expect("the BEAM driver has a bounded source region")
+        .0;
+    let prepare = drive
+        .find("prepare_selected_owner_exit_on_lease(state, &mut lease, selected)")
+        .expect("fanout preparation uses the still-withdrawn outer lease");
+    let release = drive[prepare..]
+        .find("lease.finish_parked()")
+        .expect("the outer lease releases only after fanout preparation");
+    assert!(release > 0);
+    assert!(drive.contains("park_selected_owner_exit_on_lease("));
+    assert!(drive.contains("owner_exit_retry_delay_ms: Some(delay)"));
+
+    let store = include_str!("../src/resident_store.rs");
+    let startup = include_str!("../src/spawn_child.rs");
+    assert!(store.contains("select_ready_startup_terminal"));
+    assert!(startup.contains("select_ready_runtime_terminal"));
+    assert!(startup.contains("exact_cleanup_terminal_is_ready"));
+    assert!(!active.contains("reason.clone()"));
 }
 
 #[test]

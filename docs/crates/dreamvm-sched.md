@@ -1813,8 +1813,14 @@ completion event. Holder and pending-plan destructors are contained, and the
 first panic is replayed only after physical resident close. The unavailable
 sentinel is excluded from timer minima and becomes runnable through that
 holder-settlement transition, not through a fabricated startup activation.
-Active BEAM and native-fiber poll terminals still require cutover to this
-selected authority. After the sealed prefix fold, queued Link, Monitor,
+The active BEAM cut now seals and folds its current stable
+producer under the complete running inventory, retains the move-only terminal
+through the outer withdrawn lease, and performs owner fanout before releasing
+that lease. A recoverable fanout rejection parks the same terminal and arms one
+bounded retry wake. Ready startup runtimes consume no reason; non-ready startup
+and live Rust-host terminals still need named supplemental owned fanout roles.
+Native-fiber polling still needs the scheduler cleanup handoff. After the
+sealed prefix fold, queued Link, Monitor,
 and Unlink cleanup preflights its responses in FIFO order. Queued Unlink is
 logically projected out of the effective established-link census while the
 process stays unchanged. Physical relationship removal follows successful

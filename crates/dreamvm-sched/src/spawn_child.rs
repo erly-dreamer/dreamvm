@@ -2457,6 +2457,24 @@ impl ExactChildCleanup {
         }
     }
 
+    /// Consume a startup terminal only when its runtime already won readiness.
+    ///
+    /// This selected-only probe needs no exit reason: a ready runtime owns no
+    /// close request to populate. A non-ready slot remains completely intact
+    /// for the later supplemental owned-reason transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn select_ready_runtime_terminal(&mut self) -> bool {
+        let binding = self
+            .ticket
+            .runtime_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(slot) = binding.slot.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return false;
+        };
+        slot.exact_cleanup_terminal_is_ready(&self.ticket)
+    }
+
     pub(crate) fn drop_runtime_contained(&mut self) -> std::thread::Result<()> {
         let runtime = self.runtime.take();
         #[cfg(test)]
@@ -2550,6 +2568,19 @@ impl Drop for ResidentRuntimeInstallation {
 }
 
 impl ResidentRuntimeSlot {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn exact_cleanup_terminal_is_ready(&self, ticket: &Arc<StartupCloseTicket>) -> bool {
+        let slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(slot.terminal, StartupTerminalState::Ready)
+            && slot
+                .cleanup
+                .as_ref()
+                .is_some_and(|cleanup| Arc::ptr_eq(&cleanup.ticket, ticket))
+    }
+
     /// Take this slot's half of the one-shot startup terminal for `ticket`.
     ///
     /// The resident owner calls this before its PID close claim. A slot that

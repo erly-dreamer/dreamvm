@@ -438,6 +438,19 @@ impl Scheduler {
             }
         };
 
+        self.finish_prepared_selected_process_immediately(prepared, was_application_controller);
+    }
+
+    /// Apply scheduler-owned cleanup and close one already prepared selected
+    /// owner exit. Active BEAM preparation reaches this tail only after its
+    /// current-slot prefix was folded under the withdrawn running inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn finish_prepared_selected_process_immediately(
+        &mut self,
+        mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
+        was_application_controller: bool,
+    ) {
+        let pid = prepared.pid().clone();
         let node_down = was_application_controller
             && !prepared
                 .reason()

@@ -2128,6 +2128,18 @@ impl Scheduler {
                         return ($result, post_effect);
                     }};
                 }
+                macro_rules! select_active_exit {
+                    ($reason:expr) => {{
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        {
+                            active_kernel.exit(task, &mut heap_scope, $reason)
+                        }
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        {
+                            active_kernel.exit($reason)
+                        }
+                    }};
+                }
                 // The process selected for this slot is held by this scheduler's
                 // exact Store lease. Derive its packed local identity once and
                 // retain it across scheduler entry, accounting, and common result
@@ -2249,8 +2261,7 @@ impl Scheduler {
                         &reason,
                     );
                     slot.emit_exit_trace(&mut active_kernel, &erl_pid, reason.clone());
-                    if active_kernel
-                        .exit(ExitReason::Abnormal(reason.clone()))
+                    if select_active_exit!(ExitReason::Abnormal(reason.clone()))
                         .expect("active BEAM terminal prevalidation must match its exact lease")
                         == crate::process_kernel::ResidentTerminalSelection::Deferred
                     {
@@ -4398,8 +4409,7 @@ impl Scheduler {
                 let node_down =
                     slot.apply_application_controller_exit_policy(&active_kernel, &erl_pid, &killed_atom);
                 slot.emit_exit_trace(&mut active_kernel, &erl_pid, killed_atom.clone());
-                if active_kernel
-                    .exit(ExitReason::Abnormal(killed_atom.clone()))
+                if select_active_exit!(ExitReason::Abnormal(killed_atom.clone()))
                     .expect("active BEAM terminal prevalidation must match its exact lease")
                     == crate::process_kernel::ResidentTerminalSelection::Deferred
                 {
@@ -4465,8 +4475,7 @@ impl Scheduler {
                     let node_down =
                         slot.apply_application_controller_exit_policy(&active_kernel, &erl_pid, &normal_atom);
                     slot.emit_exit_trace(&mut active_kernel, &erl_pid, normal_atom.clone());
-                    if active_kernel
-                        .exit(ExitReason::Normal)
+                    if select_active_exit!(ExitReason::Normal)
                         .expect("active BEAM terminal prevalidation must match its exact lease")
                         == crate::process_kernel::ResidentTerminalSelection::Deferred
                     {
@@ -4698,8 +4707,7 @@ impl Scheduler {
                         &erl_pid,
                         caught_reason.clone(),
                     );
-                    if active_kernel
-                        .exit(exit_reason.clone())
+                    if select_active_exit!(exit_reason.clone())
                         .expect("active BEAM terminal prevalidation must match its exact lease")
                         == crate::process_kernel::ResidentTerminalSelection::Deferred
                     {
@@ -4838,8 +4846,7 @@ impl Scheduler {
                         let node_down =
                             slot.apply_application_controller_exit_policy(&active_kernel, &erl_pid, &reason_term);
                         slot.emit_exit_trace(&mut active_kernel, &erl_pid, reason_term.clone());
-                        if active_kernel
-                            .exit(ExitReason::Normal)
+                        if select_active_exit!(ExitReason::Normal)
                             .expect("active BEAM terminal prevalidation must match its exact lease")
                             == crate::process_kernel::ResidentTerminalSelection::Deferred
                         {
@@ -4878,8 +4885,7 @@ impl Scheduler {
                         let node_down =
                             slot.apply_application_controller_exit_policy(&active_kernel, &erl_pid, &reason_term);
                         slot.emit_exit_trace(&mut active_kernel, &erl_pid, reason_term.clone());
-                        if active_kernel
-                            .exit(ExitReason::Abnormal(reason_term))
+                        if select_active_exit!(ExitReason::Abnormal(reason_term))
                             .expect("active BEAM terminal prevalidation must match its exact lease")
                             == crate::process_kernel::ResidentTerminalSelection::Deferred
                         {
@@ -5065,7 +5071,7 @@ impl Scheduler {
             };
                 (slot_result, post_effect)
             });
-            let (mut slot_result, post_effect) = match driven {
+            let driven = match driven {
                 Ok(Some(result)) => result,
                 Ok(None) => {
                     if let Some(result) = self.finish_empty_run_queue() {
@@ -5075,6 +5081,15 @@ impl Scheduler {
                 }
                 Err(error) => panic!("resident Store dequeue failed: {error:?}"),
             };
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if let Some(delay) = driven.owner_exit_retry_delay_ms {
+                self.schedule_timer_wake(delay);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if let Some(prepared) = driven.prepared_terminal {
+                self.finish_prepared_selected_process_immediately(prepared, false);
+            }
+            let (mut slot_result, post_effect) = driven.value;
             match post_effect {
                 PostBeamSlotEffect::None => {}
                 PostBeamSlotEffect::ApplyResult { pid, result } => {
