@@ -9735,20 +9735,7 @@ impl ProcessKernel {
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             let _ = event_reason;
-            let Some(claim) = self.claim_deferred_selected_owner_exit(pid)? else {
-                return Ok(ResidentTerminalStart::Missing);
-            };
-            let (mut lease, mut prepared) = claim.into_parts();
-            prepared
-                .prepared
-                .refresh_selected_host_phase(&self.host_attachments)?;
-            prepared.prepared.reproject_selected_holder(
-                &mut lease,
-                &mut self.host_attachments,
-                &mut self.fibers,
-            )?;
-            lease.finish_parked();
-            return Ok(ResidentTerminalStart::Prepared(prepared));
+            return self.select_hosted_exit_owned_completion(pid);
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
@@ -9812,6 +9799,32 @@ impl ProcessKernel {
                 retry: Some(retry),
             }))
         }
+    }
+
+    /// Select the rootless completion fence for one deferred selected host.
+    ///
+    /// The parked prepared transaction owns every reason carrier. The host
+    /// task consumed only its callback role, so this fence never reconstructs
+    /// a resident term or accepts a caller-supplied replacement reason.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn select_hosted_exit_owned_completion(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        let Some(claim) = self.claim_deferred_selected_owner_exit(pid)? else {
+            return Ok(ResidentTerminalStart::Missing);
+        };
+        let (mut lease, mut prepared) = claim.into_parts();
+        prepared
+            .prepared
+            .refresh_selected_host_phase(&self.host_attachments)?;
+        prepared.prepared.reproject_selected_holder(
+            &mut lease,
+            &mut self.host_attachments,
+            &mut self.fibers,
+        )?;
+        lease.finish_parked();
+        Ok(ResidentTerminalStart::Prepared(prepared))
     }
 
     /// Select an exact supervised-host watcher outcome.
@@ -11774,6 +11787,27 @@ impl ProcessKernel {
                         unreachable!("a host completion cannot defer again")
                     }
                 }
+            }
+            HostOp::CompleteHostedExitOwned { pid } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if pid.local_parts(self.state().identity_domain()).is_some() {
+                    match self
+                        .select_hosted_exit_owned_completion(&pid)
+                        .expect("owned host completion retains exact terminal authority")
+                    {
+                        ResidentTerminalStart::Prepared(prepared) => {
+                            self.finish_prepared_selected_resident_terminal(prepared)
+                        }
+                        ResidentTerminalStart::Missing => {}
+                        ResidentTerminalStart::Ready(_) | ResidentTerminalStart::Deferred => {
+                            unreachable!(
+                                "an owned host completion returns its prepared transaction"
+                            )
+                        }
+                    }
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                let _ = pid;
             }
             HostOp::SupervisedHostTaskStopped { pid, role, outcome } => {
                 if pid.local_parts(self.state().identity_domain()).is_none() {

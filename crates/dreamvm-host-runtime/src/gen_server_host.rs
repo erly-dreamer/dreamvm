@@ -89,7 +89,10 @@ struct GenServerInbound {
 /// ordinary sender closure remains the fallback for VM-wide shutdown.
 enum GenServerInboundEvent {
     Message(PendingMessage<dreamvm_term::OffHeapTerm>),
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Exit(dreamvm_term::OffHeapTerm),
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Exit(dreamvm_term::OwnedTerm),
 }
 
 impl SupervisedGenServer {
@@ -130,12 +133,26 @@ impl RustProcess for SupervisedGenServer {
         Vec::new()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn handle_exit(&mut self, reason: DreamTerm) -> ExitDisposition {
         if self
             .inbound_tx
             .send(GenServerInboundEvent::Exit(
                 dreamvm_term::OffHeapTerm::detach(&reason),
             ))
+            .is_ok()
+        {
+            ExitDisposition::Deferred
+        } else {
+            ExitDisposition::Immediate
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn handle_exit_owned(&mut self, reason: dreamvm_term::OwnedTerm) -> ExitDisposition {
+        if self
+            .inbound_tx
+            .send(GenServerInboundEvent::Exit(reason))
             .is_ok()
         {
             ExitDisposition::Deferred
@@ -584,11 +601,20 @@ pub(crate) trait HostedDriver: Send + 'static {
         state: Self::State,
     );
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn terminate_from_vm_exit(
         tx: &mut DreamSubstrateTx,
         pid: &DreamPid,
         atom_table: &AtomTable,
         reason: DreamTerm,
+        state: Self::State,
+    );
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn terminate_from_vm_exit(
+        tx: &mut DreamSubstrateTx,
+        pid: &DreamPid,
+        reason: EtfTerm,
         state: Self::State,
     );
 
@@ -896,6 +922,7 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn terminate_from_vm_exit(
         _tx: &mut DreamSubstrateTx,
         _pid: &DreamPid,
@@ -905,6 +932,17 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
     ) {
         let reason =
             dream_to_etf(&reason).unwrap_or_else(|_| EtfTerm::Atom(Atom::known("shutdown")));
+        let mut context = raw::Context::new(&state.reply_router);
+        G::terminate(reason, state.inner, &mut context);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn terminate_from_vm_exit(
+        _tx: &mut DreamSubstrateTx,
+        _pid: &DreamPid,
+        reason: EtfTerm,
+        state: Self::State,
+    ) {
         let mut context = raw::Context::new(&state.reply_router);
         G::terminate(reason, state.inner, &mut context);
     }
@@ -1872,9 +1910,19 @@ async fn drive<D: HostedDriver>(
                 }
             }
             GenServerInboundEvent::Exit(reason) => {
-                let reason = reason.into_term();
-                D::terminate_from_vm_exit(&mut tx, &pid, &atom_table, reason.clone(), state);
-                complete_hosted_exit_term(&mut tx, &pid, reason);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let reason = reason.into_term();
+                    D::terminate_from_vm_exit(&mut tx, &pid, &atom_table, reason.clone(), state);
+                    complete_hosted_exit_term(&mut tx, &pid, reason);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let reason = dreamvm_etf::owned_to_etf(reason)
+                        .unwrap_or_else(|_| EtfTerm::Atom(Atom::known("shutdown")));
+                    D::terminate_from_vm_exit(&mut tx, &pid, reason, state);
+                    complete_hosted_exit_owned(&mut tx, &pid);
+                }
                 return;
             }
         }
@@ -2029,9 +2077,19 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
                 }
             }
             GenServerInboundEvent::Exit(reason) => {
-                let reason = reason.into_term();
-                D::terminate_from_vm_exit(&mut tx, &pid, &atom_table, reason.clone(), state);
-                complete_hosted_exit_term(&mut tx, &pid, reason);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let reason = reason.into_term();
+                    D::terminate_from_vm_exit(&mut tx, &pid, &atom_table, reason.clone(), state);
+                    complete_hosted_exit_term(&mut tx, &pid, reason);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let reason = dreamvm_etf::owned_to_etf(reason)
+                        .unwrap_or_else(|_| EtfTerm::Atom(Atom::known("shutdown")));
+                    D::terminate_from_vm_exit(&mut tx, &pid, reason, state);
+                    complete_hosted_exit_owned(&mut tx, &pid);
+                }
                 return;
             }
         }
@@ -2366,4 +2424,9 @@ pub(crate) fn complete_hosted_exit_term(
     reason: DreamTerm,
 ) {
     let _ = tx.complete_hosted_exit(pid.to_erly(), reason);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn complete_hosted_exit_owned(tx: &mut DreamSubstrateTx, pid: &DreamPid) {
+    let _ = tx.complete_hosted_exit_owned(pid.to_erly());
 }

@@ -191,6 +191,58 @@ fn selected_startup_and_host_terminals_retain_move_only_owned_roles() {
 }
 
 #[test]
+fn selected_host_completion_is_a_rootless_fifo_fence() {
+    let substrate = include_str!("../../dreamvm-node-substrate/src/host_op.rs");
+    let host_op = substrate
+        .split_once("CompleteHostedExitOwned {")
+        .expect("the selected host completion operation remains present")
+        .1
+        .split_once("SupervisedHostTaskStopped")
+        .expect("the completion fence precedes watcher outcomes")
+        .0;
+    assert!(host_op.contains("pid: Pid"));
+    assert!(!host_op.contains("reason:"));
+    assert!(
+        substrate
+            .contains("Self::CompleteHostedExitOwned => HostOp::CompleteHostedExitOwned { pid }")
+    );
+
+    let host = include_str!("../../dreamvm-host-runtime/src/gen_server_host.rs");
+    assert!(host.contains("Exit(dreamvm_term::OwnedTerm)"));
+    let callback = host
+        .split_once("fn handle_exit_owned(")
+        .expect("the selected Rust host consumes one owned callback role")
+        .1
+        .split_once("#[cfg(test)]")
+        .expect("the callback bridge precedes its unit tests")
+        .0;
+    assert!(callback.contains("GenServerInboundEvent::Exit(reason)"));
+    assert!(!callback.contains("OffHeapTerm::detach"));
+    let drive = host
+        .split_once("async fn drive<")
+        .expect("the hosted task drive remains present")
+        .1
+        .split_once("The hibernating drive loop")
+        .expect("the ordinary drive has a bounded source region")
+        .0;
+    assert!(drive.contains("dreamvm_etf::owned_to_etf(reason)"));
+    assert!(drive.contains("complete_hosted_exit_owned(&mut tx, &pid)"));
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let completion = kernel
+        .split_once("pub(crate) fn select_hosted_exit_owned_completion(")
+        .expect("the scheduler consumes the rootless completion fence")
+        .1
+        .split_once("pub(crate) fn select_supervised_host_task_stopped(")
+        .expect("owned completion precedes supervised settlement")
+        .0;
+    assert!(completion.contains("claim_deferred_selected_owner_exit(pid)"));
+    assert!(completion.contains("ResidentTerminalStart::Prepared(prepared)"));
+    assert!(!completion.contains("event_reason"));
+    assert!(!completion.contains("term_clone"));
+}
+
+#[test]
 fn selected_preparation_validates_every_staged_variant_before_install() {
     let source = include_str!("../../dreamvm-process/src/inbox.rs");
     let preparation = source

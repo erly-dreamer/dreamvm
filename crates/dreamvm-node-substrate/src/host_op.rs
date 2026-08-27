@@ -747,6 +747,18 @@ pub enum HostOp {
         reason: OffHeapTerm,
     },
 
+    /// Finish an orderly selected hosted-service exit whose complete prepared
+    /// transaction remains parked in the scheduler-owned resident body.
+    ///
+    /// The callback task already consumed its distinct move-only reason role.
+    /// This rootless fence therefore carries no duplicate term and only orders
+    /// callback effects before scheduler cleanup and physical close.
+    #[doc(hidden)]
+    CompleteHostedExitOwned {
+        /// The hosted service pid.
+        pid: Pid,
+    },
+
     /// Lowered terminal outcome from an exact generation-bound supervised
     /// host task.
     ///
@@ -1242,6 +1254,10 @@ pub enum ResidentHostOp {
         /// Exact exit reason.
         reason: OffHeapTerm,
     },
+    /// Complete a selected hosted exit whose reason owners remain parked with
+    /// the resident.
+    #[doc(hidden)]
+    CompleteHostedExitOwned,
     /// Report that this exact resident's supervised task stopped without its
     /// ordinary completion fence.
     SupervisedHostTaskStopped {
@@ -1405,6 +1421,7 @@ impl ResidentHostOp {
             Self::TerminateSelf { reason } => HostOp::TerminateLocal { pid, reason },
             Self::BeginHostedExit { reason } => HostOp::BeginHostedExit { pid, reason },
             Self::CompleteHostedExit { reason } => HostOp::CompleteHostedExit { pid, reason },
+            Self::CompleteHostedExitOwned => HostOp::CompleteHostedExitOwned { pid },
             Self::SupervisedHostTaskStopped { role, outcome } => {
                 HostOp::SupervisedHostTaskStopped { pid, role, outcome }
             }
@@ -1533,6 +1550,7 @@ impl ResidentHostOp {
             | Self::TerminateSelf { .. }
             | Self::BeginHostedExit { .. }
             | Self::CompleteHostedExit { .. }
+            | Self::CompleteHostedExitOwned
             | Self::SupervisedHostTaskStopped { .. }
             | Self::Monitor { ack: None, .. }
             | Self::CommitMonitor { .. }
@@ -1672,6 +1690,9 @@ impl ResidentHostEffects {
             }
             HostOp::CompleteHostedExit { pid, reason } if &pid == resident => {
                 ResidentHostOp::CompleteHostedExit { reason }
+            }
+            HostOp::CompleteHostedExitOwned { pid } if &pid == resident => {
+                ResidentHostOp::CompleteHostedExitOwned
             }
             HostOp::SupervisedHostTaskStopped { pid, role, outcome } if &pid == resident => {
                 ResidentHostOp::SupervisedHostTaskStopped { role, outcome }

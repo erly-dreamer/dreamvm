@@ -326,6 +326,9 @@ impl RuntimeHostEffects {
             HostOp::CompleteHostedExit { pid, reason } if &pid == resident => {
                 ResidentHostOp::CompleteHostedExit { reason }
             }
+            HostOp::CompleteHostedExitOwned { pid } if &pid == resident => {
+                ResidentHostOp::CompleteHostedExitOwned
+            }
             HostOp::SupervisedHostTaskStopped { pid, role, outcome } if &pid == resident => {
                 ResidentHostOp::SupervisedHostTaskStopped { role, outcome }
             }

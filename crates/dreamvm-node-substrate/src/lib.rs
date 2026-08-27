@@ -723,6 +723,17 @@ impl DreamSubstrateTx {
         self.push(HostOp::CompleteHostedExit { pid, reason })
     }
 
+    /// Complete a selected hosted exit after consuming its callback-owned
+    /// reason at the host task.
+    ///
+    /// The scheduler retains the complete prepared owner-exit transaction, so
+    /// this operation is only the ordered rootless completion fence.
+    #[doc(hidden)]
+    pub fn complete_hosted_exit_owned(&mut self, pid: Pid) -> Result<(), SubstrateError> {
+        let pid = self.import_source_erased_pid(pid);
+        self.push(HostOp::CompleteHostedExitOwned { pid })
+    }
+
     /// ETF-boundary form of [`Self::complete_hosted_exit`].
     #[doc(hidden)]
     pub fn complete_hosted_exit_etf(

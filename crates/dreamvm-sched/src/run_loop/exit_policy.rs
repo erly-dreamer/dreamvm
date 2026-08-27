@@ -297,6 +297,27 @@ impl Scheduler {
         self.finish_selected_process_immediately(selected, 0);
     }
 
+    /// Finish the rootless completion fence for one deferred selected host.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn complete_hosted_exit_owned_immediately(&mut self, pid: &DreamPid) {
+        let prepared = match self
+            .kernel
+            .select_hosted_exit_owned_completion(pid)
+            .expect("an owned host completion retains exact terminal authority")
+        {
+            crate::process_kernel::ResidentTerminalStart::Missing => return,
+            crate::process_kernel::ResidentTerminalStart::Deferred => {
+                unreachable!("an owned host completion cannot defer again")
+            }
+            crate::process_kernel::ResidentTerminalStart::Ready(_) => {
+                unreachable!("an owned host completion returns its prepared transaction")
+            }
+            crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => prepared,
+        };
+        let was_application_controller = prepared.was_application_controller();
+        self.finish_prepared_selected_process_immediately(prepared, was_application_controller);
+    }
+
     /// Finish a supervised host task which stopped without its ordinary FIFO
     /// completion fence.
     ///

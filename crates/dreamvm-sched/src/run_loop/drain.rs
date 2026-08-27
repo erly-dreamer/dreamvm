@@ -3250,6 +3250,15 @@ impl Scheduler {
                 self.complete_hosted_exit_immediately(&pid, reason);
             }
 
+            HostOp::CompleteHostedExitOwned { pid } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if self.local_pid_key(&pid).is_some() {
+                    self.complete_hosted_exit_owned_immediately(&pid);
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                let _ = pid;
+            }
+
             HostOp::SupervisedHostTaskStopped { pid, role, outcome } => {
                 if self.local_pid_key(&pid).is_some() {
                     self.fail_supervised_host_immediately(&pid, role, outcome);
