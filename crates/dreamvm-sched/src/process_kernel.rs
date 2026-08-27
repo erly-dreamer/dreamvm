@@ -20314,6 +20314,7 @@ mod tests {
             .expect("live process");
     }
 
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn native_fiber_multi_call_reports_remote_pid_as_unroutable() {
         let mut kernel = claimed_kernel();
@@ -20412,6 +20413,7 @@ mod tests {
         assert!(!kernel.resident_is_alive(&pid));
     }
 
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn native_fiber_reports_signal_delivery_as_unavailable() {
         let mut kernel = claimed_kernel();

@@ -312,6 +312,12 @@ fn selected_fiber_exit_uses_the_beam_trap_terminal_only() {
     assert!(
         kernel.contains("#[cfg(not(feature = \"beam\"))]\n    fn poll_fiber_under_exact_lease(")
     );
+    assert!(kernel.contains(
+        "#[cfg(not(feature = \"beam\"))]\n    #[test]\n    fn native_fiber_multi_call_reports_remote_pid_as_unroutable()"
+    ));
+    assert!(kernel.contains(
+        "#[cfg(not(feature = \"beam\"))]\n    #[test]\n    fn native_fiber_reports_signal_delivery_as_unavailable()"
+    ));
     let run_one = kernel
         .split_once("pub fn run_one(&mut self) -> RunResult")
         .expect("the native process driver remains present")
