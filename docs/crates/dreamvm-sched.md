@@ -1818,7 +1818,9 @@ producer under the complete running inventory, retains the move-only terminal
 through the outer withdrawn lease, and performs owner fanout before releasing
 that lease. A recoverable fanout rejection parks the same terminal and arms one
 bounded retry wake. Ready startup runtimes consume no reason; non-ready startup
-and live Rust-host terminals still need named supplemental owned fanout roles.
+and live Rust-host terminals now have named startup, callback, and attachment
+roles in the lower pre-reserved fanout. The scheduler still needs to consume
+those roles and retain the complete prepared close across host deferral.
 The selected feature always includes the BEAM owner. Its fibers therefore
 complete through the interpreter trap poller and carry the prepared terminal
 through `DrivenBeam` into scheduler cleanup. The direct `ProcessKernel`

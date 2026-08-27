@@ -192,6 +192,48 @@ fn selected_owner_exit_keeps_scalar_relationship_order_and_bounded_escalation() 
     assert!(process.contains("enum SelectedOwnerExitPublication"));
     assert!(process.contains("SelectedOwnerExitPublication::Identity"));
     assert!(!process.contains("identity_publications"));
+    for role in [
+        "SelectedStartupCloseReason",
+        "SelectedRustHostCallbackReason",
+        "SelectedRustHostAttachmentReason",
+    ] {
+        assert!(process.contains(role), "selected fanout lost {role}");
+    }
+    let external = prepare
+        .find("destinations.push(SelectedOwnerExitDestination::External)")
+        .expect("the external cleanup role remains first");
+    let startup = prepare
+        .find("destinations.push(SelectedOwnerExitDestination::StartupClose)")
+        .expect("the startup role remains named");
+    let callback = prepare
+        .find("destinations.push(SelectedOwnerExitDestination::RustHostCallback)")
+        .expect("the host callback role remains named");
+    let attachment = prepare
+        .find("destinations.push(SelectedOwnerExitDestination::RustHostAttachment)")
+        .expect("the host attachment role remains named");
+    let links = prepare
+        .find(".map(SelectedOwnerExitDestination::Link)")
+        .expect("sorted links retain their fanout role");
+    let monitors = prepare
+        .find("SelectedOwnerExitDestination::Monitor {")
+        .expect("inbound monitors retain their fanout role");
+    let distribution = prepare
+        .find("destinations.push(SelectedOwnerExitDestination::Distribution)")
+        .expect("distribution retains its fanout role");
+    let off_vm = prepare
+        .find("std::iter::repeat_with(|| SelectedOwnerExitDestination::OffVm)")
+        .expect("off-VM callers retain their fanout role");
+    assert!(
+        external < startup
+            && startup < callback
+            && callback < attachment
+            && attachment < links
+            && links < monitors
+            && monitors < distribution
+            && distribution < off_vm
+    );
+    assert!(prepare.contains("SelectedOwnerExitSupplementalRoles"));
+    assert!(process.contains("scheduler holder roles must be consumed before owner-exit commit"));
     assert!(
         !process.contains("PendingDistUnlinkAck"),
         "the connection-owned UNLINK_ID_ACK must not gain an exit-only duplicate carrier"

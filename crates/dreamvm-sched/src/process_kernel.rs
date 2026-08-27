@@ -4569,6 +4569,7 @@ fn prepare_selected_owner_exit_on_lease(
             &pid,
             reason,
             prepared.directory,
+            dreamvm_process::SelectedOwnerExitSupplementalRoles::default(),
             |term_lease, request| {
                 let (roots, destination_arities) = request.into_parts();
                 heap_scope.detach_owned_term_fanout(term_lease, &roots, &destination_arities)

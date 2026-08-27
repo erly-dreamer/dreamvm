@@ -720,10 +720,15 @@ Local replies share one ordered publication carrier; remote Unlink is only
 released because the connection has already removed the pair and emitted its
 one `DOP_UNLINK_ID_ACK`. A future process-applied ACK cutover must migrate both
 the live and exiting paths together. Fiber and Rust-host terminals remain
-retained at the incomplete holder boundary. Startup cleanup, live Rust-host
-callbacks, and the remaining queued system task suffix still need their exact
-selected carriers. Native rooted destination inventory and the remaining
-selected send producers remain outside this cut.
+retained at the incomplete holder boundary. The same pre-reserved fanout now
+names separate startup-close, Rust-host callback, and Rust-host attachment
+reason owners. Arbitrary reasons allocate those roles before the source close;
+scalar reasons mint the same typed portable owners. Their exact order precedes
+sorted links and inbound monitors, while only link and distribution cohorts
+may add the sequence label. Scheduler parking and callback consumption of
+those roles, plus the remaining queued system task suffix, still need their
+complete selected cutover. Native rooted destination inventory and the
+remaining selected send producers remain outside this cut.
 
 The selected process types do not complete every publisher. Direct, exit,
 distribution, timer, socket, native-inbox, and remaining raw

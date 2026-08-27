@@ -2926,9 +2926,66 @@ impl SelectedOwnerExitFanoutRequest {
     }
 }
 
+/// Supplemental move-only reason roles selected by scheduler-owned holders.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SelectedOwnerExitSupplementalRoles {
+    startup_close: bool,
+    rust_host_callback: bool,
+    rust_host_attachment: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedOwnerExitSupplementalRoles {
+    /// Describe the exact holder-side consumers of the source reason.
+    #[doc(hidden)]
+    pub const fn new(
+        startup_close: bool,
+        rust_host_callback: bool,
+        rust_host_attachment: bool,
+    ) -> Self {
+        Self {
+            startup_close,
+            rust_host_callback,
+            rust_host_attachment,
+        }
+    }
+
+    const fn count(self) -> usize {
+        self.startup_close as usize
+            + self.rust_host_callback as usize
+            + self.rust_host_attachment as usize
+    }
+}
+
+macro_rules! selected_owned_reason_role {
+    ($name:ident) => {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        #[doc(hidden)]
+        pub struct $name(OwnedTerm);
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        impl $name {
+            /// Consume this exact role into its destination-owned carrier.
+            #[doc(hidden)]
+            pub fn into_owned(self) -> OwnedTerm {
+                self.0
+            }
+        }
+    };
+}
+
+selected_owned_reason_role!(SelectedStartupCloseReason);
+selected_owned_reason_role!(SelectedRustHostCallbackReason);
+selected_owned_reason_role!(SelectedRustHostAttachmentReason);
+
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnerExitDestination {
     External,
+    StartupClose,
+    RustHostCallback,
+    RustHostAttachment,
     Link(Pid),
     Monitor {
         observer: Pid,
@@ -2959,6 +3016,9 @@ struct SelectedOwnerExitSnapshot {
 #[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedOwnerExitDetached {
     external_reason: OwnedTerm,
+    startup_close_reason: Option<SelectedStartupCloseReason>,
+    rust_host_callback_reason: Option<SelectedRustHostCallbackReason>,
+    rust_host_attachment_reason: Option<SelectedRustHostAttachmentReason>,
     publications: Vec<SelectedOwnerExitPublication>,
     dist_link_exit: Option<PendingDistLinkExit>,
     off_vm_reasons: Vec<OwnedTerm>,
@@ -3009,6 +3069,9 @@ pub struct PreparedSelectedOwnerExit {
     pid: Pid,
     close: ResidentStateClose,
     external_reason: Option<OwnedTerm>,
+    startup_close_reason: Option<SelectedStartupCloseReason>,
+    rust_host_callback_reason: Option<SelectedRustHostCallbackReason>,
+    rust_host_attachment_reason: Option<SelectedRustHostAttachmentReason>,
     publications: Vec<SelectedOwnerExitPublication>,
     dist_link_exit: Option<PendingDistLinkExit>,
     off_vm_reasons: Vec<OwnedTerm>,
@@ -3020,6 +3083,24 @@ pub struct PreparedSelectedOwnerExit {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedOwnerExit {
+    /// Take the exact startup close reason, when that role was requested.
+    #[doc(hidden)]
+    pub fn take_startup_close_reason(&mut self) -> Option<SelectedStartupCloseReason> {
+        self.startup_close_reason.take()
+    }
+
+    /// Take the exact reason passed to one live Rust-host callback.
+    #[doc(hidden)]
+    pub fn take_rust_host_callback_reason(&mut self) -> Option<SelectedRustHostCallbackReason> {
+        self.rust_host_callback_reason.take()
+    }
+
+    /// Take the exact reason retained by one Rust-host terminal attachment.
+    #[doc(hidden)]
+    pub fn take_rust_host_attachment_reason(&mut self) -> Option<SelectedRustHostAttachmentReason> {
+        self.rust_host_attachment_reason.take()
+    }
+
     /// Exact reason owner borrowed by scheduler-owned resource cleanup.
     #[doc(hidden)]
     pub fn external_reason(&self) -> &OwnedTerm {
@@ -3175,6 +3256,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
     pid: &Pid,
     reason: ExitReason,
     generation: DirectoryGeneration,
+    supplemental: SelectedOwnerExitSupplementalRoles,
     detach: impl FnOnce(
         &SchedulerTermLease,
         SelectedOwnerExitFanoutRequest,
@@ -3410,7 +3492,8 @@ pub fn prepare_selected_owner_exit<DetachError>(
             let mut destinations = Vec::new();
             let destination_count = if kind == SelectedOwnerExitReasonKind::Abnormal {
                 1usize
-                    .checked_add(snapshot.links.len())
+                    .checked_add(supplemental.count())
+                    .and_then(|count| count.checked_add(snapshot.links.len()))
                     .and_then(|count| count.checked_add(snapshot.monitors_in.len()))
                     .and_then(|count| count.checked_add(usize::from(distributed)))
                     .and_then(|count| count.checked_add(off_vm_count))
@@ -3429,6 +3512,15 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
             if kind == SelectedOwnerExitReasonKind::Abnormal {
                 destinations.push(SelectedOwnerExitDestination::External);
+                if supplemental.startup_close {
+                    destinations.push(SelectedOwnerExitDestination::StartupClose);
+                }
+                if supplemental.rust_host_callback {
+                    destinations.push(SelectedOwnerExitDestination::RustHostCallback);
+                }
+                if supplemental.rust_host_attachment {
+                    destinations.push(SelectedOwnerExitDestination::RustHostAttachment);
+                }
                 destinations.extend(
                     snapshot
                         .links
@@ -3513,6 +3605,21 @@ pub fn prepare_selected_owner_exit<DetachError>(
             let mut cohorts = fanout.map(OwnedTermFanout::into_cohorts);
             let trace_metadata = trace_parts.as_ref().map(|(_, metadata)| metadata.clone());
             let mut external_reason = kind.portable();
+            let mut startup_close_reason = if supplemental.startup_close {
+                kind.portable().map(SelectedStartupCloseReason)
+            } else {
+                None
+            };
+            let mut rust_host_callback_reason = if supplemental.rust_host_callback {
+                kind.portable().map(SelectedRustHostCallbackReason)
+            } else {
+                None
+            };
+            let mut rust_host_attachment_reason = if supplemental.rust_host_attachment {
+                kind.portable().map(SelectedRustHostAttachmentReason)
+            } else {
+                None
+            };
             let mut dist_link_exit = if distributed && kind != SelectedOwnerExitReasonKind::Abnormal
             {
                 Some(PendingDistLinkExit {
@@ -3534,6 +3641,18 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 match destination {
                     SelectedOwnerExitDestination::External => {
                         external_reason = Some(one_owned_role(cohort));
+                    }
+                    SelectedOwnerExitDestination::StartupClose => {
+                        startup_close_reason =
+                            Some(SelectedStartupCloseReason(one_owned_role(cohort)));
+                    }
+                    SelectedOwnerExitDestination::RustHostCallback => {
+                        rust_host_callback_reason =
+                            Some(SelectedRustHostCallbackReason(one_owned_role(cohort)));
+                    }
+                    SelectedOwnerExitDestination::RustHostAttachment => {
+                        rust_host_attachment_reason =
+                            Some(SelectedRustHostAttachmentReason(one_owned_role(cohort)));
                     }
                     SelectedOwnerExitDestination::Link(target) => {
                         let recipe = selected_link_exit_recipe(
@@ -3612,6 +3731,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
             Ok(SelectedOwnerExitDetached {
                 external_reason: external_reason
                     .expect("every owner exit retains one external cleanup reason"),
+                startup_close_reason,
+                rust_host_callback_reason,
+                rust_host_attachment_reason,
                 publications,
                 dist_link_exit,
                 off_vm_reasons,
@@ -3655,6 +3777,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
         pid: exact_pid,
         close,
         external_reason: Some(detached.external_reason),
+        startup_close_reason: detached.startup_close_reason,
+        rust_host_callback_reason: detached.rust_host_callback_reason,
+        rust_host_attachment_reason: detached.rust_host_attachment_reason,
         publications: detached.publications,
         dist_link_exit: detached.dist_link_exit,
         off_vm_reasons: detached.off_vm_reasons,
@@ -3681,6 +3806,9 @@ pub fn commit_selected_owner_exit(
         pid,
         mut close,
         external_reason: _,
+        startup_close_reason,
+        rust_host_callback_reason,
+        rust_host_attachment_reason,
         publications,
         dist_link_exit,
         off_vm_reasons,
@@ -3689,6 +3817,12 @@ pub fn commit_selected_owner_exit(
         port_monitors_out: _,
         suspended_by,
     } = prepared;
+    assert!(
+        startup_close_reason.is_none()
+            && rust_host_callback_reason.is_none()
+            && rust_host_attachment_reason.is_none(),
+        "scheduler holder roles must be consumed before owner-exit commit"
+    );
 
     queue_fiber_apply_cancel(owner, &pid);
     owner

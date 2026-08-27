@@ -377,5 +377,7 @@ pub use table::{
 #[doc(hidden)]
 pub use table::{
     PreparedSelectedOwnerExit, SelectedOwnerExitFanoutRequest, SelectedOwnerExitPrepareError,
-    commit_selected_owner_exit, prepare_selected_owner_exit,
+    SelectedOwnerExitSupplementalRoles, SelectedRustHostAttachmentReason,
+    SelectedRustHostCallbackReason, SelectedStartupCloseReason, commit_selected_owner_exit,
+    prepare_selected_owner_exit,
 };
