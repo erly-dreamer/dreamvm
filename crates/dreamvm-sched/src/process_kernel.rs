@@ -44,7 +44,7 @@ use dreamvm_process::{
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
     PrevalidatedResidentStagedPublication, ResidentInboxPublicationInstallFailure,
-    ResidentStagedPublicationPreparationFailure, SchedulerResidentInboxPostcommitPublication,
+    SchedulerResidentInboxPostcommitPublication,
 };
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ResidentRootlessStagedFrontPreparation, StagedEntry};
@@ -3150,6 +3150,24 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         self.state.stage_nonresident_signal_recipe(target, recipe)
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn stage_resident_identity_signal(
+        &mut self,
+        target: &DreamPid,
+        signal: dreamvm_process::Signal,
+    ) -> bool {
+        if let Some(producer) = self.read_process(target, |process| {
+            process.map(|process| process.inbox.producer())
+        }) {
+            if !producer.stage_relationship_signal(signal) {
+                return false;
+            }
+            self.residents.queue_wakeup(target.clone());
+            return true;
+        }
+        self.state.stage_nonresident_identity_signal(target, signal)
+    }
+
     fn take_monitor_tag(
         &mut self,
         observer: &DreamPid,
@@ -4209,6 +4227,7 @@ struct ResidentStagedSourceRetired;
 struct ResidentRootlessStagedFatalContainment {
     _producer_closed: ResidentStagedProducerClosed,
     _source_retired: ResidentStagedSourceRetired,
+    reason: ExitReason,
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -4219,6 +4238,7 @@ fn contain_failed_resident_staged_front(
     ResidentRootlessStagedFatalContainment {
         _producer_closed: ResidentStagedProducerClosed,
         _source_retired: ResidentStagedSourceRetired,
+        reason: ExitReason::SystemLimit,
     }
 }
 
@@ -4456,6 +4476,12 @@ impl PendingSelectedResidentTerminal {
     pub(crate) const fn retry_not_before_ms(&self) -> u64 {
         self.retry_not_before_ms
     }
+
+    pub(crate) fn rearm_after_holder_transition(&mut self, now_ms: u64) {
+        if self.retry_not_before_ms == u64::MAX {
+            self.retry_not_before_ms = now_ms;
+        }
+    }
 }
 
 /// Armed lexical claim on one parked selected owner-exit retry.
@@ -4560,6 +4586,7 @@ impl PreparedSelectedResidentTerminal {
 pub(crate) struct SelectedResidentTerminalPrepareFailure {
     terminal: SelectedResidentTerminal,
     lower: Option<dreamvm_gc::ProcessOwnedTermFanoutDetachFailure>,
+    forced_disposition: Option<SelectedOwnerExitPrepareDisposition>,
 }
 
 /// Scheduler action for one selected owner-exit preparation rejection.
@@ -4570,6 +4597,8 @@ pub(crate) enum SelectedOwnerExitPrepareDisposition {
     Retry,
     /// A representation bound requires one rootless `system_limit` escalation.
     Capacity,
+    /// The execution holder cannot expose a complete rooted inventory yet.
+    HolderUnavailable,
     /// Owner, cardinality, or structural validation failed.
     Invariant,
 }
@@ -4595,6 +4624,9 @@ impl SelectedResidentTerminalPrepareFailure {
             SharedRootPublicationRejection as SharedRoots,
         };
 
+        if let Some(disposition) = self.forced_disposition {
+            return disposition;
+        }
         let Some(lower) = self.lower() else {
             return SelectedOwnerExitPrepareDisposition::Retry;
         };
@@ -8099,31 +8131,29 @@ impl ProcessKernel {
                             let mut drain = producer.begin_guarded_resident_drain();
                             let mut retirement_incident = false;
                             loop {
-                                let Some(mut front) = drain.claim_front() else {
+                                let Some(front) = drain.claim_front() else {
                                     break ResidentStagedDrainTransaction::Drained {
                                         retirement_incident,
                                     };
                                 };
-                                let entry = front.take_for_preparation();
-                                let publication = match resident
+                                let mut transaction = match resident
                                     .process_mut()
-                                    .prepare_running_resident_inbox(heap_scope.nil(), entry)
+                                    .prepare_running_resident_inbox(heap_scope.nil(), front)
                                 {
-                                    Ok(publication) => publication,
-                                    Err(ResidentStagedPublicationPreparationFailure::Fatal(
-                                        entry,
-                                    )) => {
-                                        let retired = front.seal_admission_and_retire(entry);
+                                    dreamvm_process::ResidentStagedFrontPreparation::Prepared(
+                                        transaction,
+                                    ) => transaction,
+                                    dreamvm_process::ResidentStagedFrontPreparation::Fatal(
+                                        front,
+                                    ) => {
+                                        let retired = front.seal_admission_and_retire();
                                         drop(drain);
                                         break ResidentStagedDrainTransaction::Fatal(
-                                            contain_failed_resident_staged_front(
-                                                retired,
-                                                &mut heap_scope,
-                                                &atom_table,
-                                            ),
+                                            contain_failed_resident_staged_front(retired),
                                         );
                                     }
                                 };
+                                let publication = transaction.take_publication();
                                 let x_extent = task.interp.x_regs.len();
                                 let y_extent = task.interp.y_stack.len();
                                 let plan = RootCountPlan::running(
@@ -8158,24 +8188,24 @@ impl ProcessKernel {
                                     Ok(installed) => {
                                         retirement_incident |=
                                             installed.publish(resident.process_mut());
-                                        front.commit();
+                                        transaction.commit();
                                     }
                                     Err(failure) => {
-                                        let retired =
-                                            match recover_running_resident_inbox_front(failure) {
-                                                Ok(entry) => front.seal_admission_and_retire(entry),
-                                                Err(()) => {
-                                                    front.seal_admission_after_source_transit()
-                                                }
-                                            };
-                                        drop(drain);
-                                        break ResidentStagedDrainTransaction::Fatal(
-                                            contain_failed_resident_staged_front(
-                                                retired,
-                                                &mut heap_scope,
-                                                &atom_table,
-                                            ),
-                                        );
+                                        match recover_running_resident_inbox_front(failure) {
+                                            Ok(entry) => {
+                                                transaction.restore_retry(entry);
+                                                drop(transaction);
+                                                break ResidentStagedDrainTransaction::Parked;
+                                            }
+                                            Err(()) => {
+                                                let retired = transaction
+                                                    .seal_admission_after_source_transit();
+                                                drop(drain);
+                                                break ResidentStagedDrainTransaction::Fatal(
+                                                    contain_failed_resident_staged_front(retired),
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -8187,30 +8217,28 @@ impl ProcessKernel {
                             let mut drain = producer.begin_guarded_resident_drain();
                             let mut retirement_incident = false;
                             loop {
-                                let Some(mut front) = drain.claim_front() else {
+                                let Some(front) = drain.claim_front() else {
                                     break ResidentStagedDrainTransaction::Drained {
                                         retirement_incident,
                                     };
                                 };
-                                let entry = front.take_for_preparation();
-                                let publication = match process
-                                    .prepare_running_resident_inbox(heap_scope.nil(), entry)
+                                let mut transaction = match process
+                                    .prepare_running_resident_inbox(heap_scope.nil(), front)
                                 {
-                                    Ok(publication) => publication,
-                                    Err(ResidentStagedPublicationPreparationFailure::Fatal(
-                                        entry,
-                                    )) => {
-                                        let retired = front.seal_admission_and_retire(entry);
+                                    dreamvm_process::ResidentStagedFrontPreparation::Prepared(
+                                        transaction,
+                                    ) => transaction,
+                                    dreamvm_process::ResidentStagedFrontPreparation::Fatal(
+                                        front,
+                                    ) => {
+                                        let retired = front.seal_admission_and_retire();
                                         drop(drain);
                                         break ResidentStagedDrainTransaction::Fatal(
-                                            contain_failed_resident_staged_front(
-                                                retired,
-                                                &mut heap_scope,
-                                                &atom_table,
-                                            ),
+                                            contain_failed_resident_staged_front(retired),
                                         );
                                     }
                                 };
+                                let publication = transaction.take_publication();
                                 let plan = RootCountPlan::taskless(process);
                                 let authorities = TasklessResidentRootAuthorities {
                                     state: state.gc_root_authorities(),
@@ -8233,24 +8261,24 @@ impl ProcessKernel {
                                 ) {
                                     Ok(installed) => {
                                         retirement_incident |= installed.publish(process);
-                                        front.commit();
+                                        transaction.commit();
                                     }
                                     Err(failure) => {
-                                        let retired =
-                                            match recover_running_resident_inbox_front(failure) {
-                                                Ok(entry) => front.seal_admission_and_retire(entry),
-                                                Err(()) => {
-                                                    front.seal_admission_after_source_transit()
-                                                }
-                                            };
-                                        drop(drain);
-                                        break ResidentStagedDrainTransaction::Fatal(
-                                            contain_failed_resident_staged_front(
-                                                retired,
-                                                &mut heap_scope,
-                                                &atom_table,
-                                            ),
-                                        );
+                                        match recover_running_resident_inbox_front(failure) {
+                                            Ok(entry) => {
+                                                transaction.restore_retry(entry);
+                                                drop(transaction);
+                                                break ResidentStagedDrainTransaction::Parked;
+                                            }
+                                            Err(()) => {
+                                                let retired = transaction
+                                                    .seal_admission_after_source_transit();
+                                                drop(drain);
+                                                break ResidentStagedDrainTransaction::Fatal(
+                                                    contain_failed_resident_staged_front(retired),
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -8266,7 +8294,6 @@ impl ProcessKernel {
                 transaction
             }
             ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost => {
-                let atom_table = Arc::clone(&self.atom_table);
                 self.residents
                     .claim_current_thread()
                     .expect("the staging consumer runs on its resident owner");
@@ -8277,39 +8304,35 @@ impl ProcessKernel {
                 else {
                     return ResidentStagedDrainOutcome::Missing;
                 };
-                let transaction = lease.with_exact_resident(|mut resident, mut heap_scope| {
+                let transaction = lease.with_exact_resident(|mut resident, _heap_scope| {
                     let producer = resident.process().inbox.producer();
                     let mut drain = producer.begin_guarded_resident_drain();
                     loop {
-                        let Some(mut front) = drain.claim_front() else {
+                        let Some(front) = drain.claim_front() else {
                             break ResidentStagedDrainTransaction::Drained {
                                 retirement_incident: false,
                             };
                         };
-                        let entry = front.take_for_preparation();
                         let publication = match resident
                             .process_mut()
-                            .prepare_running_rootless_resident_inbox(entry)
+                            .prepare_running_rootless_resident_inbox(front)
                         {
-                            Ok(publication) => publication,
-                            Err(ResidentRootlessStagedPublicationPreparationFailure::Rooted(
-                                entry,
-                            )) => {
-                                front.restore_recovered(entry);
+                            dreamvm_process::ResidentRootlessStagedFrontPreparation::Prepared(
+                                publication,
+                            ) => publication,
+                            dreamvm_process::ResidentRootlessStagedFrontPreparation::Rooted(
+                                front,
+                            ) => {
                                 drop(front);
                                 break ResidentStagedDrainTransaction::Parked;
                             }
-                            Err(ResidentRootlessStagedPublicationPreparationFailure::Fatal(
-                                entry,
-                            )) => {
-                                let retired = front.seal_admission_and_retire(entry);
+                            dreamvm_process::ResidentRootlessStagedFrontPreparation::Fatal(
+                                front,
+                            ) => {
+                                let retired = front.seal_admission_and_retire();
                                 drop(drain);
                                 break ResidentStagedDrainTransaction::Fatal(
-                                    contain_failed_resident_staged_front(
-                                        retired,
-                                        &mut heap_scope,
-                                        &atom_table,
-                                    ),
+                                    contain_failed_resident_staged_front(retired),
                                 );
                             }
                         };
@@ -8317,17 +8340,12 @@ impl ProcessKernel {
                             .process_mut()
                             .publish_running_rootless_resident_inbox(publication)
                         {
-                            Ok(_) => front.commit(),
+                            Ok(_) => {}
                             Err(publication) => {
-                                let retired = front
-                                    .seal_admission_and_retire(publication.into_staged_entry());
+                                let retired = publication.seal_admission_and_retire();
                                 drop(drain);
                                 break ResidentStagedDrainTransaction::Fatal(
-                                    contain_failed_resident_staged_front(
-                                        retired,
-                                        &mut heap_scope,
-                                        &atom_table,
-                                    ),
+                                    contain_failed_resident_staged_front(retired),
                                 );
                             }
                         }
@@ -9236,6 +9254,50 @@ impl ProcessKernel {
         }
     }
 
+    /// Drive a selected terminal through preparation or its retained retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn finish_selected_resident_terminal(
+        &mut self,
+        mut selected: SelectedResidentTerminal,
+    ) {
+        let mut capacity_escalated = false;
+        loop {
+            match self.prepare_selected_resident_terminal(selected) {
+                Ok(prepared) => {
+                    self.finish_prepared_selected_resident_terminal(prepared);
+                    return;
+                }
+                Err(failure) => {
+                    let disposition = failure.disposition();
+                    selected = failure.into_terminal();
+                    match disposition {
+                        SelectedOwnerExitPrepareDisposition::Retry => {
+                            self.park_selected_owner_exit_retry(
+                                selected,
+                                1,
+                                dreamvm_timer::now_ms().saturating_add(2),
+                            );
+                            return;
+                        }
+                        SelectedOwnerExitPrepareDisposition::Capacity if !capacity_escalated => {
+                            selected.replace_reason(ExitReason::SystemLimit);
+                            capacity_escalated = true;
+                        }
+                        SelectedOwnerExitPrepareDisposition::HolderUnavailable => {
+                            self.park_selected_owner_exit_retry(selected, 0, u64::MAX);
+                            return;
+                        }
+                        SelectedOwnerExitPrepareDisposition::Capacity
+                        | SelectedOwnerExitPrepareDisposition::Invariant => {
+                            self.park_selected_owner_exit_retry(selected, 0, u64::MAX);
+                            panic!("selected owner-exit preparation violated its invariant");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Prepare every selected owner-exit carrier before external cleanup.
     ///
     /// Lower fanout rejection returns the exact selected terminal, including
@@ -9246,6 +9308,78 @@ impl ProcessKernel {
         &mut self,
         selected: SelectedResidentTerminal,
     ) -> Result<PreparedSelectedResidentTerminal, SelectedResidentTerminalPrepareFailure> {
+        let pid = selected.pid().clone();
+        #[cfg(feature = "beam")]
+        {
+            let execution_kind = self.resident_execution_kind(&pid);
+            self.with_resident(&pid, |process| {
+                process.seal_running_resident_inbox_admission();
+            })
+            .expect("a selected terminal retains its resident before preparation");
+            let outcome = self.drain_selected_resident_staging(&pid);
+            match (execution_kind, outcome) {
+                (
+                    Some(ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless),
+                    ResidentStagedDrainOutcome::Drained {
+                        retirement_incident,
+                    },
+                ) => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::owner_exit",
+                            "owner-exit prefix committed after contained owner retirement panic"
+                        );
+                    }
+                }
+                (
+                    Some(
+                        ResidentExecutionKind::Fiber
+                        | ResidentExecutionKind::RustHost
+                        | ResidentExecutionKind::PendingSpawn,
+                    ),
+                    ResidentStagedDrainOutcome::Drained { .. }
+                    | ResidentStagedDrainOutcome::Parked
+                    | ResidentStagedDrainOutcome::PendingSpawn,
+                ) => {
+                    return Err(SelectedResidentTerminalPrepareFailure {
+                        terminal: selected,
+                        lower: None,
+                        forced_disposition: Some(
+                            SelectedOwnerExitPrepareDisposition::HolderUnavailable,
+                        ),
+                    });
+                }
+                (_, ResidentStagedDrainOutcome::Missing | ResidentStagedDrainOutcome::Retired) => {
+                    panic!("selected owner-exit prefix fold lost its exact resident")
+                }
+                (
+                    Some(ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless),
+                    ResidentStagedDrainOutcome::Parked,
+                ) => {
+                    return Err(SelectedResidentTerminalPrepareFailure {
+                        terminal: selected,
+                        lower: None,
+                        forced_disposition: Some(SelectedOwnerExitPrepareDisposition::Retry),
+                    });
+                }
+                (_, ResidentStagedDrainOutcome::PendingSpawn) => {
+                    panic!("a non-pending holder returned a pending-spawn drain outcome")
+                }
+                (None, ResidentStagedDrainOutcome::Drained { .. }) => {
+                    panic!("a selected owner-exit prefix drained without an execution holder")
+                }
+            }
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = pid;
+            return Err(SelectedResidentTerminalPrepareFailure {
+                terminal: selected,
+                lower: None,
+                forced_disposition: Some(SelectedOwnerExitPrepareDisposition::HolderUnavailable),
+            });
+        }
+
         let SelectedResidentTerminal {
             prepared,
             reason,
@@ -9308,6 +9442,7 @@ impl ProcessKernel {
                         retry,
                     },
                     lower,
+                    forced_disposition: None,
                 })
             }
         }
@@ -9375,6 +9510,14 @@ impl ProcessKernel {
         self.residents.pending_owner_exit_earliest_deadline()
     }
 
+    /// Rearm one holder-blocked exit after a concrete execution transition.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn rearm_holder_blocked_owner_exit(&mut self, pid: &DreamPid) {
+        if self.residents.rearm_holder_blocked_owner_exit(pid, 0) {
+            self.residents.queue_wakeup(pid.clone());
+        }
+    }
+
     /// Nearest scheduler-owned deadline across process timers and owner-exit
     /// retries.
     ///
@@ -9414,6 +9557,10 @@ impl ProcessKernel {
                 .residents
                 .pending_owner_exit_front()
                 .expect("a counted owner-exit retry retains its indexed front");
+            if deadline == u64::MAX {
+                self.residents.rotate_pending_owner_exit_front();
+                continue;
+            }
             if deadline > now_ms {
                 self.residents.rotate_pending_owner_exit_front();
                 continue;
@@ -10260,8 +10407,11 @@ impl ProcessKernel {
         activation.publish();
         lease.finish_parked();
         #[cfg(feature = "term-heap-kernel-migration")]
-        if self.resident_has_staged_ingress(pid) {
-            self.queue_wakeup(pid.clone());
+        {
+            self.rearm_holder_blocked_owner_exit(pid);
+            if self.resident_has_staged_ingress(pid) {
+                self.queue_wakeup(pid.clone());
+            }
         }
         true
     }
@@ -10358,8 +10508,11 @@ impl ProcessKernel {
         lease.finish_parked();
         self.host_attachments.mark_active_gated(pid, key, gate);
         #[cfg(feature = "term-heap-kernel-migration")]
-        if self.resident_has_staged_ingress(pid) {
-            self.queue_wakeup(pid.clone());
+        {
+            self.rearm_holder_blocked_owner_exit(pid);
+            if self.resident_has_staged_ingress(pid) {
+                self.queue_wakeup(pid.clone());
+            }
         }
         true
     }
@@ -12528,9 +12681,15 @@ impl ProcessKernel {
         task: Task<LatencyPolicy>,
         publish_external: impl FnOnce(&ProcessStatus),
     ) -> bool {
-        self.residents
+        let activated = self
+            .residents
             .activate_pending_beam(pid, task, publish_external)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if activated {
+            self.rearm_holder_blocked_owner_exit(pid);
+        }
+        activated
     }
 
     /// The exact resident PID this owner holds for `pid`, if it holds one.

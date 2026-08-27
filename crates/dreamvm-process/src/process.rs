@@ -64,11 +64,10 @@ use crate::inbox::ResidentRootlessStagedFrontPreparation;
 use crate::inbox::{
     PreparedResidentInboxPublication, PreparedResidentSignalPublication,
     PreparedSchedulerResidentInboxPostcommitPublication, PrevalidatedResidentInboxPublication,
-    PrevalidatedResidentSignalPublication, PrevalidatedResidentStagedPublication,
-    ResidentInboxPublicationCreditRejection, ResidentInboxPublicationPreparationError,
-    ResidentSeqTraceToken, ResidentSignalPublicationPreparationError,
-    ResidentSignalPublicationRecipe, ResidentStagedMessage,
-    ResidentStagedPublicationPreparationFailure, SchedulerResidentInboxPostcommitPublication,
+    PrevalidatedResidentSignalPublication, ResidentInboxPublicationCreditRejection,
+    ResidentInboxPublicationPreparationError, ResidentSeqTraceToken,
+    ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
+    ResidentStagedMessage, SchedulerResidentInboxPostcommitPublication,
 };
 use crate::pending::PendingMessageTracker;
 use crate::pending_work_limits::PendingWorkLimits;
@@ -5050,17 +5049,47 @@ impl Process {
 }
 
 impl Process {
+    /// Seal selected stable-producer admission before owner-exit prefix fold.
+    ///
+    /// The scheduler immediately follows this with its holder-specific guarded
+    /// drain. Keeping the operation purpose-bound prevents a caller from
+    /// treating admission closure as a generic inbox lifecycle transition.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn seal_running_resident_inbox_admission(&self) {
+        self.inbox.close_admission();
+    }
+
+    /// Preflight rootless queued relationship cleanup before exit census.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub(crate) fn prepare_selected_exit_relationships(
+        &self,
+    ) -> Result<Vec<crate::inbox::SelectedQueuedExitRelationship>, std::collections::TryReserveError>
+    {
+        self.inbox.prepare_selected_exit_relationships()
+    }
+
+    /// Commit the exact preflighted queued relationship suffix.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub(crate) fn commit_selected_exit_relationships(
+        &mut self,
+        prepared: &[crate::inbox::SelectedQueuedExitRelationship],
+    ) {
+        self.inbox.commit_selected_exit_relationships(prepared);
+    }
+
     /// Reserve and validate one selected stable-producer front.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn prepare_running_resident_inbox(
+    pub fn prepare_running_resident_inbox<'drain, 'producer>(
         &mut self,
         placeholder: ExecutionWord,
-        entry: crate::StagedEntry,
-    ) -> Result<PrevalidatedResidentStagedPublication, ResidentStagedPublicationPreparationFailure>
-    {
+        front: crate::GuardedResidentStagedFront<'drain, 'producer>,
+    ) -> crate::ResidentStagedFrontPreparation<'drain, 'producer> {
         self.inbox
-            .prepare_selected_staged_publication(placeholder, entry)
+            .prepare_selected_guarded_staged_publication(placeholder, front)
     }
 
     /// Reserve the exact inner-mailbox slot and counters for one unpublished

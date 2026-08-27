@@ -2940,6 +2940,12 @@ enum SelectedOwnerExitDestination {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedOwnerExitPublication {
+    Recipe(Pid, crate::ResidentSignalPublicationRecipe),
+    Identity(Pid, Signal),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedOwnerExitSnapshot {
     links: Vec<Pid>,
     monitors_in: Vec<(DreamRef, Pid, crate::MonitorObject)>,
@@ -2947,14 +2953,16 @@ struct SelectedOwnerExitSnapshot {
     port_monitors_out: Vec<(DreamRef, PortMonitorOut)>,
     suspended_by: Vec<Pid>,
     trace: Option<PreparedResidentSeqTraceExit>,
+    queued_relationships: Vec<crate::inbox::SelectedQueuedExitRelationship>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedOwnerExitDetached {
     external_reason: OwnedTerm,
-    publications: Vec<(Pid, crate::ResidentSignalPublicationRecipe)>,
+    publications: Vec<SelectedOwnerExitPublication>,
     dist_link_exit: Option<PendingDistLinkExit>,
     off_vm_reasons: Vec<OwnedTerm>,
+    dist_relationship_noprocs: Vec<PendingDistRelationshipNoproc>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3001,9 +3009,10 @@ pub struct PreparedSelectedOwnerExit {
     pid: Pid,
     close: ResidentStateClose,
     external_reason: Option<OwnedTerm>,
-    publications: Vec<(Pid, crate::ResidentSignalPublicationRecipe)>,
+    publications: Vec<SelectedOwnerExitPublication>,
     dist_link_exit: Option<PendingDistLinkExit>,
     off_vm_reasons: Vec<OwnedTerm>,
+    dist_relationship_noprocs: Vec<PendingDistRelationshipNoproc>,
     monitors_out: Vec<(DreamRef, OutgoingMonitorTarget)>,
     port_monitors_out: Vec<(DreamRef, PortMonitorOut)>,
     suspended_by: Vec<Pid>,
@@ -3185,11 +3194,22 @@ pub fn prepare_selected_owner_exit<DetachError>(
         }
     };
     let local_node = AtomIndex::pack(owner.state().local_node().clone(), 0, 0);
-    let mut snapshot = owner
+    let snapshot = owner
         .with_resident(&exact_pid, |process| {
-            let links = process
+            let queued_relationships = process.prepare_selected_exit_relationships()?;
+            let mut links = process
                 .rare_opt()
                 .map_or_else(Vec::new, |rare| rare.links.sorted_values());
+            for queued in &queued_relationships {
+                if let crate::inbox::SelectedQueuedExitRelationship::Unlink { from, .. } = queued {
+                    let unlinking_back = process
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links_unlinking.contains_key(from));
+                    if !unlinking_back {
+                        links.retain(|linked| linked != from);
+                    }
+                }
+            }
             let monitors_in = process.rare_opt().map_or_else(Vec::new, |rare| {
                 rare.monitors_in
                     .iter()
@@ -3220,17 +3240,23 @@ pub fn prepare_selected_owner_exit<DetachError>(
             let suspended_by = process
                 .rare_opt()
                 .map_or_else(Vec::new, |rare| rare.suspenders.keys().cloned().collect());
-            SelectedOwnerExitSnapshot {
+            Ok::<_, std::collections::TryReserveError>(SelectedOwnerExitSnapshot {
                 links,
                 monitors_in,
                 monitors_out,
                 port_monitors_out,
                 suspended_by,
                 trace: process.prepare_resident_seq_trace_for_exit(),
-            }
+                queued_relationships,
+            })
         })
         .expect("the exact selected resident remains present during preflight");
+    let mut snapshot = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(_) => return Err(SelectedOwnerExitPrepareError::Storage { reason }),
+    };
     let distributed = owner.state().has_distribution_identity();
+    let identity_domain = owner.state().identity_domain.clone();
     // `system_limit` is the selected containment terminal for an exhausted
     // representation bound. Keep its second preparation rootless: retaining
     // a sequence-trace label here could reproduce the same failed inverse
@@ -3246,19 +3272,131 @@ pub fn prepare_selected_owner_exit<DetachError>(
         generation,
         false,
         |term_domain_lease, off_vm_count| {
+            let local_relationship_publications = snapshot
+                .queued_relationships
+                .iter()
+                .filter(|queued| match queued {
+                    crate::inbox::SelectedQueuedExitRelationship::Link { from }
+                    | crate::inbox::SelectedQueuedExitRelationship::Unlink { from, .. }
+                    | crate::inbox::SelectedQueuedExitRelationship::Monitor { by: from, .. } => {
+                        from.local_parts(&identity_domain).is_some()
+                    }
+                    _ => false,
+                })
+                .count();
             let publication_count = snapshot
                 .links
                 .len()
                 .checked_add(snapshot.monitors_in.len())
+                .and_then(|count| count.checked_add(local_relationship_publications))
                 .ok_or(SelectedOwnerExitPrepareCause::Storage)?;
             let mut publications = Vec::new();
             publications
                 .try_reserve_exact(publication_count)
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            let dist_cleanup_count = snapshot
+                .queued_relationships
+                .iter()
+                .filter(|queued| match queued {
+                    crate::inbox::SelectedQueuedExitRelationship::Link { from }
+                    | crate::inbox::SelectedQueuedExitRelationship::Monitor { by: from, .. } => {
+                        from.local_parts(&identity_domain).is_none()
+                    }
+                    _ => false,
+                })
+                .count();
+            let mut dist_relationship_noprocs = Vec::new();
+            dist_relationship_noprocs
+                .try_reserve_exact(dist_cleanup_count)
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
             let mut off_vm_reasons = Vec::new();
             off_vm_reasons
                 .try_reserve_exact(off_vm_count)
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+
+            let noproc_cohort = || {
+                let mut roles = OwnedTermCohort::reserve_exact_storage(1)
+                    .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+                roles.push(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                    "noproc",
+                )));
+                OwnedTermCohort::from_preallocated(roles)
+                    .map_err(|_| SelectedOwnerExitPrepareCause::Storage)
+            };
+            for queued in &snapshot.queued_relationships {
+                match queued {
+                    crate::inbox::SelectedQueuedExitRelationship::Link { from } => {
+                        if from.local_parts(&identity_domain).is_some() {
+                            publications.push(SelectedOwnerExitPublication::Recipe(
+                                from.clone(),
+                                crate::ResidentSignalPublicationRecipe::abnormal_exit(
+                                    exact_pid.clone(),
+                                    noproc_cohort()?,
+                                    None,
+                                    true,
+                                    false,
+                                    false,
+                                )
+                                .expect("noproc link cleanup retains one reason"),
+                            ));
+                        } else {
+                            dist_relationship_noprocs.push(PendingDistRelationshipNoproc::Link {
+                                local: exact_pid.clone(),
+                                remote: from.clone(),
+                            });
+                        }
+                    }
+                    crate::inbox::SelectedQueuedExitRelationship::Unlink { from, id } => {
+                        if from.local_parts(&identity_domain).is_some() {
+                            publications.push(SelectedOwnerExitPublication::Identity(
+                                from.clone(),
+                                Signal::UnlinkAck {
+                                    from: exact_pid.clone(),
+                                    id: *id,
+                                },
+                            ));
+                        }
+                        // The selected connection owns the remote
+                        // DOP_UNLINK_ID_ACK. It removes the exact dist-link
+                        // pair and emits the acknowledgement before admitting
+                        // this event, so exit cleanup only releases the event.
+                    }
+                    crate::inbox::SelectedQueuedExitRelationship::Monitor {
+                        ref_id,
+                        by,
+                        registered_name,
+                    } => {
+                        let object = registered_name.clone().map_or_else(
+                            || crate::MonitorObject::Pid(exact_pid.clone()),
+                            |name| crate::MonitorObject::Name {
+                                name,
+                                node: local_node.clone(),
+                            },
+                        );
+                        if by.local_parts(&identity_domain).is_some() {
+                            publications.push(SelectedOwnerExitPublication::Recipe(
+                                by.clone(),
+                                crate::ResidentSignalPublicationRecipe::down(
+                                    ref_id.clone(),
+                                    object,
+                                    noproc_cohort()?,
+                                )
+                                .expect("noproc monitor cleanup retains one reason"),
+                            ));
+                        } else {
+                            dist_relationship_noprocs.push(
+                                PendingDistRelationshipNoproc::Monitor {
+                                    local: exact_pid.clone(),
+                                    watcher: by.clone(),
+                                    ref_: ref_id.clone(),
+                                },
+                            );
+                        }
+                    }
+                    crate::inbox::SelectedQueuedExitRelationship::UnlinkAck
+                    | crate::inbox::SelectedQueuedExitRelationship::Demonitor => {}
+                }
+            }
 
             if kind != SelectedOwnerExitReasonKind::Abnormal {
                 for _ in 0..off_vm_count {
@@ -3404,7 +3542,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                             Some(cohort),
                             trace_metadata.clone(),
                         );
-                        publications.push((target, recipe));
+                        publications.push(SelectedOwnerExitPublication::Recipe(target, recipe));
                     }
                     SelectedOwnerExitDestination::Monitor {
                         observer,
@@ -3414,7 +3552,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                         let recipe =
                             crate::ResidentSignalPublicationRecipe::down(reference, object, cohort)
                                 .expect("a monitor destination retains one reason role");
-                        publications.push((observer, recipe));
+                        publications.push(SelectedOwnerExitPublication::Recipe(observer, recipe));
                     }
                     SelectedOwnerExitDestination::Distribution => {
                         let mut terms = cohort.into_terms();
@@ -3450,7 +3588,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
 
             if kind != SelectedOwnerExitReasonKind::Abnormal && trace_parts.is_none() {
                 for target in &snapshot.links {
-                    publications.push((
+                    publications.push(SelectedOwnerExitPublication::Recipe(
                         target.clone(),
                         selected_link_exit_recipe(kind, exact_pid.clone(), None, None),
                     ));
@@ -3465,7 +3603,10 @@ pub fn prepare_selected_owner_exit<DetachError>(
                             .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                     )
                     .expect("a scalar monitor reason has one exact root");
-                    publications.push((observer.clone(), recipe));
+                    publications.push(SelectedOwnerExitPublication::Recipe(
+                        observer.clone(),
+                        recipe,
+                    ));
                 }
             }
             Ok(SelectedOwnerExitDetached {
@@ -3474,6 +3615,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 publications,
                 dist_link_exit,
                 off_vm_reasons,
+                dist_relationship_noprocs,
             })
         },
     );
@@ -3489,6 +3631,19 @@ pub fn prepare_selected_owner_exit<DetachError>(
 
     owner
         .with_resident_mut(&exact_pid, |process| {
+            for queued in &snapshot.queued_relationships {
+                if let crate::inbox::SelectedQueuedExitRelationship::Unlink { from, .. } = queued {
+                    let unlinking_back = process
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links_unlinking.contains_key(from));
+                    if !unlinking_back {
+                        let rare = process.rare_mut();
+                        rare.links.remove(from);
+                        rare.priority_links.remove(from);
+                    }
+                }
+            }
+            process.commit_selected_exit_relationships(&snapshot.queued_relationships);
             if let Some(trace) = snapshot.trace.take() {
                 process.commit_resident_seq_trace_for_exit(trace);
             }
@@ -3503,6 +3658,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
         publications: detached.publications,
         dist_link_exit: detached.dist_link_exit,
         off_vm_reasons: detached.off_vm_reasons,
+        dist_relationship_noprocs: detached.dist_relationship_noprocs,
         monitors_out: snapshot.monitors_out,
         port_monitors_out: snapshot.port_monitors_out,
         suspended_by: snapshot.suspended_by,
@@ -3528,6 +3684,7 @@ pub fn commit_selected_owner_exit(
         publications,
         dist_link_exit,
         off_vm_reasons,
+        dist_relationship_noprocs,
         monitors_out,
         port_monitors_out: _,
         suspended_by,
@@ -3587,9 +3744,20 @@ pub fn commit_selected_owner_exit(
         });
     }
 
-    for (target, recipe) in publications {
-        let _ = owner.stage_resident_signal_recipe(&target, recipe);
+    for publication in publications {
+        match publication {
+            SelectedOwnerExitPublication::Recipe(target, recipe) => {
+                let _ = owner.stage_resident_signal_recipe(&target, recipe);
+            }
+            SelectedOwnerExitPublication::Identity(target, signal) => {
+                let _ = owner.stage_resident_identity_signal(&target, signal);
+            }
+        }
     }
+    owner
+        .state_mut()
+        .pending_dist_relationship_noprocs
+        .extend(dist_relationship_noprocs);
     if let Some(pending) = dist_link_exit {
         owner.state_mut().pending_dist_link_exits.push(pending);
     }
@@ -3653,6 +3821,30 @@ impl ProcessState {
         assert!(
             outbox.post_routed_wake(home, route),
             "an admitted resident signal lost its exact-route lane"
+        );
+        true
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn stage_nonresident_identity_signal(&self, target: &Pid, signal: Signal) -> bool {
+        let Some(outbox) = self.cross_sched.as_ref() else {
+            return false;
+        };
+        let Ok(route) = self.pid_directory.resolve_route(target) else {
+            return false;
+        };
+        let Some(home) = outbox.staged_wake_home(&route) else {
+            return false;
+        };
+        if !route.producer().stage_relationship_signal(signal) {
+            return false;
+        }
+        outbox.record_activity();
+        outbox.record_delivery_stage();
+        assert!(
+            outbox.post_routed_wake(home, route),
+            "an admitted relationship response lost its exact-route lane"
         );
         true
     }
@@ -6495,6 +6687,18 @@ impl crate::ResidentOwner for ProcessTable {
             return true;
         }
         self.state.stage_nonresident_signal_recipe(target, recipe)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn stage_resident_identity_signal(&mut self, target: &Pid, signal: Signal) -> bool {
+        if let Some(producer) = self.get(target).map(|process| process.inbox.producer()) {
+            if !producer.stage_relationship_signal(signal) {
+                return false;
+            }
+            self.pending_wakeups.push(target.clone());
+            return true;
+        }
+        self.state.stage_nonresident_identity_signal(target, signal)
     }
 
     fn take_monitor_tag(&mut self, observer: &Pid, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {

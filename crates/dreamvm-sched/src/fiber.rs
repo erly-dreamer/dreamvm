@@ -288,8 +288,11 @@ impl Scheduler {
         lease.finish_parked();
         self.track_pending_fiber_bootstrap(pid.clone(), token);
         #[cfg(feature = "term-heap-kernel-migration")]
-        if self.kernel.resident_has_staged_ingress(pid) {
-            self.kernel.queue_wakeup(pid.clone());
+        {
+            self.kernel.rearm_holder_blocked_owner_exit(pid);
+            if self.kernel.resident_has_staged_ingress(pid) {
+                self.kernel.queue_wakeup(pid.clone());
+            }
         }
         Ok(())
     }

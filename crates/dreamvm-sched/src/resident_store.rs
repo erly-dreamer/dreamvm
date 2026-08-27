@@ -2909,16 +2909,40 @@ impl ResidentStore {
         self.pending_owner_exit
             .order
             .iter()
-            .map(|address| {
+            .filter_map(|address| {
                 self.prevalidate_address(*address)
                     .expect("an indexed owner-exit retry retains a live address");
-                self.resident_body(*address)
+                let deadline = self
+                    .resident_body(*address)
                     .pending_owner_exit
                     .as_ref()
                     .expect("an indexed owner-exit retry retains its attachment")
-                    .retry_not_before_ms()
+                    .retry_not_before_ms();
+                (deadline != u64::MAX).then_some(deadline)
             })
             .min()
+    }
+
+    /// Make one holder-blocked owner exit timer-visible after exact activation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn rearm_holder_blocked_owner_exit(&mut self, pid: &Pid, now_ms: u64) -> bool {
+        let Some(address) = self
+            .pending_owner_exit
+            .order
+            .iter()
+            .copied()
+            .find(|address| self.resident_body(*address).process.pid == *pid)
+        else {
+            return false;
+        };
+        let pending = self
+            .resident_body_mut(address)
+            .pending_owner_exit
+            .as_mut()
+            .expect("an indexed owner-exit retry retains its attachment");
+        let blocked = pending.retry_not_before_ms() == u64::MAX;
+        pending.rearm_after_holder_transition(now_ms);
+        blocked
     }
 
     /// Rotate one not-yet-due owner-exit retry behind its FIFO peers.

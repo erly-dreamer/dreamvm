@@ -187,7 +187,8 @@ pub use inbox::TakeMatching;
 #[doc(hidden)]
 pub use inbox::{
     GuardedResidentRootlessStagedPublication, GuardedResidentStagedDrain,
-    GuardedResidentStagedFront, ResidentRootlessStagedFrontPreparation,
+    GuardedResidentStagedFront, GuardedResidentStagedPublication,
+    ResidentRootlessStagedFrontPreparation, ResidentStagedFrontPreparation,
 };
 pub use inbox::{Inbox, StagedEntry, StagedSignal};
 #[doc(hidden)]

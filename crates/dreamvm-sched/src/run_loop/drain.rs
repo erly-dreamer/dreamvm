@@ -2707,20 +2707,29 @@ impl Scheduler {
                     ticket,
                 } => {
                     let reason = reason.into_exit_reason();
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    let selected_reason = reason.clone();
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    let selected_reason = reason;
                     if let Some(selected) = self
                         .kernel
                         .select_startup_close_request(
                             &pid,
                             generation,
                             kind,
-                            reason.clone(),
+                            selected_reason,
                             &ticket,
                         )
                         .expect("a matching startup close retains its exact terminal authority")
                     {
                         self.reap_pending_fiber_bootstrap(&pid);
-                        let reason_term = reason.term_clone(&self.env.atom_table);
-                        self.finish_selected_process_immediately(&pid, reason_term, selected);
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        {
+                            let reason_term = reason.term_clone(&self.env.atom_table);
+                            self.finish_selected_process_immediately(&pid, reason_term, selected);
+                        }
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        self.finish_selected_process_immediately(selected, 0);
                     }
                 }
                 crate::spawn_child::SpawnChildRequestKind::Activate {

@@ -2539,6 +2539,51 @@ pub enum PrepareExitError {
     CapacityOverflow,
 }
 
+/// Rootless queued relationship operation retained for selected owner exit.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedQueuedExitRelationship {
+    Link {
+        from: dreamvm_term::Pid,
+    },
+    Unlink {
+        from: dreamvm_term::Pid,
+        id: u64,
+    },
+    UnlinkAck,
+    Monitor {
+        ref_id: Ref,
+        by: dreamvm_term::Pid,
+        registered_name: Option<dreamvm_term::AtomIndex>,
+    },
+    Demonitor,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedQueuedExitRelationship {
+    fn from_signal(signal: &Signal) -> Option<Self> {
+        match signal {
+            Signal::Link { from } => Some(Self::Link { from: from.clone() }),
+            Signal::Unlink { from, id } => Some(Self::Unlink {
+                from: from.clone(),
+                id: *id,
+            }),
+            Signal::UnlinkAck { .. } => Some(Self::UnlinkAck),
+            Signal::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            } => Some(Self::Monitor {
+                ref_id: ref_id.clone(),
+                by: by.clone(),
+                registered_name: registered_name.clone(),
+            }),
+            Signal::Demonitor { .. } => Some(Self::Demonitor),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 impl PreparedExitSignals {
     /// Fill the preallocated buffers from the now-sealed inner signal queue.
@@ -3399,6 +3444,22 @@ pub enum ResidentRootlessStagedFrontPreparation<'drain, 'producer> {
     Fatal(GuardedResidentStagedFront<'drain, 'producer>),
 }
 
+/// Armed rooted publication which restores its exact producer front on drop.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct GuardedResidentStagedPublication<'drain, 'producer> {
+    front: Option<GuardedResidentStagedFront<'drain, 'producer>>,
+    publication: Option<PrevalidatedResidentStagedPublication>,
+}
+
+/// Result of prevalidating one rooted stable-producer front.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ResidentStagedFrontPreparation<'drain, 'producer> {
+    Prepared(GuardedResidentStagedPublication<'drain, 'producer>),
+    Fatal(GuardedResidentStagedFront<'drain, 'producer>),
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl GuardedResidentStagedFront<'_, '_> {
     fn is_rootless_identity(&self) -> bool {
@@ -3507,6 +3568,70 @@ impl GuardedResidentRootlessStagedPublication<'_, '_> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+impl GuardedResidentStagedPublication<'_, '_> {
+    /// Lend the prevalidated carrier to the one destination installer.
+    pub fn take_publication(&mut self) -> PrevalidatedResidentStagedPublication {
+        self.publication
+            .take()
+            .expect("an armed rooted transaction retains one publication")
+    }
+
+    /// Restore a retryable installer result to the still-guarded FIFO front.
+    pub fn restore_retry(&mut self, entry: StagedEntry) {
+        let front = self
+            .front
+            .as_mut()
+            .expect("an armed rooted transaction retains its source claim");
+        assert!(
+            front.entry.replace(entry).is_none(),
+            "one rooted retry restores exactly one source"
+        );
+    }
+
+    /// Commit a successfully installed source.
+    pub fn commit(mut self) {
+        assert!(
+            self.publication.is_none(),
+            "rooted publication commits only after installation"
+        );
+        self.front
+            .take()
+            .expect("an armed rooted transaction retains its source claim")
+            .commit();
+    }
+
+    /// Seal admission after one-way source transit rejected.
+    pub fn seal_admission_after_source_transit(mut self) -> Vec<StagedEntry> {
+        assert!(
+            self.publication.is_none(),
+            "source transit follows consumption by the installer"
+        );
+        self.front
+            .take()
+            .expect("an armed rooted transaction retains its source claim")
+            .seal_admission_after_source_transit()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for GuardedResidentStagedPublication<'_, '_> {
+    fn drop(&mut self) {
+        let Some(publication) = self.publication.take() else {
+            return;
+        };
+        let entry = publication.into_staged_entry();
+        let front = self
+            .front
+            .as_mut()
+            .expect("an armed rooted publication retains its source claim");
+        assert!(
+            front.entry.replace(entry).is_none(),
+            "one rooted transaction restores exactly one source"
+        );
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for GuardedResidentRootlessStagedPublication<'_, '_> {
     fn drop(&mut self) {
         let Some(publication) = self.publication.take() else {
@@ -3535,6 +3660,17 @@ impl Drop for GuardedResidentStagedFront<'_, '_> {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl<'producer> GuardedResidentStagedDrain<'producer> {
+    /// Seal producer admission while retaining every previously admitted
+    /// source in this guarded FIFO.
+    ///
+    /// Owner-exit preparation uses this before installing the prefix under its
+    /// complete holder inventory. A later producer therefore observes closure,
+    /// while unwind still restores every unconsumed source through this
+    /// guard's ordinary drop path.
+    pub fn seal_admission(&mut self) {
+        self.producer.closed.store(true, Ordering::Relaxed);
+    }
+
     /// Claim the next exact FIFO entry while retaining unwind restoration.
     pub fn claim_front<'drain>(
         &'drain mut self,
@@ -4867,6 +5003,68 @@ impl Inbox {
         self.producer
             .get_or_init(InboxProducer::permanently_closed)
             .close_and_take_staged()
+    }
+
+    /// Preallocate and copy the rootless relationship suffix visible to exit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_exit_relationships(
+        &self,
+    ) -> Result<Vec<SelectedQueuedExitRelationship>, std::collections::TryReserveError> {
+        let count = self
+            .signal_iter()
+            .filter(|signal| SelectedQueuedExitRelationship::from_signal(signal).is_some())
+            .count();
+        let mut prepared = Vec::new();
+        prepared.try_reserve_exact(count)?;
+        prepared.extend(
+            self.signal_iter()
+                .filter_map(SelectedQueuedExitRelationship::from_signal),
+        );
+        Ok(prepared)
+    }
+
+    /// Remove the exact preflighted relationship suffix without allocating.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_selected_exit_relationships(
+        &mut self,
+        expected: &[SelectedQueuedExitRelationship],
+    ) {
+        let mut observed = 0usize;
+        let mut index = 0usize;
+        while index < self.entries.len() {
+            let relationship = match &self.entries[index] {
+                InboxEntry::Signal(signal) => SelectedQueuedExitRelationship::from_signal(signal),
+                InboxEntry::Message { .. } => None,
+            };
+            let Some(relationship) = relationship else {
+                index += 1;
+                continue;
+            };
+            assert_eq!(
+                expected.get(observed),
+                Some(&relationship),
+                "selected exit commits the exact preflighted relationship order"
+            );
+            let InboxEntry::Signal(_) = self.entries.remove(index).expect("index remains valid")
+            else {
+                unreachable!("relationship preflight selected one signal")
+            };
+            self.signal_count -= 1;
+            if index < self.save_ptr {
+                self.save_ptr -= 1;
+            }
+            observed += 1;
+        }
+        assert_eq!(
+            observed,
+            expected.len(),
+            "selected exit removes every preflighted relationship exactly once"
+        );
+        self.signal_floor = self
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, InboxEntry::Signal(_)))
+            .unwrap_or(self.entries.len());
     }
 
     /// Reserve exact exit-signal buffers and close ingress under one producer
@@ -7716,6 +7914,32 @@ mod tests {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl Inbox {
+    pub(crate) fn prepare_selected_guarded_staged_publication<'drain, 'producer>(
+        &mut self,
+        placeholder: ExecutionWord,
+        mut front: GuardedResidentStagedFront<'drain, 'producer>,
+    ) -> ResidentStagedFrontPreparation<'drain, 'producer> {
+        let entry = front
+            .entry
+            .take()
+            .expect("an active staged-front claim retains one entry");
+        match self.prepare_selected_staged_publication(placeholder, entry) {
+            Ok(publication) => {
+                ResidentStagedFrontPreparation::Prepared(GuardedResidentStagedPublication {
+                    front: Some(front),
+                    publication: Some(publication),
+                })
+            }
+            Err(ResidentStagedPublicationPreparationFailure::Fatal(entry)) => {
+                assert!(
+                    front.entry.replace(entry).is_none(),
+                    "one rooted preparation rejection restores exactly one source"
+                );
+                ResidentStagedFrontPreparation::Fatal(front)
+            }
+        }
+    }
+
     pub(crate) fn prepare_selected_rootless_staged_publication<'drain, 'producer>(
         &mut self,
         front: GuardedResidentStagedFront<'drain, 'producer>,
@@ -7834,6 +8058,89 @@ mod migration_tests {
             .map(staged_identity_pid)
             .collect();
         assert_eq!(observed, vec![first, second, later]);
+    }
+
+    #[test]
+    fn guarded_exit_seal_rejects_late_arrivals_and_retains_the_prefix() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let first = domain.mint_pid(30, 0).expect("first fixture pid");
+        let second = domain.mint_pid(31, 0).expect("second fixture pid");
+        let late = domain.mint_pid(32, 0).expect("late fixture pid");
+        assert!(producer.stage_relationship_signal(link_signal(first.clone())));
+        assert!(producer.stage_relationship_signal(link_signal(second.clone())));
+
+        let mut drain = producer.begin_guarded_resident_drain();
+        drain.seal_admission();
+        assert!(!producer.stage_relationship_signal(link_signal(late)));
+        drop(drain);
+
+        let observed: Vec<_> = inbox
+            .take_staged()
+            .into_iter()
+            .map(staged_identity_pid)
+            .collect();
+        assert_eq!(observed, vec![first, second]);
+    }
+
+    #[test]
+    fn guarded_rooted_preparation_drop_restores_the_exact_front() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let source = domain.mint_pid(33, 0).expect("source fixture pid");
+        assert!(producer.stage_relationship_signal(link_signal(source.clone())));
+
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one staged relationship");
+        match inbox.prepare_selected_guarded_staged_publication(
+            dreamvm_term::execution_word_proof().nil(),
+            front,
+        ) {
+            ResidentStagedFrontPreparation::Prepared(prepared) => drop(prepared),
+            ResidentStagedFrontPreparation::Fatal(_) => {
+                panic!("one valid identity front prevalidates")
+            }
+        }
+        drop(drain);
+
+        let restored = inbox.take_staged();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            staged_identity_pid(restored.into_iter().next().unwrap()),
+            source
+        );
+    }
+
+    #[test]
+    fn selected_exit_relationship_cleanup_is_preflighted_and_exact() {
+        let mut inbox = Inbox::new();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let linked = domain.mint_pid(34, 0).expect("link fixture pid");
+        let leader = domain.mint_pid(35, 0).expect("leader fixture pid");
+        inbox.push_signal(Signal::Link {
+            from: linked.clone(),
+        });
+        inbox.push_signal(Signal::SetGroupLeader {
+            new_leader: leader.clone(),
+        });
+
+        let prepared = inbox
+            .prepare_selected_exit_relationships()
+            .expect("one rootless cleanup preflights");
+        assert_eq!(
+            prepared,
+            vec![SelectedQueuedExitRelationship::Link { from: linked }]
+        );
+        inbox.commit_selected_exit_relationships(&prepared);
+
+        let remaining: Vec<_> = inbox.signal_iter().collect();
+        assert_eq!(remaining.len(), 1);
+        assert!(matches!(
+            remaining[0],
+            Signal::SetGroupLeader { new_leader } if new_leader == &leader
+        ));
     }
 
     #[test]

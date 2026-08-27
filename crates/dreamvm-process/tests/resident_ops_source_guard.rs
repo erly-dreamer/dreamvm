@@ -204,18 +204,24 @@ fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
 
     assert!(inbox.contains("pub fn into_identity_staged_entry("));
     let consumer = function_body(&scheduler, "pub(crate) fn drain_selected_resident_staging(");
+    let native = consumer
+        .split_once("ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost =>")
+        .expect("the native rootless holder branch remains explicit")
+        .1
+        .split_once("ResidentExecutionKind::PendingSpawn => unreachable!()")
+        .expect("the native holder branch precedes pending spawn")
+        .0;
     for required in [
         "prepare_running_rootless_resident_inbox(front)",
-        "ResidentRootlessStagedFrontPreparation::Prepared(publication)",
+        "ResidentRootlessStagedFrontPreparation::Prepared",
         "publish_running_rootless_resident_inbox(publication)",
         "front.seal_admission_and_retire()",
         "publication.seal_admission_and_retire()",
         "drop(drain)",
         "contain_failed_resident_staged_front(",
-        "self.exit_process(target, ExitReason::SystemLimit)",
     ] {
         assert!(
-            consumer.contains(required),
+            native.contains(required),
             "the guarded resident consumer lost a terminal step: {required}"
         );
     }
@@ -232,10 +238,11 @@ fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
         "IsProcessAlive",
     ] {
         assert!(
-            !consumer.contains(forbidden),
-            "rooted authority escaped into the rootless consumer: {forbidden}"
+            !native.contains(forbidden),
+            "rooted authority escaped into the native rootless branch: {forbidden}"
         );
     }
+    assert!(consumer.contains("self.exit_process(target, containment.reason)"));
     assert!(!consumer.contains("ResidentStagedDrainTransaction::Retry"));
     assert!(!consumer.contains("ResidentStagedDrainOutcome::Retry"));
     assert!(process.contains("pub fn prepare_running_rootless_resident_inbox<'drain, 'producer>("));
@@ -324,16 +331,16 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
     assert!(residents.contains("pub fn detach_exact_current_preserving_message("));
     assert!(residents.contains("pub fn detach_exact_current_resetting_message("));
     assert!(!heap_detach.contains("MsgToken"));
-    for method in [
-        "stage_resident_message_batch",
-        "stage_resident_signal_recipe",
+    for (method, expected_consumers) in [
+        ("stage_resident_message_batch", 0),
+        ("stage_resident_signal_recipe", 4),
     ] {
         assert!(inbox.contains(&format!("pub(crate) fn {method}(")));
         assert!(!inbox.contains(&format!("pub fn {method}(")));
         assert_eq!(
             rust_source_occurrences(&workspace_root(), &format!(".{method}(")),
-            0,
-            "rooted staging stays crate-private and inactive until its consumer lands"
+            expected_consumers,
+            "rooted staging stays crate-private at exact process and scheduler owners"
         );
     }
     assert!(inbox.contains("fn stage_relationship_signal("));

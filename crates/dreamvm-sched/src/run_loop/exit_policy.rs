@@ -422,6 +422,11 @@ impl Scheduler {
                             selected.replace_reason(ExitReason::SystemLimit);
                             capacity_escalated = true;
                         }
+                        crate::process_kernel::SelectedOwnerExitPrepareDisposition::HolderUnavailable => {
+                            self.kernel
+                                .park_selected_owner_exit_retry(selected, attempt, u64::MAX);
+                            return;
+                        }
                         crate::process_kernel::SelectedOwnerExitPrepareDisposition::Capacity
                         | crate::process_kernel::SelectedOwnerExitPrepareDisposition::Invariant => {
                             self.kernel

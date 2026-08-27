@@ -709,11 +709,21 @@ The prepared owner-exit transaction can supply rooted relationship recipes
 from one pre-reserved fanout transaction. Scalar exit kinds publish links
 before monitor DOWN records just like arbitrary reasons, and a failed fanout
 leaves the source reason, relationship snapshot, sequence clock, and lifecycle
-unchanged. Completing that transaction still requires a holder-aware fold of
-the sealed producer prefix before the relationship snapshot. Startup cleanup
-and live Rust-host callbacks also need explicit owned reason fanout roles.
-Native rooted destination inventory and the remaining selected send producers
-remain outside this cut.
+unchanged. Owner-exit preparation seals admission and folds the complete
+admitted prefix under the BEAM or taskless holder's root inventory before
+taking the relationship snapshot. Admitted Link, Monitor, and Unlink entries
+are then preflighted in FIFO order. Queued Unlink logically removes its link
+from the effective established snapshot, except for the crossed-unlink case,
+without mutating the process. Only after fanout and every response carrier
+succeed does commit physically remove the queued operations and link halves.
+Local replies share one ordered publication carrier; remote Unlink is only
+released because the connection has already removed the pair and emitted its
+one `DOP_UNLINK_ID_ACK`. A future process-applied ACK cutover must migrate both
+the live and exiting paths together. Fiber and Rust-host terminals remain
+retained at the incomplete holder boundary. Startup cleanup, live Rust-host
+callbacks, and the remaining queued system task suffix still need their exact
+selected carriers. Native rooted destination inventory and the remaining
+selected send producers remain outside this cut.
 
 The selected process types do not complete every publisher. Direct, exit,
 distribution, timer, socket, native-inbox, and remaining raw

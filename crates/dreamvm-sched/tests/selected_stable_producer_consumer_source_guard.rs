@@ -15,9 +15,13 @@ fn selected_staged_delivery_has_one_inventory_owned_terminal() {
     assert!(consumer.contains("install_and_publish_running_resident_inbox"));
     assert!(consumer.contains("contain_failed_resident_staged_front"));
     assert!(consumer.contains("ResidentStagedDrainTransaction::Parked"));
-    assert!(consumer.contains("front.take_for_preparation()"));
-    assert!(consumer.contains("front.commit()"));
-    assert!(consumer.contains("front.seal_admission_and_retire(entry)"));
+    assert!(consumer.contains("ResidentStagedFrontPreparation::Prepared"));
+    assert!(consumer.contains("transaction.take_publication()"));
+    assert!(consumer.contains("transaction.restore_retry(entry)"));
+    assert!(consumer.contains("transaction.commit()"));
+    assert!(consumer.contains("seal_admission_after_source_transit"));
+    assert!(!consumer.contains("take_for_preparation"));
+    assert!(!consumer.contains("restore_recovered"));
     assert!(!consumer.contains("ResidentStagedDrainTransaction::Retry"));
     assert!(!source.contains("ResidentStagedDrainOutcome::Retry"));
     assert!(!consumer.contains(".inbox.push_signal("));
@@ -86,6 +90,28 @@ fn selected_owner_exit_is_prepared_before_external_cleanup_and_close() {
     assert!(selected.contains("schedule_timer_wake"));
     assert!(!selected.contains("owned_signal_reason"));
 
+    let kernel = include_str!("../src/process_kernel.rs");
+    let preparation = kernel
+        .split_once("pub(crate) fn prepare_selected_resident_terminal(")
+        .expect("selected owner-exit preparation remains present")
+        .1
+        .split_once("pub(crate) fn park_selected_owner_exit_retry(")
+        .expect("owner-exit preparation precedes retry parking")
+        .0;
+    let seal_at = preparation
+        .find("seal_running_resident_inbox_admission")
+        .expect("owner exit seals the stable producer");
+    let fold_at = preparation
+        .find("drain_selected_resident_staging")
+        .expect("owner exit folds the admitted prefix");
+    let census_at = preparation
+        .find("prepare_selected_owner_exit")
+        .expect("owner exit snapshots relationships after the prefix fold");
+    assert!(seal_at < fold_at && fold_at < census_at);
+    assert!(preparation.contains("SelectedOwnerExitPrepareDisposition::HolderUnavailable"));
+    assert!(preparation.contains("ResidentStagedDrainOutcome::Parked"));
+    assert!(preparation.contains("SelectedOwnerExitPrepareDisposition::Retry"));
+
     let beam = include_str!("../src/beam.rs");
     let run_loop = include_str!("../src/run_loop/mod.rs");
     assert!(beam.contains("self.kernel.next_scheduler_deadline()?"));
@@ -144,6 +170,31 @@ fn selected_owner_exit_keeps_scalar_relationship_order_and_bounded_escalation() 
         .expect("scalar monitor publications remain explicit");
     assert!(scalar_links < scalar_monitors);
     assert!(prepare.contains("kind == SelectedOwnerExitReasonKind::SystemLimit"));
+
+    let queued_at = prepare
+        .find("prepare_selected_exit_relationships")
+        .expect("queued relationships preflight before the snapshot");
+    let established_at = prepare
+        .find("let mut links")
+        .expect("established links remain an explicit snapshot");
+    let unlink_projection_at = prepare
+        .find("links.retain")
+        .expect("queued Unlink is projected out before effective link census");
+    let queued_commit_at = prepare
+        .find("commit_selected_exit_relationships")
+        .expect("queued relationships mutate only after carrier preparation");
+    assert!(
+        queued_at < established_at
+            && established_at < unlink_projection_at
+            && unlink_projection_at < queued_commit_at
+    );
+    assert!(process.contains("enum SelectedOwnerExitPublication"));
+    assert!(process.contains("SelectedOwnerExitPublication::Identity"));
+    assert!(!process.contains("identity_publications"));
+    assert!(
+        !process.contains("PendingDistUnlinkAck"),
+        "the connection-owned UNLINK_ID_ACK must not gain an exit-only duplicate carrier"
+    );
 }
 
 #[test]
@@ -161,14 +212,35 @@ fn guarded_front_and_activation_are_event_driven() {
     assert!(!drain.contains("ResidentStagedDrainOutcome::Retry"));
 
     let fiber = include_str!("../src/fiber.rs");
+    assert!(fiber.contains("rearm_holder_blocked_owner_exit(pid)"));
     assert!(fiber.contains("if self.kernel.resident_has_staged_ingress(pid)"));
     let kernel = include_str!("../src/process_kernel.rs");
+    assert!(
+        kernel
+            .matches("self.rearm_holder_blocked_owner_exit(pid)")
+            .count()
+            >= 3,
+        "BEAM, native-fiber, and Rust-host activation must rearm a blocked owner exit"
+    );
     assert_eq!(
         kernel
             .matches("if self.resident_has_staged_ingress(pid)")
             .count(),
         2
     );
+
+    let store = include_str!("../src/resident_store.rs");
+    assert!(store.contains("(deadline != u64::MAX).then_some(deadline)"));
+    assert!(store.contains("rearm_holder_blocked_owner_exit"));
+    let claim = kernel
+        .split_once("pub(crate) fn claim_due_pending_owner_exit(")
+        .expect("the bounded owner-exit retry driver remains present")
+        .1
+        .split_once("pub(crate) fn finish_prepared_selected_resident_terminal(")
+        .expect("the retry driver precedes the close terminal")
+        .0;
+    assert!(claim.contains("if deadline == u64::MAX"));
+    assert!(claim.contains("rotate_pending_owner_exit_front"));
 }
 
 #[test]

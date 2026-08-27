@@ -104,6 +104,10 @@ pub trait ResidentOwner {
         recipe: ResidentSignalPublicationRecipe,
     ) -> bool;
 
+    /// Stage one rootless relationship response on the same stable FIFO.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn stage_resident_identity_signal(&mut self, target: &Pid, signal: crate::Signal) -> bool;
+
     /// Take the custom DOWN tag retained for one monitor ref.
     ///
     /// `observer` is the resident that established the monitor and therefore

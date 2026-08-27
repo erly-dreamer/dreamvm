@@ -24,23 +24,29 @@ fn function_body<'a>(source: &'a str, needle: &str) -> &'a str {
 fn selected_consumer_is_the_rootless_identity_vertical() {
     let kernel = include_str!("../src/process_kernel.rs");
     let drain = function_body(&kernel, "pub(crate) fn drain_selected_resident_staging(");
+    let native = drain
+        .split_once("ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost =>")
+        .expect("the native holder branch remains explicit")
+        .1
+        .split_once("ResidentExecutionKind::PendingSpawn => unreachable!()")
+        .expect("the native holder branch precedes pending spawn")
+        .0;
 
     for required in [
         "with_exact_resident(",
         "begin_guarded_resident_drain()",
         "claim_front()",
         "prepare_running_rootless_resident_inbox(front)",
-        "ResidentRootlessStagedFrontPreparation::Prepared(publication)",
+        "ResidentRootlessStagedFrontPreparation::Prepared",
         "publish_running_rootless_resident_inbox(publication)",
         "ResidentStagedDrainTransaction::Parked",
         "front.seal_admission_and_retire()",
         "publication.seal_admission_and_retire()",
         "drop(drain)",
         "contain_failed_resident_staged_front(",
-        "self.exit_process(target, ExitReason::SystemLimit)",
     ] {
         assert!(
-            drain.contains(required),
+            native.contains(required),
             "missing rootless step: {required}"
         );
     }
@@ -58,10 +64,11 @@ fn selected_consumer_is_the_rootless_identity_vertical() {
         "IsProcessAlive",
     ] {
         assert!(
-            !drain.contains(forbidden),
-            "rooted authority escaped into the rootless consumer: {forbidden}"
+            !native.contains(forbidden),
+            "rooted authority escaped into the native rootless branch: {forbidden}"
         );
     }
+    assert!(drain.contains("self.exit_process(target, containment.reason)"));
 }
 
 #[test]
