@@ -17,6 +17,7 @@
 //!   for a panic that is about to be contained.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use dreamvm_term::Term;
 use erly_symbols::Atom;
@@ -27,6 +28,71 @@ use erly_symbols::Atom;
 /// bloating the exit signal that propagates to every linked / monitoring
 /// process. This is a correctness bound.
 pub const MAX_PANIC_MSG_BYTES: usize = 256;
+
+/// Bounded, immutable panic text crossing a selected host-effect lane.
+///
+/// Construction is the only way to create this DTO, so every instance is
+/// valid UTF-8 and already satisfies [`MAX_PANIC_MSG_BYTES`]. Cloning shares
+/// the immutable allocation. The scheduler can borrow the exact bytes or take
+/// a fallible private snapshot before constructing a destination-owned term.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct RustPanicMessage {
+    text: Arc<str>,
+}
+
+/// Exact byte snapshot allocation failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct RustPanicMessageSnapshotError;
+
+impl std::fmt::Display for RustPanicMessageSnapshotError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("rust panic message snapshot allocation failed")
+    }
+}
+
+impl std::error::Error for RustPanicMessageSnapshotError {}
+
+impl RustPanicMessage {
+    /// Copy one message into bounded immutable host-effect storage.
+    #[must_use]
+    pub fn new(message: &str) -> Self {
+        Self {
+            text: Arc::from(truncate_panic_message(message)),
+        }
+    }
+
+    /// Borrow the complete bounded UTF-8 message.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Borrow the complete bounded byte message.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
+
+    /// Copy the complete message into scheduler-owned byte storage.
+    ///
+    /// Reservation is the only fallible step. Extending the vector cannot
+    /// allocate after the exact byte capacity has been admitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RustPanicMessageSnapshotError`] when exact byte storage cannot
+    /// be reserved. The DTO remains intact for retry.
+    pub fn try_snapshot_bytes(&self) -> Result<Vec<u8>, RustPanicMessageSnapshotError> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(self.text.len())
+            .map_err(|_| RustPanicMessageSnapshotError)?;
+        bytes.extend_from_slice(self.as_bytes());
+        Ok(bytes)
+    }
+}
 
 /// Truncate `msg` to at most [`MAX_PANIC_MSG_BYTES`] bytes, on a UTF-8 char
 /// boundary so the result is always valid text.
@@ -43,6 +109,37 @@ pub fn truncate_panic_message(msg: &str) -> &str {
         end -= 1;
     }
     &msg[..end]
+}
+
+#[cfg(test)]
+mod rust_panic_message_tests {
+    use super::*;
+
+    #[test]
+    fn construction_truncates_on_the_existing_utf8_boundary() {
+        let wide = "あ".repeat(100);
+        let message = RustPanicMessage::new(&wide);
+        assert_eq!(message.as_str(), truncate_panic_message(&wide));
+        assert!(message.as_bytes().len() <= MAX_PANIC_MSG_BYTES);
+        assert!(wide.is_char_boundary(message.as_bytes().len()));
+        assert_eq!(message.try_snapshot_bytes().unwrap(), message.as_bytes());
+    }
+
+    #[test]
+    fn clones_share_one_allocation_until_the_last_drop() {
+        let message = RustPanicMessage::new("watcher panic");
+        let allocation = Arc::downgrade(&message.text);
+        let clone = message.clone();
+        assert!(Arc::ptr_eq(&message.text, &clone.text));
+        assert_eq!(message, clone);
+        assert_eq!(Arc::strong_count(&message.text), 2);
+
+        drop(message);
+        assert_eq!(allocation.strong_count(), 1);
+        assert_eq!(clone.as_str(), "watcher panic");
+        drop(clone);
+        assert!(allocation.upgrade().is_none());
+    }
 }
 
 /// Build the abnormal-exit reason `{rust_panic, Msg}` for a caught

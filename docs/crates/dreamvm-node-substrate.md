@@ -137,6 +137,14 @@ fire-and-forget use. Composite native processes can register a
 `HostExitControl` route so they dispose of owned children before their own
 `DOWN` becomes visible.
 
+In the selected term-owner composition, supervised watcher panics cross the
+same ordered host-effect lane as a `RustPanicMessage`. This sealed bounded DTO
+is rootless and allocation-free to clone; it cannot carry `Term`,
+`OffHeapTerm`, or `OwnedTerm`. The destination scheduler snapshots its bytes
+fallibly and constructs `{rust_panic, Message}` under the exact resident owner.
+The default composition retains its detached compatibility reason until that
+runtime authority is removed.
+
 ## Authoritative reads
 
 Some erly host operations are synchronous even though their answer lives in a

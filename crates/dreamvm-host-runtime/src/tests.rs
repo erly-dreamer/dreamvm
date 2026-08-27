@@ -1411,7 +1411,8 @@ fn supervised_host_task_panic_is_reported_loudly_and_bounded() {
     let runtime = Runtime::new().expect("multi-thread runtime");
 
     // A multi-capture hook (no `take()`): both supervised panics are forwarded.
-    let (tx, rx) = std::sync::mpsc::channel::<(&'static str, String)>();
+    let (tx, rx) =
+        std::sync::mpsc::channel::<(&'static str, dreamvm_resources::RustPanicMessage)>();
     test_hook::install(move |panic| {
         let _ = tx.send((panic.service, panic.payload.clone()));
     });
@@ -1447,10 +1448,10 @@ fn supervised_host_task_panic_is_reported_loudly_and_bounded() {
     // P4: every reported payload is bounded, regardless of panic message size.
     for (service, payload) in &reports {
         assert!(
-            payload.len() <= dreamvm_resources::MAX_PANIC_MSG_BYTES,
+            payload.as_bytes().len() <= dreamvm_resources::MAX_PANIC_MSG_BYTES,
             "the reported payload for {service:?} must be bounded to {} bytes, got {}",
             dreamvm_resources::MAX_PANIC_MSG_BYTES,
-            payload.len()
+            payload.as_bytes().len()
         );
     }
 
@@ -1460,7 +1461,7 @@ fn supervised_host_task_panic_is_reported_loudly_and_bounded() {
         .find(|(service, _)| *service == "test_service")
         .expect("the test_service report must be present");
     assert!(
-        short.1.contains("boom in the host task"),
+        short.1.as_str().contains("boom in the host task"),
         "the report must carry the panic payload; got {:?}",
         short.1
     );
@@ -1496,7 +1497,6 @@ fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
     use std::time::Duration;
 
     use dreamvm_node_substrate::{ResidentHostOp, SupervisedHostTaskOutcome};
-    use dreamvm_term::ReprView;
 
     use crate::supervise;
 
@@ -1526,7 +1526,7 @@ fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
             op:
                 ResidentHostOp::SupervisedHostTaskStopped {
                     role: dreamvm_node_substrate::SupervisedHostTaskRole::TerminalProducer,
-                    outcome: SupervisedHostTaskOutcome::Panicked { reason },
+                    outcome,
                 },
         } => {
             assert_eq!(
@@ -1535,24 +1535,33 @@ fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
                 "the exit targets the backing host pid"
             );
             assert_eq!(found_generation, generation);
-            // {rust_panic, <<"boom with a route">>}
-            match reason.view() {
-                ReprView::Tuple(elems) => {
-                    assert_eq!(elems.len(), 2, "reason is a 2-tuple, got {reason:?}");
-                    assert!(
-                        matches!(elems[0].view(), ReprView::Atom(a)
-                            if a.atom().as_str() == "rust_panic"),
-                        "tag must be rust_panic, got {reason:?}"
-                    );
-                    match elems[1].view() {
-                        ReprView::Binary(bytes) => assert_eq!(
-                            bytes, b"boom with a route",
-                            "the Msg binary is the panic payload"
-                        ),
-                        other => panic!("Msg must be a binary, got {other:?}"),
-                    }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            match outcome {
+                SupervisedHostTaskOutcome::Panicked { message } => {
+                    assert_eq!(message.as_str(), "boom with a route");
                 }
-                other => panic!("reason must be a tuple, got {other:?}"),
+                other => panic!("expected a selected panic payload, got {other:?}"),
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            match outcome {
+                SupervisedHostTaskOutcome::Panicked { reason } => {
+                    let elems = match reason.view() {
+                        dreamvm_term::ReprView::Tuple(elems) => elems,
+                        other => panic!("reason must be a tuple, got {other:?}"),
+                    };
+                    assert_eq!(elems.len(), 2);
+                    assert!(matches!(
+                        elems[0].view(),
+                        dreamvm_term::ReprView::Atom(atom)
+                            if atom.atom().as_str() == "rust_panic"
+                    ));
+                    assert!(matches!(
+                        elems[1].view(),
+                        dreamvm_term::ReprView::Binary(bytes)
+                            if bytes == b"boom with a route"
+                    ));
+                }
+                other => panic!("expected a default panic reason, got {other:?}"),
             }
         }
         other => panic!("expected one exact supervised panic outcome, got {other:?}"),

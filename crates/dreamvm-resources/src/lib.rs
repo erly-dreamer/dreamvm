@@ -181,8 +181,8 @@ pub use loaded_resource_call::{
 };
 pub use native_message_inbox::{NativeMessageInbox, PidMessage};
 pub use native_panic::{
-    CaughtDispatch, MAX_PANIC_MSG_BYTES, in_caught_dispatch, rust_panic_reason,
-    truncate_panic_message,
+    CaughtDispatch, MAX_PANIC_MSG_BYTES, RustPanicMessage, RustPanicMessageSnapshotError,
+    in_caught_dispatch, rust_panic_reason, truncate_panic_message,
 };
 /// Rustler module-load and resource-registration compatibility plumbing.
 ///

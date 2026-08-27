@@ -523,6 +523,13 @@ not cancel the server's work; a later result is safely discarded. Applications
 that need truly detached work use a cloned `Node` and its reply capability
 directly.
 
+The selected watcher constructs one bounded `RustPanicMessage` from the caught
+payload and shares that immutable DTO between structured reporting and the
+ordered resident host effect. It does not build or detach a BEAM term. The
+destination scheduler owns the later byte snapshot and exact
+`{rust_panic, Message}` construction, while cancellation remains a separate
+rootless outcome.
+
 Hibernating services can replace working state with a smaller dormant
 representation while retaining their pid and mailbox. They may do so after an
 idle `HibernateAfter` deadline or immediately after a callback returns a

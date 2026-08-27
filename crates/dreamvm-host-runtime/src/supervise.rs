@@ -73,7 +73,24 @@ pub(crate) struct HostTaskPanic {
     /// The panic payload rendered to a string (the `&str` / `String` a
     /// `panic!` carried, or a placeholder for a non-string payload), truncated
     /// to `dreamvm_resources::MAX_PANIC_MSG_BYTES`.
-    pub payload: String,
+    pub payload: dreamvm_resources::RustPanicMessage,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn supervised_panic_outcome(
+    message: dreamvm_resources::RustPanicMessage,
+) -> SupervisedHostTaskOutcome {
+    SupervisedHostTaskOutcome::Panicked { message }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn supervised_panic_outcome(
+    message: dreamvm_resources::RustPanicMessage,
+) -> SupervisedHostTaskOutcome {
+    let reason = dreamvm_resources::rust_panic_reason(message.as_str());
+    SupervisedHostTaskOutcome::Panicked {
+        reason: dreamvm_term::OffHeapTerm::detach(&reason),
+    }
 }
 
 /// Spawn `fut` on `runtime` as a supervised VM-owned task.
@@ -136,25 +153,21 @@ where
                 // Bound the payload so a runaway panic message cannot bloat
                 // the log line or the exit reason (the same 256-byte cap the
                 // native-process tier's `{rust_panic, Msg}` exit applies).
-                let payload = dreamvm_resources::truncate_panic_message(&payload_string(
+                let payload = dreamvm_resources::RustPanicMessage::new(&payload_string(
                     join_err.into_panic(),
-                ))
-                .to_owned();
+                ));
                 report(&HostTaskPanic {
                     service,
                     payload: payload.clone(),
                 });
-                // Translate the panic into a real BEAM exit signal when the
-                // call site supplied the backing pid. `rust_panic_reason`
-                // builds the same `{rust_panic, Msg}` tuple the native-process
-                // tier routes through `exit_process`. A closed channel
-                // means the scheduler is already gone. The host is inert
-                // anyway, so the failed push is a benign no-op.
+                // Translate the panic when the call site supplied the backing
+                // pid. Selected mode leaves destination-scoped
+                // `{rust_panic, Msg}` construction to the scheduler. Default
+                // mode retains the detached compatibility reason. A closed
+                // channel means the scheduler is already gone, so the failed
+                // push is a benign no-op.
                 if let Some(route) = exit_route {
-                    let reason = dreamvm_resources::rust_panic_reason(&payload);
-                    route.stopped(SupervisedHostTaskOutcome::Panicked {
-                        reason: dreamvm_term::OffHeapTerm::detach(&reason),
-                    });
+                    route.stopped(supervised_panic_outcome(payload));
                 }
             }
             // Cancellation is not a callback fault, so it stays log-quiet. A
@@ -190,7 +203,7 @@ where
 fn report(panic: &HostTaskPanic) {
     tracing::error!(
         service = panic.service,
-        payload = %panic.payload,
+        payload = panic.payload.as_str(),
         "supervised VM task panicked"
     );
     #[cfg(test)]

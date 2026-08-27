@@ -12,6 +12,8 @@
 use dreamvm_bif_traits::Sig;
 use dreamvm_messaging::{ProcessEffectError, ReplyScope};
 use dreamvm_process::{DirectoryGeneration, PidDirectory};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::RustPanicMessage;
 use dreamvm_term::{OffHeapTerm, Pid, Ref, VmIdentityDomain};
 use erly_symbols::{Atom, NodeName};
 
@@ -48,13 +50,18 @@ impl std::error::Error for HostOpSendError {}
 /// task's join handle.
 ///
 /// This is distinct from an ordinary hosted-service completion. Cancellation
-/// means the task disappeared without running its completion fence, while a
-/// panic carries the exact detached BEAM exit reason reported by the watcher.
+/// means the task disappeared without running its completion fence. Selected
+/// mode carries the bounded host message for destination-owned construction;
+/// default mode retains the detached compatibility reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisedHostTaskOutcome {
     /// The task panicked and the watcher retained its structured exit reason.
     Panicked {
-        /// Detached `{rust_panic, Message}` reason.
+        /// Bounded rootless payload for destination-owned reason construction.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        message: RustPanicMessage,
+        /// Detached `{rust_panic, Message}` compatibility reason.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: OffHeapTerm,
     },
     /// The task was cancelled without producing an orderly completion fence.

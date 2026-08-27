@@ -93,6 +93,54 @@ fn substrate() -> (DreamSubstrateTx, mpsc::Receiver<HostOp>) {
     )
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn supervised_panic_messages_keep_host_effect_fifo_order() {
+    use dreamvm_resources::RustPanicMessage;
+
+    use crate::{ResidentHostOp, SupervisedHostTaskOutcome, SupervisedHostTaskRole};
+
+    let domain = VmIdentityDomain::new();
+    let atom_table = Arc::new(AtomTable::default());
+    let mut table = ProcessTable::new_in_domain(atom_table, domain.clone());
+    let pid = table.spawn(dreamvm_process::SpawnOpts::default());
+    let generation = table
+        .pid_directory_handle()
+        .directory_generation(&pid)
+        .expect("the selected host-effect subject is current");
+    let (tx, rx) = mpsc::channel();
+    let sender = HostOpSender::without_wake_in_domain(tx, domain);
+
+    for message in ["first panic", "second panic"] {
+        sender
+            .send(HostOp::Resident {
+                subject: pid.clone(),
+                generation,
+                op: ResidentHostOp::SupervisedHostTaskStopped {
+                    role: SupervisedHostTaskRole::TerminalProducer,
+                    outcome: SupervisedHostTaskOutcome::Panicked {
+                        message: RustPanicMessage::new(message),
+                    },
+                },
+            })
+            .expect("the exact panic outcome enters the host lane");
+    }
+
+    let received = [rx.recv().unwrap(), rx.recv().unwrap()].map(|op| match op {
+        HostOp::Resident {
+            op:
+                ResidentHostOp::SupervisedHostTaskStopped {
+                    outcome: SupervisedHostTaskOutcome::Panicked { message },
+                    ..
+                },
+            ..
+        } => message,
+        other => panic!("expected one supervised panic outcome, got {other:?}"),
+    });
+    assert_eq!(received[0].as_str(), "first panic");
+    assert_eq!(received[1].as_str(), "second panic");
+}
+
 // ---------------------------------------------------------------------------
 // reply_gen_call -- the crux
 // ---------------------------------------------------------------------------

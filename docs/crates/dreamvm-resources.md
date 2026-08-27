@@ -686,6 +686,13 @@ contract:
 - `CaughtDispatch` marks a panic that a synchronous native boundary will
   isolate, allowing the process-level panic hook to remain quiet.
 
+`RustPanicMessage` is the sealed cross-layer form of watcher panic text. Its
+private `Arc<str>` is truncated at construction through the same UTF-8-safe
+bound, so clones and equality allocate nothing and no producer can publish an
+oversized instance. The destination scheduler can borrow the exact bytes or
+request one fallible byte snapshot before constructing its resident exit
+reason. The DTO carries no term, heap owner, or destination capability.
+
 `process_exit` holds weak cleanup callbacks for explicit termination paths that
 skip normal destructors. It never replaces VM ownership or retains a VM merely
 to run cleanup. Allocation-failure abort paths do not call it because locking
