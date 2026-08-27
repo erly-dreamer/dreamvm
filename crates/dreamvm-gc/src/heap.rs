@@ -29,6 +29,35 @@ std::thread_local! {
     static FAIL_NEXT_GUARDED_ROOT_SCRATCH: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
+    static REPLACEMENT_OWNER_EXIT_FANOUT_STORAGE_FAULT: std::cell::Cell<Option<ReplacementOwnerExitFanoutStorageFault>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplacementOwnerExitFanoutStorageFault {
+    Destinations,
+    DestinationRole,
+    Cohorts,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn take_replacement_owner_exit_fanout_storage_fault(
+    #[cfg_attr(not(test), allow(unused_variables))] point: ReplacementOwnerExitFanoutStorageFault,
+) -> bool {
+    #[cfg(test)]
+    {
+        REPLACEMENT_OWNER_EXIT_FANOUT_STORAGE_FAULT.with(|armed| {
+            (armed.get() == Some(point))
+                .then(|| armed.set(None))
+                .is_some()
+        })
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
@@ -119,6 +148,48 @@ mod guarded_owned_cohort_tests {
             }),
             Some(17)
         );
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod replacement_owner_exit_fanout_tests {
+    use core::num::NonZeroUsize;
+
+    use dreamvm_term::{OwnedTerm, atom_registry};
+
+    use super::*;
+
+    fn reason() -> OwnedTerm {
+        OwnedTerm::portable_atom(atom_registry::intern("rust_panic").atom().clone())
+    }
+
+    #[test]
+    fn every_storage_fault_returns_the_intact_replacement_reason() {
+        for point in [
+            ReplacementOwnerExitFanoutStorageFault::Destinations,
+            ReplacementOwnerExitFanoutStorageFault::DestinationRole,
+            ReplacementOwnerExitFanoutStorageFault::Cohorts,
+        ] {
+            REPLACEMENT_OWNER_EXIT_FANOUT_STORAGE_FAULT.with(|armed| armed.set(Some(point)));
+            let failure = match fanout_replacement_owner_exit_reason(
+                reason(),
+                &[NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(1).unwrap()],
+            ) {
+                Ok(_) => panic!("the armed exact-storage fault must reject"),
+                Err(failure) => failure,
+            };
+            let (reason, rejection) = failure.into_parts();
+            assert_eq!(
+                reason.as_portable_atom().map(|atom| atom.as_str()),
+                Some("rust_panic")
+            );
+            assert_eq!(rejection, ReplacementOwnerExitFanoutRejection::Storage);
+
+            let retry =
+                fanout_replacement_owner_exit_reason(reason, &[NonZeroUsize::new(1).unwrap()])
+                    .expect("the intact reason retries after the fault clears");
+            assert_eq!(retry.len(), 1);
+        }
     }
 }
 
@@ -278,6 +349,50 @@ pub enum ProcessOwnedTermFanoutDetachFailure {
     },
 }
 
+/// Why one replacement owner-exit reason could not enter its exact fanout.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ReplacementOwnerExitFanoutRejection {
+    /// The mandatory external reason destination is absent.
+    EmptyDestinations,
+    /// A singular replacement reason cannot populate a multi-role cohort.
+    DestinationArity {
+        /// Destination ordinal in caller-defined publication order.
+        destination: usize,
+        /// Requested destination role count.
+        requested: usize,
+    },
+    /// Exact destination or outer fanout storage could not be reserved.
+    Storage,
+}
+
+/// Recoverable replacement owner-exit fanout failure.
+///
+/// The reason remains valid because every fallible allocation and schema
+/// check completes before its sealed owner is duplicated or moved.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct ReplacementOwnerExitFanoutFailure {
+    reason: OwnedTerm,
+    rejection: ReplacementOwnerExitFanoutRejection,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ReplacementOwnerExitFanoutFailure {
+    /// Borrow the exact pre-consumption rejection.
+    #[must_use]
+    pub fn rejection(&self) -> &ReplacementOwnerExitFanoutRejection {
+        &self.rejection
+    }
+
+    /// Recover the intact replacement reason and exact rejection.
+    pub fn into_parts(self) -> (OwnedTerm, ReplacementOwnerExitFanoutRejection) {
+        (self.reason, self.rejection)
+    }
+}
+
 /// One exact destination-ordered fanout of immutable owned-term cohorts.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -341,6 +456,119 @@ impl ExactSizeIterator for OwnedTermFanoutIntoIter {}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl std::iter::FusedIterator for OwnedTermFanoutIntoIter {}
+
+/// Duplicate one sealed replacement reason into exact one-role exit cohorts.
+///
+/// Deferred Rust-host terminal producers can replace a previously prepared
+/// owner-exit reason after the source process heap is no longer available.
+/// This purpose-bound boundary accepts only one role per destination. Existing
+/// trace-label roles remain owned by the prepared transaction and are not
+/// detached or cloned again.
+///
+/// Every destination vector and the outer fanout vector are reserved before
+/// the source reason is consumed. The terminal phase clones only the opaque
+/// immutable owner capability and moves the original into the final cohort;
+/// it performs no allocation and exposes no term view or process heap.
+/// Resource owners remain valid local carriers through the shared backing.
+/// Match contexts and non-values cannot enter [`OwnedTerm`].
+///
+/// # Errors
+///
+/// Returns the intact reason with an empty-destination, non-singular arity, or
+/// exact-storage rejection. No error publishes a destination cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn fanout_replacement_owner_exit_reason(
+    reason: OwnedTerm,
+    destination_arities: &[core::num::NonZeroUsize],
+) -> Result<OwnedTermFanout, ReplacementOwnerExitFanoutFailure> {
+    let reject = |reason, rejection| ReplacementOwnerExitFanoutFailure { reason, rejection };
+    if destination_arities.is_empty() {
+        return Err(reject(
+            reason,
+            ReplacementOwnerExitFanoutRejection::EmptyDestinations,
+        ));
+    }
+    for (destination, arity) in destination_arities.iter().copied().enumerate() {
+        if arity.get() != 1 {
+            return Err(reject(
+                reason,
+                ReplacementOwnerExitFanoutRejection::DestinationArity {
+                    destination,
+                    requested: arity.get(),
+                },
+            ));
+        }
+    }
+
+    if take_replacement_owner_exit_fanout_storage_fault(
+        ReplacementOwnerExitFanoutStorageFault::Destinations,
+    ) {
+        return Err(reject(reason, ReplacementOwnerExitFanoutRejection::Storage));
+    }
+    let mut destinations = Vec::new();
+    if destinations
+        .try_reserve_exact(destination_arities.len())
+        .is_err()
+        || destinations.capacity() != destination_arities.len()
+    {
+        return Err(reject(reason, ReplacementOwnerExitFanoutRejection::Storage));
+    }
+    for _ in destination_arities {
+        if take_replacement_owner_exit_fanout_storage_fault(
+            ReplacementOwnerExitFanoutStorageFault::DestinationRole,
+        ) {
+            return Err(reject(reason, ReplacementOwnerExitFanoutRejection::Storage));
+        }
+        let storage = match OwnedTermCohort::reserve_exact_storage(1) {
+            Ok(storage) => storage,
+            Err(_) => {
+                return Err(reject(reason, ReplacementOwnerExitFanoutRejection::Storage));
+            }
+        };
+        destinations.push(storage);
+    }
+
+    if take_replacement_owner_exit_fanout_storage_fault(
+        ReplacementOwnerExitFanoutStorageFault::Cohorts,
+    ) {
+        return Err(reject(reason, ReplacementOwnerExitFanoutRejection::Storage));
+    }
+    let mut cohorts = Vec::new();
+    if cohorts
+        .try_reserve_exact(destination_arities.len())
+        .is_err()
+        || cohorts.capacity() != destination_arities.len()
+    {
+        return Err(reject(reason, ReplacementOwnerExitFanoutRejection::Storage));
+    }
+
+    // All fallible work ends above this line. Clone only the sealed owner and
+    // move the original into the final preallocated one-role destination.
+    let mut source = Some(reason);
+    let last = destinations.len() - 1;
+    for (destination, mut storage) in destinations.into_iter().enumerate() {
+        let role = if destination == last {
+            source
+                .take()
+                .expect("the final replacement destination owns the source")
+        } else {
+            source
+                .as_ref()
+                .expect("the replacement source lives through the final destination")
+                .clone()
+        };
+        storage.push(role);
+        let cohort = OwnedTermCohort::from_preallocated(storage)
+            .expect("one preallocated role from one sealed owner is one cohort");
+        cohorts.push(cohort);
+    }
+    debug_assert!(source.is_none());
+    debug_assert_eq!(cohorts.len(), destination_arities.len());
+    Ok(OwnedTermFanout {
+        cohorts: cohorts.into_boxed_slice(),
+    })
+}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum ProcessOwnedTermProjection {

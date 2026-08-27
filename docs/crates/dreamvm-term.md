@@ -300,6 +300,16 @@ owns a portable immediate or one selected unique Fragment root and is consumed
 by transfer, installation, sharing, or retirement. None of these types exposes
 an execution word, Fragment coordinate, manifest entry, or RegionSet owner.
 
+One upper GC boundary may duplicate the opaque shared owner for a deferred
+Rust-host panic replacement, but it cannot inspect or rebuild the value. That
+boundary reserves all exact one-role destination storage before consuming the
+source and moves the original owner into the final cohort. Compound aliases,
+local and external identity, and contained lifecycle owners therefore remain
+properties of the same sealed backing. Resource terms remain valid local
+carriers and retire once after the final cohort. Match contexts and non-values
+cannot enter `OwnedTerm`, so the replacement path creates no private-term
+escape or general semantic clone API.
+
 The selected wire boundary consumes `OwnedTerm` through one doc-hidden semantic
 visitor. Its balanced value stream covers every public BEAM term family while
 keeping Fragment roots, manifests, execution words, and owner leases private.

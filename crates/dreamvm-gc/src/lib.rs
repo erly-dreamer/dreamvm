@@ -152,6 +152,8 @@ pub use heap::{
     ProcessRegionPersistentMapSnapshotStep, ProcessRegionRootAdmission,
     ProcessRegionTermBuildCommit, ProcessRegionTermBuildPreparationFailure,
     ProcessRegionTermBuilder, ProcessTermScope, RegionSetGcCommit,
+    ReplacementOwnerExitFanoutFailure, ReplacementOwnerExitFanoutRejection,
+    fanout_replacement_owner_exit_reason,
 };
 
 /// Restores process-arena and allocation-pressure thread-local state on drop.

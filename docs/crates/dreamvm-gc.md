@@ -91,6 +91,16 @@ detaches one value or one shared-backing cohort, and unpacks an opaque built
 tuple into a fixed unpublished output array only after validating its complete
 shape. These helpers expose no execution word beyond caller-owned slots.
 
+After a Rust-host terminal has deferred, its process heap is no longer the
+authority for a later terminal-producer panic. The purpose-bound
+`fanout_replacement_owner_exit_reason` boundary consumes that one sealed
+`OwnedTerm`, requires a nonempty destination census of one-role cohorts, and
+pre-reserves every destination plus the outer fanout before cloning any owner.
+Allocation or schema rejection returns the intact reason. Success preserves
+the caller's exact destination order and performs no allocation after the
+source is consumed. Existing trace-label roles remain in the prepared
+owner-exit transaction and never enter this replacement fanout.
+
 Message detachment retains the source-resident positive-integer
 classification needed by I/O geometry replies beside the selected detached
 body. The classification is complete before immutable ownership leaves the
