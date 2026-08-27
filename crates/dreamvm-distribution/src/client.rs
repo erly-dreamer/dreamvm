@@ -4062,6 +4062,75 @@ mod tests {
         server.await.unwrap();
     }
 
+    // The scheduler-inbox route owns the complete modern unlink response. It
+    // retires connection relationship state, publishes one process event, and
+    // emits one wire acknowledgement without a later process-side duplicate.
+    #[tokio::test]
+    async fn scheduler_inbox_unlink_retires_pair_and_emits_one_ack() {
+        use std::time::Duration;
+
+        let (mut peer, mut server_connection) = connected_test_peer().await;
+        let atom_table = Arc::new(AtomTable::default());
+        let domain = distributed_identity("unlink-target-client@127.0.0.1", 1);
+        let local = domain.mint_pid(11, 0).unwrap();
+        let remote = ErlPid::new(Atom::known("server@127.0.0.1"), 22, 0, 2);
+        peer.dist_links.insert(local.clone(), remote.clone());
+        let (inbox, receiver) = DistInbox::new_in_domain(domain);
+
+        let outcome = peer
+            .route_events_to_inbox(
+                vec![DistEvent::Message(Box::new(DistMessage::UnlinkId {
+                    id: 37,
+                    from: remote.clone(),
+                    to: local.to_erly(),
+                }))],
+                &inbox,
+                &atom_table,
+            )
+            .await
+            .expect("route one scheduler-inbox unlink");
+
+        assert_eq!(outcome.routed, 1);
+        assert!(!peer.dist_links.contains(&local, &remote));
+        assert!(matches!(
+            receiver.drain().as_slice(),
+            [DreamDistEvent::Unlink { to, from, id }]
+                if to == &local && from.to_erly() == remote && *id == 37
+        ));
+
+        let mut messages = Vec::new();
+        for _ in 0..8 {
+            for event in server_connection
+                .poll_with_timeout(Duration::from_millis(250))
+                .await
+                .expect("poll unlink acknowledgement")
+            {
+                if let DistEvent::Message(message) = event {
+                    messages.push(*message);
+                }
+            }
+            if !messages.is_empty() {
+                break;
+            }
+        }
+        assert!(matches!(
+            messages.as_slice(),
+            [DistMessage::UnlinkIdAck { id, from, to }]
+                if *id == 37 && from == &local.to_erly() && to == &remote
+        ));
+
+        let duplicate = server_connection
+            .poll_with_timeout(Duration::from_millis(250))
+            .await
+            .expect("poll for a duplicate unlink acknowledgement")
+            .into_iter()
+            .any(|event| matches!(event, DistEvent::Message(_)));
+        assert!(
+            !duplicate,
+            "one inbound unlink emits exactly one acknowledgement"
+        );
+    }
+
     // A peer that sends UNLINK_ID and immediately closes produces a poll batch
     // carrying both the message and a `Closed` event. Routing the message tries
     // to write the optimistic UNLINK_ID_ACK to the now-dead socket; that write

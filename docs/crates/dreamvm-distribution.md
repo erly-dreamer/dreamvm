@@ -145,6 +145,14 @@ records left afterward participate in the ordinary actual-reason exit fanout.
 must drain `take_pending_dist_relationship_noprocs` and call the matching
 `PeerConnection` helpers before `notify_local_exit`.
 
+The modern nonzero `UNLINK_ID` acknowledgement remains connection-owned. The
+connection retires the exact `(local, remote)` link pair before handing the
+unlink event to the scheduler, then emits one `UNLINK_ID_ACK` after the event
+is accepted by the persistent inbox. The scheduler applies the local unlink
+but emits no second acknowledgement, including when a later process exit
+releases that queued signal. A future process-owned cutover must migrate both
+the live and exit-queued paths together rather than add an exit-only carrier.
+
 The local side of a connection's link and monitor tables retains a
 provenance-bearing DREAM pid and derives its `(id, serial)` key only after
 validating the receiving VM domain. The remote side keeps its complete node,
