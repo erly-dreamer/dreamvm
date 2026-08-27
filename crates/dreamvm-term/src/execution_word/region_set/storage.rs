@@ -1431,6 +1431,11 @@ impl OwnedBinaryBytes {
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         Self { bytes }
     }
+
+    /// Consume the sealed payload at a private term-kernel build boundary.
+    pub(in crate::execution_word) fn into_vec(self) -> Vec<u8> {
+        self.bytes
+    }
 }
 
 /// Move-only host bytes for one exact destination-scoped BEAM bitstring.

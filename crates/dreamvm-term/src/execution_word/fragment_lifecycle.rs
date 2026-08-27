@@ -237,7 +237,7 @@ fn inject_post_join_lifecycle_fault() {
 }
 
 #[cfg(test)]
-fn arm_shared_root_publication_fault_after(published: usize) {
+pub(super) fn arm_shared_root_publication_fault_after(published: usize) {
     SHARED_ROOT_PUBLICATION_FAULT_AFTER.with(|armed| {
         assert!(
             armed.replace(Some(published)).is_none(),
@@ -530,6 +530,15 @@ impl ModuleLiteralManifestEntry {
 }
 
 impl RegionSetDetachBinaryManifestEntry {
+    pub(super) fn try_from_prepared_bytes(
+        bytes: Vec<u8>,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<Self, triomphe::AllocError> {
+        BinaryOwnerLease::try_from_prepared_bytes(bytes)
+            .map(|owner| Self::new(owner, segment, lease_word_offset))
+    }
+
     pub(super) const fn new(
         owner: BinaryOwnerLease,
         segment: SegmentId,

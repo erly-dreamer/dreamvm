@@ -29,8 +29,9 @@ use core::marker::PhantomData;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use crate::binary_storage::BINARY_SYSTEM_LIMIT_BITS;
 use crate::{AtomIndex, VmIdentityDomain, atom_registry};
 
 use super::fragment_lifecycle::{
@@ -38,10 +39,11 @@ use super::fragment_lifecycle::{
     RegionSetDetachBinaryManifestEntry,
 };
 use super::{
-    DetachedTerm, FragmentBuildRejection, FragmentObjectShape, FragmentRootShape,
-    FragmentStorageWordError, LocalFragmentBuilding, ObjectKind, SealedUniqueFragment, SegmentId,
-    StructuralFragmentSealRejection, ValidatedFragmentStorageProof, WordCount, WordOffset,
-    execution_word_proof,
+    BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, DetachedTerm, FragmentBuildRejection,
+    FragmentObjectShape, FragmentReferenceKind, FragmentRootShape, FragmentStorageWordError,
+    LocalFragmentBuilding, ObjectKind, OwnedBinaryBytes, OwnedTerm, OwnedTermPublicationRejection,
+    SealedUniqueFragment, SegmentId, StructuralFragmentSealRejection,
+    ValidatedFragmentStorageProof, WordCount, WordOffset, execution_word_proof,
 };
 
 /// Why one destination-scoped two-atom return value could not be detached.
@@ -91,6 +93,53 @@ impl fmt::Display for TrapTuple2BuildRejection {
 
 impl std::error::Error for TrapTuple2BuildRejection {}
 
+/// Why one destination-scoped `{rust_panic, Binary}` owner could not be built.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RustPanicReasonBuildRejection {
+    /// The supplied byte extent exceeds the VM binary system limit.
+    Capacity,
+    /// Exact candidate or binary-owner storage could not be reserved.
+    Allocation,
+    /// A canonical Fragment word could not be encoded.
+    Word(FragmentStorageWordError),
+    /// The private structural proof rejected before Fragment admission.
+    Structural(StructuralFragmentSealRejection),
+    /// The VM-local Fragment domain rejected publication.
+    Fragment(FragmentBuildRejection),
+    /// The sole declared tuple root unexpectedly failed exact resolution.
+    RootResolution,
+    /// The sealed unique root could not enter move-only owned authority.
+    Publication(OwnedTermPublicationRejection),
+}
+
+impl fmt::Display for RustPanicReasonBuildRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capacity => formatter.write_str("Rust panic binary exceeds the system limit"),
+            Self::Allocation => {
+                formatter.write_str("Rust panic reason candidate storage is unavailable")
+            }
+            Self::Word(rejection) => {
+                write!(formatter, "Fragment word encoding rejected: {rejection:?}")
+            }
+            Self::Structural(rejection) => {
+                write!(
+                    formatter,
+                    "Fragment structural seal rejected: {rejection:?}"
+                )
+            }
+            Self::Fragment(rejection) => write!(formatter, "{rejection}"),
+            Self::RootResolution => {
+                formatter.write_str("the sealed Rust panic reason root is not resolvable")
+            }
+            Self::Publication(rejection) => write!(formatter, "{rejection}"),
+        }
+    }
+}
+
+impl std::error::Error for RustPanicReasonBuildRejection {}
+
 fn trap_tuple_exact_vec<T>(len: usize) -> Result<Vec<T>, TrapTuple2BuildRejection> {
     let mut values = Vec::new();
     values
@@ -107,6 +156,28 @@ enum TrapTuple2BuildFault {
     None,
     #[cfg(test)]
     BeforeFragmentPublication,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RustPanicReasonBuildFault {
+    None,
+    #[cfg(test)]
+    BeforeCandidateAllocation,
+    #[cfg(test)]
+    BeforeFragmentPublication,
+    #[cfg(test)]
+    BeforeRootPublication,
+}
+
+fn rust_panic_exact_vec<T>(len: usize) -> Result<Vec<T>, RustPanicReasonBuildRejection> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| RustPanicReasonBuildRejection::Allocation)?;
+    if values.capacity() != len {
+        return Err(RustPanicReasonBuildRejection::Allocation);
+    }
+    Ok(values)
 }
 
 /// Publication state of one VM term domain.
@@ -660,6 +731,189 @@ impl SchedulerTermLease {
             .map_err(|_| TrapTuple2BuildRejection::RootResolution)
     }
 
+    /// Build one same-VM owned `{rust_panic, Binary}` reason.
+    ///
+    /// The fixed tag uses the canonical known atom. The message is consumed
+    /// directly into one private Fragment: values through 512 bits use the
+    /// inline binary layout, while larger values retain one exact binary
+    /// manifest owner. No process heap or RegionSet owner participates.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed capacity, allocation, structural, domain, root, or
+    /// owned-publication rejection before an owned reason is returned.
+    #[doc(hidden)]
+    pub fn build_rust_panic_reason(
+        &self,
+        message: OwnedBinaryBytes,
+    ) -> Result<OwnedTerm, RustPanicReasonBuildRejection> {
+        self.build_rust_panic_reason_inner(message, RustPanicReasonBuildFault::None)
+    }
+
+    #[cfg(test)]
+    fn build_rust_panic_reason_with_fault(
+        &self,
+        message: OwnedBinaryBytes,
+        fault: RustPanicReasonBuildFault,
+    ) -> Result<OwnedTerm, RustPanicReasonBuildRejection> {
+        self.build_rust_panic_reason_inner(message, fault)
+    }
+
+    fn build_rust_panic_reason_inner(
+        &self,
+        message: OwnedBinaryBytes,
+        fault: RustPanicReasonBuildFault,
+    ) -> Result<OwnedTerm, RustPanicReasonBuildRejection> {
+        self.validate_fragment_heap_copy_open()
+            .map_err(|rejection| {
+                RustPanicReasonBuildRejection::Fragment(match rejection {
+                    TermDomainClockRejection::Closing | TermDomainClockRejection::Terminal => {
+                        FragmentBuildRejection::DomainClosed
+                    }
+                    TermDomainClockRejection::VmIdentityTerminal => {
+                        FragmentBuildRejection::VmTerminal
+                    }
+                    _ => FragmentBuildRejection::DomainClosed,
+                })
+            })?;
+
+        static RUST_PANIC_ATOM_INDEX: OnceLock<u32> = OnceLock::new();
+        let rust_panic_atom = *RUST_PANIC_ATOM_INDEX.get_or_init(|| {
+            atom_registry::intern_atom(&erly_symbols::Atom::known("rust_panic")).index()
+        });
+        let bytes = message.into_vec();
+        let bit_len = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(RustPanicReasonBuildRejection::Capacity)?;
+        if bit_len > BINARY_SYSTEM_LIMIT_BITS {
+            return Err(RustPanicReasonBuildRejection::Capacity);
+        }
+        #[cfg(test)]
+        if fault == RustPanicReasonBuildFault::BeforeCandidateAllocation {
+            return Err(RustPanicReasonBuildRejection::Allocation);
+        }
+
+        let proof = execution_word_proof();
+        let segment_id =
+            SegmentId::new(1).expect("one is a canonical private Rust panic segment identity");
+        let tuple_offset =
+            WordOffset::new(0).expect("zero is a canonical private Rust panic root offset");
+        let binary_offset = WordOffset::new(3).expect("the binary follows the three-word tuple");
+        let inline = bit_len <= 512;
+        let data_words = if inline { bytes.len().div_ceil(8) } else { 0 };
+        let binary_words = if inline {
+            3_usize
+                .checked_add(data_words)
+                .ok_or(RustPanicReasonBuildRejection::Capacity)?
+        } else {
+            5
+        };
+        let word_len = 3_usize
+            .checked_add(binary_words)
+            .ok_or(RustPanicReasonBuildRejection::Capacity)?;
+        let extent = u64::try_from(word_len)
+            .ok()
+            .and_then(|len| WordCount::new(len).ok())
+            .ok_or(RustPanicReasonBuildRejection::Capacity)?;
+
+        let mut words = rust_panic_exact_vec(word_len)?;
+        let mut starts = rust_panic_exact_vec(2)?;
+        let mut segments = rust_panic_exact_vec(1)?;
+        let mut roots = rust_panic_exact_vec(1)?;
+        let mut manifest_entries = rust_panic_exact_vec(usize::from(!inline))?;
+
+        words.push(
+            proof
+                .fragment_header(ObjectKind::Tuple, 2)
+                .map_err(RustPanicReasonBuildRejection::Word)?,
+        );
+        words.push(
+            proof
+                .fragment_atom(rust_panic_atom)
+                .map_err(RustPanicReasonBuildRejection::Word)?,
+        );
+        words.push(proof.fragment_local(FragmentReferenceKind::Boxed, segment_id, binary_offset));
+
+        if inline {
+            words.push(
+                proof
+                    .fragment_header(
+                        ObjectKind::Binary,
+                        u64::try_from(2 + data_words)
+                            .map_err(|_| RustPanicReasonBuildRejection::Capacity)?,
+                    )
+                    .map_err(RustPanicReasonBuildRejection::Word)?,
+            );
+            words.push(proof.fragment_bigint_limb(BINARY_WINDOW_INLINE));
+            words.push(proof.fragment_bigint_limb(bit_len));
+            for chunk in bytes.chunks(8) {
+                let mut packed = [0_u8; 8];
+                packed[..chunk.len()].copy_from_slice(chunk);
+                words.push(proof.fragment_bigint_limb(u64::from_be_bytes(packed)));
+            }
+        } else {
+            words.push(
+                proof
+                    .fragment_header(ObjectKind::Binary, 4)
+                    .map_err(RustPanicReasonBuildRejection::Word)?,
+            );
+            words.push(proof.fragment_bigint_limb(BINARY_WINDOW_LEASED));
+            words.push(proof.fragment_bigint_limb(bit_len));
+            words.push(proof.fragment_bigint_limb(0));
+            words.push(proof.fragment_bigint_limb(1));
+            let lease_word_offset =
+                WordOffset::new(7).expect("the leased owner ID is the final Rust panic word");
+            manifest_entries.push(
+                RegionSetDetachBinaryManifestEntry::try_from_prepared_bytes(
+                    bytes,
+                    segment_id,
+                    lease_word_offset,
+                )
+                .map_err(|_| RustPanicReasonBuildRejection::Allocation)?,
+            );
+        }
+
+        starts.push(proof.fragment_object_start(tuple_offset, FragmentObjectShape::Tuple));
+        starts.push(proof.fragment_object_start(binary_offset, FragmentObjectShape::Binary));
+        segments.push(proof.structural_fragment_segment(segment_id, extent, words, starts));
+        roots.push(proof.fragment_root_location(
+            FragmentRootShape::Boxed,
+            segment_id,
+            tuple_offset,
+        ));
+        let candidate = proof.fragment_storage_seal_candidate(segments, roots);
+        let (validated, _) = candidate
+            .seal()
+            .map_err(|error| RustPanicReasonBuildRejection::Structural(error.reason()))?
+            .into_parts();
+        let entries = manifest_entries.into_boxed_slice();
+        let fragment = match fault {
+            RustPanicReasonBuildFault::None => self
+                .seal_region_set_detach(validated, entries)
+                .map_err(RustPanicReasonBuildRejection::Fragment)?,
+            #[cfg(test)]
+            RustPanicReasonBuildFault::BeforeCandidateAllocation
+            | RustPanicReasonBuildFault::BeforeRootPublication => self
+                .seal_region_set_detach(validated, entries)
+                .map_err(RustPanicReasonBuildRejection::Fragment)?,
+            #[cfg(test)]
+            RustPanicReasonBuildFault::BeforeFragmentPublication => self
+                .seal_region_set_detach_publication_fault(validated, entries)
+                .map_err(RustPanicReasonBuildRejection::Fragment)?,
+        };
+        let detached = fragment
+            .into_detached_root(0)
+            .map_err(|_| RustPanicReasonBuildRejection::RootResolution)?;
+        #[cfg(test)]
+        if fault == RustPanicReasonBuildFault::BeforeRootPublication {
+            super::fragment_lifecycle::arm_shared_root_publication_fault_after(1);
+        }
+        detached
+            .into_owned()
+            .map_err(RustPanicReasonBuildRejection::Publication)
+    }
+
     pub(super) fn seal_region_set_detach(
         &self,
         proof: ValidatedFragmentStorageProof,
@@ -1143,8 +1397,58 @@ impl PublicationTargetMarker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::VmIdentityRuntimeOwner;
+    use crate::{
+        OwnedTermVisitEvent, OwnedTermVisitFailure, OwnedTermVisitor, VmIdentityRuntimeOwner,
+    };
     use erly_symbols::Atom;
+
+    struct RustPanicReasonVisitor {
+        stage: u8,
+        bytes: Option<Vec<u8>>,
+    }
+
+    impl OwnedTermVisitor for RustPanicReasonVisitor {
+        type Error = &'static str;
+
+        fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+            match (self.stage, event) {
+                (0, OwnedTermVisitEvent::BeginTuple { arity: 2 }) => self.stage = 1,
+                (1, OwnedTermVisitEvent::Atom(atom)) if atom.as_str() == "rust_panic" => {
+                    self.stage = 2;
+                }
+                (
+                    2,
+                    OwnedTermVisitEvent::Binary {
+                        bytes,
+                        tail_bits: 0,
+                    },
+                ) => {
+                    self.bytes = Some(bytes);
+                    self.stage = 3;
+                }
+                (3, OwnedTermVisitEvent::End) => self.stage = 4,
+                _ => return Err("unexpected Rust panic reason event"),
+            }
+            Ok(())
+        }
+    }
+
+    fn consume_rust_panic_reason(reason: OwnedTerm) -> Vec<u8> {
+        let mut visitor = RustPanicReasonVisitor {
+            stage: 0,
+            bytes: None,
+        };
+        reason
+            .visit_consuming(&mut visitor)
+            .unwrap_or_else(|failure| match failure {
+                OwnedTermVisitFailure::Visitor(message) => panic!("{message}"),
+                _ => panic!("Rust panic reason lost its sealed semantic contract"),
+            });
+        assert_eq!(visitor.stage, 4);
+        visitor
+            .bytes
+            .expect("the exact Rust panic binary must be visited")
+    }
 
     #[test]
     fn domain_owner_is_shareable_and_scheduler_lease_is_movable() {
@@ -1372,5 +1676,116 @@ mod tests {
             before_closed,
             "the closed-domain preflight must reject before structural or Fragment work"
         );
+    }
+
+    #[test]
+    fn rust_panic_reason_builder_preserves_inline_and_leased_bytes() {
+        let vm = VmIdentityDomain::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(vm);
+        let (_owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+
+        for len in [0_usize, 7, 64, 65, 256] {
+            let expected = (0..len)
+                .map(|index| u8::try_from(index % 251).unwrap())
+                .collect::<Vec<_>>();
+            let before = lease.fragment_lifecycle_snapshot_for_test();
+            let reason = lease
+                .build_rust_panic_reason(OwnedBinaryBytes::from_vec(expected.clone()))
+                .unwrap();
+            let live = lease.fragment_lifecycle_snapshot_for_test();
+            assert_eq!(live.builds, before.builds + 1);
+            assert_eq!(live.seals, before.seals + 1);
+            assert_eq!(live.live_registrations, before.live_registrations + 1);
+            assert_eq!(
+                live.live_manifest_retained_binary_bytes,
+                before.live_manifest_retained_binary_bytes
+                    + if len > 64 {
+                        u64::try_from(len).unwrap()
+                    } else {
+                        0
+                    }
+            );
+            assert_eq!(consume_rust_panic_reason(reason), expected);
+            let retired = lease.fragment_lifecycle_snapshot_for_test();
+            assert_eq!(retired.live_registrations, before.live_registrations);
+            assert_eq!(
+                retired.live_manifest_retained_binary_bytes,
+                before.live_manifest_retained_binary_bytes
+            );
+            assert_eq!(retired.retirements, before.retirements + 1);
+        }
+    }
+
+    #[test]
+    fn rust_panic_reason_builder_faults_retire_every_private_owner() {
+        let vm = VmIdentityDomain::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(vm);
+        let (owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+
+        let before_allocation = lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(
+            lease
+                .build_rust_panic_reason_with_fault(
+                    OwnedBinaryBytes::from_vec(vec![0x41; 7]),
+                    RustPanicReasonBuildFault::BeforeCandidateAllocation,
+                )
+                .unwrap_err(),
+            RustPanicReasonBuildRejection::Allocation
+        );
+        assert_eq!(
+            lease.fragment_lifecycle_snapshot_for_test(),
+            before_allocation
+        );
+
+        crate::binary_storage::arm_prepared_owner_allocation_fault();
+        assert_eq!(
+            lease
+                .build_rust_panic_reason(OwnedBinaryBytes::from_vec(vec![0x42; 65]))
+                .unwrap_err(),
+            RustPanicReasonBuildRejection::Allocation
+        );
+        assert_eq!(
+            lease.fragment_lifecycle_snapshot_for_test(),
+            before_allocation,
+            "binary-owner allocation failure must precede Fragment publication"
+        );
+
+        assert_eq!(
+            lease
+                .build_rust_panic_reason_with_fault(
+                    OwnedBinaryBytes::from_vec(vec![0x43; 65]),
+                    RustPanicReasonBuildFault::BeforeFragmentPublication,
+                )
+                .unwrap_err(),
+            RustPanicReasonBuildRejection::Fragment(FragmentBuildRejection::VmTerminal)
+        );
+        let after_fragment_fault = lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(after_fragment_fault.live_registrations, 0);
+        assert_eq!(after_fragment_fault.live_manifest_retained_binary_bytes, 0);
+
+        assert_eq!(
+            lease
+                .build_rust_panic_reason_with_fault(
+                    OwnedBinaryBytes::from_vec(vec![0x44; 64]),
+                    RustPanicReasonBuildFault::BeforeRootPublication,
+                )
+                .unwrap_err(),
+            RustPanicReasonBuildRejection::Publication(OwnedTermPublicationRejection::Roots(
+                crate::SharedRootPublicationRejection::FaultInjected,
+            ))
+        );
+        let after_root_fault = lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(after_root_fault.live_registrations, 0);
+        assert_eq!(after_root_fault.live_manifest_retained_binary_bytes, 0);
+
+        owner.begin_close();
+        let before_closed = lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(
+            lease
+                .build_rust_panic_reason(OwnedBinaryBytes::from_vec(vec![0x45; 5]))
+                .unwrap_err(),
+            RustPanicReasonBuildRejection::Fragment(FragmentBuildRejection::DomainClosed)
+        );
+        assert_eq!(lease.fragment_lifecycle_snapshot_for_test(), before_closed);
     }
 }

@@ -304,6 +304,15 @@ uses the same atomic multi-backing import batch. The one-backing cohort law
 remains unchanged; the GC layer delays consuming the separate owners until its
 complete holder root inventory and exact root scratch are ready.
 
+The scheduler term lease also owns the narrow host-panic reason constructor.
+It consumes sealed host bytes directly into one private
+`{rust_panic, Binary}` Fragment and returns its sole root as `OwnedTerm`.
+Messages through 512 bits use the inline binary layout. Larger messages retain
+one exact leased binary manifest owner. This path neither creates a process
+heap nor borrows a RegionSet owner, so deferred host-terminal retry can retain
+the bounded host DTO until the direct build and owner-exit replacement both
+succeed.
+
 One upper GC boundary may duplicate the opaque shared owner for a deferred
 Rust-host panic replacement, but it cannot inspect or rebuild the value. That
 boundary reserves all exact one-role destination storage before consuming the

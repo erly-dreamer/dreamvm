@@ -94,9 +94,10 @@ pub use term_domain::{
     ModuleLiteralActivationRejection, ModuleLiteralAtomResolver, ModuleLiteralInput,
     ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
     ModuleLiteralValuePreparationRejection, PreparedModuleLiteralValue,
-    PreparedModuleLiteralValueBatch, RegionOwnerGeneration, SchedulerTermLease,
-    SchedulerTermLeaseRejection, TermDomainClockRejection, TermDomainLifecycleSnapshot,
-    TermDomainOwner, TermPublicationPhase, TermScopeEpoch, TrapTuple2BuildRejection,
+    PreparedModuleLiteralValueBatch, RegionOwnerGeneration, RustPanicReasonBuildRejection,
+    SchedulerTermLease, SchedulerTermLeaseRejection, TermDomainClockRejection,
+    TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationPhase, TermScopeEpoch,
+    TrapTuple2BuildRejection,
 };
 
 const TAG_BITS: u32 = 3;
