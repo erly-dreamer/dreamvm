@@ -85,8 +85,8 @@ pub use stack_trace::{Location, StackFrame, StackTrace};
 ///
 /// The future owns no process-local term. It resolves to a consuming recipe
 /// that runs only after the scheduler rejoins the exact destination process.
-/// Owned return and exception completions remain unavailable until the
-/// resident exception holder has joined the same atomic install transaction.
+/// Owned return and exception values remain inside that recipe until the
+/// scheduler installs them through the exact resident transaction.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub type TrapFuture =

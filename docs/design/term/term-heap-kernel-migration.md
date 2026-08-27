@@ -2495,7 +2495,7 @@ work.
   [holder inventory](execution-word-holder-inventory.md) must be ready to
   change in the same 5b holder slice.
 - The exhaustive `DetachedTerm` signal conversion, closed resident mailbox
-  form, owned trap completion, resume-recipe protocol, and zero-root mailbox
+  form, owned payloads inside the one trap-resume recipe, and zero-root mailbox
   resume contract must replace their raw and procedural boundaries in that
   same 5b slice.
 - `FiberPark::MultiCall` replies and server-down reasons and `FiberDeliver` eval

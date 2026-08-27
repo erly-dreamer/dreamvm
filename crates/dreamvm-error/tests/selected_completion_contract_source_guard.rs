@@ -89,6 +89,30 @@ fn selected_destination_build_adapters_share_one_consuming_recipe() {
 }
 
 #[test]
+fn selected_owned_payloads_use_standard_consuming_recipes() {
+    let resume = source(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resume.rs"));
+
+    for required in [
+        "enum OwnedCompletionRecipe {",
+        "Return(OwnedTerm),",
+        "Raise(OwnedException),",
+        "Self::Return(value) => context.return_owned_term(value)",
+        "Self::Raise(exception) => context.raise_owned_exception(exception)",
+        "pub fn return_owned(value: OwnedTerm) -> Box<dyn ResumeRecipe + Send>",
+        "pub fn raise_owned(exception: OwnedException) -> Box<dyn ResumeRecipe + Send>",
+    ] {
+        assert!(
+            resume.contains(required),
+            "missing owned completion recipe law: {required}"
+        );
+    }
+    assert!(
+        !resume.contains("TrapCompletion::"),
+        "owned payload adapters must not restore a second completion arm"
+    );
+}
+
+#[test]
 fn selected_yielding_continuations_retain_only_root_identifiers() {
     let error = source(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"));
     let root_id = lexical_section(

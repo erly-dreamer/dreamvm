@@ -603,12 +603,12 @@ recipe constructors. `trap_blocking_resume_with` additionally retains
 cooperative cancellation. A ready slot becomes exactly
 `TrapCompletion::Resume`; a producer that dies without publishing selects the
 caller's dead-worker recipe. Dropping a blocking holder requests cancellation.
-Neither terminal arm can carry `Term`, `OffHeapTerm`, `ExecutionWord`, or an
-exception with process-local words. The recipe is consumed later under an
-explicit `ResumeContext` and `TermBuilder`, which owns result or exception
-installation. Ordinary rootless destination builds use the shared
-`dreamvm-error` completion adapter; the resources tests exercise that same
-consumer instead of defining a second recipe. The default build keeps its
+Neither the ready nor dead-worker recipe can carry `Term`, `OffHeapTerm`,
+`ExecutionWord`, or an exception with process-local words. The recipe is
+consumed later under an explicit `ResumeContext` and `TermBuilder`, which owns
+result or exception installation. Ordinary rootless destination builds use the
+shared `dreamvm-error` completion adapter; the resources tests exercise that
+same consumer instead of defining a second recipe. The default build keeps its
 existing public ABI and completion protocol.
 
 The process mailbox-await state owns its move-only recipe while parked. The

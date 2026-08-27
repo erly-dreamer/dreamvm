@@ -20,6 +20,17 @@ Design homes:
 - [term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md)
 - [runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md)
 
+## Completion-shape clarification
+
+`TrapCompletion` has one `Resume` arm. Complete `OwnedTerm` and
+`OwnedException` values remain payloads of the private standard recipes from
+`resume::return_owned` and `resume::raise_owned`; they are not sibling
+completion variants. This keeps every completion behind the same
+`ResumeContext` terminal latch and panic-containment boundary while preserving
+the direct owned-value and owned-exception installation transactions at the
+destination. A second completion arm would duplicate scheduler settlement
+without adding an ownership capability.
+
 ## ADR 0049 amendment
 
 ADR 0049 supersedes ADR 0046's nonselected tournament posture and selects
@@ -1157,9 +1168,9 @@ changes every arbitrary-term execution and durable holder together:
   cross-scheduler records, reply cells, and parked fiber multi-call replies and
   down reasons, plus owned fiber eval completion and the heap-only resident
   mailbox value with no `AttachedFragment` arm; and
-- the owned-completion or `ResumeRecipe` protocol for trap futures and mailbox
-  await resume, while yielding and deferred-builder process state remains
-  exact resident roots.
+- the one consuming resume-recipe protocol for trap futures, including owned
+  payloads, and mailbox await resume, while yielding and deferred-builder
+  process state remains exact resident roots.
 
 Every other family enters through an owner-level descriptor and exact scanner;
 missing coverage blocks the cut rather than rejecting a valid graph. The HAMT
