@@ -358,6 +358,32 @@ impl OwnedSeqTraceToken {
         Self { label, metadata }
     }
 
+    /// Build a deterministic selected wire token for cross-crate fixtures.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn fixture(
+        label: OwnedTerm,
+        serial_prev: i64,
+        serial_curr: i64,
+        sender: Option<dreamvm_term::Pid>,
+        send: bool,
+    ) -> Self {
+        Self {
+            label,
+            metadata: ResidentSeqTraceMetadata {
+                serial_prev,
+                serial_curr,
+                sender,
+                send,
+                recv: false,
+                print: false,
+                timestamp: false,
+                monotonic_timestamp: false,
+                strict_monotonic_timestamp: false,
+            },
+        }
+    }
+
     /// Consume the exact wire roles without exposing the owned label graph.
     #[doc(hidden)]
     pub fn into_wire_parts(

@@ -595,6 +595,7 @@ mod tests {
     /// liveness path) skips it, so no BEAM code can observe or route to it -- yet
     /// it is still a live alias entry.
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn channel_alias_is_not_a_pid_target() {
         let domain = VmIdentityDomain::new();
         let mut reg = AliasRegistry::new(domain.clone());
@@ -611,6 +612,7 @@ mod tests {
     /// (b) A reply sent to a channel alias reaches the channel, and taking the
     /// sender unregisters the alias in the same step.
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn channel_alias_receives_term_and_unregisters() {
         let sink: Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(Vec::new()));
         let domain = VmIdentityDomain::new();
@@ -638,6 +640,7 @@ mod tests {
 
     /// (c) A late second reply to a spent channel alias finds nothing and drops.
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn late_reply_to_spent_channel_alias_drops_silently() {
         let sink: Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(Vec::new()));
         let domain = VmIdentityDomain::new();
@@ -686,6 +689,7 @@ mod tests {
     /// Process exit sweeps only pid aliases; a channel alias has no owning
     /// process and survives `remove_owned_by`.
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn remove_owned_by_leaves_channel_aliases() {
         let domain = VmIdentityDomain::new();
         let mut reg = AliasRegistry::new(domain.clone());
@@ -704,6 +708,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn monitored_channel_reply_removes_monitor_index() {
         let domain = VmIdentityDomain::new();
         let mut reg = AliasRegistry::new(domain.clone());
@@ -724,6 +729,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn monitored_channel_target_exit_wins_once_with_exact_reason() {
         let sink: Arc<Mutex<Vec<Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>>>> =
             Arc::new(Mutex::new(Vec::new()));
@@ -756,6 +762,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn replacing_monitored_channel_removes_old_target_index() {
         let domain = VmIdentityDomain::new();
         let mut reg = AliasRegistry::new(domain.clone());
@@ -772,5 +779,69 @@ mod tests {
         assert!(reg.take_channel_monitors(&old_target).is_empty());
         assert_eq!(reg.get(&alias), Some(pid(&domain, 33)));
         assert!(reg.channel_monitors_by_target.is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_channel_alias_delivers_owned_reply_once() {
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let domain = VmIdentityDomain::new();
+        let mut reg = AliasRegistry::new(domain.clone());
+        let alias = alias_ref(&domain, 10);
+        let delivered_w = Arc::clone(&delivered);
+        reg.insert_channel(
+            alias.clone(),
+            CompletionSender::new_owned(move |term| {
+                delivered_w.lock().expect("sink lock").push(term)
+            }),
+        );
+
+        reg.take_channel(&alias)
+            .expect("first reply resolves")
+            .send_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known("reply")));
+
+        let delivered = delivered.lock().expect("sink lock");
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(
+            delivered[0].as_portable_atom(),
+            Some(&erly_symbols::Atom::known("reply"))
+        );
+        assert!(reg.take_channel(&alias).is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_monitored_channel_delivers_exact_owned_reason_once() {
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let domain = VmIdentityDomain::new();
+        let mut reg = AliasRegistry::new(domain.clone());
+        let alias = alias_ref(&domain, 11);
+        let target = pid(&domain, 34);
+        let delivered_w = Arc::clone(&delivered);
+        reg.insert_monitored_channel(
+            alias.clone(),
+            target.clone(),
+            CompletionSender::new_monitored_owned(move |result| {
+                delivered_w.lock().expect("sink lock").push(result)
+            }),
+        );
+
+        let mut senders = reg.take_channel_monitors(&target);
+        senders
+            .pop()
+            .expect("one monitor")
+            .server_down_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known("boom")));
+
+        let delivered = delivered.lock().expect("sink lock");
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(
+            delivered[0]
+                .as_ref()
+                .expect_err("target exit is an error")
+                .as_portable_atom(),
+            Some(&erly_symbols::Atom::known("boom"))
+        );
+        assert!(reg.take_channel(&alias).is_none());
+        assert!(reg.take_channel_monitors(&target).is_empty());
     }
 }
