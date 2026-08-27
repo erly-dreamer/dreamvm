@@ -10,6 +10,10 @@ description = "Runtime host for Rust services with DREAM process identity and ma
 default = ["beam"]
 native-processes = []
 beam = ["native-processes", "dep:dreamvm-bif-erlang"]
+term-heap-kernel-migration = [
+    "dreamvm-process/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

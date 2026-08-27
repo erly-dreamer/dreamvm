@@ -6,6 +6,11 @@ use dreamvm_process::{DirectoryGeneration, ExitReason};
 use dreamvm_rust_process::{DriveOutcome, DriveRustProcess, ExitDisposition};
 use dreamvm_term::{Pid, Term, VmIdentityDomain};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+type HostStoredExitReason = dreamvm_term::OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type HostStoredExitReason = Term;
+
 use crate::spawn_child::ChildDriveGate;
 
 /// One contained destructor or callback panic payload from a host attachment.
@@ -94,7 +99,7 @@ enum HostAttachmentPhase {
     TerminalPending {
         host: Box<dyn DriveRustProcess>,
         /// Exact reason selected when this immediate terminal began.
-        reason: Term,
+        reason: HostStoredExitReason,
         callback_panic: Option<HostPanic>,
     },
     /// The host selected a deferred exit and has already been dropped. The
@@ -103,7 +108,7 @@ enum HostAttachmentPhase {
         /// `None` exists only while an allocation-free phase transition owns
         /// the payload locally. A published deferred tombstone always carries
         /// the exact begin-time reason.
-        reason: Option<Term>,
+        reason: Option<HostStoredExitReason>,
         drop_panic: Option<HostPanic>,
     },
 }
@@ -118,14 +123,14 @@ pub(crate) enum DetachedHostAttachment {
         host: Box<dyn DriveRustProcess>,
         // Retain the exact selected reason through contained destruction. The
         // relationship walk already owns its cloned ExitReason by this point.
-        _reason: Term,
+        _reason: HostStoredExitReason,
         callback_panic: Option<HostPanic>,
     },
     DeferredTombstone {
         // Retain the exact begin-time reason until the composite close owns
         // attachment destruction. Selection reads the reason from the store
         // before the close claim, so the detached tail need only keep it live.
-        _reason: Term,
+        _reason: HostStoredExitReason,
         drop_panic: Option<HostPanic>,
     },
 }
@@ -753,6 +758,16 @@ impl HostAttachmentStore {
         })
     }
 
+    /// Refresh a pre-callback proof to the exact terminal phase retained by
+    /// the same key after an immediate or deferred callback.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn refresh_prepared_terminal_attachment(
+        &self,
+        prepared: &PreparedHostTerminalAttachment,
+    ) -> Option<PreparedHostTerminalAttachment> {
+        self.prepare_terminal_attachment(&prepared.pid, prepared.directory, prepared.key)
+    }
+
     /// Select a live host's terminal callback exactly once.
     ///
     /// `mark_exiting` runs after exact phase revalidation and before user code.
@@ -831,6 +846,86 @@ impl HostAttachmentStore {
         }
     }
 
+    /// Select one live host callback with two distinct move-only reason roles.
+    ///
+    /// The callback role crosses into the implementation. The attachment role
+    /// stays with the keyed terminal phase until physical resident close, so a
+    /// deferred callback cannot recreate or view the process-owned graph.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn select_terminal_exit_owned(
+        &mut self,
+        prepared: &PreparedHostTerminalAttachment,
+        callback_reason: dreamvm_process::SelectedRustHostCallbackReason,
+        attachment_reason: dreamvm_process::SelectedRustHostAttachmentReason,
+        force_immediate: bool,
+        mark_exiting: impl FnOnce(),
+    ) -> Result<HostTerminalSelection, ()> {
+        if prepared.phase != PreparedHostTerminalPhase::Live
+            || !prepared
+                .key
+                .matches(&self.identity_domain, &prepared.pid, prepared.directory)
+        {
+            return Err(());
+        }
+        let Some(index) = self.entries.iter().position(|entry| {
+            Self::entry_matches(entry, &prepared.pid, prepared.key)
+                && matches!(
+                    entry.phase.prepared_terminal_phase(),
+                    Some(PreparedHostTerminalPhase::Live)
+                )
+        }) else {
+            return Err(());
+        };
+
+        mark_exiting();
+        let phase = std::mem::replace(
+            &mut self.entries[index].phase,
+            HostAttachmentPhase::Closing {
+                reason: None,
+                drop_panic: None,
+            },
+        );
+        let mut host = match phase {
+            HostAttachmentPhase::Pending { host, .. }
+            | HostAttachmentPhase::ActiveGated { host, .. }
+            | HostAttachmentPhase::Active(host) => host,
+            HostAttachmentPhase::TerminalPending { .. } | HostAttachmentPhase::Closing { .. } => {
+                unreachable!("the exact live host phase was revalidated")
+            }
+        };
+        let callback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            host.exit_owned(callback_reason.into_owned())
+        }));
+        let attachment_reason = attachment_reason.into_owned();
+        match callback {
+            Ok(ExitDisposition::Deferred) if !force_immediate => {
+                let drop_panic =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(host))).err();
+                self.entries[index].phase = HostAttachmentPhase::Closing {
+                    reason: Some(attachment_reason),
+                    drop_panic,
+                };
+                Ok(HostTerminalSelection::Deferred)
+            }
+            Ok(ExitDisposition::Immediate | ExitDisposition::Deferred) => {
+                self.entries[index].phase = HostAttachmentPhase::TerminalPending {
+                    host,
+                    reason: attachment_reason,
+                    callback_panic: None,
+                };
+                Ok(HostTerminalSelection::Immediate)
+            }
+            Err(callback_panic) => {
+                self.entries[index].phase = HostAttachmentPhase::TerminalPending {
+                    host,
+                    reason: attachment_reason,
+                    callback_panic: Some(callback_panic),
+                };
+                Ok(HostTerminalSelection::Immediate)
+            }
+        }
+    }
+
     /// Retain a host-owned terminal request without calling its callback.
     ///
     /// `BeginHostedExit` is emitted by the drive task itself, so invoking
@@ -884,6 +979,7 @@ impl HostAttachmentStore {
 
     /// Return the exact begin-time reason retained by a deferred tombstone.
     #[allow(dead_code)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn exact_deferred_reason(
         &self,
         pid: &Pid,
@@ -909,6 +1005,7 @@ impl HostAttachmentStore {
 
     /// Read the exact begin-time reason selected by a prepared tombstone.
     #[allow(dead_code)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn prepared_deferred_reason(
         &self,
         prepared: &PreparedHostTerminalAttachment,
@@ -920,6 +1017,7 @@ impl HostAttachmentStore {
 
     /// Read the exact retained reason from either completed host terminal
     /// phase without moving its payload or tombstone.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn prepared_terminal_reason(
         &self,
         prepared: &PreparedHostTerminalAttachment,

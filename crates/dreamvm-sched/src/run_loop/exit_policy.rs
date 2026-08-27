@@ -247,6 +247,15 @@ impl Scheduler {
             crate::process_kernel::ResidentTerminalStart::Missing
             | crate::process_kernel::ResidentTerminalStart::Deferred => return,
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
+                let was_application_controller = prepared.was_application_controller();
+                self.finish_prepared_selected_process_immediately(
+                    prepared,
+                    was_application_controller,
+                );
+                return;
+            }
         };
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.finish_selected_process_immediately(pid, reason_term, selected);
@@ -272,6 +281,15 @@ impl Scheduler {
                 unreachable!("a host completion cannot defer again")
             }
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
+                let was_application_controller = prepared.was_application_controller();
+                self.finish_prepared_selected_process_immediately(
+                    prepared,
+                    was_application_controller,
+                );
+                return;
+            }
         };
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.finish_selected_process_immediately(pid, reason_term, selected);
@@ -300,6 +318,15 @@ impl Scheduler {
             crate::process_kernel::ResidentTerminalStart::Missing => return,
             crate::process_kernel::ResidentTerminalStart::Deferred => return,
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
+                let was_application_controller = prepared.was_application_controller();
+                self.finish_prepared_selected_process_immediately(
+                    prepared,
+                    was_application_controller,
+                );
+                return;
+            }
         };
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
@@ -398,7 +425,8 @@ impl Scheduler {
         let mut capacity_escalated = false;
         let mut prepared = loop {
             match self.kernel.prepare_selected_resident_terminal(selected) {
-                Ok(prepared) => break prepared,
+                Ok(Some(prepared)) => break prepared,
+                Ok(None) => return,
                 Err(failure) => {
                     let disposition = failure.disposition();
                     selected = failure.into_terminal();

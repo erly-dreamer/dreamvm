@@ -1115,13 +1115,17 @@ impl SpawnChildRequest {
     }
 }
 
-#[derive(Clone)]
+#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
 pub(crate) enum ChildCloseReason {
     Kill,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Exit(dreamvm_term::OffHeapTerm),
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Owned(dreamvm_process::SelectedStartupCloseReason),
 }
 
 impl ChildCloseReason {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn from_exit_reason(reason: dreamvm_process::ExitReason) -> Self {
         match reason {
             dreamvm_process::ExitReason::Kill => Self::Kill,
@@ -1134,10 +1138,19 @@ impl ChildCloseReason {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn into_exit_reason(self) -> dreamvm_process::ExitReason {
         match self {
             Self::Kill => dreamvm_process::ExitReason::Kill,
             Self::Exit(reason) => dreamvm_process::ExitReason::from_exit_term(reason.into_term()),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn into_exit_reason(self) -> Option<dreamvm_process::ExitReason> {
+        match self {
+            Self::Kill => Some(dreamvm_process::ExitReason::Kill),
+            Self::Owned(_) => None,
         }
     }
 }
@@ -2078,9 +2091,8 @@ enum StartupTerminalState {
     Closing(SelectedChildClose),
 }
 
-#[derive(Clone)]
 struct SelectedChildClose {
-    reason: ChildCloseReason,
+    reason: Option<ChildCloseReason>,
     ticket: Arc<StartupCloseTicket>,
 }
 
@@ -2117,7 +2129,24 @@ impl TestStartupCompletionObservation {
 /// bound its slot, so the binding side can honour it without a second owner.
 struct StartupRuntimeBinding {
     slot: Option<std::sync::Weak<ResidentRuntimeSlot>>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     selected: Option<ChildCloseReason>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    terminal: SelectedStartupBindingTerminal,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedStartupBindingTerminal {
+    Armed,
+    Closing(Option<ChildCloseReason>),
+    Completed,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedStartupBindingOutcome {
+    Armed,
+    Closing(Option<ChildCloseReason>),
+    Completed,
 }
 
 impl StartupCloseTicket {
@@ -2129,7 +2158,10 @@ impl StartupCloseTicket {
             blocked: std::sync::Condvar::new(),
             runtime_binding: std::sync::Mutex::new(StartupRuntimeBinding {
                 slot: None,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 selected: None,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                terminal: SelectedStartupBindingTerminal::Armed,
             }),
         }
     }
@@ -2155,13 +2187,18 @@ impl StartupCloseTicket {
         }
         *completed = true;
         drop(completed);
-        let runtime_slot = self
-            .runtime_binding
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .slot
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade);
+        let runtime_slot = {
+            #[allow(unused_mut)]
+            let mut binding = self
+                .runtime_binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                binding.terminal = SelectedStartupBindingTerminal::Completed;
+            }
+            binding.slot.as_ref().and_then(std::sync::Weak::upgrade)
+        };
         if let Some(slot) = runtime_slot {
             slot.complete_cleanup_ticket(self);
         }
@@ -2173,6 +2210,7 @@ impl StartupCloseTicket {
     ///
     /// Returns the close a resident owner already selected, if any, so the
     /// binding side can finish that selection instead of arming a second one.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn bind_runtime_slot(&self, slot: &Arc<ResidentRuntimeSlot>) -> Option<ChildCloseReason> {
         let mut current = self
             .runtime_binding
@@ -2183,7 +2221,27 @@ impl StartupCloseTicket {
             "one startup ticket binds one runtime slot"
         );
         current.slot = Some(Arc::downgrade(slot));
-        current.selected.clone()
+        current.selected.take()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn bind_runtime_slot(&self, slot: &Arc<ResidentRuntimeSlot>) -> SelectedStartupBindingOutcome {
+        let mut current = self
+            .runtime_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            current.slot.is_none(),
+            "one startup ticket binds one runtime slot"
+        );
+        current.slot = Some(Arc::downgrade(slot));
+        match &mut current.terminal {
+            SelectedStartupBindingTerminal::Armed => SelectedStartupBindingOutcome::Armed,
+            SelectedStartupBindingTerminal::Closing(reason) => {
+                SelectedStartupBindingOutcome::Closing(reason.take())
+            }
+            SelectedStartupBindingTerminal::Completed => SelectedStartupBindingOutcome::Completed,
+        }
     }
 
     #[cfg_attr(test, allow(dead_code))]
@@ -2241,13 +2299,22 @@ impl StartupCloseClaim {
 }
 
 pub(crate) struct OwnerChildClose {
-    reason: ChildCloseReason,
+    reason: Option<ChildCloseReason>,
     ticket: Arc<StartupCloseTicket>,
 }
 
 impl OwnerChildClose {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn reason(&self) -> ChildCloseReason {
-        self.reason.clone()
+        self.reason
+            .as_ref()
+            .expect("an unfinished owner close retains its reason")
+            .clone()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn take_reason(&mut self) -> Option<ChildCloseReason> {
+        self.reason.take()
     }
 
     pub(crate) fn complete(self) {
@@ -2297,7 +2364,7 @@ impl ResidentRuntimeSlotState {
             return Some(RuntimeCloseSelection::AwaitingCleanup(runtime));
         };
         self.terminal = StartupTerminalState::Closing(SelectedChildClose {
-            reason,
+            reason: Some(reason),
             ticket: Arc::clone(&cleanup.ticket),
         });
         Some(RuntimeCloseSelection::Bound { cleanup, runtime })
@@ -2339,6 +2406,13 @@ pub(crate) enum StartupTerminalSelection {
 enum RuntimeTerminalSelection {
     CloseSelected(Option<Arc<ResidentRuntime>>),
     ReadyWon,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedRuntimeTerminalSelection {
+    CloseSelected(Option<Arc<ResidentRuntime>>),
+    ReadyWon(ChildCloseReason),
+    AlreadySelected(ChildCloseReason),
 }
 
 #[allow(dead_code)]
@@ -2432,6 +2506,7 @@ impl ExactChildCleanup {
     /// The exact cleanup remains the sole terminal owner. This only consumes
     /// the receipt-side request and any installed runtime so no waiter can
     /// remain `Armed` after the resident begins its one-way close.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn select_runtime_terminal(
         &mut self,
         reason: dreamvm_process::ExitReason,
@@ -2447,13 +2522,47 @@ impl ExactChildCleanup {
             binding.selected.get_or_insert(selected);
             return Ok(StartupTerminalSelection::CloseSelected);
         };
-        match slot.select_exact_cleanup_terminal(&self.ticket, selected.clone())? {
+        match slot.select_exact_cleanup_terminal(&self.ticket, selected)? {
             RuntimeTerminalSelection::CloseSelected(runtime) => {
-                binding.selected.get_or_insert(selected);
                 self.runtime = runtime;
                 Ok(StartupTerminalSelection::CloseSelected)
             }
             RuntimeTerminalSelection::ReadyWon => Ok(StartupTerminalSelection::ReadyWon),
+        }
+    }
+
+    /// Select the startup terminal with one move-only prepared reason role.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn select_selected_runtime_terminal(
+        &mut self,
+        reason: dreamvm_process::SelectedStartupCloseReason,
+    ) -> Result<StartupTerminalSelection, ()> {
+        let selected = ChildCloseReason::Owned(reason);
+        let mut binding = self
+            .ticket
+            .runtime_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = binding.slot.as_ref().and_then(std::sync::Weak::upgrade);
+        let Some(slot) = slot else {
+            match &mut binding.terminal {
+                SelectedStartupBindingTerminal::Armed => {
+                    binding.terminal = SelectedStartupBindingTerminal::Closing(Some(selected));
+                    return Ok(StartupTerminalSelection::CloseSelected);
+                }
+                SelectedStartupBindingTerminal::Closing(_)
+                | SelectedStartupBindingTerminal::Completed => return Err(()),
+            }
+        };
+        match slot.select_exact_cleanup_terminal_selected(&self.ticket, selected)? {
+            SelectedRuntimeTerminalSelection::CloseSelected(runtime) => {
+                self.runtime = runtime;
+                Ok(StartupTerminalSelection::CloseSelected)
+            }
+            SelectedRuntimeTerminalSelection::ReadyWon(_unused) => {
+                Ok(StartupTerminalSelection::ReadyWon)
+            }
+            SelectedRuntimeTerminalSelection::AlreadySelected(_unused) => Err(()),
         }
     }
 
@@ -2623,12 +2732,58 @@ impl ResidentRuntimeSlot {
             .take()
             .expect("an exact runtime terminal retains its request handle");
         slot.terminal = StartupTerminalState::Closing(SelectedChildClose {
-            reason,
+            reason: Some(reason),
             ticket: Arc::clone(ticket),
         });
         drop(slot);
         drop(cleanup);
         Ok(RuntimeTerminalSelection::CloseSelected(runtime))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn select_exact_cleanup_terminal_selected(
+        &self,
+        ticket: &Arc<StartupCloseTicket>,
+        reason: ChildCloseReason,
+    ) -> Result<SelectedRuntimeTerminalSelection, ()> {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let StartupTerminalState::Closing(selected) = &slot.terminal {
+            return Arc::ptr_eq(&selected.ticket, ticket)
+                .then_some(SelectedRuntimeTerminalSelection::AlreadySelected(reason))
+                .ok_or(());
+        }
+        if matches!(slot.terminal, StartupTerminalState::Ready) {
+            return Ok(SelectedRuntimeTerminalSelection::ReadyWon(reason));
+        }
+        if !slot.is_armed()
+            || slot
+                .cleanup
+                .as_ref()
+                .is_none_or(|cleanup| !Arc::ptr_eq(&cleanup.ticket, ticket))
+        {
+            return Err(());
+        }
+        let runtime = match std::mem::replace(&mut slot.phase, ResidentRuntimePhase::Closed) {
+            ResidentRuntimePhase::Installed { runtime, .. }
+            | ResidentRuntimePhase::Released { runtime } => Some(runtime),
+            ResidentRuntimePhase::Waiting
+            | ResidentRuntimePhase::Taken
+            | ResidentRuntimePhase::Closed => None,
+        };
+        let cleanup = slot
+            .cleanup
+            .take()
+            .expect("an exact runtime terminal retains its request handle");
+        slot.terminal = StartupTerminalState::Closing(SelectedChildClose {
+            reason: Some(reason),
+            ticket: Arc::clone(ticket),
+        });
+        drop(slot);
+        drop(cleanup);
+        Ok(SelectedRuntimeTerminalSelection::CloseSelected(runtime))
     }
 
     /// Release slot-held startup state once the resident finished cleanup.
@@ -2637,11 +2792,15 @@ impl ResidentRuntimeSlot {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let matches = matches!(
-            &slot.terminal,
+        let matches = match &mut slot.terminal {
             StartupTerminalState::Closing(selected)
-                if std::ptr::eq(Arc::as_ptr(&selected.ticket), ticket)
-        );
+                if std::ptr::eq(Arc::as_ptr(&selected.ticket), ticket) =>
+            {
+                selected.reason.take();
+                true
+            }
+            _ => false,
+        };
         if !matches {
             return;
         }
@@ -2681,7 +2840,9 @@ impl ResidentRuntimeSlot {
         {
             slot.cleanup = Some(cleanup);
             drop(slot);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let selected = ticket.bind_runtime_slot(self);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             if let Some(reason) = selected {
                 let RuntimeTerminalSelection::CloseSelected(runtime) = self
                     .select_exact_cleanup_terminal(&ticket, reason)
@@ -2697,10 +2858,54 @@ impl ResidentRuntimeSlot {
                 self.blocked.notify_all();
                 return Err(ChildReadyError::ActivationFailed);
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            match ticket.bind_runtime_slot(self) {
+                SelectedStartupBindingOutcome::Armed => {}
+                SelectedStartupBindingOutcome::Closing(Some(reason)) => {
+                    let SelectedRuntimeTerminalSelection::CloseSelected(runtime) = self
+                        .select_exact_cleanup_terminal_selected(&ticket, reason)
+                        .expect("a preselected unbound terminal matches its exact cleanup")
+                    else {
+                        unreachable!("a preselected close cannot lose to ready before binding")
+                    };
+                    drop(runtime);
+                    if ticket.is_completed() {
+                        self.complete_cleanup_ticket(&ticket);
+                    }
+                    self.changed.notify_one();
+                    self.blocked.notify_all();
+                    return Err(ChildReadyError::ActivationFailed);
+                }
+                SelectedStartupBindingOutcome::Closing(None)
+                | SelectedStartupBindingOutcome::Completed => {
+                    let mut slot = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    slot.cleanup.take();
+                    slot.terminal = StartupTerminalState::Closing(SelectedChildClose {
+                        reason: None,
+                        ticket: Arc::clone(&ticket),
+                    });
+                    drop(slot);
+                    self.changed.notify_one();
+                    self.blocked.notify_all();
+                    return Err(ChildReadyError::ActivationFailed);
+                }
+            }
             return Ok(());
         }
-        let reason = match &slot.terminal {
-            StartupTerminalState::ClosePending(reason) => reason.clone(),
+        let reason = match &mut slot.terminal {
+            StartupTerminalState::ClosePending(reason) => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    reason.clone()
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    std::mem::replace(reason, ChildCloseReason::Kill)
+                }
+            }
             StartupTerminalState::Armed
             | StartupTerminalState::Ready
             | StartupTerminalState::Closing(_) => ChildCloseReason::Kill,
@@ -2713,7 +2918,10 @@ impl ResidentRuntimeSlot {
             | ResidentRuntimePhase::Closed => None,
         };
         let selected = SelectedChildClose {
-            reason: reason.clone(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            reason: Some(reason.clone()),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            reason: Some(reason),
             ticket: Arc::clone(&cleanup.ticket),
         };
         if matches!(
@@ -2726,7 +2934,10 @@ impl ResidentRuntimeSlot {
         self.changed.notify_one();
         self.blocked.notify_all();
         drop(runtime);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         cleanup.close_with_reason(reason);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        cleanup.close();
         Err(ChildReadyError::ActivationFailed)
     }
 
@@ -2930,11 +3141,14 @@ impl ResidentRuntimeSlot {
                 }
             }
         }
-        let selected = match &slot.terminal {
-            StartupTerminalState::Closing(selected) => selected.clone(),
+        let (reason, ticket) = match &mut slot.terminal {
+            StartupTerminalState::Closing(selected) if selected.ticket.claim() => {
+                (selected.reason.take()?, Arc::clone(&selected.ticket))
+            }
             StartupTerminalState::Armed
             | StartupTerminalState::Ready
-            | StartupTerminalState::ClosePending(_) => return None,
+            | StartupTerminalState::ClosePending(_)
+            | StartupTerminalState::Closing(_) => return None,
         };
         drop(slot);
         if let Some((cleanup, runtime)) = transitioned {
@@ -2943,9 +3157,9 @@ impl ResidentRuntimeSlot {
             self.changed.notify_one();
             self.blocked.notify_all();
         }
-        selected.ticket.claim().then(|| OwnerChildClose {
-            reason: selected.reason,
-            ticket: selected.ticket,
+        Some(OwnerChildClose {
+            reason: Some(reason),
+            ticket,
         })
     }
 
@@ -2969,10 +3183,10 @@ impl ResidentRuntimeSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !slot.is_armed() || slot.cleanup.is_none() {
-            let owner_close = match &slot.terminal {
+            let owner_close = match &mut slot.terminal {
                 StartupTerminalState::Closing(selected) if selected.ticket.claim() => {
-                    Some(OwnerChildClose {
-                        reason: selected.reason.clone(),
+                    selected.reason.take().map(|reason| OwnerChildClose {
+                        reason: Some(reason),
                         ticket: Arc::clone(&selected.ticket),
                     })
                 }
@@ -2986,17 +3200,23 @@ impl ResidentRuntimeSlot {
         let Err(error) = operation() else {
             return Ok(());
         };
-        let reason = ChildCloseReason::Kill;
         let RuntimeCloseSelection::Bound { cleanup, runtime } = slot
-            .select_close(reason.clone())
+            .select_close(ChildCloseReason::Kill)
             .expect("an armed startup transaction retains its cleanup baton")
         else {
             unreachable!("ready preparation runs only after cleanup binding")
         };
-        let owner_close = cleanup.ticket.claim().then(|| OwnerChildClose {
-            reason,
-            ticket: Arc::clone(&cleanup.ticket),
-        });
+        let owner_close = if cleanup.ticket.claim() {
+            let StartupTerminalState::Closing(selected) = &mut slot.terminal else {
+                unreachable!("a bound startup failure selected its close")
+            };
+            selected.reason.take().map(|reason| OwnerChildClose {
+                reason: Some(reason),
+                ticket: Arc::clone(&cleanup.ticket),
+            })
+        } else {
+            None
+        };
         drop(slot);
         drop(cleanup);
         drop(runtime);
@@ -3064,7 +3284,10 @@ impl ResidentRuntimeSlot {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let selected = slot.select_close(reason.clone())?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let selected = slot.select_close(reason)?;
         let (cleanup, runtime) = match selected {
             RuntimeCloseSelection::Bound { cleanup, runtime } => (cleanup, runtime),
             RuntimeCloseSelection::AwaitingCleanup(runtime) => {
@@ -3082,7 +3305,10 @@ impl ResidentRuntimeSlot {
         self.changed.notify_one();
         self.blocked.notify_all();
         drop(runtime);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         cleanup.close_with_reason(reason);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        cleanup.close();
         Some(claim)
     }
 }
@@ -3386,7 +3612,7 @@ impl ChildReceipt {
         let close = if let Some(cleanup) = core.unbound_cleanup.take() {
             assert!(cleanup.ticket.claim(), "an unbound cleanup ticket is fresh");
             OwnerChildClose {
-                reason: ChildCloseReason::Kill,
+                reason: Some(ChildCloseReason::Kill),
                 ticket: cleanup.ticket,
             }
         } else if let Some(slot) = core.runtime_slot.take() {

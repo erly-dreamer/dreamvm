@@ -680,6 +680,11 @@ pub(crate) struct ResidentBody {
     /// Move-only scheduler attachment half of one selected owner-exit retry.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_owner_exit: Option<crate::process_kernel::PendingSelectedResidentTerminal>,
+    /// Fully prepared selected close retained while a Rust host finishes one
+    /// deferred terminal callback. This heap-independent owner drops before
+    /// the resident process and its heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) deferred_owner_exit: Option<crate::process_kernel::PreparedSelectedResidentTerminal>,
     /// The nonheap lifecycle record follows every execution-word holder.
     pub(crate) process: Process,
     /// The sole process heap is deliberately the final dropped field.
@@ -752,6 +757,8 @@ impl ResidentBody {
             pending_self_signal_drain,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_owner_exit,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            deferred_owner_exit,
             process,
             #[cfg(feature = "term-heap-kernel-migration")]
             heap,
@@ -769,6 +776,9 @@ impl ResidentBody {
         let _: &bool = pending_self_signal_drain;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<crate::process_kernel::PendingSelectedResidentTerminal> = pending_owner_exit;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<crate::process_kernel::PreparedSelectedResidentTerminal> =
+            deferred_owner_exit;
         let _: &Process = process;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &ProcessHeap = heap;
@@ -832,6 +842,8 @@ impl ResidentBody {
             pending_self_signal_drain: false,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_owner_exit: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            deferred_owner_exit: None,
             process,
             #[cfg(feature = "term-heap-kernel-migration")]
             heap,
@@ -3847,6 +3859,8 @@ impl<'store> RunLease<'store> {
             pending_self_signal_drain,
             #[cfg(feature = "term-heap-kernel-migration")]
                 pending_owner_exit: _,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                deferred_owner_exit: _,
             process: _,
             #[cfg(feature = "term-heap-kernel-migration")]
                 heap: _,
@@ -3915,6 +3929,8 @@ impl<'store> RunLease<'store> {
             pending_self_signal_drain,
             #[cfg(feature = "term-heap-kernel-migration")]
                 pending_owner_exit: _,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                deferred_owner_exit: _,
             process,
             #[cfg(feature = "term-heap-kernel-migration")]
             heap,
@@ -4080,7 +4096,6 @@ impl<'store> RunLease<'store> {
             pending_self_gc,
             pending_self_system_task,
             pending_self_signal_drain,
-            pending_owner_exit: _,
             process,
         } = self
             .body
@@ -4146,6 +4161,8 @@ impl<'store> RunLease<'store> {
             pending_self_gc,
             pending_self_system_task,
             pending_self_signal_drain,
+            pending_owner_exit: _,
+            deferred_owner_exit: _,
             process,
             heap,
         } = self
@@ -4212,12 +4229,35 @@ impl<'store> RunLease<'store> {
     /// slot no longer owns a cleanup request, so this disarms the resident
     /// startup terminal and lets ordinary process exit continue without
     /// publishing a second startup completion.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn select_startup_terminal(&mut self, reason: dreamvm_process::ExitReason) -> bool {
         let selection = {
             let Some(cleanup) = self.body_mut().startup_cleanup.as_mut() else {
                 return true;
             };
             cleanup.select_runtime_terminal(reason)
+        };
+        match selection {
+            Ok(StartupTerminalSelection::CloseSelected) => true,
+            Ok(StartupTerminalSelection::ReadyWon) => {
+                self.body_mut().startup_cleanup.take();
+                true
+            }
+            Err(()) => false,
+        }
+    }
+
+    /// Commit one prepared move-only startup reason after owner-exit fanout.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn select_owned_startup_terminal(
+        &mut self,
+        reason: dreamvm_process::SelectedStartupCloseReason,
+    ) -> bool {
+        let selection = {
+            let Some(cleanup) = self.body_mut().startup_cleanup.as_mut() else {
+                return false;
+            };
+            cleanup.select_selected_runtime_terminal(reason)
         };
         match selection {
             Ok(StartupTerminalSelection::CloseSelected) => true,
@@ -5207,12 +5247,30 @@ impl ActiveBeamResidentScope<'_> {
         cleanup.matches(&self.process.pid, self.address.directory, kind)
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn select_startup_terminal(&mut self, reason: dreamvm_process::ExitReason) -> bool {
         let Some(cleanup) = self.startup_cleanup.as_mut() else {
             return true;
         };
         match cleanup.select_runtime_terminal(reason) {
+            Ok(StartupTerminalSelection::CloseSelected) => true,
+            Ok(StartupTerminalSelection::ReadyWon) => {
+                self.startup_cleanup.take();
+                true
+            }
+            Err(()) => false,
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn select_owned_startup_terminal(
+        &mut self,
+        reason: dreamvm_process::SelectedStartupCloseReason,
+    ) -> bool {
+        let Some(cleanup) = self.startup_cleanup.as_mut() else {
+            return false;
+        };
+        match cleanup.select_selected_runtime_terminal(reason) {
             Ok(StartupTerminalSelection::CloseSelected) => true,
             Ok(StartupTerminalSelection::ReadyWon) => {
                 self.startup_cleanup.take();
@@ -6361,6 +6419,8 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
         pending_self_signal_drain: _,
         #[cfg(feature = "term-heap-kernel-migration")]
         pending_owner_exit,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        deferred_owner_exit,
         process,
         #[cfg(feature = "term-heap-kernel-migration")]
         heap,
@@ -6388,6 +6448,8 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
     catch_terminal_drop(startup_drive_gate, &mut first);
     #[cfg(feature = "term-heap-kernel-migration")]
     catch_terminal_drop(pending_owner_exit, &mut first);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    catch_terminal_drop(deferred_owner_exit, &mut first);
     catch_terminal_drop(process, &mut first);
     #[cfg(feature = "term-heap-kernel-migration")]
     catch_terminal_drop(heap, &mut first);

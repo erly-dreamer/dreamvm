@@ -89,4 +89,16 @@ pub trait RustProcess: Send + Sync + 'static {
     fn handle_exit(&mut self, _reason: Term) -> ExitDisposition {
         ExitDisposition::Immediate
     }
+
+    /// Consume one selected VM-side exit reason without exposing a resident
+    /// heap view or cloning its graph.
+    ///
+    /// This is the selected term-kernel counterpart of [`Self::handle_exit`].
+    /// Implementations which forward terminal work to another execution home
+    /// move the owner into that home and return [`ExitDisposition::Deferred`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    fn handle_exit_owned(&mut self, _reason: dreamvm_term::OwnedTerm) -> ExitDisposition {
+        ExitDisposition::Immediate
+    }
 }

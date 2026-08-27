@@ -122,6 +122,75 @@ fn selected_owner_exit_is_prepared_before_external_cleanup_and_close() {
 }
 
 #[test]
+fn selected_startup_and_host_terminals_retain_move_only_owned_roles() {
+    let rust_process = include_str!("../../dreamvm-rust-process/src/host.rs");
+    assert!(
+        rust_process.contains(
+            "fn exit_owned(&mut self, reason: dreamvm_term::OwnedTerm) -> ExitDisposition"
+        )
+    );
+    assert!(!rust_process.contains("fn exit_owned(&mut self, reason: OffHeapTerm)"));
+
+    let hosts = include_str!("../src/host_attachment.rs");
+    let owned = hosts
+        .split_once("fn select_terminal_exit_owned(")
+        .expect("selected host exit consumes prepared owned roles")
+        .1
+        .split_once("Retain a host-owned terminal request without calling its callback")
+        .expect("selected host exit precedes terminal-pending publication")
+        .0;
+    assert!(owned.contains("callback_reason.into_owned()"));
+    assert!(owned.contains("attachment_reason.into_owned()"));
+    assert!(owned.contains("host.exit_owned(callback_reason.into_owned())"));
+    assert!(!owned.contains("term_clone"));
+    assert!(!owned.contains("OffHeapTerm"));
+
+    let startup = include_str!("../src/spawn_child.rs");
+    assert!(startup.contains("enum SelectedStartupBindingTerminal"));
+    assert!(startup.contains("Closing(Option<ChildCloseReason>)"));
+    assert!(startup.contains("reason: Option<ChildCloseReason>"));
+    assert!(startup.contains("pub(crate) fn take_reason(&mut self)"));
+    assert!(startup.contains("self.reason.take()"));
+
+    let store = include_str!("../src/resident_store.rs");
+    let deferred_at = store
+        .find(
+            "deferred_owner_exit: Option<crate::process_kernel::PreparedSelectedResidentTerminal>",
+        )
+        .expect("the resident retains a deferred selected owner exit");
+    let process_at = store[deferred_at..]
+        .find("pub(crate) process: Process")
+        .expect("the deferred terminal precedes its rooted process owner");
+    assert!(process_at > 0);
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let supplemental = kernel
+        .split_once("fn select_supplemental_roles(")
+        .expect("selected owner exit commits supplemental roles")
+        .1
+        .split_once("Recoverable selected owner-exit preparation rejection")
+        .expect("supplemental role selection has a bounded source region")
+        .0;
+    assert!(supplemental.contains("select_owned_startup_terminal"));
+    assert!(supplemental.contains("select_terminal_exit_owned"));
+    assert!(supplemental.contains("ResidentTerminalSelection::Deferred"));
+    assert!(!supplemental.contains("term_clone"));
+    assert!(!supplemental.contains("OffHeapTerm"));
+
+    let completion = kernel
+        .split_once("pub(crate) fn select_hosted_exit_completion(")
+        .expect("host completion remains present")
+        .1
+        .split_once("pub(crate) fn select_supervised_host_task_stopped(")
+        .expect("host completion precedes watcher settlement")
+        .0;
+    assert!(completion.contains("claim_deferred_selected_owner_exit"));
+    assert!(completion.contains("ResidentTerminalStart::Prepared(prepared)"));
+    assert!(!completion.contains("reason.clone()"));
+    assert!(!completion.contains("term_clone"));
+}
+
+#[test]
 fn selected_preparation_validates_every_staged_variant_before_install() {
     let source = include_str!("../../dreamvm-process/src/inbox.rs");
     let preparation = source

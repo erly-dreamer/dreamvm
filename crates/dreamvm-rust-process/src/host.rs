@@ -168,6 +168,12 @@ pub trait DriveRustProcess: Send {
     /// completion effect when that work finishes.
     fn exit(&mut self, reason: Term) -> ExitDisposition;
 
+    /// Deliver one selected move-only exit owner to the native
+    /// implementation, then close its resource.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    fn exit_owned(&mut self, reason: dreamvm_term::OwnedTerm) -> ExitDisposition;
+
     /// Returns `true` if the wrapped resource has been closed (the process
     /// exited). The scheduler reaps closed hosts from its drive registry.
     fn is_closed(&self) -> bool;
@@ -216,6 +222,19 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
         } else {
             self.resource
                 .with_value_mut(|impl_ref: &mut T| impl_ref.handle_exit(reason))
+                .expect("a live scheduler host must hold an open RustProcess resource")
+        };
+        self.resource.as_resource_ref().close();
+        disposition
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn exit_owned(&mut self, reason: dreamvm_term::OwnedTerm) -> ExitDisposition {
+        let disposition = if self.resource.is_closed() {
+            ExitDisposition::Immediate
+        } else {
+            self.resource
+                .with_value_mut(|impl_ref: &mut T| impl_ref.handle_exit_owned(reason))
                 .expect("a live scheduler host must hold an open RustProcess resource")
         };
         self.resource.as_resource_ref().close();

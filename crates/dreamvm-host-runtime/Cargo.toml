@@ -31,6 +31,12 @@ beam = [
     "dreamvm-rust-process/beam",
     "dreamvm-sched/beam",
 ]
+term-heap-kernel-migration = [
+    "beam",
+    "dreamvm-rust-process/term-heap-kernel-migration",
+    "dreamvm-sched/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
 
 [dependencies]
 # The VM crate builds a seeded Scheduler. This layer pairs it with a Node and a
