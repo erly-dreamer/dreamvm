@@ -51,6 +51,8 @@ use dreamvm_process::{
 };
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ResidentRootlessStagedFrontPreparation, StagedEntry};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::RustPanicMessage;
 use dreamvm_resources::cross_sched::{
     CrossSchedSignal, MigrationOverride, MigrationOverrideReservationError,
 };
@@ -59,7 +61,7 @@ use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegi
 use dreamvm_resources::{OwnedMessageEnvelope, OwnedMessagePayload, StagedToken};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ExecutionWord, OwnedTerm, SchedulerTermLease};
+use dreamvm_term::{ExecutionWord, OwnedBinaryBytes, OwnedTerm, SchedulerTermLease};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{PreparedTermBuildPlan, RegionSetPinnedTerm, RegionSetTermBuildRejection};
 #[cfg(test)]
@@ -4130,6 +4132,22 @@ pub(crate) enum ResidentTerminalSelection {
     Deferred,
 }
 
+/// Rootless selected watcher classification before any deferred claim moves.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Eq, PartialEq)]
+enum SelectedSupervisedHostStop {
+    /// A live callback owner stopped by panicking.
+    LivePanicked { message: RustPanicMessage },
+    /// A live callback owner disappeared without a panic payload.
+    LiveCancelled,
+    /// An auxiliary task cannot displace the retained terminal producer.
+    AuxiliaryDeferred,
+    /// The retained producer completed without changing its prepared reason.
+    CompleteRetained,
+    /// The retained producer panic must replace every mutable prepared owner.
+    ReplaceDeferred { message: RustPanicMessage },
+}
+
 /// Why one running process value could not become heap-independent.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
@@ -4474,19 +4492,155 @@ pub(crate) struct SelectedResidentTerminal {
     retry: Option<PreparedPendingResident>,
 }
 
-/// Attachment half of one selected owner-exit parked for bounded retry.
+/// Purpose-complete attachment half of one selected owner-exit retry.
+///
+/// Preparation retains its exact resident-root reason in `Process`. A
+/// deferred terminal override instead retains the fully prepared close and a
+/// rootless watcher DTO here, so it adds no process root and cannot alias the
+/// ordinary preparation holder.
 #[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) struct PendingSelectedResidentTerminal {
-    prepared: PreparedResidentTerminal,
-    halted: bool,
-    attempt: u8,
-    retry_not_before_ms: u64,
+pub(crate) enum PendingSelectedResidentTerminal {
+    Prepare {
+        prepared: PreparedResidentTerminal,
+        halted: bool,
+        containment: bool,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    },
+    DeferredOverride {
+        prepared: PreparedSelectedResidentTerminal,
+        payload: DeferredOwnerExitOverride,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    },
+    LivePanic {
+        prepared: PreparedResidentTerminal,
+        payload: LivePanicOwnerExitPayload,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    },
+    /// A prepared close retained only so an unwind can finish containment.
+    PreparedContainment {
+        prepared: PreparedSelectedResidentTerminal,
+        retry_not_before_ms: u64,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum LivePanicOwnerExitPayload {
+    Rootless(RustPanicMessage),
+    Owned { reason: Option<OwnedTerm> },
+}
+
+/// Exact owner of one deferred terminal-producer panic replacement.
+///
+/// Each variant identifies the only surviving source at that retry boundary.
+/// The bounded rootless DTO is cloneable without allocation, so the direct
+/// scheduler-term builder can retain it in place until the immutable owner is
+/// ready. `Owned` adds no process root and retains that immutable source until
+/// fanout replacement succeeds.
+#[cfg(feature = "term-heap-kernel-migration")]
+enum DeferredOwnerExitOverride {
+    Rootless { message: RustPanicMessage },
+    Owned { reason: Option<OwnedTerm> },
+}
+
+/// One bounded result from the shared pending owner-exit FIFO.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingSelectedOwnerExitDrive {
+    Prepared(PreparedSelectedResidentTerminal),
+    /// A structurally invalid prepared transaction must still retire its exact
+    /// relationship peers, resident, and directory claim once.
+    Contained(PreparedSelectedResidentTerminal),
+    /// A live host accepted the exact panic terminal asynchronously.
+    Deferred,
+    Reparked {
+        retry_not_before_ms: u64,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum DeferredOwnerExitOverrideFailure {
+    Retry,
+    Invariant,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_live_panic_reason(
+    term_lease: &SchedulerTermLease,
+    message: RustPanicMessage,
+) -> Result<
+    OwnedTerm,
+    (
+        LivePanicOwnerExitPayload,
+        SelectedOwnerExitPrepareDisposition,
+    ),
+> {
+    use dreamvm_term::{
+        FragmentBuildRejection, OwnedTermPublicationRejection, RustPanicReasonBuildRejection,
+        SharedRootPublicationRejection,
+    };
+
+    let bytes = match message.try_snapshot_bytes() {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Err((
+                LivePanicOwnerExitPayload::Rootless(message),
+                SelectedOwnerExitPrepareDisposition::Retry,
+            ));
+        }
+    };
+    match term_lease.build_rust_panic_reason(OwnedBinaryBytes::from_vec(bytes)) {
+        Ok(reason) => Ok(reason),
+        Err(error) => {
+            let disposition = match error {
+                RustPanicReasonBuildRejection::Allocation
+                | RustPanicReasonBuildRejection::Fragment(
+                    FragmentBuildRejection::ManifestStorage,
+                )
+                | RustPanicReasonBuildRejection::Publication(
+                    OwnedTermPublicationRejection::Roots(SharedRootPublicationRejection::Storage),
+                ) => SelectedOwnerExitPrepareDisposition::Retry,
+                RustPanicReasonBuildRejection::Capacity
+                | RustPanicReasonBuildRejection::Word(_)
+                | RustPanicReasonBuildRejection::Structural(_)
+                | RustPanicReasonBuildRejection::Fragment(_)
+                | RustPanicReasonBuildRejection::RootResolution
+                | RustPanicReasonBuildRejection::Publication(_) => {
+                    SelectedOwnerExitPrepareDisposition::Invariant
+                }
+            };
+            Err((LivePanicOwnerExitPayload::Rootless(message), disposition))
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_owner_exit_retry_delay_ms(attempt: u8) -> u64 {
+    1u64 << u32::from(attempt.min(10))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PendingSelectedResidentTerminal {
     pub(crate) const fn retry_not_before_ms(&self) -> u64 {
-        self.retry_not_before_ms
+        match self {
+            Self::Prepare {
+                retry_not_before_ms,
+                ..
+            }
+            | Self::DeferredOverride {
+                retry_not_before_ms,
+                ..
+            }
+            | Self::LivePanic {
+                retry_not_before_ms,
+                ..
+            }
+            | Self::PreparedContainment {
+                retry_not_before_ms,
+                ..
+            } => *retry_not_before_ms,
+        }
     }
 }
 
@@ -4501,7 +4655,42 @@ pub(crate) struct PendingSelectedOwnerExitClaim<'store> {
     lease: Option<crate::resident_store::RunLease<'store>>,
     pending: Option<PendingSelectedResidentTerminal>,
     reason: Option<ExitReason>,
+    work: Option<ClaimedSelectedOwnerExitWork>,
     retry: Option<PreparedPendingResident>,
+    post_close: Option<SelectedOwnerExitPostClose>,
+    post_prepared: Option<PreparedSelectedResidentTerminal>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedOwnerExitPostClose {
+    owner_exit: dreamvm_process::PreparedSelectedOwnerExit,
+    was_application_controller: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ClaimedSelectedOwnerExitWork {
+    Prepare {
+        selected: Option<SelectedResidentTerminal>,
+        containment: bool,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    },
+    DeferredOverride {
+        prepared: PreparedSelectedResidentTerminal,
+        payload: DeferredOwnerExitOverride,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    },
+    LivePanic {
+        selected: Option<SelectedResidentTerminal>,
+        payload: LivePanicOwnerExitPayload,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    },
+    PreparedContainment {
+        prepared: Option<PreparedSelectedResidentTerminal>,
+        retry_not_before_ms: u64,
+    },
 }
 
 /// Armed claim on one fully prepared owner exit parked by a deferred host.
@@ -4535,23 +4724,80 @@ impl DeferredSelectedOwnerExitClaim<'_> {
             .expect("an armed deferred owner-exit claim retains its transaction");
         (lease, prepared)
     }
+
+    /// Move a terminal-producer panic into the shared owner-exit retry FIFO.
+    ///
+    /// The index entry is pre-reserved before the deferred claim begins. After
+    /// both halves are available, installing the rootless DTO and committing
+    /// the index are infallible; unwind before this call leaves Drop armed to
+    /// restore the original deferred transaction.
+    fn park_override(
+        mut self,
+        retry: PreparedPendingResident,
+        message: RustPanicMessage,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    ) -> DreamPid {
+        assert!(
+            self.lease
+                .as_ref()
+                .expect("an armed deferred override retains its lease")
+                .body()
+                .pending_owner_exit
+                .is_none(),
+            "one resident parks at most one owner-exit retry purpose"
+        );
+        assert!(
+            !self
+                .lease
+                .as_ref()
+                .expect("an armed deferred override retains its lease")
+                .body()
+                .process
+                .has_pending_owner_exit_reason(),
+            "a deferred override retains no process-rooted reason"
+        );
+        let mut lease = self
+            .lease
+            .take()
+            .expect("an armed deferred override retains its lease");
+        let prepared = self
+            .prepared
+            .take()
+            .expect("an armed deferred override retains its prepared close");
+        let pid = prepared.pid().clone();
+        lease.body_mut().pending_owner_exit =
+            Some(PendingSelectedResidentTerminal::DeferredOverride {
+                prepared,
+                payload: DeferredOwnerExitOverride::Rootless { message },
+                attempt,
+                retry_not_before_ms,
+            });
+        lease.commit_pending(retry);
+        lease.finish_parked();
+        pid
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for DeferredSelectedOwnerExitClaim<'_> {
     fn drop(&mut self) {
+        if self.lease.is_some() {
+            assert!(
+                self.lease
+                    .as_ref()
+                    .expect("an armed deferred claim retains its lease")
+                    .body()
+                    .deferred_owner_exit
+                    .is_none(),
+                "one resident parks at most one deferred owner exit"
+            );
+        }
         let Some(mut lease) = self.lease.take() else {
             return;
         };
         if let Some(prepared) = self.prepared.take() {
-            assert!(
-                lease
-                    .body_mut()
-                    .deferred_owner_exit
-                    .replace(prepared)
-                    .is_none(),
-                "one resident parks at most one deferred owner exit"
-            );
+            lease.body_mut().deferred_owner_exit = Some(prepared);
         }
         lease.finish_parked();
     }
@@ -4564,13 +4810,10 @@ fn park_deferred_selected_owner_exit_on_lease(
     prepared: PreparedSelectedResidentTerminal,
 ) {
     assert!(
-        lease
-            .body_mut()
-            .deferred_owner_exit
-            .replace(prepared)
-            .is_none(),
+        lease.body().deferred_owner_exit.is_none(),
         "one resident parks at most one deferred owner exit"
     );
+    lease.body_mut().deferred_owner_exit = Some(prepared);
     lease.finish_parked();
 }
 
@@ -4580,29 +4823,46 @@ fn park_deferred_selected_owner_exit_on_lease(
 fn park_selected_owner_exit_on_lease(
     mut lease: RunLease<'_>,
     selected: SelectedResidentTerminal,
+    containment: bool,
     attempt: u8,
     retry_not_before_ms: u64,
 ) {
+    assert!(
+        lease.body().pending_owner_exit.is_none(),
+        "one resident parks at most one owner-exit attachment"
+    );
+    assert!(
+        !lease.body().process.has_pending_owner_exit_reason(),
+        "one resident parks at most one selected owner-exit reason"
+    );
+    assert_eq!(
+        lease.address().directory_generation(),
+        selected.prepared.directory,
+        "the outer active lease retains the selected directory generation"
+    );
+    assert!(
+        !selected.halted,
+        "the halt terminal never enters owner-exit retry"
+    );
+    assert!(
+        selected.retry.is_some(),
+        "an active selected exit pre-reserves its retry index"
+    );
     let SelectedResidentTerminal {
         prepared,
         reason,
         halted,
         retry,
     } = selected;
-    assert!(!halted, "the halt terminal never enters owner-exit retry");
-    let retry = retry.expect("an active selected exit pre-reserves its retry index");
-    assert_eq!(
-        lease.address().directory_generation(),
-        prepared.directory,
-        "the outer active lease retains the selected directory generation"
-    );
+    let retry = retry.expect("the prevalidated active exit retains its retry index");
     lease
         .body_mut()
         .process
-        .install_pending_owner_exit_reason(reason);
-    lease.body_mut().pending_owner_exit = Some(PendingSelectedResidentTerminal {
+        .restore_claimed_owner_exit_reason(reason);
+    lease.body_mut().pending_owner_exit = Some(PendingSelectedResidentTerminal::Prepare {
         prepared,
         halted,
+        containment,
         attempt,
         retry_not_before_ms,
     });
@@ -4614,37 +4874,46 @@ fn park_selected_owner_exit_on_lease(
 /// withdrawn. The active BEAM path has already sealed and folded its stable
 /// prefix under the running task inventory before entering this function.
 #[cfg(feature = "term-heap-kernel-migration")]
-fn prepare_selected_owner_exit_on_lease(
+fn prepare_selected_owner_exit_close_on_lease(
     state: &mut ProcessState,
     lease: &mut RunLease<'_>,
-    selected: SelectedResidentTerminal,
-) -> Result<PreparedSelectedResidentTerminal, SelectedResidentTerminalPrepareFailure> {
-    let SelectedResidentTerminal {
-        prepared,
-        reason,
-        halted,
-        retry,
-    } = selected;
-    assert!(!halted, "owner-exit preparation does not replace halt");
-    let pid = prepared.pid.clone();
+    selected: &Option<SelectedResidentTerminal>,
+    preselection_replacement: &mut Option<OwnedTerm>,
+    preselection_status: Option<ExitStatusReason>,
+    post_close: &mut Option<SelectedOwnerExitPostClose>,
+) -> Result<(), ArmedSelectedResidentTerminalPrepareFailure> {
+    let selected_ref = selected
+        .as_ref()
+        .expect("an armed preparation retains its selected terminal");
+    assert!(
+        !selected_ref.halted,
+        "owner-exit preparation does not replace halt"
+    );
+    let pid = selected_ref.prepared.pid.clone();
     let was_application_controller = state
         .registered_name(&pid)
         .is_some_and(|name| name.as_str() == "application_controller");
     assert_eq!(
         lease.address().directory_generation(),
-        prepared.directory,
+        selected_ref.prepared.directory,
         "a selected active terminal retains its directory generation"
     );
     let supplemental = dreamvm_process::SelectedOwnerExitSupplementalRoles::new(
         lease.body().startup_cleanup.is_some(),
         matches!(
-            &prepared.attachment,
+            &selected_ref.prepared.attachment,
             PreparedTerminalAttachment::RustHost(host) if host.is_live()
         ),
         matches!(
-            &prepared.attachment,
+            &selected_ref.prepared.attachment,
             PreparedTerminalAttachment::RustHost(host) if host.is_live()
         ),
+    );
+    let directory = selected_ref.prepared.directory;
+    let reason = &selected_ref.reason;
+    assert!(
+        post_close.is_none(),
+        "one selected preparation arms one process close"
     );
     let owner_exit = lease.with_exact_resident(|resident, mut heap_scope| {
         let mut context = ResidentCallbackContext {
@@ -4656,66 +4925,263 @@ fn prepare_selected_owner_exit_on_lease(
             &mut context,
             &pid,
             reason,
-            prepared.directory,
+            directory,
             supplemental,
+            preselection_replacement,
+            preselection_status,
             |term_lease, request| {
                 let (roots, destination_arities) = request.into_parts();
                 heap_scope.detach_owned_term_fanout(term_lease, &roots, &destination_arities)
             },
+            |owner_exit| {
+                *post_close = Some(SelectedOwnerExitPostClose {
+                    owner_exit,
+                    was_application_controller,
+                });
+            },
         )
     });
     match owner_exit {
-        Ok(Some(owner_exit)) => Ok(PreparedSelectedResidentTerminal {
-            prepared,
-            owner_exit,
-            was_application_controller,
-        }),
-        Ok(None) => unreachable!("an exact selected terminal remains resident"),
+        Ok(true) => Ok(()),
+        Ok(false) => unreachable!("an exact selected terminal remains resident"),
         Err(error) => {
-            let (reason, lower) = error.into_parts();
-            Err(SelectedResidentTerminalPrepareFailure {
-                terminal: SelectedResidentTerminal {
-                    prepared,
-                    reason,
-                    halted,
-                    retry,
-                },
+            let replacement_retryable = error.replacement_retryable();
+            let lower = error.into_parts();
+            Err(ArmedSelectedResidentTerminalPrepareFailure {
                 lower,
-                forced_disposition: None,
+                forced_disposition: replacement_retryable.map(|retryable| {
+                    if retryable {
+                        SelectedOwnerExitPrepareDisposition::Retry
+                    } else {
+                        SelectedOwnerExitPrepareDisposition::Invariant
+                    }
+                }),
             })
         }
     }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn assemble_selected_owner_exit_post_close(
+    selected: &mut Option<SelectedResidentTerminal>,
+    post_close: &mut Option<SelectedOwnerExitPostClose>,
+    post_prepared: &mut Option<PreparedSelectedResidentTerminal>,
+) {
+    assert!(
+        post_prepared.is_none(),
+        "one close arms one scheduler terminal"
+    );
+    assert!(
+        selected.is_some(),
+        "a close retains its selected source half"
+    );
+    assert!(
+        post_close.is_some(),
+        "a selected source retains its process close half"
+    );
+    let SelectedResidentTerminal {
+        prepared,
+        reason,
+        halted: _,
+        retry,
+    } = selected
+        .take()
+        .expect("the selected source was prevalidated");
+    let SelectedOwnerExitPostClose {
+        owner_exit,
+        was_application_controller,
+    } = post_close
+        .take()
+        .expect("the process close was prevalidated");
+    *post_prepared = Some(PreparedSelectedResidentTerminal {
+        prepared,
+        owner_exit,
+        was_application_controller,
+        containment: false,
+    });
+    drop(reason);
+    drop(retry);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 impl PendingSelectedOwnerExitClaim<'_> {
-    pub(crate) fn commit(mut self) -> (SelectedResidentTerminal, u8) {
-        let pending = self
-            .pending
+    fn repark_selected(&mut self, attempt: u8, retry_not_before_ms: u64) {
+        let work = self
+            .work
+            .as_mut()
+            .expect("an armed selected retry retains its pending purpose");
+        match work {
+            ClaimedSelectedOwnerExitWork::Prepare {
+                attempt: pending_attempt,
+                retry_not_before_ms: pending_deadline,
+                ..
+            }
+            | ClaimedSelectedOwnerExitWork::LivePanic {
+                attempt: pending_attempt,
+                retry_not_before_ms: pending_deadline,
+                ..
+            } => {
+                *pending_attempt = attempt;
+                *pending_deadline = retry_not_before_ms;
+            }
+            ClaimedSelectedOwnerExitWork::DeferredOverride { .. }
+            | ClaimedSelectedOwnerExitWork::PreparedContainment { .. } => {
+                unreachable!("only selected preparation uses selected retry parking")
+            }
+        }
+    }
+
+    fn commit_prepared(mut self) -> PreparedSelectedResidentTerminal {
+        assert!(matches!(
+            self.work.as_ref(),
+            Some(ClaimedSelectedOwnerExitWork::PreparedContainment {
+                prepared: Some(_),
+                ..
+            })
+        ));
+        assert!(self.retry.is_some());
+        assert!(self.lease.is_some());
+        let work = self
+            .work
             .take()
-            .expect("an armed owner-exit claim retains its attachment");
-        let reason = self
-            .reason
+            .expect("an armed prepared retry retains its close transaction");
+        let ClaimedSelectedOwnerExitWork::PreparedContainment { prepared, .. } = work else {
+            unreachable!("only prepared work commits a prepared close")
+        };
+        let prepared = prepared.expect("prepared work retains its close transaction");
+        drop(
+            self.retry
+                .take()
+                .expect("prepared work retains its reserved retry index"),
+        );
+        self.lease
             .take()
-            .expect("an armed owner-exit claim retains its exact reason");
+            .expect("prepared work retains its withdrawn resident")
+            .finish_parked();
+        prepared
+    }
+
+    fn commit_deferred(mut self) {
+        assert!(matches!(
+            self.work.as_ref(),
+            Some(ClaimedSelectedOwnerExitWork::PreparedContainment {
+                prepared: Some(_),
+                ..
+            })
+        ));
+        assert!(self.retry.is_some());
+        assert!(
+            self.lease
+                .as_ref()
+                .expect("deferred work retains its withdrawn resident")
+                .body()
+                .deferred_owner_exit
+                .is_none(),
+            "one resident parks at most one deferred owner exit"
+        );
+        let work = self
+            .work
+            .take()
+            .expect("an armed deferred selection retains its close transaction");
+        let ClaimedSelectedOwnerExitWork::PreparedContainment { prepared, .. } = work else {
+            unreachable!("only prepared work can select host deferral")
+        };
+        let prepared = prepared.expect("deferred work retains its close transaction");
+        let mut lease = self
+            .lease
+            .take()
+            .expect("deferred work retains its withdrawn resident");
+        lease.body_mut().deferred_owner_exit = Some(prepared);
+        drop(
+            self.retry
+                .take()
+                .expect("deferred work retains its reserved retry index"),
+        );
+        lease.finish_parked();
+    }
+
+    fn repark_override(mut self, attempt: u8, retry_not_before_ms: u64) {
+        let work = self
+            .work
+            .as_mut()
+            .expect("an armed override retry retains its pending purpose");
+        let ClaimedSelectedOwnerExitWork::DeferredOverride {
+            attempt: pending_attempt,
+            retry_not_before_ms: pending_deadline,
+            ..
+        } = work
+        else {
+            unreachable!("only a deferred override uses override retry parking")
+        };
+        *pending_attempt = attempt;
+        *pending_deadline = retry_not_before_ms;
+    }
+
+    fn commit_override(mut self) -> (PreparedSelectedResidentTerminal, u8) {
+        assert!(matches!(
+            self.work.as_ref(),
+            Some(ClaimedSelectedOwnerExitWork::DeferredOverride {
+                payload: DeferredOwnerExitOverride::Owned { reason: None },
+                ..
+            })
+        ));
+        assert!(self.retry.is_some());
+        assert!(self.lease.is_some());
+        let work = self
+            .work
+            .take()
+            .expect("an armed override retry retains its prepared transaction");
         let retry = self
             .retry
             .take()
-            .expect("an armed owner-exit claim retains index capacity");
+            .expect("an armed override retry retains index capacity");
         let lease = self
             .lease
             .take()
-            .expect("an armed owner-exit claim retains its withdrawn resident");
+            .expect("an armed override retry retains its withdrawn resident");
+        let ClaimedSelectedOwnerExitWork::DeferredOverride {
+            prepared,
+            payload,
+            attempt,
+            retry_not_before_ms: _,
+        } = work
+        else {
+            unreachable!("only a deferred override commits a prepared transaction")
+        };
+        debug_assert!(matches!(
+            payload,
+            DeferredOwnerExitOverride::Owned { reason: None }
+        ));
+        drop(retry);
         lease.finish_parked();
-        (
-            SelectedResidentTerminal {
-                prepared: pending.prepared,
-                reason,
-                halted: pending.halted,
-                retry: Some(retry),
-            },
-            pending.attempt,
-        )
+        (prepared, attempt)
+    }
+
+    fn commit_override_containment(mut self) -> PreparedSelectedResidentTerminal {
+        assert!(matches!(
+            self.work.as_ref(),
+            Some(ClaimedSelectedOwnerExitWork::DeferredOverride { .. })
+        ));
+        assert!(self.retry.is_some());
+        assert!(self.lease.is_some());
+        let work = self
+            .work
+            .take()
+            .expect("an armed override containment retains its transaction");
+        let retry = self
+            .retry
+            .take()
+            .expect("an armed override containment retains index capacity");
+        let lease = self
+            .lease
+            .take()
+            .expect("an armed override containment retains its resident");
+        let ClaimedSelectedOwnerExitWork::DeferredOverride { prepared, .. } = work else {
+            unreachable!("only a deferred override reaches this containment")
+        };
+        drop(retry);
+        lease.finish_parked();
+        prepared
     }
 }
 
@@ -4725,21 +5191,144 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
         let Some(mut lease) = self.lease.take() else {
             return;
         };
+        if self.post_prepared.is_none()
+            && let Some(SelectedOwnerExitPostClose {
+                owner_exit,
+                was_application_controller,
+            }) = self.post_close.take()
+        {
+            let selected = match self.work.as_mut() {
+                Some(ClaimedSelectedOwnerExitWork::Prepare { selected, .. })
+                | Some(ClaimedSelectedOwnerExitWork::LivePanic { selected, .. }) => selected.take(),
+                Some(
+                    ClaimedSelectedOwnerExitWork::DeferredOverride { .. }
+                    | ClaimedSelectedOwnerExitWork::PreparedContainment { .. },
+                )
+                | None => None,
+            }
+            .expect("a handed-off process close retains its selected scheduler half");
+            let SelectedResidentTerminal {
+                prepared,
+                reason,
+                halted: _,
+                retry: selected_retry,
+            } = selected;
+            debug_assert!(selected_retry.is_none());
+            let mut prepared = PreparedSelectedResidentTerminal {
+                prepared,
+                owner_exit,
+                was_application_controller,
+                containment: true,
+            };
+            prepared.mark_contained_after_claim();
+            lease.body_mut().pending_owner_exit =
+                Some(PendingSelectedResidentTerminal::PreparedContainment {
+                    prepared,
+                    retry_not_before_ms: 0,
+                });
+            if let Some(retry) = self.retry.take() {
+                lease.commit_pending(retry);
+            }
+            drop(self.work.take());
+            drop(reason);
+            drop(selected_retry);
+            drop(self.pending.take());
+            drop(self.reason.take());
+            lease.finish_parked();
+            return;
+        }
+        if let Some(mut prepared) = self.post_prepared.take() {
+            prepared.mark_contained_after_claim();
+            lease.body_mut().pending_owner_exit =
+                Some(PendingSelectedResidentTerminal::PreparedContainment {
+                    prepared,
+                    retry_not_before_ms: 0,
+                });
+            if let Some(retry) = self.retry.take() {
+                lease.commit_pending(retry);
+            }
+            drop(self.work.take());
+            drop(self.pending.take());
+            drop(self.reason.take());
+            lease.finish_parked();
+            return;
+        }
+        let restored = if let Some(work) = self.work.take() {
+            Some(match work {
+                ClaimedSelectedOwnerExitWork::Prepare {
+                    selected,
+                    containment,
+                    attempt,
+                    retry_not_before_ms,
+                } => {
+                    let SelectedResidentTerminal {
+                        prepared,
+                        reason,
+                        halted,
+                        retry: selected_retry,
+                    } = selected.expect("an armed prepare retry retains its selected terminal");
+                    debug_assert!(selected_retry.is_none());
+                    self.reason = Some(reason);
+                    PendingSelectedResidentTerminal::Prepare {
+                        prepared,
+                        halted,
+                        containment,
+                        attempt,
+                        retry_not_before_ms,
+                    }
+                }
+                ClaimedSelectedOwnerExitWork::DeferredOverride {
+                    prepared,
+                    payload,
+                    attempt,
+                    retry_not_before_ms,
+                } => PendingSelectedResidentTerminal::DeferredOverride {
+                    prepared,
+                    payload,
+                    attempt,
+                    retry_not_before_ms,
+                },
+                ClaimedSelectedOwnerExitWork::LivePanic {
+                    selected,
+                    payload,
+                    attempt,
+                    retry_not_before_ms,
+                } => {
+                    let SelectedResidentTerminal {
+                        prepared,
+                        reason,
+                        halted,
+                        retry: selected_retry,
+                    } = selected.expect("an armed live panic retains its selected terminal");
+                    assert!(!halted, "a live watcher panic is not a halt terminal");
+                    debug_assert!(selected_retry.is_none());
+                    self.reason = Some(reason);
+                    PendingSelectedResidentTerminal::LivePanic {
+                        prepared,
+                        payload,
+                        attempt,
+                        retry_not_before_ms,
+                    }
+                }
+                ClaimedSelectedOwnerExitWork::PreparedContainment {
+                    prepared,
+                    retry_not_before_ms,
+                } => PendingSelectedResidentTerminal::PreparedContainment {
+                    prepared: prepared.expect("an unwind containment retains its prepared close"),
+                    retry_not_before_ms,
+                },
+            })
+        } else {
+            self.pending.take()
+        };
         if let Some(reason) = self.reason.take() {
             lease
                 .body_mut()
                 .process
-                .install_pending_owner_exit_reason(reason);
+                .restore_claimed_owner_exit_reason(reason);
         }
-        if let Some(pending) = self.pending.take() {
-            assert!(
-                lease
-                    .body_mut()
-                    .pending_owner_exit
-                    .replace(pending)
-                    .is_none(),
-                "one resident parks at most one owner-exit attachment"
-            );
+        if let Some(pending) = restored {
+            lease.body_mut().pending_owner_exit = Some(pending);
         }
         if let Some(retry) = self.retry.take() {
             lease.commit_pending(retry);
@@ -4748,12 +5337,574 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn claim_due_pending_owner_exit_from_store(
+    residents: &mut ResidentStore,
+    now_ms: u64,
+) -> Option<PendingSelectedOwnerExitClaim<'_>> {
+    residents
+        .claim_current_thread()
+        .expect("owner-exit retries are claimed on their Store home");
+    let candidates = residents.pending_len(PendingResidentKind::OwnerExit);
+    for _ in 0..candidates {
+        let (_, deadline) = residents
+            .pending_owner_exit_front()
+            .expect("a counted owner-exit retry retains its indexed front");
+        if deadline > now_ms {
+            residents.rotate_pending_owner_exit_front();
+            continue;
+        }
+        let (lease, retry) = residents
+            .claim_pending_owner_exit_front()
+            .expect("a validated owner-exit front remains claimable")
+            .expect("a counted owner-exit retry retains its resident");
+        let mut claim = PendingSelectedOwnerExitClaim {
+            lease: Some(lease),
+            pending: None,
+            reason: None,
+            work: None,
+            retry: Some(retry),
+            post_close: None,
+            post_prepared: None,
+        };
+        let needs_reason = matches!(
+            claim
+                .lease
+                .as_ref()
+                .expect("an armed retry retains its resident")
+                .body()
+                .pending_owner_exit
+                .as_ref(),
+            Some(
+                PendingSelectedResidentTerminal::Prepare { .. }
+                    | PendingSelectedResidentTerminal::LivePanic { .. }
+            )
+        );
+        assert_eq!(
+            claim
+                .lease
+                .as_ref()
+                .expect("an armed retry retains its resident")
+                .body()
+                .process
+                .has_pending_owner_exit_reason(),
+            needs_reason,
+            "one indexed owner-exit purpose retains the exact process root contract"
+        );
+        assert!(
+            claim
+                .lease
+                .as_ref()
+                .expect("an armed retry retains its resident")
+                .body()
+                .pending_owner_exit
+                .is_some(),
+            "an indexed owner-exit retry retains its attachment"
+        );
+        claim.pending = claim
+            .lease
+            .as_mut()
+            .expect("an armed retry retains its resident")
+            .body_mut()
+            .pending_owner_exit
+            .take();
+        if needs_reason {
+            claim.reason = Some(
+                claim
+                    .lease
+                    .as_mut()
+                    .expect("an armed retry retains its resident")
+                    .body_mut()
+                    .process
+                    .take_pending_owner_exit_reason(),
+            );
+        }
+        let transition = match (claim.pending.take(), claim.reason.take()) {
+            (
+                Some(PendingSelectedResidentTerminal::Prepare {
+                    prepared,
+                    halted,
+                    containment,
+                    attempt,
+                    retry_not_before_ms,
+                }),
+                Some(reason),
+            ) => Ok(ClaimedSelectedOwnerExitWork::Prepare {
+                selected: Some(SelectedResidentTerminal {
+                    prepared,
+                    reason,
+                    halted,
+                    retry: None,
+                }),
+                containment,
+                attempt,
+                retry_not_before_ms,
+            }),
+            (
+                Some(PendingSelectedResidentTerminal::DeferredOverride {
+                    prepared,
+                    payload,
+                    attempt,
+                    retry_not_before_ms,
+                }),
+                None,
+            ) => Ok(ClaimedSelectedOwnerExitWork::DeferredOverride {
+                prepared,
+                payload,
+                attempt,
+                retry_not_before_ms,
+            }),
+            (
+                Some(PendingSelectedResidentTerminal::LivePanic {
+                    prepared,
+                    payload,
+                    attempt,
+                    retry_not_before_ms,
+                }),
+                Some(reason),
+            ) => Ok(ClaimedSelectedOwnerExitWork::LivePanic {
+                selected: Some(SelectedResidentTerminal {
+                    prepared,
+                    reason,
+                    halted: false,
+                    retry: None,
+                }),
+                payload,
+                attempt,
+                retry_not_before_ms,
+            }),
+            (
+                Some(PendingSelectedResidentTerminal::PreparedContainment {
+                    prepared,
+                    retry_not_before_ms,
+                }),
+                None,
+            ) => Ok(ClaimedSelectedOwnerExitWork::PreparedContainment {
+                prepared: Some(prepared),
+                retry_not_before_ms,
+            }),
+            (pending, reason) => Err((pending, reason)),
+        };
+        match transition {
+            Ok(work) => claim.work = Some(work),
+            Err((pending, reason)) => {
+                claim.pending = pending;
+                claim.reason = reason;
+                panic!("an indexed owner-exit retry changed purpose during withdrawal");
+            }
+        }
+        return Some(claim);
+    }
+    None
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn due_pending_owner_exit_pid(residents: &mut ResidentStore, now_ms: u64) -> Option<DreamPid> {
+    let candidates = residents.pending_len(PendingResidentKind::OwnerExit);
+    for _ in 0..candidates {
+        let (pid, deadline) = residents
+            .pending_owner_exit_front()
+            .expect("a counted owner-exit retry retains its indexed front");
+        if deadline <= now_ms {
+            return Some(pid);
+        }
+        residents.rotate_pending_owner_exit_front();
+    }
+    None
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum ClaimedSelectedOwnerExitAdvance {
+    Prepared,
+    Deferred,
+    Rejected(SelectedOwnerExitPrepareDisposition),
+    Contained,
+}
+
+/// Advance selected fanout while the pending claim remains armed.
+///
+/// The claim owns the move-only source until fanout succeeds. It then changes
+/// purpose to prepared containment before invoking startup or host selection,
+/// so unwind on either side of the directory close claim leaves one restorable
+/// persistent state rather than an empty retry index.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn advance_claimed_selected_owner_exit(
+    state: &mut ProcessState,
+    host_attachments: &mut HostAttachmentStore,
+    fibers: &mut NativeFiberRegistry,
+    claim: &mut PendingSelectedOwnerExitClaim<'_>,
+    containment: bool,
+) -> ClaimedSelectedOwnerExitAdvance {
+    let containment = containment
+        || matches!(
+            claim.work.as_ref(),
+            Some(ClaimedSelectedOwnerExitWork::Prepare {
+                containment: true,
+                ..
+            })
+        );
+    {
+        let (lease, work, post_close) = (&mut claim.lease, &mut claim.work, &mut claim.post_close);
+        let lease = lease
+            .as_mut()
+            .expect("an armed selected claim retains its withdrawn resident");
+        let work = work
+            .as_mut()
+            .expect("an armed selected claim retains its pending purpose");
+        let mut no_replacement = None;
+        let (selected, replacement, status) = match work {
+            ClaimedSelectedOwnerExitWork::Prepare { selected, .. } => {
+                (selected, &mut no_replacement, None)
+            }
+            ClaimedSelectedOwnerExitWork::LivePanic { selected, .. } if containment => {
+                selected
+                    .as_mut()
+                    .expect("live panic containment retains its selected seed")
+                    .prepared
+                    .force_immediate = true;
+                (selected, &mut no_replacement, None)
+            }
+            ClaimedSelectedOwnerExitWork::LivePanic {
+                selected,
+                payload: LivePanicOwnerExitPayload::Owned { reason },
+                ..
+            } => (
+                selected,
+                reason,
+                Some(ExitStatusReason { is_normal: false }),
+            ),
+            ClaimedSelectedOwnerExitWork::LivePanic {
+                payload: LivePanicOwnerExitPayload::Rootless(_),
+                ..
+            } => unreachable!("live panic fanout follows direct owned reason build"),
+            ClaimedSelectedOwnerExitWork::DeferredOverride { .. }
+            | ClaimedSelectedOwnerExitWork::PreparedContainment { .. } => {
+                unreachable!("selected fanout receives its exact pending purpose")
+            }
+        };
+        match prepare_selected_owner_exit_close_on_lease(
+            state,
+            lease,
+            selected,
+            replacement,
+            status,
+            post_close,
+        ) {
+            Ok(()) => {}
+            Err(failure) => {
+                return ClaimedSelectedOwnerExitAdvance::Rejected(failure.disposition());
+            }
+        }
+    }
+    {
+        let work = claim
+            .work
+            .as_mut()
+            .expect("a close-claimed retry retains its selected source");
+        let selected = match work {
+            ClaimedSelectedOwnerExitWork::Prepare { selected, .. }
+            | ClaimedSelectedOwnerExitWork::LivePanic { selected, .. } => selected,
+            ClaimedSelectedOwnerExitWork::DeferredOverride { .. }
+            | ClaimedSelectedOwnerExitWork::PreparedContainment { .. } => {
+                unreachable!("only a selected source reaches close assembly")
+            }
+        };
+        assemble_selected_owner_exit_post_close(
+            selected,
+            &mut claim.post_close,
+            &mut claim.post_prepared,
+        );
+    }
+    let prior = claim
+        .work
+        .replace(ClaimedSelectedOwnerExitWork::PreparedContainment {
+            prepared: claim.post_prepared.take(),
+            retry_not_before_ms: 0,
+        });
+    drop(prior);
+
+    {
+        let lease = claim
+            .lease
+            .as_mut()
+            .expect("lifecycle commit retains its withdrawn resident");
+        let ClaimedSelectedOwnerExitWork::PreparedContainment { prepared, .. } = claim
+            .work
+            .as_mut()
+            .expect("lifecycle commit retains prepared containment")
+        else {
+            unreachable!("close assembly installs prepared containment")
+        };
+        let prepared = prepared
+            .as_mut()
+            .expect("prepared containment retains its process close");
+        lease.with_exact_resident(|resident, _| {
+            let mut context = ResidentCallbackContext {
+                state,
+                residents: ResidentAccess::Current(resident),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            dreamvm_process::commit_prepared_selected_owner_exit_lifecycle(
+                &mut context,
+                &mut prepared.owner_exit,
+            );
+        });
+    }
+
+    let selection = {
+        let lease = claim
+            .lease
+            .as_mut()
+            .expect("prepared claim retains its withdrawn resident");
+        let work = claim
+            .work
+            .as_mut()
+            .expect("prepared claim retains its containment state");
+        let ClaimedSelectedOwnerExitWork::PreparedContainment { prepared, .. } = work else {
+            unreachable!("prepared fanout installs its containment state")
+        };
+        prepared
+            .as_mut()
+            .expect("prepared containment retains its transaction")
+            .select_supplemental_roles(lease, host_attachments)
+    };
+    let selection = match selection {
+        Ok(selection) => selection,
+        Err(_) => {
+            let ClaimedSelectedOwnerExitWork::PreparedContainment { prepared, .. } = claim
+                .work
+                .as_mut()
+                .expect("failed supplemental selection retains prepared containment")
+            else {
+                unreachable!("supplemental selection retains prepared work")
+            };
+            prepared
+                .as_mut()
+                .expect("failed supplemental selection retains its close")
+                .mark_contained_after_claim();
+            return ClaimedSelectedOwnerExitAdvance::Contained;
+        }
+    };
+    if selection == ResidentTerminalSelection::Deferred {
+        return ClaimedSelectedOwnerExitAdvance::Deferred;
+    }
+
+    let holder_result = {
+        let lease = claim
+            .lease
+            .as_mut()
+            .expect("prepared claim retains its withdrawn resident");
+        let work = claim
+            .work
+            .as_mut()
+            .expect("prepared claim retains its containment state");
+        let ClaimedSelectedOwnerExitWork::PreparedContainment { prepared, .. } = work else {
+            unreachable!("holder settlement follows prepared fanout")
+        };
+        let prepared = prepared
+            .as_mut()
+            .expect("holder settlement retains its prepared close");
+        if matches!(
+            prepared.prepared.attachment,
+            PreparedTerminalAttachment::RustHost(_)
+        ) && prepared
+            .prepared
+            .refresh_selected_host_phase(host_attachments)
+            .is_err()
+        {
+            Err(())
+        } else {
+            prepared
+                .prepared
+                .reproject_selected_holder(lease, host_attachments, fibers)
+                .map_err(|_| ())
+        }
+    };
+    if holder_result.is_err() {
+        let ClaimedSelectedOwnerExitWork::PreparedContainment { prepared, .. } = claim
+            .work
+            .as_mut()
+            .expect("failed holder settlement retains prepared containment")
+        else {
+            unreachable!("holder settlement retains prepared work")
+        };
+        prepared
+            .as_mut()
+            .expect("failed holder settlement retains its close")
+            .mark_contained_after_claim();
+        return ClaimedSelectedOwnerExitAdvance::Contained;
+    }
+    if containment {
+        let ClaimedSelectedOwnerExitWork::PreparedContainment { prepared, .. } = claim
+            .work
+            .as_mut()
+            .expect("containment retains prepared work")
+        else {
+            unreachable!("containment follows prepared fanout")
+        };
+        prepared
+            .as_mut()
+            .expect("containment retains its prepared close")
+            .mark_contained();
+        ClaimedSelectedOwnerExitAdvance::Contained
+    } else {
+        ClaimedSelectedOwnerExitAdvance::Prepared
+    }
+}
+
+/// Advance one deferred terminal-producer panic without surrendering its
+/// armed retry carrier.
+///
+/// The payload moves through rootless, resident-rooted, and immutable-owned
+/// stages. Every fallible boundary precedes the next ownership transition, so
+/// dropping `claim` always restores one complete retry state.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn advance_deferred_owner_exit_override(
+    state: &ProcessState,
+    host_attachments: &mut HostAttachmentStore,
+    fibers: &mut NativeFiberRegistry,
+    claim: &mut PendingSelectedOwnerExitClaim<'_>,
+) -> Result<(), DeferredOwnerExitOverrideFailure> {
+    let pid = {
+        let work = claim
+            .work
+            .as_ref()
+            .expect("an armed deferred override retains its pending purpose");
+        let ClaimedSelectedOwnerExitWork::DeferredOverride { prepared, .. } = work else {
+            unreachable!("the deferred override driver receives its exact purpose")
+        };
+        prepared.pid().clone()
+    };
+
+    // The callback already settled before this retry was parked. Refresh and
+    // destroy its exact tombstone first, then rewrite the still-withdrawn body
+    // to Taskless. Later retries observe `None` and repeat no callback or drop.
+    {
+        let (lease, work) = (&mut claim.lease, &mut claim.work);
+        let lease = lease
+            .as_mut()
+            .expect("an armed deferred override retains its withdrawn resident");
+        let work = work
+            .as_mut()
+            .expect("an armed deferred override retains its prepared close");
+        let ClaimedSelectedOwnerExitWork::DeferredOverride { prepared, .. } = work else {
+            unreachable!("the deferred override driver receives its exact purpose")
+        };
+        if matches!(
+            prepared.prepared.attachment,
+            PreparedTerminalAttachment::RustHost(_)
+        ) {
+            prepared
+                .prepared
+                .refresh_selected_host_phase(host_attachments)
+                .map_err(|_| DeferredOwnerExitOverrideFailure::Invariant)?;
+        }
+        prepared
+            .prepared
+            .reproject_selected_holder(lease, host_attachments, fibers)
+            .map_err(|_| DeferredOwnerExitOverrideFailure::Invariant)?;
+    }
+    debug_assert!(!host_attachments.contains(&pid));
+    debug_assert!(!fibers.contains(&pid));
+
+    let is_rootless = matches!(
+        claim.work.as_ref(),
+        Some(ClaimedSelectedOwnerExitWork::DeferredOverride {
+            payload: DeferredOwnerExitOverride::Rootless { .. },
+            ..
+        })
+    );
+    if is_rootless {
+        let message = {
+            let work = claim
+                .work
+                .as_ref()
+                .expect("an armed deferred override retains its DTO");
+            let ClaimedSelectedOwnerExitWork::DeferredOverride {
+                payload: DeferredOwnerExitOverride::Rootless { message },
+                ..
+            } = work
+            else {
+                unreachable!("the rootless stage retains its bounded DTO")
+            };
+            message.clone()
+        };
+        let reason = match build_live_panic_reason(state.term_domain_lease(), message) {
+            Ok(reason) => reason,
+            Err((_payload, SelectedOwnerExitPrepareDisposition::Retry)) => {
+                return Err(DeferredOwnerExitOverrideFailure::Retry);
+            }
+            Err((_payload, _)) => {
+                return Err(DeferredOwnerExitOverrideFailure::Invariant);
+            }
+        };
+        let work = claim
+            .work
+            .as_mut()
+            .expect("the built override retains its pending purpose");
+        let ClaimedSelectedOwnerExitWork::DeferredOverride { payload, .. } = work else {
+            unreachable!("the deferred override driver retains its exact purpose")
+        };
+        *payload = DeferredOwnerExitOverride::Owned {
+            reason: Some(reason),
+        };
+    }
+
+    let replacement = {
+        let work = claim
+            .work
+            .as_mut()
+            .expect("the owned override retains its pending purpose");
+        let ClaimedSelectedOwnerExitWork::DeferredOverride {
+            prepared,
+            payload: DeferredOwnerExitOverride::Owned { reason },
+            ..
+        } = work
+        else {
+            unreachable!("the replacement stage retains one owned reason")
+        };
+        let replacement = reason
+            .take()
+            .expect("an uncommitted replacement retains its owned reason");
+        prepared.owner_exit.replace_deferred_reason(replacement)
+    };
+    if let Err(failure) = replacement {
+        let retryable = failure.is_retryable_storage();
+        let replacement = failure.into_replacement();
+        let work = claim
+            .work
+            .as_mut()
+            .expect("a rejected replacement retains its pending purpose");
+        let ClaimedSelectedOwnerExitWork::DeferredOverride {
+            payload: DeferredOwnerExitOverride::Owned { reason },
+            ..
+        } = work
+        else {
+            unreachable!("a rejected replacement restores its owned stage")
+        };
+        *reason = Some(replacement);
+        return Err(if retryable {
+            DeferredOwnerExitOverrideFailure::Retry
+        } else {
+            DeferredOwnerExitOverrideFailure::Invariant
+        });
+    }
+    claim
+        .lease
+        .as_mut()
+        .expect("the replaced deferred reason retains its resident")
+        .process_mut()
+        .transition_to_exiting(ExitStatusReason { is_normal: false });
+    Ok(())
+}
+
 /// Selected owner-exit carriers prepared before external cleanup.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct PreparedSelectedResidentTerminal {
     prepared: PreparedResidentTerminal,
     owner_exit: dreamvm_process::PreparedSelectedOwnerExit,
     was_application_controller: bool,
+    containment: bool,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4772,6 +5923,37 @@ impl PreparedSelectedResidentTerminal {
 
     pub(crate) fn was_application_controller(&self) -> bool {
         self.was_application_controller
+    }
+
+    pub(crate) fn requires_containment(&self) -> bool {
+        self.containment
+    }
+
+    /// Retain the first incident observed before the kernel close tail.
+    ///
+    /// Holder destruction precedes scheduler-owned cleanup. Folding the later
+    /// cleanup result into the prepared token lets the kernel finish off-VM
+    /// notification and physical close before replaying the chronological
+    /// first panic.
+    pub(crate) fn retain_preclose_panic(&mut self, result: std::thread::Result<()>) {
+        if self.prepared.holder_drop_panic.is_none() {
+            self.prepared.holder_drop_panic = result.err();
+        }
+    }
+
+    fn mark_contained(&mut self) {
+        self.containment = true;
+    }
+
+    /// Retain the directory claim after a post-claim holder invariant.
+    ///
+    /// The contained close tail cancels any startup runtime directly and
+    /// detaches a still-live host without another callback. Every supplemental
+    /// role that was not consumed remains inside `owner_exit` and is discarded
+    /// before the complete prepared relationship retirement is published.
+    fn mark_contained_after_claim(&mut self) {
+        self.prepared.startup_selected = true;
+        self.containment = true;
     }
 
     /// Commit the holder-side roles prepared in the same owner-exit fanout.
@@ -4831,6 +6013,34 @@ pub(crate) struct SelectedResidentTerminalPrepareFailure {
     terminal: SelectedResidentTerminal,
     lower: Option<dreamvm_gc::ProcessOwnedTermFanoutDetachFailure>,
     forced_disposition: Option<SelectedOwnerExitPrepareDisposition>,
+    preselection_replacement: Option<OwnedTerm>,
+}
+
+/// Failure metadata produced while an outer guard still owns the terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ArmedSelectedResidentTerminalPrepareFailure {
+    lower: Option<dreamvm_gc::ProcessOwnedTermFanoutDetachFailure>,
+    forced_disposition: Option<SelectedOwnerExitPrepareDisposition>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ArmedSelectedResidentTerminalPrepareFailure {
+    fn attach(
+        self,
+        terminal: SelectedResidentTerminal,
+        preselection_replacement: Option<OwnedTerm>,
+    ) -> SelectedResidentTerminalPrepareFailure {
+        SelectedResidentTerminalPrepareFailure {
+            terminal,
+            lower: self.lower,
+            forced_disposition: self.forced_disposition,
+            preselection_replacement,
+        }
+    }
+
+    fn disposition(&self) -> SelectedOwnerExitPrepareDisposition {
+        selected_owner_exit_prepare_disposition(self.lower.as_ref(), self.forced_disposition)
+    }
 }
 
 /// Scheduler action for one selected owner-exit preparation rejection.
@@ -4841,8 +6051,6 @@ pub(crate) enum SelectedOwnerExitPrepareDisposition {
     Retry,
     /// A representation bound requires one rootless `system_limit` escalation.
     Capacity,
-    /// The execution holder cannot expose a complete rooted inventory yet.
-    HolderUnavailable,
     /// Owner, cardinality, or structural validation failed.
     Invariant,
 }
@@ -4850,7 +6058,17 @@ pub(crate) enum SelectedOwnerExitPrepareDisposition {
 #[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedResidentTerminalPrepareFailure {
     pub(crate) fn into_terminal(self) -> SelectedResidentTerminal {
+        assert!(
+            self.preselection_replacement.is_none(),
+            "ordinary preparation cannot discard a preselection replacement"
+        );
         self.terminal
+    }
+
+    fn into_terminal_and_preselection_replacement(
+        self,
+    ) -> (SelectedResidentTerminal, Option<OwnedTerm>) {
+        (self.terminal, self.preselection_replacement)
     }
 
     pub(crate) fn lower(&self) -> Option<&dreamvm_gc::ProcessOwnedTermFanoutDetachFailure> {
@@ -4858,43 +6076,51 @@ impl SelectedResidentTerminalPrepareFailure {
     }
 
     pub(crate) fn disposition(&self) -> SelectedOwnerExitPrepareDisposition {
-        use dreamvm_gc::{
-            ProcessOwnedTermCohortDetachFailure as CohortDetach,
-            ProcessOwnedTermFanoutDetachFailure as FanoutDetach,
-        };
-        use dreamvm_term::{
-            OwnedTermCohortRejection as Cohort, OwnedTermPublicationRejection as Publication,
-            RegionSetFragmentDetachRejection as Fragment,
-            SharedRootPublicationRejection as SharedRoots,
-        };
+        selected_owner_exit_prepare_disposition(self.lower(), self.forced_disposition)
+    }
+}
 
-        if let Some(disposition) = self.forced_disposition {
-            return disposition;
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_owner_exit_prepare_disposition(
+    lower: Option<&dreamvm_gc::ProcessOwnedTermFanoutDetachFailure>,
+    forced_disposition: Option<SelectedOwnerExitPrepareDisposition>,
+) -> SelectedOwnerExitPrepareDisposition {
+    use dreamvm_gc::{
+        ProcessOwnedTermCohortDetachFailure as CohortDetach,
+        ProcessOwnedTermFanoutDetachFailure as FanoutDetach,
+    };
+    use dreamvm_term::{
+        OwnedTermCohortRejection as Cohort, OwnedTermPublicationRejection as Publication,
+        RegionSetFragmentDetachRejection as Fragment,
+        SharedRootPublicationRejection as SharedRoots,
+    };
+
+    if let Some(disposition) = forced_disposition {
+        return disposition;
+    }
+    let Some(lower) = lower else {
+        return SelectedOwnerExitPrepareDisposition::Retry;
+    };
+    match lower {
+        FanoutDetach::Scratch => SelectedOwnerExitPrepareDisposition::Retry,
+        FanoutDetach::Detach(CohortDetach::Scratch)
+        | FanoutDetach::Detach(CohortDetach::Fragment(Fragment::AllocationFailure))
+        | FanoutDetach::Detach(CohortDetach::Publication(Publication::Roots(
+            SharedRoots::Storage,
+        )))
+        | FanoutDetach::Detach(CohortDetach::Cohort(Cohort::Storage))
+        | FanoutDetach::Cohort {
+            rejection: Cohort::Storage,
+            ..
+        } => SelectedOwnerExitPrepareDisposition::Retry,
+        FanoutDetach::Detach(CohortDetach::Fragment(Fragment::Capacity)) => {
+            SelectedOwnerExitPrepareDisposition::Capacity
         }
-        let Some(lower) = self.lower() else {
-            return SelectedOwnerExitPrepareDisposition::Retry;
-        };
-        match lower {
-            FanoutDetach::Scratch => SelectedOwnerExitPrepareDisposition::Retry,
-            FanoutDetach::Detach(CohortDetach::Scratch)
-            | FanoutDetach::Detach(CohortDetach::Fragment(Fragment::AllocationFailure))
-            | FanoutDetach::Detach(CohortDetach::Publication(Publication::Roots(
-                SharedRoots::Storage,
-            )))
-            | FanoutDetach::Detach(CohortDetach::Cohort(Cohort::Storage))
-            | FanoutDetach::Cohort {
-                rejection: Cohort::Storage,
-                ..
-            } => SelectedOwnerExitPrepareDisposition::Retry,
-            FanoutDetach::Detach(CohortDetach::Fragment(Fragment::Capacity)) => {
-                SelectedOwnerExitPrepareDisposition::Capacity
-            }
-            FanoutDetach::EmptySources
-            | FanoutDetach::EmptyDestinations
-            | FanoutDetach::DestinationArity { .. }
-            | FanoutDetach::Detach(_)
-            | FanoutDetach::Cohort { .. } => SelectedOwnerExitPrepareDisposition::Invariant,
-        }
+        FanoutDetach::EmptySources
+        | FanoutDetach::EmptyDestinations
+        | FanoutDetach::DestinationArity { .. }
+        | FanoutDetach::Detach(_)
+        | FanoutDetach::Cohort { .. } => SelectedOwnerExitPrepareDisposition::Invariant,
     }
 }
 
@@ -5057,6 +6283,39 @@ fn prepare_active_resident_terminal(
 }
 
 impl PreparedResidentTerminal {
+    /// Classify one selected watcher outcome without claiming resident state.
+    ///
+    /// In particular, a deferred terminal-producer panic remains an owned
+    /// rootless payload here. The later replacement transaction must prove its
+    /// retry carrier before it may claim the parked prepared owner exit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn classify_selected_supervised_host_stop(
+        &self,
+        role: SupervisedHostTaskRole,
+        outcome: SupervisedHostTaskOutcome,
+    ) -> Result<SelectedSupervisedHostStop, ResidentTerminalPrepareError> {
+        let PreparedTerminalAttachment::RustHost(host) = &self.attachment else {
+            return Err(ResidentTerminalPrepareError::HostTerminalNotRustHost);
+        };
+        if host.is_live() {
+            return Ok(match outcome {
+                SupervisedHostTaskOutcome::Panicked { message } => {
+                    SelectedSupervisedHostStop::LivePanicked { message }
+                }
+                SupervisedHostTaskOutcome::Cancelled => SelectedSupervisedHostStop::LiveCancelled,
+            });
+        }
+        if role == SupervisedHostTaskRole::Auxiliary {
+            return Ok(SelectedSupervisedHostStop::AuxiliaryDeferred);
+        }
+        Ok(match outcome {
+            SupervisedHostTaskOutcome::Panicked { message } => {
+                SelectedSupervisedHostStop::ReplaceDeferred { message }
+            }
+            SupervisedHostTaskOutcome::Cancelled => SelectedSupervisedHostStop::CompleteRetained,
+        })
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn refresh_selected_host_phase(
         &mut self,
@@ -5097,7 +6356,8 @@ impl PreparedResidentTerminal {
         let attachment_drop = match &self.attachment {
             PreparedTerminalAttachment::None => None,
             PreparedTerminalAttachment::RustHost(host) => {
-                if !host.is_terminal_pending() && !host.is_deferred() {
+                let pending_spawn = lease.execution_kind() == ResidentExecutionKind::PendingSpawn;
+                if !host.is_terminal_pending() && !host.is_deferred() && !pending_spawn {
                     return Err(ResidentTerminalPrepareError::HostTerminalChanged);
                 }
                 None
@@ -5254,6 +6514,7 @@ impl PreparedResidentTerminal {
     /// deferred or terminal-pending host. Once non-live, only the terminal
     /// producer may close: its panic overrides the retained reason, while an
     /// auxiliary outcome leaves the existing terminal producer in control.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn select_supervised_host_task_stopped(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -8374,7 +9635,7 @@ impl ProcessKernel {
                     }
                     #[cfg(feature = "term-heap-kernel-migration")]
                     Some(PreparedBeamTerminal::Selected(selected)) => {
-                        park_selected_owner_exit_on_lease(lease, selected, 0, 0);
+                        park_selected_owner_exit_on_lease(lease, selected, false, 0, 0);
                     }
                     None => drop(lease),
                 }
@@ -8399,61 +9660,15 @@ impl ProcessKernel {
             return Ok(Some(DrivenBeam { value }));
         }
         #[cfg(feature = "term-heap-kernel-migration")]
-        if let Some(PreparedBeamTerminal::Selected(mut selected)) = terminal {
-            let mut capacity_escalated = false;
-            loop {
-                match prepare_selected_owner_exit_on_lease(state, &mut lease, selected) {
-                    Ok(prepared_terminal) => {
-                        lease.finish_parked();
-                        return Ok(Some(DrivenBeam {
-                            value,
-                            prepared_terminal: Some(prepared_terminal),
-                            owner_exit_retry_delay_ms: None,
-                        }));
-                    }
-                    Err(failure) => {
-                        let disposition = failure.disposition();
-                        selected = failure.into_terminal();
-                        match disposition {
-                            SelectedOwnerExitPrepareDisposition::Retry => {
-                                let delay = 2;
-                                park_selected_owner_exit_on_lease(
-                                    lease,
-                                    selected,
-                                    1,
-                                    dreamvm_timer::now_ms().saturating_add(delay),
-                                );
-                                return Ok(Some(DrivenBeam {
-                                    value,
-                                    prepared_terminal: None,
-                                    owner_exit_retry_delay_ms: Some(delay),
-                                }));
-                            }
-                            SelectedOwnerExitPrepareDisposition::Capacity
-                                if !capacity_escalated =>
-                            {
-                                selected.replace_reason(ExitReason::SystemLimit);
-                                capacity_escalated = true;
-                            }
-                            SelectedOwnerExitPrepareDisposition::HolderUnavailable => {
-                                park_selected_owner_exit_on_lease(lease, selected, 0, u64::MAX);
-                                return Ok(Some(DrivenBeam {
-                                    value,
-                                    prepared_terminal: None,
-                                    owner_exit_retry_delay_ms: None,
-                                }));
-                            }
-                            SelectedOwnerExitPrepareDisposition::Capacity
-                            | SelectedOwnerExitPrepareDisposition::Invariant => {
-                                park_selected_owner_exit_on_lease(lease, selected, 0, u64::MAX);
-                                panic!(
-                                    "active selected owner-exit preparation violated its invariant"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(PreparedBeamTerminal::Selected(selected)) = terminal {
+            let pid = selected.pid().clone();
+            park_selected_owner_exit_on_lease(lease, selected, false, 0, dreamvm_timer::now_ms());
+            residents.queue_wakeup(pid);
+            return Ok(Some(DrivenBeam {
+                value,
+                prepared_terminal: None,
+                owner_exit_retry_delay_ms: Some(0),
+            }));
         }
         match lease.process().status {
             ProcessStatus::Runnable | ProcessStatus::Running => {
@@ -8624,6 +9839,7 @@ impl ProcessKernel {
             .into_runtime_admission()
             .expect("a store admission rejects a table-bound reservation");
         let Self {
+            state,
             residents,
             host_attachments,
             fibers,
@@ -9811,18 +11027,28 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
-        let Some(claim) = self.claim_deferred_selected_owner_exit(pid)? else {
+        let Some(mut claim) = self.claim_deferred_selected_owner_exit(pid)? else {
             return Ok(ResidentTerminalStart::Missing);
         };
-        let (mut lease, mut prepared) = claim.into_parts();
-        prepared
-            .prepared
-            .refresh_selected_host_phase(&self.host_attachments)?;
-        prepared.prepared.reproject_selected_holder(
-            &mut lease,
-            &mut self.host_attachments,
-            &mut self.fibers,
-        )?;
+        {
+            let lease = claim
+                .lease
+                .as_mut()
+                .expect("an armed deferred completion retains its resident");
+            let prepared = claim
+                .prepared
+                .as_mut()
+                .expect("an armed deferred completion retains its transaction");
+            prepared
+                .prepared
+                .refresh_selected_host_phase(&self.host_attachments)?;
+            prepared.prepared.reproject_selected_holder(
+                lease,
+                &mut self.host_attachments,
+                &mut self.fibers,
+            )?;
+        }
+        let (lease, prepared) = claim.into_parts();
         lease.finish_parked();
         Ok(ResidentTerminalStart::Prepared(prepared))
     }
@@ -9832,6 +11058,7 @@ impl ProcessKernel {
     /// A live host still receives its ordinary callback exactly once and may
     /// defer. Once deferred or terminal-pending, only the terminal producer can
     /// complete without repeating that callback; auxiliary outcomes are inert.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn select_supervised_host_task_stopped(
         &mut self,
         pid: &DreamPid,
@@ -9901,6 +11128,225 @@ impl ProcessKernel {
         }))
     }
 
+    /// Select one rootless supervised-host watcher outcome under the selected
+    /// ownership model.
+    ///
+    /// Auxiliary completion never claims the parked close. A retained
+    /// terminal-producer cancellation consumes the ordinary owned completion
+    /// fence. A retained producer panic first reserves the shared retry index,
+    /// then moves the full prepared close and rootless DTO into one atomic
+    /// pending purpose.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn select_supervised_host_task_stopped(
+        &mut self,
+        pid: &DreamPid,
+        role: SupervisedHostTaskRole,
+        outcome: SupervisedHostTaskOutcome,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        self.residents
+            .claim_current_thread()
+            .map_err(ResidentTerminalPrepareError::Resident)?;
+        let Some(lease) = self
+            .residents
+            .lease_pid(pid)
+            .map_err(ResidentTerminalPrepareError::Resident)?
+        else {
+            return Ok(ResidentTerminalStart::Missing);
+        };
+        let prepared = match prepare_resident_terminal(&lease, &self.host_attachments, &self.fibers)
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                lease.finish_parked();
+                return Err(error);
+            }
+        };
+        let selected = prepared.classify_selected_supervised_host_stop(role, outcome);
+        lease.finish_parked();
+        match selected? {
+            SelectedSupervisedHostStop::AuxiliaryDeferred => Ok(ResidentTerminalStart::Deferred),
+            SelectedSupervisedHostStop::CompleteRetained => {
+                self.select_hosted_exit_owned_completion(pid)
+            }
+            SelectedSupervisedHostStop::ReplaceDeferred { message } => {
+                let retry = self
+                    .residents
+                    .prepare_pending_pid(pid, PendingResidentKind::OwnerExit)
+                    .map_err(ResidentTerminalPrepareError::Resident)?;
+                let Some(claim) = self.claim_deferred_selected_owner_exit(pid)? else {
+                    return Ok(ResidentTerminalStart::Missing);
+                };
+                let pid = claim.park_override(retry, message, 0, dreamvm_timer::now_ms());
+                self.residents.queue_wakeup(pid);
+                Ok(ResidentTerminalStart::Deferred)
+            }
+            SelectedSupervisedHostStop::LivePanicked { message } => {
+                self.select_live_panicked_host_exit(pid, message)
+            }
+            SelectedSupervisedHostStop::LiveCancelled => self.select_resident_exit_with_mode(
+                pid,
+                ExitReason::Normal,
+                ResidentExitMode::Ordinary,
+            ),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn select_live_panicked_host_exit(
+        &mut self,
+        pid: &DreamPid,
+        message: RustPanicMessage,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        let selected = match self.select_resident_exit_with_mode(
+            pid,
+            ExitReason::Normal,
+            ResidentExitMode::Ordinary,
+        )? {
+            ResidentTerminalStart::Ready(selected) => selected,
+            ResidentTerminalStart::Missing => return Ok(ResidentTerminalStart::Missing),
+            ResidentTerminalStart::Deferred | ResidentTerminalStart::Prepared(_) => {
+                unreachable!("preselection does not invoke the live host callback")
+            }
+        };
+        let payload = match build_live_panic_reason(self.state.term_domain_lease(), message) {
+            Ok(reason) => LivePanicOwnerExitPayload::Owned {
+                reason: Some(reason),
+            },
+            Err((payload, disposition)) => {
+                return self.park_live_panic_selection(selected, payload, 0, disposition);
+            }
+        };
+        self.prepare_live_panic_selection(selected, payload, 0)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_live_panic_selection(
+        &mut self,
+        selected: SelectedResidentTerminal,
+        payload: LivePanicOwnerExitPayload,
+        attempt: u8,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        let LivePanicOwnerExitPayload::Owned {
+            reason: Some(reason),
+        } = payload
+        else {
+            unreachable!("live panic preparation starts with an owned exact reason")
+        };
+        match self.prepare_selected_resident_terminal_inner(selected, Some(reason), false) {
+            Ok(Some(prepared)) => Ok(ResidentTerminalStart::Prepared(prepared)),
+            Ok(None) => Ok(ResidentTerminalStart::Deferred),
+            Err(failure) => {
+                let disposition = failure.disposition();
+                let (selected, replacement) = failure.into_terminal_and_preselection_replacement();
+                let replacement =
+                    replacement.expect("a rejected live preselection retains its owned reason");
+                self.park_live_panic_selection(
+                    selected,
+                    LivePanicOwnerExitPayload::Owned {
+                        reason: Some(replacement),
+                    },
+                    attempt,
+                    disposition,
+                )
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn park_live_panic_selection(
+        &mut self,
+        selected: SelectedResidentTerminal,
+        payload: LivePanicOwnerExitPayload,
+        attempt: u8,
+        disposition: SelectedOwnerExitPrepareDisposition,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        match disposition {
+            SelectedOwnerExitPrepareDisposition::Retry => {
+                let next_attempt = attempt.saturating_add(1);
+                let delay = selected_owner_exit_retry_delay_ms(next_attempt);
+                let pid = self.park_live_panic_owner_exit_retry(
+                    selected,
+                    payload,
+                    next_attempt,
+                    dreamvm_timer::now_ms().saturating_add(delay),
+                );
+                self.residents.queue_wakeup(pid);
+                Ok(ResidentTerminalStart::Deferred)
+            }
+            SelectedOwnerExitPrepareDisposition::Capacity
+            | SelectedOwnerExitPrepareDisposition::Invariant => {
+                self.prepare_live_panic_containment(selected, payload, attempt)
+            }
+        }
+    }
+
+    /// Contain a structurally rejected watcher panic with its prepared scalar
+    /// relationship retirement.
+    ///
+    /// The scalar `normal` seed already retained by `selected` can prepare the
+    /// directory close without another resident reason build. The host callback
+    /// is forced immediate so this framework-failure path cannot create a new
+    /// deferred tombstone. Once startup and holder ownership are settled, the
+    /// prepared transaction is marked for reason-independent scheduler cleanup.
+    /// Its complete scalar fanout still retires relationship peers before the
+    /// physical-close tail.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_live_panic_containment(
+        &mut self,
+        mut selected: SelectedResidentTerminal,
+        payload: LivePanicOwnerExitPayload,
+        attempt: u8,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        selected.prepared.force_immediate = true;
+        match self.prepare_selected_resident_terminal_inner(selected, None, true) {
+            Ok(Some(mut prepared)) => {
+                drop(payload);
+                prepared.mark_contained();
+                Ok(ResidentTerminalStart::Prepared(prepared))
+            }
+            Ok(None) => Ok(ResidentTerminalStart::Deferred),
+            Err(failure) => {
+                let selected = failure.into_terminal();
+                let next_attempt = attempt.saturating_add(1);
+                let delay = selected_owner_exit_retry_delay_ms(next_attempt);
+                let pid = self.park_live_panic_owner_exit_retry(
+                    selected,
+                    payload,
+                    next_attempt,
+                    dreamvm_timer::now_ms().saturating_add(delay),
+                );
+                self.residents.queue_wakeup(pid);
+                Ok(ResidentTerminalStart::Deferred)
+            }
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn drive_live_panic_containment(
+        &mut self,
+        selected: SelectedResidentTerminal,
+        payload: LivePanicOwnerExitPayload,
+        attempt: u8,
+    ) -> PendingSelectedOwnerExitDrive {
+        match self
+            .prepare_live_panic_containment(selected, payload, attempt)
+            .expect("live panic containment retains exact terminal authority")
+        {
+            ResidentTerminalStart::Prepared(prepared) => {
+                debug_assert!(prepared.requires_containment());
+                PendingSelectedOwnerExitDrive::Contained(prepared)
+            }
+            ResidentTerminalStart::Deferred => PendingSelectedOwnerExitDrive::Reparked {
+                retry_not_before_ms: self
+                    .pending_owner_exit_retry_deadline()
+                    .expect("a deferred containment retry remains indexed"),
+            },
+            ResidentTerminalStart::Missing | ResidentTerminalStart::Ready(_) => {
+                unreachable!("containment owns the exact selected resident")
+            }
+        }
+    }
+
     /// Consume a legacy selected terminal through the common owner walk and
     /// close.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -9956,43 +11402,31 @@ impl ProcessKernel {
 
     /// Drive a selected terminal through preparation or its retained retry.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn finish_selected_resident_terminal(
-        &mut self,
-        mut selected: SelectedResidentTerminal,
-    ) {
-        let mut capacity_escalated = false;
-        loop {
-            match self.prepare_selected_resident_terminal(selected) {
-                Ok(Some(prepared)) => {
-                    self.finish_prepared_selected_resident_terminal(prepared);
-                    return;
-                }
-                Ok(None) => return,
-                Err(failure) => {
-                    let disposition = failure.disposition();
-                    selected = failure.into_terminal();
-                    match disposition {
-                        SelectedOwnerExitPrepareDisposition::Retry => {
-                            self.park_selected_owner_exit_retry(
-                                selected,
-                                1,
-                                dreamvm_timer::now_ms().saturating_add(2),
-                            );
-                            return;
-                        }
-                        SelectedOwnerExitPrepareDisposition::Capacity if !capacity_escalated => {
-                            selected.replace_reason(ExitReason::SystemLimit);
-                            capacity_escalated = true;
-                        }
-                        SelectedOwnerExitPrepareDisposition::HolderUnavailable => {
-                            self.park_selected_owner_exit_retry(selected, 0, u64::MAX);
-                            return;
-                        }
-                        SelectedOwnerExitPrepareDisposition::Capacity
-                        | SelectedOwnerExitPrepareDisposition::Invariant => {
-                            self.park_selected_owner_exit_retry(selected, 0, u64::MAX);
-                            panic!("selected owner-exit preparation violated its invariant");
-                        }
+    pub(crate) fn finish_selected_resident_terminal(&mut self, selected: SelectedResidentTerminal) {
+        match self.prepare_selected_resident_terminal(selected) {
+            Ok(Some(prepared)) => self.finish_prepared_selected_resident_terminal(prepared),
+            Ok(None) => {}
+            Err(failure) if failure.disposition() == SelectedOwnerExitPrepareDisposition::Retry => {
+                self.park_selected_owner_exit_retry(
+                    failure.into_terminal(),
+                    1,
+                    dreamvm_timer::now_ms().saturating_add(2),
+                );
+            }
+            Err(failure) => {
+                match self.prepare_selected_resident_terminal_containment(failure.into_terminal()) {
+                    Ok(Some(prepared)) => {
+                        self.finish_contained_prepared_selected_resident_terminal(prepared)
+                    }
+                    Ok(None) => {}
+                    Err(failure) => {
+                        let attempt = 1;
+                        self.park_selected_owner_exit_retry(
+                            failure.into_terminal(),
+                            attempt,
+                            dreamvm_timer::now_ms()
+                                .saturating_add(selected_owner_exit_retry_delay_ms(attempt)),
+                        );
                     }
                 }
             }
@@ -10010,10 +11444,77 @@ impl ProcessKernel {
         selected: SelectedResidentTerminal,
     ) -> Result<Option<PreparedSelectedResidentTerminal>, SelectedResidentTerminalPrepareFailure>
     {
+        self.prepare_selected_resident_terminal_inner(selected, None, false)
+    }
+
+    /// Prepare a scalar fail-closed terminal for contained relationship cleanup.
+    ///
+    /// `system_limit` is rootless, and forcing the holder callback immediate
+    /// prevents a framework containment from creating another deferred owner.
+    /// The ordinary preparation transaction still seals and folds the admitted
+    /// producer prefix. Its complete carrier set is then consumed only by the
+    /// contained cleanup and physical-close tail.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_resident_terminal_containment(
+        &mut self,
+        mut selected: SelectedResidentTerminal,
+    ) -> Result<Option<PreparedSelectedResidentTerminal>, SelectedResidentTerminalPrepareFailure>
+    {
+        selected.replace_reason(ExitReason::SystemLimit);
+        selected.prepared.force_immediate = true;
+        self.prepare_selected_resident_terminal_inner(selected, None, true)
+            .map(|prepared| {
+                prepared.map(|mut prepared| {
+                    prepared.mark_contained();
+                    prepared
+                })
+            })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_resident_terminal_inner(
+        &mut self,
+        mut selected: SelectedResidentTerminal,
+        preselection_replacement: Option<OwnedTerm>,
+        containment: bool,
+    ) -> Result<Option<PreparedSelectedResidentTerminal>, SelectedResidentTerminalPrepareFailure>
+    {
         let pid = selected.pid().clone();
         #[cfg(feature = "beam")]
         {
-            let execution_kind = self.resident_execution_kind(&pid);
+            let mut execution_kind = self.resident_execution_kind(&pid);
+            if matches!(
+                execution_kind,
+                Some(ResidentExecutionKind::Fiber | ResidentExecutionKind::PendingSpawn)
+            ) {
+                self.residents
+                    .claim_current_thread()
+                    .expect("holder settlement remains on the resident Store home");
+                let mut lease = self
+                    .residents
+                    .lease_pid(&pid)
+                    .expect("holder settlement retains Store identity")
+                    .expect("holder settlement retains its exact resident");
+                if selected
+                    .prepared
+                    .reproject_selected_holder(
+                        &mut lease,
+                        &mut self.host_attachments,
+                        &mut self.fibers,
+                    )
+                    .is_err()
+                {
+                    lease.finish_parked();
+                    return Err(SelectedResidentTerminalPrepareFailure {
+                        terminal: selected,
+                        lower: None,
+                        forced_disposition: Some(SelectedOwnerExitPrepareDisposition::Invariant),
+                        preselection_replacement,
+                    });
+                }
+                lease.finish_parked();
+                execution_kind = Some(ResidentExecutionKind::Taskless);
+            }
             self.with_resident(&pid, |process| {
                 process.seal_running_resident_inbox_admission();
             })
@@ -10037,19 +11538,8 @@ impl ProcessKernel {
                         );
                     }
                 }
-                (
-                    Some(ResidentExecutionKind::Fiber | ResidentExecutionKind::PendingSpawn),
-                    ResidentStagedDrainOutcome::Drained { .. }
-                    | ResidentStagedDrainOutcome::Parked
-                    | ResidentStagedDrainOutcome::PendingSpawn,
-                ) => {
-                    return Err(SelectedResidentTerminalPrepareFailure {
-                        terminal: selected,
-                        lower: None,
-                        forced_disposition: Some(
-                            SelectedOwnerExitPrepareDisposition::HolderUnavailable,
-                        ),
-                    });
+                (Some(ResidentExecutionKind::Fiber | ResidentExecutionKind::PendingSpawn), _) => {
+                    unreachable!("selected non-BEAM holders reproject before prefix folding")
                 }
                 (_, ResidentStagedDrainOutcome::Missing | ResidentStagedDrainOutcome::Retired) => {
                     panic!("selected owner-exit prefix fold lost its exact resident")
@@ -10066,6 +11556,7 @@ impl ProcessKernel {
                         terminal: selected,
                         lower: None,
                         forced_disposition: Some(SelectedOwnerExitPrepareDisposition::Retry),
+                        preselection_replacement,
                     });
                 }
                 (_, ResidentStagedDrainOutcome::PendingSpawn) => {
@@ -10082,44 +11573,26 @@ impl ProcessKernel {
             return Err(SelectedResidentTerminalPrepareFailure {
                 terminal: selected,
                 lower: None,
-                forced_disposition: Some(SelectedOwnerExitPrepareDisposition::HolderUnavailable),
+                forced_disposition: Some(SelectedOwnerExitPrepareDisposition::Invariant),
+                preselection_replacement,
             });
         }
 
-        let Self {
-            state,
-            residents,
-            host_attachments,
-            fibers,
-            ..
-        } = self;
-        residents
-            .claim_current_thread()
-            .expect("a selected resident terminal remains on its Store home");
-        let mut lease = residents
-            .lease_pid(&pid)
-            .expect("a selected resident terminal retains Store identity")
-            .expect("a selected resident terminal remains resident until close");
-        let mut prepared = match prepare_selected_owner_exit_on_lease(state, &mut lease, selected) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                lease.finish_parked();
-                return Err(error);
-            }
+        let now_ms = dreamvm_timer::now_ms();
+        let pending_pid = if let Some(reason) = preselection_replacement {
+            self.park_live_panic_owner_exit_retry(
+                selected,
+                LivePanicOwnerExitPayload::Owned {
+                    reason: Some(reason),
+                },
+                0,
+                now_ms,
+            )
+        } else {
+            self.park_selected_owner_exit_retry_with_containment(selected, containment, 0, now_ms)
         };
-        let selection = prepared
-            .select_supplemental_roles(&mut lease, host_attachments)
-            .expect("a prepared selected owner exit commits its prevalidated holder roles");
-        if selection == ResidentTerminalSelection::Deferred {
-            park_deferred_selected_owner_exit_on_lease(lease, prepared);
-            return Ok(None);
-        }
-        prepared
-            .prepared
-            .reproject_selected_holder(&mut lease, host_attachments, fibers)
-            .expect("a selected terminal reprojects its prevalidated holder after callback");
-        lease.finish_parked();
-        Ok(Some(prepared))
+        self.residents.queue_wakeup(pending_pid);
+        Ok(None)
     }
 
     /// Park one recoverable selected owner-exit without losing either terminal
@@ -10131,15 +11604,32 @@ impl ProcessKernel {
         attempt: u8,
         retry_not_before_ms: u64,
     ) -> DreamPid {
-        let SelectedResidentTerminal {
-            prepared,
-            reason,
-            halted,
-            retry,
-        } = selected;
-        assert!(!halted, "the halt terminal never enters owner-exit retry");
-        let retry = retry.expect("a selected owner-exit pre-reserves its retry index");
-        let pid = prepared.pid.clone();
+        self.park_selected_owner_exit_retry_with_containment(
+            selected,
+            false,
+            attempt,
+            retry_not_before_ms,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn park_selected_owner_exit_retry_with_containment(
+        &mut self,
+        selected: SelectedResidentTerminal,
+        containment: bool,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    ) -> DreamPid {
+        assert!(
+            !selected.halted,
+            "the halt terminal never enters owner-exit retry"
+        );
+        assert!(
+            selected.retry.is_some(),
+            "a selected owner-exit pre-reserves its retry index"
+        );
+        let pid = selected.prepared.pid.clone();
+        let directory = selected.prepared.directory;
         self.residents
             .claim_current_thread()
             .expect("an owner-exit retry parks on its Store home");
@@ -10150,20 +11640,92 @@ impl ProcessKernel {
             .expect("an owner-exit retry retains its resident until commit");
         assert_eq!(
             lease.address().directory_generation(),
-            prepared.directory,
+            directory,
             "an owner-exit retry retains its selected directory generation"
         );
         assert!(
             lease.body().pending_owner_exit.is_none(),
             "one resident parks at most one owner-exit attachment"
         );
+        assert!(
+            !lease.body().process.has_pending_owner_exit_reason(),
+            "one resident parks at most one selected owner-exit reason"
+        );
+        let SelectedResidentTerminal {
+            prepared,
+            reason,
+            halted,
+            retry,
+        } = selected;
+        let retry = retry.expect("the prevalidated owner exit retains its retry index");
         lease
             .body_mut()
             .process
-            .install_pending_owner_exit_reason(reason);
-        lease.body_mut().pending_owner_exit = Some(PendingSelectedResidentTerminal {
+            .restore_claimed_owner_exit_reason(reason);
+        lease.body_mut().pending_owner_exit = Some(PendingSelectedResidentTerminal::Prepare {
             prepared,
             halted,
+            containment,
+            attempt,
+            retry_not_before_ms,
+        });
+        lease.commit_pending(retry);
+        lease.finish_parked();
+        pid
+    }
+
+    fn park_live_panic_owner_exit_retry(
+        &mut self,
+        selected: SelectedResidentTerminal,
+        payload: LivePanicOwnerExitPayload,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    ) -> DreamPid {
+        assert!(
+            !selected.halted,
+            "a live watcher panic is not a halt terminal"
+        );
+        assert!(
+            selected.retry.is_some(),
+            "a live watcher panic pre-reserves its retry index"
+        );
+        let pid = selected.prepared.pid.clone();
+        let directory = selected.prepared.directory;
+        self.residents
+            .claim_current_thread()
+            .expect("a live watcher panic parks on its Store home");
+        let mut lease = self
+            .residents
+            .lease_pid(&pid)
+            .expect("a live watcher panic retains Store identity")
+            .expect("a live watcher panic retains its resident until commit");
+        assert_eq!(
+            lease.address().directory_generation(),
+            directory,
+            "a live watcher panic retains its selected directory generation"
+        );
+        assert!(
+            lease.body().pending_owner_exit.is_none(),
+            "one resident parks at most one owner-exit attachment"
+        );
+        assert!(
+            !lease.body().process.has_pending_owner_exit_reason(),
+            "one resident parks at most one selected owner-exit reason"
+        );
+        let SelectedResidentTerminal {
+            prepared,
+            reason,
+            halted,
+            retry,
+        } = selected;
+        let retry = retry.expect("the prevalidated live panic retains its retry index");
+        lease
+            .body_mut()
+            .process
+            .restore_claimed_owner_exit_reason(reason);
+        lease.body_mut().pending_owner_exit = Some(PendingSelectedResidentTerminal::LivePanic {
+            prepared,
+            payload,
             attempt,
             retry_not_before_ms,
         });
@@ -10240,42 +11802,304 @@ impl ProcessKernel {
         &mut self,
         now_ms: u64,
     ) -> Option<PendingSelectedOwnerExitClaim<'_>> {
-        self.residents
-            .claim_current_thread()
-            .expect("owner-exit retries are claimed on their Store home");
-        let candidates = self.residents.pending_len(PendingResidentKind::OwnerExit);
-        for _ in 0..candidates {
-            let (_, deadline) = self
-                .residents
-                .pending_owner_exit_front()
-                .expect("a counted owner-exit retry retains its indexed front");
-            if deadline == u64::MAX {
-                self.residents.rotate_pending_owner_exit_front();
-                continue;
+        claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)
+    }
+
+    /// Drive one due owner-exit purpose without exposing its withdrawn lease.
+    ///
+    /// Ordinary preparation returns its exact move-only terminal to the
+    /// scheduler cleanup policy. A deferred panic advances its staged reason
+    /// under taskless root authority and returns the already prepared close
+    /// only after every frozen owner adopts the replacement.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn drive_due_pending_owner_exit(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<PendingSelectedOwnerExitDrive> {
+        let due_pid = due_pending_owner_exit_pid(&mut self.residents, now_ms)?;
+        match self.drain_selected_resident_staging(&due_pid) {
+            ResidentStagedDrainOutcome::Drained { .. } => {}
+            ResidentStagedDrainOutcome::Parked | ResidentStagedDrainOutcome::PendingSpawn => {
+                let mut claim =
+                    claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)?;
+                let attempt = match claim
+                    .work
+                    .as_ref()
+                    .expect("a rooted-prefix retry retains its pending purpose")
+                {
+                    ClaimedSelectedOwnerExitWork::Prepare { attempt, .. }
+                    | ClaimedSelectedOwnerExitWork::LivePanic { attempt, .. } => *attempt,
+                    ClaimedSelectedOwnerExitWork::DeferredOverride { .. }
+                    | ClaimedSelectedOwnerExitWork::PreparedContainment { .. } => {
+                        unreachable!("a prepared close has no stable-prefix work left")
+                    }
+                };
+                let next_attempt = attempt.saturating_add(1);
+                let retry_not_before_ms =
+                    now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
+                claim.repark_selected(next_attempt, retry_not_before_ms);
+                return Some(PendingSelectedOwnerExitDrive::Reparked {
+                    retry_not_before_ms,
+                });
             }
-            if deadline > now_ms {
-                self.residents.rotate_pending_owner_exit_front();
-                continue;
+            ResidentStagedDrainOutcome::Missing | ResidentStagedDrainOutcome::Retired => {
+                return None;
             }
-            let (mut lease, retry) = self
-                .residents
-                .claim_pending_owner_exit_front()
-                .expect("a validated owner-exit front remains claimable")
-                .expect("a counted owner-exit retry retains its resident");
-            let pending = lease
-                .body_mut()
-                .pending_owner_exit
-                .take()
-                .expect("an indexed owner-exit retry retains its attachment");
-            let reason = lease.body_mut().process.take_pending_owner_exit_reason();
-            return Some(PendingSelectedOwnerExitClaim {
-                lease: Some(lease),
-                pending: Some(pending),
-                reason: Some(reason),
-                retry: Some(retry),
-            });
         }
-        None
+
+        let mut claim = claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)?;
+        if matches!(
+            claim.work.as_ref(),
+            Some(ClaimedSelectedOwnerExitWork::PreparedContainment { .. })
+        ) {
+            return Some(PendingSelectedOwnerExitDrive::Contained(
+                claim.commit_prepared(),
+            ));
+        }
+
+        let is_live_panic = matches!(
+            claim.work.as_ref(),
+            Some(ClaimedSelectedOwnerExitWork::LivePanic { .. })
+        );
+        let mut containment = false;
+        if is_live_panic {
+            let rootless_message = match claim
+                .work
+                .as_ref()
+                .expect("an armed live panic retains its pending purpose")
+            {
+                ClaimedSelectedOwnerExitWork::LivePanic {
+                    payload: LivePanicOwnerExitPayload::Rootless(message),
+                    ..
+                } => Some(message.clone()),
+                ClaimedSelectedOwnerExitWork::LivePanic {
+                    payload: LivePanicOwnerExitPayload::Owned { .. },
+                    ..
+                } => None,
+                _ => unreachable!("live panic classification retains its exact purpose"),
+            };
+            if let Some(message) = rootless_message {
+                match build_live_panic_reason(self.state.term_domain_lease(), message) {
+                    Ok(reason) => {
+                        let ClaimedSelectedOwnerExitWork::LivePanic { payload, .. } = claim
+                            .work
+                            .as_mut()
+                            .expect("built live panic retains its armed purpose")
+                        else {
+                            unreachable!("live panic build retains its exact purpose")
+                        };
+                        *payload = LivePanicOwnerExitPayload::Owned {
+                            reason: Some(reason),
+                        };
+                    }
+                    Err((_payload, SelectedOwnerExitPrepareDisposition::Retry)) => {
+                        let attempt = match claim
+                            .work
+                            .as_ref()
+                            .expect("retryable live panic retains its armed purpose")
+                        {
+                            ClaimedSelectedOwnerExitWork::LivePanic { attempt, .. } => *attempt,
+                            _ => unreachable!("live panic retry retains its exact purpose"),
+                        };
+                        let next_attempt = attempt.saturating_add(1);
+                        let retry_not_before_ms =
+                            now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
+                        claim.repark_selected(next_attempt, retry_not_before_ms);
+                        return Some(PendingSelectedOwnerExitDrive::Reparked {
+                            retry_not_before_ms,
+                        });
+                    }
+                    Err((_, SelectedOwnerExitPrepareDisposition::Capacity))
+                    | Err((_, SelectedOwnerExitPrepareDisposition::Invariant)) => {
+                        containment = true;
+                    }
+                }
+            }
+        }
+
+        if matches!(
+            claim.work.as_ref(),
+            Some(
+                ClaimedSelectedOwnerExitWork::Prepare { .. }
+                    | ClaimedSelectedOwnerExitWork::LivePanic { .. }
+            )
+        ) {
+            let advance = advance_claimed_selected_owner_exit(
+                &mut self.state,
+                &mut self.host_attachments,
+                &mut self.fibers,
+                &mut claim,
+                containment,
+            );
+            return match advance {
+                ClaimedSelectedOwnerExitAdvance::Prepared => Some(
+                    PendingSelectedOwnerExitDrive::Prepared(claim.commit_prepared()),
+                ),
+                ClaimedSelectedOwnerExitAdvance::Contained => Some(
+                    PendingSelectedOwnerExitDrive::Contained(claim.commit_prepared()),
+                ),
+                ClaimedSelectedOwnerExitAdvance::Deferred => {
+                    claim.commit_deferred();
+                    Some(PendingSelectedOwnerExitDrive::Deferred)
+                }
+                ClaimedSelectedOwnerExitAdvance::Rejected(disposition) => {
+                    let attempt = match claim
+                        .work
+                        .as_ref()
+                        .expect("rejected selected fanout retains its armed purpose")
+                    {
+                        ClaimedSelectedOwnerExitWork::Prepare { attempt, .. }
+                        | ClaimedSelectedOwnerExitWork::LivePanic { attempt, .. } => *attempt,
+                        _ => unreachable!("fanout rejection retains selected work"),
+                    };
+                    if matches!(
+                        disposition,
+                        SelectedOwnerExitPrepareDisposition::Capacity
+                            | SelectedOwnerExitPrepareDisposition::Invariant
+                    ) {
+                        let work = claim
+                            .work
+                            .as_mut()
+                            .expect("containment retains its selected seed");
+                        let selected = match work {
+                            ClaimedSelectedOwnerExitWork::Prepare { selected, .. }
+                            | ClaimedSelectedOwnerExitWork::LivePanic { selected, .. } => selected,
+                            _ => unreachable!("containment retains selected work"),
+                        };
+                        selected
+                            .as_mut()
+                            .expect("containment retains its exact selected terminal")
+                            .replace_reason(ExitReason::SystemLimit);
+                        match advance_claimed_selected_owner_exit(
+                            &mut self.state,
+                            &mut self.host_attachments,
+                            &mut self.fibers,
+                            &mut claim,
+                            true,
+                        ) {
+                            ClaimedSelectedOwnerExitAdvance::Prepared
+                            | ClaimedSelectedOwnerExitAdvance::Contained => {
+                                return Some(PendingSelectedOwnerExitDrive::Contained(
+                                    claim.commit_prepared(),
+                                ));
+                            }
+                            ClaimedSelectedOwnerExitAdvance::Deferred => {
+                                unreachable!("forced containment cannot defer")
+                            }
+                            ClaimedSelectedOwnerExitAdvance::Rejected(_) => {}
+                        }
+                    }
+                    let next_attempt = attempt.saturating_add(1);
+                    let retry_not_before_ms =
+                        now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
+                    claim.repark_selected(next_attempt, retry_not_before_ms);
+                    Some(PendingSelectedOwnerExitDrive::Reparked {
+                        retry_not_before_ms,
+                    })
+                }
+            };
+        }
+
+        match advance_deferred_owner_exit_override(
+            &self.state,
+            &mut self.host_attachments,
+            &mut self.fibers,
+            &mut claim,
+        ) {
+            Ok(()) => {
+                let (prepared, _attempt) = claim.commit_override();
+                Some(PendingSelectedOwnerExitDrive::Prepared(prepared))
+            }
+            Err(DeferredOwnerExitOverrideFailure::Retry) => {
+                let attempt = match claim
+                    .work
+                    .as_ref()
+                    .expect("a retryable override retains its pending purpose")
+                {
+                    ClaimedSelectedOwnerExitWork::DeferredOverride { attempt, .. } => *attempt,
+                    ClaimedSelectedOwnerExitWork::Prepare { .. } => {
+                        unreachable!("the override driver retains its exact purpose")
+                    }
+                    ClaimedSelectedOwnerExitWork::LivePanic { .. } => {
+                        unreachable!("the live panic driver retains its exact purpose")
+                    }
+                    ClaimedSelectedOwnerExitWork::PreparedContainment { .. } => {
+                        unreachable!("prepared containment bypasses override retry")
+                    }
+                };
+                let next_attempt = attempt.saturating_add(1);
+                let delay = selected_owner_exit_retry_delay_ms(next_attempt);
+                let retry_not_before_ms = now_ms.saturating_add(delay);
+                claim.repark_override(next_attempt, retry_not_before_ms);
+                Some(PendingSelectedOwnerExitDrive::Reparked {
+                    retry_not_before_ms,
+                })
+            }
+            Err(DeferredOwnerExitOverrideFailure::Invariant) => Some(
+                PendingSelectedOwnerExitDrive::Contained(claim.commit_override_containment()),
+            ),
+        }
+    }
+
+    /// Physically close one structurally failed prepared selected terminal.
+    ///
+    /// This consumes the exact directory close claim and complete prepared
+    /// relationship retirement. Scheduler-only supplemental policy is
+    /// suppressed, while peers, resident, attachment, and process-admission
+    /// slot still retire once.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn finish_contained_prepared_selected_resident_terminal(
+        &mut self,
+        selected: PreparedSelectedResidentTerminal,
+    ) {
+        let PreparedSelectedResidentTerminal {
+            mut prepared,
+            owner_exit,
+            was_application_controller: _,
+            containment: _,
+        } = selected;
+        let pid = prepared.pid.clone();
+        let mut first = prepared.holder_drop_panic.take();
+        let Self {
+            state,
+            residents,
+            host_attachments,
+            fibers,
+            resource_owner_registry,
+            ..
+        } = self;
+        residents
+            .claim_current_thread()
+            .expect("a contained selected terminal remains on its Store home");
+        let mut lease = residents
+            .lease_pid(&pid)
+            .expect("a contained selected terminal retains Store identity")
+            .expect("a contained selected terminal remains resident until close");
+        resource_owner_registry.fire_owner_down(&pid);
+        let (retirement, notification) = lease.with_exact_resident(|resident, _heap_scope| {
+            let mut context = ResidentCallbackContext {
+                state,
+                residents: ResidentAccess::Current(resident),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            dreamvm_process::contain_prepared_selected_owner_exit(&mut context, owner_exit)
+        });
+        let close = finish_prepared_resident_terminal(
+            lease,
+            prepared,
+            host_attachments,
+            fibers,
+            retirement,
+        );
+        if first.is_none() {
+            first = notification.err();
+        }
+        if first.is_none() {
+            first = close.err();
+        }
+        if let Some(payload) = first {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     /// Commit one fully prepared selected owner-exit and physical close.
@@ -10288,12 +12112,18 @@ impl ProcessKernel {
         &mut self,
         selected: PreparedSelectedResidentTerminal,
     ) {
+        if selected.requires_containment() {
+            self.finish_contained_prepared_selected_resident_terminal(selected);
+            return;
+        }
         let PreparedSelectedResidentTerminal {
-            prepared,
+            mut prepared,
             owner_exit,
             was_application_controller: _,
+            containment: _,
         } = selected;
         let pid = prepared.pid.clone();
+        let mut first = prepared.holder_drop_panic.take();
         let Self {
             state,
             residents,
@@ -10315,7 +12145,7 @@ impl ProcessKernel {
             "a prepared selected terminal retains its directory generation"
         );
         resource_owner_registry.fire_owner_down(&pid);
-        let retirement = lease.with_exact_resident(|resident, _heap_scope| {
+        let (retirement, notification) = lease.with_exact_resident(|resident, _heap_scope| {
             let mut context = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Current(resident),
@@ -10323,9 +12153,20 @@ impl ProcessKernel {
             };
             dreamvm_process::commit_selected_owner_exit(&mut context, owner_exit)
         });
-        if let Err(payload) =
-            finish_prepared_resident_terminal(lease, prepared, host_attachments, fibers, retirement)
-        {
+        let close = finish_prepared_resident_terminal(
+            lease,
+            prepared,
+            host_attachments,
+            fibers,
+            retirement,
+        );
+        if first.is_none() {
+            first = notification.err();
+        }
+        if first.is_none() {
+            first = close.err();
+        }
+        if let Some(payload) = first {
             std::panic::resume_unwind(payload);
         }
     }
@@ -18332,6 +20173,7 @@ mod tests {
         kernel.exit_process(&replacement, ExitReason::Kill);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[derive(Clone, Copy)]
     enum SupervisedStopFixturePhase {
         Live,
@@ -18339,6 +20181,7 @@ mod tests {
         TerminalPending,
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn run_supervised_stop_fixture(
         phase: SupervisedStopFixturePhase,
         outcome: SupervisedHostTaskOutcome,
@@ -18448,11 +20291,14 @@ mod tests {
         (selected, probe)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn supervised_host_task_stop_retains_or_overrides_exact_terminal_reason() {
         let panic = || SupervisedHostTaskOutcome::Panicked {
-            reason: OffHeapTerm::detach(&Term::int(99)),
+            reason: OffHeapTerm::detach(&dreamvm_resources::rust_panic_reason("watcher panic")),
         };
+        let panic_reason =
+            || ExitReason::from_exit_term(dreamvm_resources::rust_panic_reason("watcher panic"));
         let cases = [
             (
                 SupervisedStopFixturePhase::Live,
@@ -18475,13 +20321,13 @@ mod tests {
             (
                 SupervisedStopFixturePhase::Deferred,
                 panic(),
-                ExitReason::Abnormal(Term::int(99)),
+                panic_reason(),
                 1,
             ),
             (
                 SupervisedStopFixturePhase::TerminalPending,
                 panic(),
-                ExitReason::Abnormal(Term::int(99)),
+                panic_reason(),
                 0,
             ),
         ];
@@ -18493,6 +20339,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn supervised_auxiliary_cannot_close_a_deferred_terminal_producer() {
         let mut fixture = CompositeTerminalFixture::new(1);
@@ -18511,7 +20358,8 @@ mod tests {
             .expect("the supervised host resident is live");
         let atoms = fixture.state.arc_atom_table();
         let directory = Arc::clone(&fixture.directory);
-        let watcher_reason = ExitReason::Abnormal(Term::int(99));
+        let watcher_reason =
+            ExitReason::from_exit_term(dreamvm_resources::rust_panic_reason("watcher panic"));
 
         let mut lease = fixture
             .store
@@ -18533,7 +20381,9 @@ mod tests {
                 &mut fixture.hosts,
                 SupervisedHostTaskRole::Auxiliary,
                 SupervisedHostTaskOutcome::Panicked {
-                    reason: OffHeapTerm::detach(&Term::int(99)),
+                    reason: OffHeapTerm::detach(&dreamvm_resources::rust_panic_reason(
+                        "watcher panic",
+                    )),
                 },
                 &atoms,
             )

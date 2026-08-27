@@ -5509,16 +5509,36 @@ impl Process {
 
     /// Park one exact selected owner-exit reason in the process root census.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn install_pending_owner_exit_reason(&mut self, reason: ExitReason) {
+    #[doc(hidden)]
+    pub fn install_pending_owner_exit_reason(&mut self, reason: ExitReason) {
         assert!(
-            self.pending_owner_exit_reason.replace(reason).is_none(),
+            self.pending_owner_exit_reason.is_none(),
             "one resident parks at most one selected owner-exit reason"
         );
+        self.pending_owner_exit_reason = Some(reason);
+    }
+
+    /// Restore a reason withdrawn by the armed scheduler retry claim.
+    ///
+    /// The claim validates the empty slot before it withdraws either half and
+    /// remains the sole owner until this infallible rollback tail runs.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_claimed_owner_exit_reason(&mut self, reason: ExitReason) {
+        self.pending_owner_exit_reason = Some(reason);
+    }
+
+    /// Whether the purpose-bound pending owner-exit root slot is occupied.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_pending_owner_exit_reason(&self) -> bool {
+        self.pending_owner_exit_reason.is_some()
     }
 
     /// Recover the exact selected owner-exit reason for one bounded retry.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn take_pending_owner_exit_reason(&mut self) -> ExitReason {
+    #[doc(hidden)]
+    pub fn take_pending_owner_exit_reason(&mut self) -> ExitReason {
         self.pending_owner_exit_reason
             .take()
             .expect("a pending owner-exit attachment retains its exact reason")

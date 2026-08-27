@@ -505,12 +505,7 @@ impl AliasRegistry {
     /// table is locked.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn channel_monitor_count(&self, target: &Pid) -> usize {
-        let Some(target_key) = self.pid_key(target) else {
-            return 0;
-        };
-        self.channel_monitors_by_target
-            .get(&target_key)
-            .map_or(0, |(_, aliases)| aliases.len())
+        self.channel_monitor_count_unchecked(target)
     }
 
     /// Consume every monitored channel alias watching `target`.
@@ -519,21 +514,38 @@ impl AliasRegistry {
     /// lock. User-owned wakeups therefore never run while the node-global alias
     /// table is locked.
     pub fn take_channel_monitors(&mut self, target: &Pid) -> Vec<CompletionSender> {
+        let mut senders = Vec::with_capacity(self.channel_monitor_count_unchecked(target));
+        self.take_channel_monitors_into(target, &mut senders);
+        senders
+    }
+
+    pub(crate) fn take_channel_monitors_into(
+        &mut self,
+        target: &Pid,
+        senders: &mut Vec<CompletionSender>,
+    ) {
         let Some(target_key) = self.pid_key(target) else {
-            return Vec::new();
+            return;
         };
         let aliases = self
             .channel_monitors_by_target
             .remove(&target_key)
             .map(|(_, aliases)| aliases)
             .unwrap_or_default();
-        let mut senders = Vec::with_capacity(aliases.len());
         for alias in aliases {
             if let Some((_, AliasTarget::Channel(sender))) = self.alias_to_target.remove(&alias) {
                 senders.push(sender);
             }
         }
-        senders
+    }
+
+    fn channel_monitor_count_unchecked(&self, target: &Pid) -> usize {
+        let Some(target_key) = self.pid_key(target) else {
+            return 0;
+        };
+        self.channel_monitors_by_target
+            .get(&target_key)
+            .map_or(0, |(_, aliases)| aliases.len())
     }
 
     fn remove_channel_monitor(&mut self, alias: &Ref) {

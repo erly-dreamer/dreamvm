@@ -24,6 +24,8 @@
 //! process term scope and complete root inventory around the purpose-specific
 //! prepare, install, and publish sequence instead of entering through a
 //! compatibility callback.
+//! The unselected `Term` bridge remains an explicit paired scheduler conversion boundary
+//! until that producer and consumer move together.
 
 use std::marker::PhantomData;
 use std::rc::Rc;

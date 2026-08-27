@@ -2953,7 +2953,7 @@ impl ResidentStore {
         self.pending_owner_exit
             .order
             .iter()
-            .filter_map(|address| {
+            .map(|address| {
                 self.prevalidate_address(*address)
                     .expect("an indexed owner-exit retry retains a live address");
                 let deadline = self
@@ -2962,7 +2962,7 @@ impl ResidentStore {
                     .as_ref()
                     .expect("an indexed owner-exit retry retains its attachment")
                     .retry_not_before_ms();
-                (deadline != u64::MAX).then_some(deadline)
+                deadline
             })
             .min()
     }

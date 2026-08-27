@@ -27,6 +27,9 @@
 //! identity and lifecycle operations, while publication that needs a resident
 //! value belongs to the scheduler transaction holding the exact process term
 //! scope and complete root inventory.
+//! This remains an explicit upper
+//! conversion boundary until each term-bearing producer and consumer migrate
+//! together.
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::cross_sched::CrossSchedSignal;

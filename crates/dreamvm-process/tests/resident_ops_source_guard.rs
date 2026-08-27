@@ -353,16 +353,21 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
     assert!(!inbox.contains("pub fn new(\n        credit: ResidentInboxPublicationCredit"));
 
     let signal_recipe = function_body(&inbox, "pub struct ResidentSignalPublicationRecipe");
-    assert!(signal_recipe.contains("roots: Option<OwnedTermCohort>"));
+    assert!(signal_recipe.contains("roots: Option<ResidentSignalOwnedRoots>"));
     assert!(!signal_recipe.contains("ExecutionWord"));
+    let signal_roots = function_body(&inbox, "enum ResidentSignalOwnedRoots");
+    assert!(signal_roots.contains("Cohort(OwnedTermCohort)"));
+    assert!(signal_roots.contains("ExitReasonAndTrace {"));
+    assert!(signal_roots.contains("reason: OwnedTerm"));
+    assert!(signal_roots.contains("label: OwnedTerm"));
     let signal_draft = function_body(&inbox, "pub struct ResidentSignalPublicationDraft");
-    assert!(signal_draft.contains("roots: Option<OwnedTermCohort>"));
+    assert!(signal_draft.contains("roots: Option<ResidentSignalOwnedRoots>"));
     assert!(signal_draft.contains("kind: ResidentSignalRecipeKind"));
     let signal_rejection = function_body(&inbox, "pub enum ResidentSignalRecipeRejection");
     assert!(signal_rejection.contains("draft: ResidentSignalPublicationDraft"));
     assert!(!signal_rejection.contains("roots: OwnedTermCohort"));
     let signal_prepared = function_body(&inbox, "pub struct PreparedResidentSignalPublication");
-    assert!(signal_prepared.contains("roots: Option<OwnedTermCohort>"));
+    assert!(signal_prepared.contains("roots: Option<ResidentSignalOwnedRoots>"));
     assert!(signal_prepared.contains("target: PreparedSignalTarget"));
     assert!(!signal_prepared.contains("[ExecutionWord; 2]"));
     assert_eq!(
@@ -986,10 +991,14 @@ fn the_scheduler_scopes_resident_authority_only_at_its_owners() {
     for (relative, expected_with, expected_backend) in [
         // Kernel boundaries scope their concrete callback contexts through
         // with_callbacks. The run slice builds one callback backend beside
-        // its disjoint interpreter and IO borrows, and the parked-signal fold
-        // uses one exact-current scope before its outer terminal policy runs.
-        ("crates/dreamvm-sched/src/process_kernel.rs", 7, 0),
-        ("crates/dreamvm-sched/src/run_loop/mod.rs", 0, 1),
+        // its disjoint interpreter and IO borrows. The active interpreter
+        // binds one backend, while the parked-signal fold and borrowed
+        // owner-exit fanout each use one exact-current scope before the outer
+        // terminal policy runs.
+        ("crates/dreamvm-sched/src/process_kernel.rs", 8, 1),
+        // The run loop binds the ordinary backend and its exact-current heap
+        // refinement through the same named callback surface.
+        ("crates/dreamvm-sched/src/run_loop/mod.rs", 0, 2),
         ("crates/dreamvm-sched/src/run_loop/drain.rs", 0, 0),
         ("crates/dreamvm-sched/src/run_loop/helpers.rs", 0, 0),
         ("crates/dreamvm-sched/src/beam.rs", 0, 0),

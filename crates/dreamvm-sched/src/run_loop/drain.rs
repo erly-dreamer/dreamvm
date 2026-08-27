@@ -9207,6 +9207,10 @@ impl Scheduler {
                         activated,
                         "a prepared pending-spawn activation retains its exact resident plan"
                     );
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    if self.kernel.resident_has_staged_ingress(&pid) {
+                        self.kernel.queue_wakeup(pid.clone());
+                    }
                 }
                 dreamvm_process::SpawnIntent::BadArityFun { closure } => {
                     // `spawn_opt(Fun, _)` with mismatched arity: exit the

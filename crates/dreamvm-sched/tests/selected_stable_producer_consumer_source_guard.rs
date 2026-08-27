@@ -44,7 +44,7 @@ fn selected_staged_delivery_has_one_inventory_owned_terminal() {
 fn selected_owner_exit_is_prepared_before_external_cleanup_and_close() {
     let kernel = include_str!("../src/process_kernel.rs");
     let prepare = kernel
-        .split_once("fn prepare_selected_owner_exit_on_lease(")
+        .split_once("fn prepare_selected_owner_exit_close_on_lease(")
         .expect("the shared withdrawn-lease preparation remains present")
         .1
         .split_once("impl PendingSelectedOwnerExitClaim")
@@ -55,7 +55,8 @@ fn selected_owner_exit_is_prepared_before_external_cleanup_and_close() {
     assert!(prepare.contains("error.into_parts()"));
     assert!(prepare.contains("SelectedResidentTerminalPrepareFailure"));
     assert!(!prepare.contains("finish_prepared_resident_terminal("));
-    assert!(kernel.contains("prepare_selected_owner_exit_on_lease(state, &mut lease, selected)"));
+    assert!(kernel.contains("prepare_selected_owner_exit_close_on_lease("));
+    assert!(kernel.contains("preselection_status"));
 
     let finish = kernel
         .split_once("pub(crate) fn finish_prepared_selected_resident_terminal(")
@@ -87,7 +88,7 @@ fn selected_owner_exit_is_prepared_before_external_cleanup_and_close() {
         .expect("selected exit policy commits the prepared terminal");
     assert!(prepare_at < cleanup_at && cleanup_at < finish_at);
     assert!(selected.contains("park_selected_owner_exit_retry"));
-    assert!(selected.contains("claim_due_pending_owner_exit"));
+    assert!(selected.contains("drive_due_pending_owner_exit"));
     assert!(selected.contains("schedule_timer_wake"));
     assert!(!selected.contains("owned_signal_reason"));
 
@@ -105,11 +106,21 @@ fn selected_owner_exit_is_prepared_before_external_cleanup_and_close() {
     let fold_at = preparation
         .find("drain_selected_resident_staging")
         .expect("owner exit folds the admitted prefix");
-    let census_at = preparation
-        .find("prepare_selected_owner_exit")
-        .expect("owner exit snapshots relationships after the prefix fold");
-    assert!(seal_at < fold_at && fold_at < census_at);
-    assert!(preparation.contains("SelectedOwnerExitPrepareDisposition::HolderUnavailable"));
+    let park_at = preparation
+        .find("park_selected_owner_exit_retry_with_containment")
+        .expect("owner exit enters the guarded retry authority after prefix fold");
+    assert!(seal_at < fold_at && fold_at < park_at);
+    let due = kernel
+        .split_once("fn advance_claimed_selected_owner_exit(")
+        .expect("the due claim owns selected close preparation")
+        .1
+        .split_once("fn advance_deferred_owner_exit_override(")
+        .expect("selected close preparation precedes deferred replacement")
+        .0;
+    assert!(due.contains("prepare_selected_owner_exit_close_on_lease("));
+    assert!(due.contains("post_close"));
+    assert!(due.contains("commit_prepared_selected_owner_exit_lifecycle("));
+    assert!(!preparation.contains("SelectedOwnerExitPrepareDisposition::HolderUnavailable"));
     assert!(preparation.contains("ResidentStagedDrainOutcome::Parked"));
     assert!(preparation.contains("SelectedOwnerExitPrepareDisposition::Retry"));
 
@@ -398,7 +409,7 @@ fn guarded_front_and_terminal_holder_settlement_are_event_driven() {
     );
 
     let store = include_str!("../src/resident_store.rs");
-    assert!(store.contains("(deadline != u64::MAX).then_some(deadline)"));
+    assert!(!store.contains("(deadline != u64::MAX).then_some(deadline)"));
     assert!(store.contains("prevalidate_selected_terminal_holder"));
     assert!(store.contains("commit_selected_terminal_holder_reprojection"));
     assert!(!store.contains("rearm_holder_blocked_owner_exit"));
@@ -409,12 +420,13 @@ fn guarded_front_and_terminal_holder_settlement_are_event_driven() {
         .split_once("pub(crate) fn finish_prepared_selected_resident_terminal(")
         .expect("the retry driver precedes the close terminal")
         .0;
-    assert!(claim.contains("if deadline == u64::MAX"));
-    assert!(claim.contains("rotate_pending_owner_exit_front"));
+    assert!(!claim.contains("if deadline == u64::MAX"));
+    assert!(kernel.contains("fn due_pending_owner_exit_pid("));
+    assert!(kernel.contains("residents.rotate_pending_owner_exit_front()"));
 }
 
 #[test]
-fn active_beam_exit_prepares_under_the_outer_withdrawn_lease() {
+fn active_beam_exit_enters_the_guarded_owner_exit_claim() {
     let kernel = include_str!("../src/process_kernel.rs");
     let active = kernel
         .split_once("fn drain_current_selected_staging(")
@@ -435,15 +447,10 @@ fn active_beam_exit_prepares_under_the_outer_withdrawn_lease() {
         .split_once("pub(crate) fn resume_beam_after_autoload(")
         .expect("the BEAM driver has a bounded source region")
         .0;
-    let prepare = drive
-        .find("prepare_selected_owner_exit_on_lease(state, &mut lease, selected)")
-        .expect("fanout preparation uses the still-withdrawn outer lease");
-    let release = drive[prepare..]
-        .find("lease.finish_parked()")
-        .expect("the outer lease releases only after fanout preparation");
-    assert!(release > 0);
     assert!(drive.contains("park_selected_owner_exit_on_lease("));
-    assert!(drive.contains("owner_exit_retry_delay_ms: Some(delay)"));
+    assert!(drive.contains("owner_exit_retry_delay_ms: Some(0)"));
+    assert!(drive.contains("residents.queue_wakeup(pid)"));
+    assert!(!drive.contains("prepare_selected_owner_exit_on_lease_owned("));
 
     let store = include_str!("../src/resident_store.rs");
     let startup = include_str!("../src/spawn_child.rs");

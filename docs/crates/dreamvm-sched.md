@@ -1805,19 +1805,23 @@ sequence-trace label fanout so the containment terminal cannot repeat the
 failed rooted detach. Before the relationship snapshot, BEAM and taskless
 preparation seal the stable producer and fold its admitted prefix under the
 destination holder's complete inventory. Fiber, Rust-host, and pending-spawn
-terminals retain their exact reason and retry attachment without spinning at
-the incomplete holder boundary. A ready native or Rust-host terminal first
-removes its exact external holder and then infallibly reprojects the withdrawn
-resident to `Taskless`; deferred hosts keep their holder until the real
-completion event. Holder and pending-plan destructors are contained, and the
-first panic is replayed only after physical resident close. The unavailable
-sentinel is excluded from timer minima and becomes runnable through that
-holder-settlement transition, not through a fabricated startup activation.
-The active BEAM cut now seals and folds its current stable
-producer under the complete running inventory, retains the move-only terminal
-through the outer withdrawn lease, and performs owner fanout before releasing
-that lease. A recoverable fanout rejection parks the same terminal and arms one
-bounded retry wake. Ready startup runtimes consume no reason; non-ready startup
+terminals settle or complete their exact holder before entering fanout retry.
+A ready native or Rust-host terminal first removes its exact external holder
+and then infallibly reprojects the withdrawn resident to `Taskless`; deferred
+hosts keep their holder until the real completion event. No owner-exit retry
+uses a permanently hidden deadline. Recoverable storage failures retain a
+finite deadline, while structural failures retain the prepared close for
+contained physical retirement. Holder and pending-plan destructors are
+contained, and the chronologically first panic is replayed only after physical
+resident close.
+The active BEAM cut now seals and folds its current stable producer under the
+complete running inventory, then moves the terminal directly into the
+pre-reserved owner-exit FIFO before releasing the outer lease. Off-slot exits
+use the same path. The due claim is the sole authority that may construct the
+directory close: the process hands its complete close carrier into the armed
+claim before queued relationships, sequence trace, or lifecycle status mutate.
+A recoverable fanout rejection keeps that same claim and arms one bounded
+retry wake. Ready startup runtimes consume no reason; non-ready startup
 and live Rust-host terminals now have named startup, callback, and attachment
 roles in the lower pre-reserved fanout. The scheduler still needs to consume
 those roles and retain the complete prepared close across host deferral.

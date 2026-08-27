@@ -89,3 +89,38 @@ fn deferred_replacement_excludes_fixed_and_consumed_roles() {
     assert!(!body.contains("term_clone("));
     assert!(!body.contains("OffHeapTerm"));
 }
+
+#[test]
+fn containment_releases_metadata_and_publishes_peer_retirement() {
+    let table = source("table.rs");
+    let cleanup = declaration_body(&table, "fn cleanup_prepared_selected_owner_exit_metadata(");
+    for required in [
+        "queue_fiber_apply_cancel(owner, pid)",
+        "inbound_dist_name_monitors",
+        "process.remove_incoming_monitor(reference)",
+        "owner.take_monitor_tag(pid, reference)",
+        "cancel_pending_dist_monitor(pid, &target, reference)",
+        "release_suspends_by(owner, pid)",
+        "release_remote_suspends_by(owner, pid)",
+        "release_dist_parks_of(owner, pid)",
+        "rare.suspending.remove(pid)",
+    ] {
+        assert!(
+            cleanup.contains(required),
+            "missing cleanup law: {required}"
+        );
+    }
+
+    let commit = declaration_body(&table, "pub fn commit_selected_owner_exit(");
+    let contain = declaration_body(&table, "pub fn contain_prepared_selected_owner_exit(");
+    assert!(commit.contains("cleanup_prepared_selected_owner_exit_metadata("));
+    assert!(commit.contains("catch_unwind"));
+    assert!(commit.contains("cleanup.and(notification)"));
+    assert!(commit.contains("stage_resident_signal_recipe"));
+    assert!(commit.contains("pending_dist_link_exits.push"));
+    assert!(contain.contains("drop(prepared.lifecycle.take())"));
+    assert!(contain.contains("take_startup_close_reason()"));
+    assert!(contain.contains("take_rust_host_callback_reason()"));
+    assert!(contain.contains("take_rust_host_attachment_reason()"));
+    assert!(contain.contains("commit_selected_owner_exit(owner, prepared)"));
+}

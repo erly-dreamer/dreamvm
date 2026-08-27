@@ -379,5 +379,6 @@ pub use table::{
     PreparedSelectedOwnerExit, SelectedOwnerExitFanoutRequest, SelectedOwnerExitPrepareError,
     SelectedOwnerExitReasonReplacementFailure, SelectedOwnerExitSupplementalRoles,
     SelectedRustHostAttachmentReason, SelectedRustHostCallbackReason, SelectedStartupCloseReason,
-    commit_selected_owner_exit, prepare_selected_owner_exit,
+    commit_prepared_selected_owner_exit_lifecycle, commit_selected_owner_exit,
+    prepare_selected_owner_exit,
 };

@@ -714,8 +714,9 @@ admitted prefix under the BEAM or taskless holder's root inventory before
 taking the relationship snapshot. Admitted Link, Monitor, and Unlink entries
 are then preflighted in FIFO order. Queued Unlink logically removes its link
 from the effective established snapshot, except for the crossed-unlink case,
-without mutating the process. Only after fanout and every response carrier
-succeed does commit physically remove the queued operations and link halves.
+without mutating the process. Fanout and every response carrier then move into
+the scheduler's armed close sidecar before commit physically removes queued
+operations, link halves, sequence state, or lifecycle status.
 Local replies share one ordered publication carrier; remote Unlink is only
 released because the connection has already removed the pair and emitted its
 one `DOP_UNLINK_ID_ACK`. A future process-applied ACK cutover must migrate both
