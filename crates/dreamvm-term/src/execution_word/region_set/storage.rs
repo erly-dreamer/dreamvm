@@ -18130,7 +18130,7 @@ fn detach_descriptor_plan<'source, 'owner>(
                 .is_some_and(|vm| source.marker().belongs_to_vm(vm));
             Ok(RegionSetDetachDescriptorPlan {
                 shape: FragmentObjectShape::Pid,
-                fragment_span: if local { 3 } else { 3 },
+                fragment_span: 3,
                 manifest: if local {
                     None
                 } else {
@@ -20995,7 +20995,8 @@ mod tests {
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{
         ExternalNodeLease, FragmentStorageWord, ModuleLiteralInput, NodeIdentityReservation,
-        OwnedTerm, OwnedTermCohort, Pid, Port, VmIdentityDomain, VmIdentityRuntimeOwner,
+        OwnedTerm, OwnedTermCohort, OwnedTermVisitEvent, OwnedTermVisitFailure, OwnedTermVisitor,
+        Pid, Port, VmIdentityDomain, VmIdentityRuntimeOwner,
     };
 
     trait AmbiguousIfSend<Marker> {
@@ -26165,6 +26166,103 @@ mod tests {
         assert_eq!(saves.load(Ordering::SeqCst), 0);
         assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
         magic_owner.close();
+        assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Default)]
+    struct OwnedVisitSummary {
+        tuples: usize,
+        conses: usize,
+        smalls: usize,
+        nils: usize,
+        floats: usize,
+        bigints: usize,
+        references: usize,
+        ends: usize,
+    }
+
+    impl OwnedTermVisitor for OwnedVisitSummary {
+        type Error = ();
+
+        fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+            match event {
+                OwnedTermVisitEvent::BeginTuple { .. } => self.tuples += 1,
+                OwnedTermVisitEvent::BeginCons => self.conses += 1,
+                OwnedTermVisitEvent::Small(_) => self.smalls += 1,
+                OwnedTermVisitEvent::Nil => self.nils += 1,
+                OwnedTermVisitEvent::Float(_) => self.floats += 1,
+                OwnedTermVisitEvent::BigInt { .. } => self.bigints += 1,
+                OwnedTermVisitEvent::Reference(_) => self.references += 1,
+                OwnedTermVisitEvent::End => self.ends += 1,
+                OwnedTermVisitEvent::Atom(_)
+                | OwnedTermVisitEvent::Port(_)
+                | OwnedTermVisitEvent::Pid(_)
+                | OwnedTermVisitEvent::Binary { .. }
+                | OwnedTermVisitEvent::BeginMap { .. }
+                | OwnedTermVisitEvent::BeginFun(_)
+                | OwnedTermVisitEvent::BeginNativeRecord(_) => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn owned_visitor_walks_nested_alias_numeric_graphs_without_source_authority() {
+        let domain = Domain::new();
+        let fixtures = HamtFragmentDomain::new(&domain.vm);
+        let roots = fixtures
+            .sealed_alias_numeric_graph()
+            .into_owned_roots()
+            .unwrap();
+        let mut summary = OwnedVisitSummary::default();
+        for term in roots.into_terms() {
+            term.visit_consuming(&mut summary)
+                .unwrap_or_else(|_| panic!("the sealed graph must visit"));
+        }
+        assert_eq!(summary.tuples, 2);
+        assert_eq!(summary.conses, 5);
+        assert_eq!(summary.smalls, 5);
+        assert_eq!(summary.nils, 5);
+        assert_eq!(summary.floats, 3);
+        assert_eq!(summary.bigints, 1);
+        assert_eq!(summary.ends, 7);
+    }
+
+    #[test]
+    fn owned_visitor_rejects_resource_and_saves_magic_reference_once() {
+        let domain = Domain::new();
+        let fixtures = HamtFragmentDomain::new(&domain.vm);
+        let (resource, close_calls, resource_drops) = resource_fixture(None);
+        let mut resource_terms = fixtures
+            .sealed_resource(resource, 1)
+            .into_owned_roots()
+            .unwrap()
+            .into_terms();
+        let resource = resource_terms.next().unwrap();
+        drop(resource_terms);
+        let mut resource_visitor = OwnedVisitSummary::default();
+        assert!(matches!(
+            resource.visit_consuming(&mut resource_visitor),
+            Err(OwnedTermVisitFailure::Resource)
+        ));
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+
+        let identity = domain.vm.mint_ref([163, 167, 173]).unwrap();
+        let (payload, saves, magic_drops) = tracked_magic_payload(None);
+        let mut magic_terms = fixtures
+            .sealed_magic(identity, payload, 1)
+            .into_owned_roots()
+            .unwrap()
+            .into_terms();
+        let magic = magic_terms.next().unwrap();
+        drop(magic_terms);
+        let mut magic_visitor = OwnedVisitSummary::default();
+        magic
+            .visit_consuming(&mut magic_visitor)
+            .unwrap_or_else(|_| panic!("MagicRef must visit as a reference"));
+        assert_eq!(magic_visitor.references, 1);
+        assert_eq!(saves.load(Ordering::SeqCst), 1);
         assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
     }
 

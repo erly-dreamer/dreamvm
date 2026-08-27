@@ -13,6 +13,15 @@ pub enum EtfError {
         reason: &'static str,
     },
 
+    /// A selected immutable owner could not produce its sealed semantic value.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("owned term projection failed: {reason}")]
+    OwnedTermProjection {
+        /// Closed lower-boundary failure classification.
+        reason: &'static str,
+    },
+
     /// The external-format bytes were malformed or truncated.
     ///
     /// Wraps `erly_etf::DecodeError`. `binary_to_term` maps this to `badarg`,

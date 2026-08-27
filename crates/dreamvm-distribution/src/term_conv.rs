@@ -22,6 +22,8 @@
 //! atom table silently.
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
 use dreamvm_term::{Term, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 
@@ -32,6 +34,10 @@ impl From<dreamvm_etf::EtfError> for DistError {
         match e {
             dreamvm_etf::EtfError::UnsupportedTermShape { reason } => {
                 DistError::UnsupportedTermShape { reason }
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            dreamvm_etf::EtfError::OwnedTermProjection { reason } => {
+                DistError::OwnedTermProjection { reason }
             }
             // A malformed-bytes error cannot arise on this path: it converts an
             // already-decoded `erly_etf::Term`, not raw bytes. Surface it as an
@@ -108,6 +114,22 @@ pub fn etf_to_dream_in_domain(
 /// represented in ETF (e.g. `Term::NON_VALUE`).
 pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, DistError> {
     Ok(dreamvm_etf::dream_to_etf(term)?)
+}
+
+/// Consume one selected immutable term into the generic ETF tree.
+///
+/// The connection that owns the outbound operation calls this after routing
+/// checks. Conversion never installs the value into a temporary process heap
+/// and retires the supplied owner on every result.
+///
+/// # Errors
+///
+/// Returns a typed distribution conversion error for unsupported wire shapes,
+/// MagicRef publication failures, or a rejected sealed semantic projection.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn owned_to_etf(term: OwnedTerm) -> Result<EtfTerm, DistError> {
+    Ok(dreamvm_etf::owned_to_etf(term)?)
 }
 
 // ---------------------------------------------------------------------------

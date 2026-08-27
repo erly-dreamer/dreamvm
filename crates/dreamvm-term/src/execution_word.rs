@@ -17,6 +17,7 @@
 
 mod fragment_lifecycle;
 mod fragment_storage;
+mod owned_term_visit;
 mod persistent_map;
 #[allow(
     dead_code,
@@ -48,6 +49,10 @@ pub use fragment_storage::{
     DecodedFragmentStorageWord, FragmentReference, FragmentReferenceKind, FragmentStorageWord,
     FragmentStorageWordError, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
     MAX_FRAGMENT_WORD_OFFSET, SegmentId, StorageCoordinateError, WordCount, WordOffset,
+};
+pub use owned_term_visit::{
+    OwnedTermFunHeader, OwnedTermNativeRecordHeader, OwnedTermVisitEvent, OwnedTermVisitFailure,
+    OwnedTermVisitor,
 };
 pub use persistent_map::{
     PersistentRoot, PersistentRootPublicationRejection, PortableImmediate,

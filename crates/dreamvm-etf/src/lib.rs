@@ -93,6 +93,8 @@ pub use codec::{
     external_size_local_in_domain, external_size_opts, external_term_prefix_len_with_opts,
     external_term_prefix_len_with_opts_in_domain,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use conv::owned_to_etf;
 pub use conv::{
     dream_to_etf, dream_to_etf_for_format, etf_to_dream, etf_to_dream_in_domain,
     etf_to_dream_unindexed, etf_to_dream_with_atom,

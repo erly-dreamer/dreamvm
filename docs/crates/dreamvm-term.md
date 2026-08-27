@@ -300,6 +300,16 @@ owns a portable immediate or one selected unique Fragment root and is consumed
 by transfer, installation, sharing, or retirement. None of these types exposes
 an execution word, Fragment coordinate, manifest entry, or RegionSet owner.
 
+The selected wire boundary consumes `OwnedTerm` through one doc-hidden semantic
+visitor. Its balanced value stream covers every public BEAM term family while
+keeping Fragment roots, manifests, execution words, and owner leases private.
+Persistent HAMT values retain their exact Store ownership after detach and
+visit key/value pairs in canonical BEAM order. Resource values remain valid
+local carriers but receive a typed nonportable rejection at the wire consumer;
+MagicRef publishes its weak reference association before visiting the ordinary
+reference identity. Match contexts and non-values cannot enter an owned public
+value.
+
 The exact local Fragment manifest carriers are Binary, Resource, MagicRef, and
 ordinary External `Pid`, `Port`, and `Ref` ownership. Each locus has one typed
 owner and one contained terminal. Portable module activation uses a separate

@@ -108,6 +108,15 @@ pub enum DistError {
         reason: &'static str,
     },
 
+    /// A selected immutable carrier failed its sealed semantic projection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("owned distribution term projection failed: {reason}")]
+    OwnedTermProjection {
+        /// Closed lower-boundary failure classification.
+        reason: &'static str,
+    },
+
     /// A peer node attempted to intern more atoms than the local table allows.
     ///
     /// Raised when `AtomTableError::CapExceeded` occurs during distribution

@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "Erlang external term format encoding and decoding for DREAM terms"
 
+[features]
+default = []
+term-heap-kernel-migration = ["dreamvm-term/term-heap-kernel-migration"]
+
 [dependencies]
 dreamvm-term       = { path = "../dreamvm-term" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }

@@ -9380,6 +9380,22 @@ impl PersistentMapStore {
         self.map.len()
     }
 
+    pub(super) fn materialize_portable_pairs(
+        &self,
+    ) -> Result<Vec<(PersistentMapPairRoot, PersistentMapPairRoot)>, PersistentMapRejection> {
+        let (materialization, _) = self.scope(&self.vm)?.materialize_beam_key_order()?;
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(materialization.rows.len())
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "owned-term portable map rows",
+            })?;
+        for (key, value) in materialization.rows {
+            pairs.push((key.into_map_pair_root(), value.into_map_pair_root()));
+        }
+        Ok(pairs)
+    }
+
     fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
@@ -14298,10 +14314,11 @@ mod tests {
             vec![(local, small(11)), (external, small(13))],
         )
         .unwrap();
-        let scope = store.scope(&domains.vm).unwrap();
-        let (found, _) = scope.get(&same_local).unwrap();
-        assert_small(found.unwrap().value(), 11);
-        drop(scope);
+        {
+            let scope = store.scope(&domains.vm).unwrap();
+            let (found, _) = scope.get(&same_local).unwrap();
+            assert_small(found.unwrap().value(), 11);
+        }
         drop(store);
         drop(same_local);
         drop((different_env, longer_env));

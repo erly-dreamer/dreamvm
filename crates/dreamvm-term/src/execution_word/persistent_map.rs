@@ -551,6 +551,14 @@ impl PersistentRoot {
         }
     }
 
+    pub(super) fn into_map_pair_root(self) -> PersistentMapPairRoot {
+        match self.repr {
+            PersistentRootRepr::Inline(immediate) => PersistentMapPairRoot::Inline(immediate),
+            PersistentRootRepr::Fragment(root) => PersistentMapPairRoot::Fragment(root),
+            PersistentRootRepr::NestedMap(edge) => PersistentMapPairRoot::NestedMap(edge),
+        }
+    }
+
     pub(super) fn into_nested_store_edge(self) -> Result<PersistentNestedStoreEdge, Self> {
         match self.repr {
             PersistentRootRepr::NestedMap(edge) => Ok(edge),

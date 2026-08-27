@@ -21,6 +21,8 @@ use dreamvm_resources::{
     DistEvent as DreamDistEvent, DistInbox, DistInboxNodeDownCause, DistInboxSender,
     DistMonitorObject, DistMonitorRecipient,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
 use dreamvm_term::{
     ExternalNodeLease, NodeIdentityReservation, OffHeapTerm, Pid as DreamPid, Ref as DreamRef,
     ReprView, Term, VmIdentityDomain, VmIdentityIncarnationToken, VmIdentityLifecycleError,
@@ -47,6 +49,8 @@ use crate::router::{
     apply_events_to_table, collect_dist_events_for_recipient, validate_peer_bound_control_source,
 };
 use crate::term_conv::dream_to_etf;
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::term_conv::owned_to_etf;
 use crate::tls_config::DistTlsConfig;
 use crate::transport::DistTransport;
 
@@ -1667,6 +1671,38 @@ impl PeerConnection {
         ))
     }
 
+    /// Consume a selected owned reason and reject one remote spawn link.
+    ///
+    /// Routing is validated before conversion. The connection link is removed
+    /// only after the complete reason is an ETF value, so a conversion failure
+    /// cannot partially mutate the connection relationship table.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same routing, conversion, and transport errors as
+    /// [`send_spawn_link_exit`](Self::send_spawn_link_exit).
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn send_spawn_link_exit_owned(
+        &mut self,
+        requester: &DreamPid,
+        child: &DreamPid,
+        reason: OwnedTerm,
+    ) -> Result<(), DistError> {
+        self.ensure_routable()?;
+        let reason = owned_to_etf(reason)?;
+        let wire_child = child.to_erly();
+        self.dist_links.remove(requester, &wire_child);
+        let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
+        self.dispatch_control(exit_signal(
+            exit_payload,
+            requester.to_erly(),
+            wire_child,
+            reason,
+            None,
+        ))
+    }
+
     /// Send `DOP_EXIT2` to the peer (a direct `erlang:exit/2` to a remote pid).
     ///
     /// The wire op is `{DOP_EXIT2, From, To, Reason}`, or the
@@ -1691,6 +1727,34 @@ impl PeerConnection {
         self.ensure_routable()?;
         let wire_from = from.to_erly();
         let reason_etf = dream_to_etf(reason)?;
+        let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
+        self.dispatch_control(choose_exit2_signal(
+            exit_payload,
+            wire_from,
+            to.to_erly(),
+            reason_etf,
+            None,
+        ))?;
+        Ok(())
+    }
+
+    /// Consume a selected owned reason into one outbound `DOP_EXIT2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a routing, owned-projection, unsupported-wire-shape, or
+    /// transport error before reporting delivery.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn send_exit2_owned(
+        &mut self,
+        from: &DreamPid,
+        to: &DreamPid,
+        reason: OwnedTerm,
+    ) -> Result<(), DistError> {
+        self.ensure_routable()?;
+        let wire_from = from.to_erly();
+        let reason_etf = owned_to_etf(reason)?;
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
         self.dispatch_control(choose_exit2_signal(
             exit_payload,
@@ -1744,6 +1808,41 @@ impl PeerConnection {
         }
         let wire_from = from.to_erly();
         let reason_etf = dream_to_etf(reason)?;
+        self.dispatch_control(DistMessage::AltactSigSend {
+            from: wire_from,
+            to: AltactTarget::Alias(alias.to_erly()),
+            is_exit: true,
+            prio: priority,
+            payload: reason_etf,
+            trace_token: None,
+        })?;
+        Ok(true)
+    }
+
+    /// Consume a selected owned reason into one alias-targeted exit signal.
+    ///
+    /// A peer without alternative-action support returns `false` and retires
+    /// the owner without conversion because no wire operation will be sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns a routing, owned-projection, unsupported-wire-shape, or
+    /// transport error before reporting delivery.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn send_exit2_alias_owned(
+        &mut self,
+        from: &DreamPid,
+        alias: &DreamRef,
+        reason: OwnedTerm,
+        priority: bool,
+    ) -> Result<bool, DistError> {
+        self.ensure_routable()?;
+        if !self.negotiated_flags.contains(DFlag::AltactSig) {
+            return Ok(false);
+        }
+        let wire_from = from.to_erly();
+        let reason_etf = owned_to_etf(reason)?;
         self.dispatch_control(DistMessage::AltactSigSend {
             from: wire_from,
             to: AltactTarget::Alias(alias.to_erly()),
@@ -3445,6 +3544,123 @@ mod tests {
             crate::DEFAULT_DIST_BUF_BUSY_LIMIT,
         );
         (peer, server_connection)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    async fn next_test_message(connection: &mut erly_erldist_tokio::DistConnection) -> DistMessage {
+        use std::time::Duration;
+
+        for _ in 0..8 {
+            for event in connection
+                .poll_with_timeout(Duration::from_millis(250))
+                .await
+                .expect("poll selected owned exit")
+            {
+                if let DistEvent::Message(message) = event {
+                    return *message;
+                }
+            }
+        }
+        panic!("selected owned exit did not reach the peer");
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[tokio::test]
+    async fn selected_owned_exit2_preserves_payload_alias_and_priority_forms() {
+        let (mut peer, mut remote) = connected_test_peer().await;
+        let local_node = Atom::known("client@127.0.0.1");
+        let remote_node = Atom::known("server@127.0.0.1");
+        let from = DreamPid::external(ErlPid::new(local_node, 71, 0, 1));
+        let target = DreamPid::external(ErlPid::new(remote_node.clone(), 72, 0, 2));
+        let alias = DreamRef::external(ErlRef::new(remote_node, 2, &[73, 79]).unwrap());
+
+        peer.send_exit2_owned(
+            &from,
+            &target,
+            OwnedTerm::portable_atom(Atom::known("payload_reason")),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            next_test_message(&mut remote).await,
+            DistMessage::PayloadExit2 {
+                from: wire_from,
+                to: wire_to,
+                reason: EtfTerm::Atom(ref atom),
+                trace_token: None,
+            } if wire_from == from.to_erly()
+                && wire_to == target.to_erly()
+                && atom.as_str() == "payload_reason"
+        ));
+
+        assert!(
+            peer.send_exit2_alias_owned(
+                &from,
+                &alias,
+                OwnedTerm::portable_atom(Atom::known("priority_reason")),
+                true,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(matches!(
+            next_test_message(&mut remote).await,
+            DistMessage::AltactSigSend {
+                from: wire_from,
+                to: AltactTarget::Alias(wire_alias),
+                is_exit: true,
+                prio: true,
+                payload: EtfTerm::Atom(ref atom),
+                trace_token: None,
+            } if wire_from == from.to_erly()
+                && wire_alias == alias.to_erly()
+                && atom.as_str() == "priority_reason"
+        ));
+
+        peer.negotiated_flags = peer
+            .negotiated_flags
+            .clear(DFlag::ExitPayload)
+            .clear(DFlag::AltactSig);
+        peer.send_exit2_owned(
+            &from,
+            &target,
+            OwnedTerm::portable_atom(Atom::known("legacy_reason")),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            next_test_message(&mut remote).await,
+            DistMessage::Exit2 {
+                from: wire_from,
+                to: wire_to,
+                reason: EtfTerm::Atom(ref atom),
+                trace_token: None,
+            } if wire_from == from.to_erly()
+                && wire_to == target.to_erly()
+                && atom.as_str() == "legacy_reason"
+        ));
+
+        assert!(
+            !peer
+                .send_exit2_alias_owned(
+                    &from,
+                    &alias,
+                    OwnedTerm::portable_atom(Atom::known("dropped_reason")),
+                    true,
+                )
+                .await
+                .unwrap()
+        );
+        let events = remote
+            .poll_with_timeout(std::time::Duration::from_millis(250))
+            .await
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, DistEvent::Message(_))),
+            "a peer without AltactSig has no alias-exit wire form"
+        );
     }
 
     #[tokio::test]

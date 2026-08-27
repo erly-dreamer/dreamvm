@@ -5,11 +5,18 @@
 //! requiring node state.
 
 use std::collections::HashSet;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::collections::VecDeque;
 
 use dreamvm_atom_table::{AtomTable, AtomTableError};
 use dreamvm_term::{
     AtomIndex, ExternalNodeLease, FunClosure, FunKind, Pid as DreamPid, Port as DreamPort,
     Ref as DreamRef, ReprView, Term, VmIdentityDomain,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{
+    FragmentBigIntSign, OwnedTerm, OwnedTermFunHeader, OwnedTermNativeRecordHeader,
+    OwnedTermVisitEvent, OwnedTermVisitFailure, OwnedTermVisitor,
 };
 use erly_etf::{
     BigInt as EtfBigInt, BitBinary as EtfBitBinary, EtfFloat, Export as EtfExport,
@@ -480,6 +487,375 @@ fn etf_to_dream_with(
 /// as a diagnostic placeholder instead of failing.
 pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, EtfError> {
     dream_to_etf_inner(term)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum OwnedEtfValue {
+    Term(EtfTerm),
+    List {
+        elements: VecDeque<EtfTerm>,
+        tail: Box<EtfTerm>,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OwnedEtfValue {
+    fn into_term(self) -> EtfTerm {
+        match self {
+            Self::Term(term) => term,
+            Self::List { elements, tail } => EtfTerm::List {
+                elements: elements.into_iter().collect(),
+                tail,
+            },
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum OwnedEtfFrame {
+    Tuple {
+        arity: usize,
+        values: Vec<OwnedEtfValue>,
+    },
+    Cons {
+        values: Vec<OwnedEtfValue>,
+    },
+    Map {
+        pair_count: usize,
+        values: Vec<OwnedEtfValue>,
+    },
+    Fun {
+        header: OwnedTermFunHeader,
+        values: Vec<OwnedEtfValue>,
+    },
+    NativeRecord {
+        header: OwnedTermNativeRecordHeader,
+        values: Vec<OwnedEtfValue>,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OwnedEtfFrame {
+    fn values_mut(&mut self) -> &mut Vec<OwnedEtfValue> {
+        match self {
+            Self::Tuple { values, .. }
+            | Self::Cons { values }
+            | Self::Map { values, .. }
+            | Self::Fun { values, .. }
+            | Self::NativeRecord { values, .. } => values,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Default)]
+struct OwnedEtfVisitor {
+    frames: Vec<OwnedEtfFrame>,
+    root: Option<OwnedEtfValue>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OwnedEtfVisitor {
+    fn invariant(reason: &'static str) -> EtfError {
+        EtfError::OwnedTermProjection { reason }
+    }
+
+    fn append(&mut self, value: OwnedEtfValue) -> Result<(), EtfError> {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.values_mut().push(value);
+            Ok(())
+        } else if self.root.replace(value).is_none() {
+            Ok(())
+        } else {
+            Err(Self::invariant(
+                "semantic visitor produced more than one root",
+            ))
+        }
+    }
+
+    fn reserve_values(count: usize) -> Result<Vec<OwnedEtfValue>, EtfError> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(count)
+            .map_err(|_| Self::invariant("semantic visitor container storage rejected"))?;
+        Ok(values)
+    }
+
+    fn leaf(event: OwnedTermVisitEvent) -> Result<EtfTerm, EtfError> {
+        Ok(match event {
+            OwnedTermVisitEvent::Small(value) if (0..=255).contains(&value) => {
+                EtfTerm::SmallInteger(value as u8)
+            }
+            OwnedTermVisitEvent::Small(value)
+                if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&value) =>
+            {
+                EtfTerm::Integer(value as i32)
+            }
+            OwnedTermVisitEvent::Small(value) => bigint_to_etf(&NumBigInt::from(value)),
+            OwnedTermVisitEvent::Atom(atom) => EtfTerm::Atom(atom),
+            OwnedTermVisitEvent::Nil => EtfTerm::Nil,
+            OwnedTermVisitEvent::Float(value) => {
+                EtfTerm::Float(EtfFloat::try_from(value).map_err(|_| {
+                    EtfError::UnsupportedTermShape {
+                        reason: "non-finite float cannot be encoded in ETF",
+                    }
+                })?)
+            }
+            OwnedTermVisitEvent::BigInt { sign, limbs } => {
+                let mut digits = Vec::new();
+                digits
+                    .try_reserve_exact(limbs.len().saturating_mul(2))
+                    .map_err(|_| Self::invariant("owned bignum conversion storage rejected"))?;
+                for limb in limbs.iter().copied() {
+                    digits.push(limb as u32);
+                    digits.push((limb >> 32) as u32);
+                }
+                while digits.last() == Some(&0) {
+                    digits.pop();
+                }
+                let sign = match sign {
+                    FragmentBigIntSign::Positive => NumSign::Plus,
+                    FragmentBigIntSign::Negative => NumSign::Minus,
+                };
+                bigint_to_etf(&NumBigInt::new(sign, digits))
+            }
+            OwnedTermVisitEvent::Reference(reference) => EtfTerm::Reference(reference.to_erly()),
+            OwnedTermVisitEvent::Port(port) => EtfTerm::Port(port.to_erly()),
+            OwnedTermVisitEvent::Pid(pid) => EtfTerm::Pid(pid.to_erly()),
+            OwnedTermVisitEvent::Binary {
+                bytes,
+                tail_bits: 0,
+            } => EtfTerm::Binary(bytes),
+            OwnedTermVisitEvent::Binary { bytes, tail_bits } => EtfTerm::BitBinary(
+                EtfBitBinary::new(bytes, tail_bits)
+                    .map_err(|_| Self::invariant("owned bitstring tail width is outside 1..=7"))?,
+            ),
+            OwnedTermVisitEvent::BeginTuple { .. }
+            | OwnedTermVisitEvent::BeginCons
+            | OwnedTermVisitEvent::BeginMap { .. }
+            | OwnedTermVisitEvent::BeginFun(_)
+            | OwnedTermVisitEvent::BeginNativeRecord(_)
+            | OwnedTermVisitEvent::End => {
+                return Err(Self::invariant(
+                    "container event reached the leaf converter",
+                ));
+            }
+        })
+    }
+
+    fn finish_frame(frame: OwnedEtfFrame) -> Result<OwnedEtfValue, EtfError> {
+        match frame {
+            OwnedEtfFrame::Tuple { arity, values } => {
+                if values.len() != arity {
+                    return Err(Self::invariant("owned tuple event arity changed"));
+                }
+                Ok(OwnedEtfValue::Term(EtfTerm::Tuple(
+                    values.into_iter().map(OwnedEtfValue::into_term).collect(),
+                )))
+            }
+            OwnedEtfFrame::Cons { mut values } => {
+                if values.len() != 2 {
+                    return Err(Self::invariant(
+                        "owned cons event did not produce two children",
+                    ));
+                }
+                let tail = values.pop().expect("the checked cons has a tail");
+                let head = values
+                    .pop()
+                    .expect("the checked cons has a head")
+                    .into_term();
+                Ok(match tail {
+                    OwnedEtfValue::List { mut elements, tail } => {
+                        elements.push_front(head);
+                        OwnedEtfValue::List { elements, tail }
+                    }
+                    tail => {
+                        let mut elements = VecDeque::new();
+                        elements.push_back(head);
+                        OwnedEtfValue::List {
+                            elements,
+                            tail: Box::new(tail.into_term()),
+                        }
+                    }
+                })
+            }
+            OwnedEtfFrame::Map { pair_count, values } => {
+                let expected = pair_count
+                    .checked_mul(2)
+                    .ok_or_else(|| Self::invariant("owned map arity overflowed"))?;
+                if values.len() != expected {
+                    return Err(Self::invariant("owned map event pair count changed"));
+                }
+                let mut terms = values.into_iter().map(OwnedEtfValue::into_term);
+                let mut pairs = Vec::new();
+                pairs
+                    .try_reserve_exact(pair_count)
+                    .map_err(|_| Self::invariant("owned map result storage rejected"))?;
+                while let Some(key) = terms.next() {
+                    let value = terms
+                        .next()
+                        .ok_or_else(|| Self::invariant("owned map value is absent"))?;
+                    pairs.push((key, value));
+                }
+                Ok(OwnedEtfValue::Term(EtfTerm::Map(pairs)))
+            }
+            OwnedEtfFrame::Fun { header, values } => {
+                if values.len() != header.env_len {
+                    return Err(Self::invariant("owned fun environment arity changed"));
+                }
+                let arity =
+                    u8::try_from(header.arity).map_err(|_| EtfError::UnsupportedTermShape {
+                        reason: "fun arity exceeds the 255 ETF wire limit",
+                    })?;
+                let value = match header.kind {
+                    FunKind::External => {
+                        if !values.is_empty() {
+                            return Err(Self::invariant(
+                                "external fun retained a nonempty environment",
+                            ));
+                        }
+                        EtfTerm::Export(EtfExport {
+                            module: header.module,
+                            function: header.function,
+                            arity,
+                        })
+                    }
+                    FunKind::Local => DreamNewFunHeader {
+                        arity,
+                        uniq: header.new_uniq.ok_or(EtfError::UnsupportedTermShape {
+                            reason: "local fun cannot be ETF-encoded without its 16-byte MD5 uniq",
+                        })?,
+                        index: header.index,
+                        module: header.module,
+                        old_index: header.old_index,
+                        old_uniq: header.old_uniq as i32,
+                        pid: header
+                            .creator
+                            .ok_or(EtfError::UnsupportedTermShape {
+                                reason: "local fun cannot be ETF-encoded without its creator pid",
+                            })?
+                            .init_process()
+                            .to_erly(),
+                    }
+                    .finish(values.into_iter().map(OwnedEtfValue::into_term).collect()),
+                };
+                Ok(OwnedEtfValue::Term(value))
+            }
+            OwnedEtfFrame::NativeRecord { header, values } => {
+                if values.len() != header.field_names.len() {
+                    return Err(Self::invariant("owned native-record field arity changed"));
+                }
+                let fields = header
+                    .field_names
+                    .into_vec()
+                    .into_iter()
+                    .zip(values.into_iter().map(OwnedEtfValue::into_term))
+                    .collect();
+                Ok(OwnedEtfValue::Term(EtfTerm::native_record(
+                    EtfNativeRecord {
+                        module: header.module,
+                        name: header.name,
+                        is_exported: header.is_exported,
+                        fields,
+                    },
+                )))
+            }
+        }
+    }
+
+    fn finish(self) -> Result<EtfTerm, EtfError> {
+        if !self.frames.is_empty() {
+            return Err(Self::invariant(
+                "owned semantic stream ended inside a container",
+            ));
+        }
+        self.root
+            .map(OwnedEtfValue::into_term)
+            .ok_or_else(|| Self::invariant("owned semantic stream produced no root"))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OwnedTermVisitor for OwnedEtfVisitor {
+    type Error = EtfError;
+
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        match event {
+            OwnedTermVisitEvent::BeginTuple { arity } => {
+                self.frames.push(OwnedEtfFrame::Tuple {
+                    arity,
+                    values: Self::reserve_values(arity)?,
+                });
+            }
+            OwnedTermVisitEvent::BeginCons => {
+                self.frames.push(OwnedEtfFrame::Cons {
+                    values: Self::reserve_values(2)?,
+                });
+            }
+            OwnedTermVisitEvent::BeginMap { pair_count } => {
+                let values = pair_count
+                    .checked_mul(2)
+                    .ok_or_else(|| Self::invariant("owned map arity overflowed"))?;
+                self.frames.push(OwnedEtfFrame::Map {
+                    pair_count,
+                    values: Self::reserve_values(values)?,
+                });
+            }
+            OwnedTermVisitEvent::BeginFun(header) => {
+                let values = Self::reserve_values(header.env_len)?;
+                self.frames.push(OwnedEtfFrame::Fun { header, values });
+            }
+            OwnedTermVisitEvent::BeginNativeRecord(header) => {
+                let values = Self::reserve_values(header.field_names.len())?;
+                self.frames
+                    .push(OwnedEtfFrame::NativeRecord { header, values });
+            }
+            OwnedTermVisitEvent::End => {
+                let frame = self
+                    .frames
+                    .pop()
+                    .ok_or_else(|| Self::invariant("owned semantic stream ended no container"))?;
+                let value = Self::finish_frame(frame)?;
+                self.append(value)?;
+            }
+            leaf => self.append(OwnedEtfValue::Term(Self::leaf(leaf)?))?,
+        }
+        Ok(())
+    }
+}
+
+/// Consume one selected immutable term into the generic ETF tree.
+///
+/// Conversion traverses the retained semantic graph directly. It does not
+/// install into a process heap or reconstruct the legacy owning `Term`.
+///
+/// # Errors
+///
+/// Returns the ordinary ETF wire and unsupported-shape errors, the existing
+/// MagicRef publication error, or a typed owned-projection failure. Every path
+/// consumes and retires the supplied owner exactly once.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn owned_to_etf(term: OwnedTerm) -> Result<EtfTerm, EtfError> {
+    let mut visitor = OwnedEtfVisitor::default();
+    match term.visit_consuming(&mut visitor) {
+        Ok(()) => visitor.finish(),
+        Err(OwnedTermVisitFailure::Visitor(error)) => Err(error),
+        Err(OwnedTermVisitFailure::Resource) => Err(EtfError::UnsupportedTermShape {
+            reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
+        }),
+        Err(OwnedTermVisitFailure::PrivateTerm) => Err(EtfError::UnsupportedTermShape {
+            reason: "private VM term cannot be encoded in ETF",
+        }),
+        Err(OwnedTermVisitFailure::MagicReferenceSave(error)) => {
+            Err(EtfError::MagicReferenceSave(error))
+        }
+        Err(OwnedTermVisitFailure::Storage) => Err(EtfError::OwnedTermProjection {
+            reason: "semantic visitor storage allocation rejected",
+        }),
+        Err(OwnedTermVisitFailure::Projection) => Err(EtfError::OwnedTermProjection {
+            reason: "sealed owned graph projection rejected",
+        }),
+    }
 }
 
 /// Convert a `dreamvm_term::Term` to an `erly_etf::Term` for display purposes
@@ -1789,5 +2165,148 @@ mod tests {
             dream_to_etf(&dream_in),
             Err(EtfError::UnsupportedTermShape { .. })
         ));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn owned_conversion_consumes_portable_immediates() {
+        assert_eq!(
+            owned_to_etf(OwnedTerm::portable_small(255).unwrap()).unwrap(),
+            EtfTerm::SmallInteger(255)
+        );
+        assert_eq!(
+            owned_to_etf(OwnedTerm::portable_small(-37).unwrap()).unwrap(),
+            EtfTerm::Integer(-37)
+        );
+        assert_eq!(
+            owned_to_etf(OwnedTerm::portable_atom(ErlAtom::known("normal"))).unwrap(),
+            EtfTerm::Atom(ErlAtom::known("normal"))
+        );
+        assert_eq!(
+            owned_to_etf(OwnedTerm::portable_nil()).unwrap(),
+            EtfTerm::Nil
+        );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn etf_from_owned_events(events: Vec<OwnedTermVisitEvent>) -> EtfTerm {
+        let mut visitor = OwnedEtfVisitor::default();
+        for event in events {
+            visitor
+                .visit(event)
+                .unwrap_or_else(|error| panic!("owned event must convert: {error}"));
+        }
+        visitor.finish().unwrap()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn owned_event_builder_preserves_nested_wire_shapes() {
+        let pid = DreamPid::external(erly_symbols::Pid::new(
+            ErlAtom::known("peer@example"),
+            41,
+            7,
+            3,
+        ));
+        let value = etf_from_owned_events(vec![
+            OwnedTermVisitEvent::BeginTuple { arity: 7 },
+            OwnedTermVisitEvent::Float(-0.0),
+            OwnedTermVisitEvent::BigInt {
+                sign: FragmentBigIntSign::Negative,
+                limbs: vec![9, 1].into_boxed_slice(),
+            },
+            OwnedTermVisitEvent::Pid(pid.clone()),
+            OwnedTermVisitEvent::Binary {
+                bytes: vec![0xA8],
+                tail_bits: 5,
+            },
+            OwnedTermVisitEvent::BeginMap { pair_count: 1 },
+            OwnedTermVisitEvent::Atom(ErlAtom::known("answer")),
+            OwnedTermVisitEvent::Small(42),
+            OwnedTermVisitEvent::End,
+            OwnedTermVisitEvent::BeginFun(OwnedTermFunHeader {
+                kind: FunKind::External,
+                module: ErlAtom::known("erlang"),
+                function: ErlAtom::known("length"),
+                arity: 1,
+                fun_label: u32::MAX,
+                index: 0,
+                old_index: 0,
+                old_uniq: 0,
+                new_uniq: None,
+                creator: None,
+                env_len: 0,
+            }),
+            OwnedTermVisitEvent::End,
+            OwnedTermVisitEvent::BeginNativeRecord(OwnedTermNativeRecordHeader {
+                module: ErlAtom::known("record_defs"),
+                name: ErlAtom::known("sample"),
+                is_exported: true,
+                field_names: vec![ErlAtom::known("field")].into_boxed_slice(),
+            }),
+            OwnedTermVisitEvent::Small(17),
+            OwnedTermVisitEvent::End,
+            OwnedTermVisitEvent::End,
+        ]);
+
+        let EtfTerm::Tuple(ref fields) = value else {
+            panic!("owned compound conversion must preserve its tuple root");
+        };
+        assert_eq!(fields.len(), 7);
+        assert_eq!(fields[0], EtfTerm::Float(EtfFloat::try_from(-0.0).unwrap()));
+        assert_eq!(
+            fields[1],
+            bigint_to_etf(&NumBigInt::new(NumSign::Minus, vec![9, 0, 1]))
+        );
+        assert_eq!(fields[2], EtfTerm::Pid(pid.to_erly()));
+        assert!(matches!(fields[3], EtfTerm::BitBinary(_)));
+        assert_eq!(
+            fields[4],
+            EtfTerm::Map(vec![(
+                EtfTerm::Atom(ErlAtom::known("answer")),
+                EtfTerm::SmallInteger(42),
+            )])
+        );
+        assert!(matches!(fields[5], EtfTerm::Export(_)));
+        let EtfTerm::NativeRecord(record) = &fields[6] else {
+            panic!("native record must remain a native record");
+        };
+        assert_eq!(record.fields[0].0.as_str(), "field");
+        assert_eq!(record.fields[0].1, EtfTerm::SmallInteger(17));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn owned_event_builder_flattens_proper_and_improper_cons_runs() {
+        let proper = etf_from_owned_events(vec![
+            OwnedTermVisitEvent::BeginCons,
+            OwnedTermVisitEvent::Small(1),
+            OwnedTermVisitEvent::BeginCons,
+            OwnedTermVisitEvent::Small(2),
+            OwnedTermVisitEvent::Nil,
+            OwnedTermVisitEvent::End,
+            OwnedTermVisitEvent::End,
+        ]);
+        assert_eq!(
+            proper,
+            EtfTerm::List {
+                elements: vec![EtfTerm::SmallInteger(1), EtfTerm::SmallInteger(2)],
+                tail: Box::new(EtfTerm::Nil),
+            }
+        );
+
+        let improper = etf_from_owned_events(vec![
+            OwnedTermVisitEvent::BeginCons,
+            OwnedTermVisitEvent::Small(1),
+            OwnedTermVisitEvent::Atom(ErlAtom::known("tail")),
+            OwnedTermVisitEvent::End,
+        ]);
+        assert_eq!(
+            improper,
+            EtfTerm::List {
+                elements: vec![EtfTerm::SmallInteger(1)],
+                tail: Box::new(EtfTerm::Atom(ErlAtom::known("tail"))),
+            }
+        );
     }
 }

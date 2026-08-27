@@ -3721,7 +3721,7 @@ pub struct DetachedTerm {
 }
 
 #[derive(Clone)]
-enum OwnedTermStorage {
+pub(super) enum OwnedTermStorage {
     Inline(PortableImmediate),
     FragmentRoot(SharedFragmentRoot),
 }
@@ -3737,7 +3737,7 @@ enum OwnedTermStorage {
 #[derive(Clone)]
 #[must_use = "an owned term retains its portable value or Fragment root"]
 pub struct OwnedTerm {
-    storage: OwnedTermStorage,
+    pub(super) storage: OwnedTermStorage,
 }
 
 /// One ordered, atomic owned-value cohort.
@@ -5188,6 +5188,33 @@ impl SharedFragmentRoot {
         self.fragment
             .backing
             .joined_external_identity_semantic(resolved)
+    }
+
+    pub(super) fn clone_external_identity_for_portable(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<B5ExternalIdentityHandoff>, FragmentBuildRejection> {
+        self.fragment
+            .backing
+            .clone_external_identity_for_b5(resolved)
+    }
+
+    pub(super) fn joined_magic_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentMagicProjection<'_>, FragmentBuildRejection> {
+        self.fragment.backing.joined_magic_projection(resolved)
+    }
+
+    pub(super) fn clone_persistent_map_for_portable(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<Arc<PersistentMapStore>>, FragmentBuildRejection> {
+        self.fragment.backing.clone_persistent_map_for_b5(resolved)
+    }
+
+    pub(super) fn vm(&self) -> &VmIdentityDomain {
+        self.fragment.backing.vm()
     }
 
     #[allow(

@@ -74,6 +74,16 @@ boundary:
 - cross-VM conversion uses the destination factory to reclassify identities,
   reacquire leases, recanonicalize maps, and reject destination duplicates.
 
+Outbound selected distribution consumes `OwnedTerm` through
+`owned_to_etf`. The codec receives only semantic values and balanced container
+events from `dreamvm-term`; it never borrows a process heap, exposes Fragment
+storage, or reconstructs the legacy owning `Term`. Conversion retires the
+owner on success and failure. It covers the complete public BEAM value graph,
+including canonical flat and HAMT maps, local and external identities, funs,
+native records, binaries, and partial bitstrings. Resource values are rejected
+as non-distributable, while MagicRef saves its weak recovery association before
+the generic ETF tree exposes the reference.
+
 The codec never exposes `ExecutionWord`, constructs through ambient arena
 authority, or converts through raw or `OffHeapTerm` ownership. Compound decode
 builds in the destination process or Fragment selected by the caller. The same
