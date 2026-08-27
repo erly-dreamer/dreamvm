@@ -531,9 +531,10 @@ impl Scheduler {
     /// Finish scheduler-owned cleanup for a structurally contained exit.
     ///
     /// The still-valid prepared external reason may close ports and determine
-    /// node policy, but no process relationship carrier is published. Cleanup
-    /// panics are retained until the exact resident and directory claim have
-    /// reached their physical close terminal.
+    /// node policy. The complete prepared relationship retirement still
+    /// publishes so peer halves cannot leak, while invalid scheduler-only
+    /// supplemental policy remains suppressed. Cleanup panics are retained
+    /// until the exact resident and directory claim reach physical close.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn finish_contained_prepared_selected_process_immediately(
         &mut self,

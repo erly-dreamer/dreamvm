@@ -62,8 +62,9 @@ fn mixed_trace_roles_use_only_the_guarded_batch_import() {
 fn deferred_replacement_excludes_fixed_and_consumed_roles() {
     let table = source("table.rs");
     for required in [
-        "FixedRecipe(Pid, crate::ResidentSignalPublicationRecipe)",
-        "OwnerReasonRecipe(Pid, crate::ResidentSignalPublicationRecipe)",
+        "FixedRecipe(",
+        "OwnerReasonRecipe(",
+        "PreparedResidentSignalBatch",
         "pub fn replace_deferred_reason(",
         "self.startup_close_reason.is_none()",
         "self.rust_host_callback_reason.is_none()",
@@ -95,14 +96,13 @@ fn containment_releases_metadata_and_publishes_peer_retirement() {
     let table = source("table.rs");
     let cleanup = declaration_body(&table, "fn cleanup_prepared_selected_owner_exit_metadata(");
     for required in [
-        "queue_fiber_apply_cancel(owner, pid)",
+        "owner.commit_prepared_fiber_apply_cancels(fiber_apply_cancel)",
         "inbound_dist_name_monitors",
         "process.remove_incoming_monitor(reference)",
         "owner.take_monitor_tag(pid, reference)",
         "cancel_pending_dist_monitor(pid, &target, reference)",
-        "release_suspends_by(owner, pid)",
-        "release_remote_suspends_by(owner, pid)",
-        "release_dist_parks_of(owner, pid)",
+        "commit_selected_owner_exit_suspend_release(owner, pid, release)",
+        "state.dist_port_suspends.get_mut(&port)",
         "rare.suspending.remove(pid)",
     ] {
         assert!(
@@ -115,9 +115,9 @@ fn containment_releases_metadata_and_publishes_peer_retirement() {
     let contain = declaration_body(&table, "pub fn contain_prepared_selected_owner_exit(");
     assert!(commit.contains("cleanup_prepared_selected_owner_exit_metadata("));
     assert!(commit.contains("catch_unwind"));
-    assert!(commit.contains("cleanup.and(notification)"));
-    assert!(commit.contains("stage_resident_signal_recipe"));
-    assert!(commit.contains("pending_dist_link_exits.push"));
+    assert!(commit.contains("commit_selected_owner_exit_publication"));
+    assert!(commit.contains("commit_selected_owner_exit_dist_link_exits"));
+    assert!(commit.contains("commit_selected_owner_exit_dist_demonitors"));
     assert!(contain.contains("drop(prepared.lifecycle.take())"));
     assert!(contain.contains("take_startup_close_reason()"));
     assert!(contain.contains("take_rust_host_callback_reason()"));

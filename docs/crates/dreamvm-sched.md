@@ -1823,8 +1823,10 @@ claim before queued relationships, sequence trace, or lifecycle status mutate.
 A recoverable fanout rejection keeps that same claim and arms one bounded
 retry wake. Ready startup runtimes consume no reason; non-ready startup
 and live Rust-host terminals now have named startup, callback, and attachment
-roles in the lower pre-reserved fanout. The scheduler still needs to consume
-those roles and retain the complete prepared close across host deferral.
+roles in the lower pre-reserved fanout. The scheduler consumes those roles and
+retains the complete prepared close across host deferral. Its final publication
+tail uses allocation-complete inbox, wake, fiber-cancellation, and distribution
+batches, with the signal and routed wake guarded as one durable admission.
 The selected feature always includes the BEAM owner. Its fibers therefore
 complete through the interpreter trap poller and carry the prepared terminal
 through `DrivenBeam` into scheduler cleanup. The direct `ProcessKernel`

@@ -28,6 +28,8 @@ use dreamvm_process::{
 use dreamvm_process::{ProcessState, SpawnOpts};
 #[cfg(feature = "beam")]
 use dreamvm_process::{SpawnIntent, SpawnLimitError};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::{OwnedBatchQueue, PreparedOwnedBatch};
 use dreamvm_term::{OffHeapTerm, Pid, Ref as DreamRef, VmIdentityDomain};
 
 #[cfg(feature = "beam")]
@@ -1425,8 +1427,14 @@ pub(crate) struct ResidentStore {
     next_lease_generation: LeaseGeneration,
     next_resident_generation: ResidentGeneration,
     recovery: Option<RecoveryMarker>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pending_wakeups: Vec<Pid>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_wakeups: OwnedBatchQueue<Pid>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pending_fiber_apply_cancels: Vec<Pid>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_fiber_apply_cancels: OwnedBatchQueue<Pid>,
     limited_residents: HashSet<SlotId>,
     pending_spawn: PendingResidentIndex,
     pending_introspect: PendingResidentIndex,
@@ -1465,9 +1473,16 @@ impl ResidentStore {
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let mut wakes = std::mem::take(&mut self.pending_wakeups);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let wakes = self.pending_wakeups.drain();
         let mut queued = 0usize;
-        for pid in wakes.drain(..) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let wake_iter = wakes.drain(..);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let wake_iter = wakes;
+        for pid in wake_iter {
             let Some(lease) = self.lease_pid(&pid)? else {
                 continue;
             };
@@ -1479,8 +1494,11 @@ impl ResidentStore {
                 lease.restore_origin()?;
             }
         }
-        debug_assert!(self.pending_wakeups.is_empty());
-        self.pending_wakeups = wakes;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            debug_assert!(self.pending_wakeups.is_empty());
+            self.pending_wakeups = wakes;
+        }
         Ok(queued)
     }
 
@@ -1503,8 +1521,14 @@ impl ResidentStore {
             next_lease_generation: LeaseGeneration(1),
             next_resident_generation: ResidentGeneration::INITIAL,
             recovery: None,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_wakeups: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_wakeups: OwnedBatchQueue::new(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_fiber_apply_cancels: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_fiber_apply_cancels: OwnedBatchQueue::new(),
             limited_residents: HashSet::new(),
             pending_spawn: PendingResidentIndex::default(),
             pending_introspect: PendingResidentIndex::default(),
@@ -1644,7 +1668,11 @@ impl ResidentStore {
 
     #[cfg(feature = "beam")]
     pub(crate) fn take_pending_fiber_apply_cancels(&mut self) -> Vec<Pid> {
-        std::mem::take(&mut self.pending_fiber_apply_cancels)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let pending = std::mem::take(&mut self.pending_fiber_apply_cancels);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let pending = self.pending_fiber_apply_cancels.drain().collect();
+        pending
     }
 
     /// Queue one BEAM runner abandoned by an exiting fiber.
@@ -1656,6 +1684,11 @@ impl ResidentStore {
     /// [`Self::take_pending_fiber_apply_cancels`].
     pub(crate) fn queue_fiber_apply_cancel(&mut self, runner: Pid) {
         self.pending_fiber_apply_cancels.push(runner);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>) {
+        self.pending_fiber_apply_cancels.commit_prepared(runners);
     }
 
     fn require_home(&self) -> Result<(), ResidentSeatError> {
@@ -2080,9 +2113,14 @@ impl ResidentStore {
         !self.limited_residents.is_empty()
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn pending_wakeup_nominations(&self) -> &[Pid] {
         &self.pending_wakeups
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn pending_wakeup_nominations(&self) -> Vec<Pid> {
+        self.pending_wakeups.iter().cloned().collect()
     }
 
     /// Hand a drained wake buffer back so the steady state reuses one
@@ -2098,9 +2136,12 @@ impl ResidentStore {
             buffer.is_empty(),
             "a restored wake buffer is already drained"
         );
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if self.pending_wakeups.is_empty() {
             self.pending_wakeups = buffer;
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(buffer);
     }
 
     pub(crate) fn pending_work_limited_pids(&self) -> Result<Vec<Pid>, ResidentSeatError> {
@@ -2744,6 +2785,12 @@ impl ResidentStore {
         self.pending_wakeups.push(pid);
     }
 
+    /// Commit one allocation-complete owner-exit wake nomination.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_prepared_wakeup(&mut self, wake: PreparedOwnedBatch<Pid>) {
+        self.pending_wakeups.commit_prepared(wake);
+    }
+
     /// Whether any resident has been nominated for a wake.
     pub(crate) fn has_pending_wakeups(&self) -> bool {
         !self.pending_wakeups.is_empty()
@@ -2751,7 +2798,11 @@ impl ResidentStore {
 
     /// Take every nomination staged since the last drain.
     pub(crate) fn take_pending_wakeups(&mut self) -> Vec<Pid> {
-        std::mem::take(&mut self.pending_wakeups)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let pending = std::mem::take(&mut self.pending_wakeups);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let pending = self.pending_wakeups.drain().collect();
+        pending
     }
 
     #[cfg(test)]
@@ -3823,8 +3874,14 @@ impl<'store> RunLease<'store> {
         let _: &LeaseGeneration = next_lease_generation;
         let _: &ResidentGeneration = next_resident_generation;
         let _: &Option<RecoveryMarker> = recovery;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<Pid> = pending_wakeups;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &OwnedBatchQueue<Pid> = pending_wakeups;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<Pid> = pending_fiber_apply_cancels;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &OwnedBatchQueue<Pid> = pending_fiber_apply_cancels;
         let _: &HashSet<SlotId> = limited_residents;
         let _: &PendingResidentIndex = pending_spawn;
         let _: &PendingResidentIndex = pending_introspect;
@@ -5565,6 +5622,11 @@ impl ActiveBeamResidentScope<'_> {
 
     pub(crate) fn queue_fiber_apply_cancel(&mut self, runner: Pid) {
         self.store.queue_fiber_apply_cancel(runner);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>) {
+        self.store.commit_prepared_fiber_apply_cancels(runners);
     }
 
     pub(crate) fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {

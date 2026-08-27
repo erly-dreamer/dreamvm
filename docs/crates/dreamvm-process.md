@@ -717,6 +717,15 @@ from the effective established snapshot, except for the crossed-unlink case,
 without mutating the process. Fanout and every response carrier then move into
 the scheduler's armed close sidecar before commit physically removes queued
 operations, link halves, sequence state, or lifecycle status.
+The sidecar also owns allocation-complete batches for stable inbox signals,
+local or routed wakes, abandoned fiber runners, and distribution cleanup.
+Commit holds producer admission and routed-channel admission together, makes
+the signal visible, then makes its wake visible before releasing either lock.
+All distribution batches share their ordinary FIFO and carry the active wire
+identity captured at preparation, so a deferred close cannot publish an old
+peer incarnation after reset. Suspend forward sets, busy distribution ports,
+and the fiber runner are snapshotted before the directory enters `Closing`;
+the consuming cleanup tail allocates no destination storage.
 Local replies share one ordered publication carrier; remote Unlink is only
 released because the connection has already removed the pair and emitted its
 one `DOP_UNLINK_ID_ACK`. A future process-applied ACK cutover must migrate both
@@ -912,6 +921,11 @@ The scheduler has no `begin_migration` call site and has not adopted that
 process-private precursor. The former split-record handoff and
 `MigratingProcess` transaction are deleted. Exact delivery wakes remain safe
 because they retain their observation and are reclassified at each receiver.
+Selected owner-exit preparation rejects a test-created `Moving` observation
+before consulting placement. Since the crate-private precursor has no
+production caller, a selected deferred close cannot cross a real route
+movement. Adopting resident movement must add the level-triggered settled-route
+wake law before exposing that precursor to the scheduler.
 The precursor continues to model pending-spawn route phase preservation, but no
 production resident movement consumes it. It does not replace the static
 placement directory, join resident or run-lease ownership, assign the final

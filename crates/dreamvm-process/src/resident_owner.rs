@@ -42,6 +42,8 @@ use crate::ResidentSignalPublicationRecipe;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::SendError;
 use crate::{Process, ProcessState, ProcessStatus, TrapFuture};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::PreparedOwnedBatch;
 
 /// The owner of one scheduler's [`ProcessState`] and its resident processes.
 ///
@@ -94,6 +96,10 @@ pub trait ResidentOwner {
     /// cancellation.
     fn queue_fiber_apply_cancel(&mut self, runner: Pid);
 
+    /// Commit allocation-complete abandoned fiber runners.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>);
+
     /// Stage one selected signal recipe on the target's stable producer and
     /// nominate its exact owner after publication.
     ///
@@ -110,6 +116,14 @@ pub trait ResidentOwner {
     /// Stage one rootless relationship response on the same stable FIFO.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn stage_resident_identity_signal(&mut self, target: &Pid, signal: crate::Signal) -> bool;
+
+    /// Commit one allocation-complete local wake nomination.
+    ///
+    /// Multi-scheduler owner-exit publication uses the exact routed lane even
+    /// when a target was observed on this home. This local lane is therefore
+    /// the one-scheduler terminal only.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_prepared_local_wakeup(&mut self, wake: PreparedOwnedBatch<Pid>);
 
     /// Take the custom DOWN tag retained for one monitor ref.
     ///

@@ -51,6 +51,10 @@ refilled destination rejects restoration and returns the drain unchanged.
 `cross_sched::Channel` uses this segmented queue behind its poison-recovering
 mutex. Ordinary sends and allocation-complete batch commits share one FIFO;
 batch commit returns the untouched batch when the single receiver has closed.
+Paired publishers can hold a prepared-send admission across another durable
+publication, commit the channel batch before releasing that admission, and
+therefore prevent receiver close from consuming the wake before its work is
+visible.
 Receiver close drains under the lock and destroys the owned drain after
 releasing it, so payload destructors cannot reenter a held channel mutex.
 

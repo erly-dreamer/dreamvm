@@ -167,7 +167,7 @@ pub use cross_sched::{
     OwnedSeqTraceToken, SocketRegistryAction, SocketSelectEvent,
 };
 #[doc(hidden)]
-pub use cross_sched::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch};
+pub use cross_sched::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch, PreparedSendCommit};
 pub use dist_inbox::{
     DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,
     DistInboxSender, DistMonitorObject, DistMonitorRecipient,

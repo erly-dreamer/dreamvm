@@ -1446,10 +1446,12 @@ impl Scheduler {
                 let (_, signal) = routed.into_parts();
                 let restamped = RoutedPidSignal::new(current, signal)
                     .expect("a classified route advance retains the exact target");
-                // A superseded observation is never acted on directly. Repost the
-                // newly stamped record so the next receiver performs its own
-                // coherent classification before touching the resident.
-                self.route_classified_pid_signal(restamped, true);
+                // Production can supersede a routed record only when a child
+                // activates PendingSpawn -> Active at the same home, epoch,
+                // and producer. This receiver is therefore the current
+                // physical owner and can apply the freshly classified record
+                // without an allocating repost or a receiver-close race.
+                self.route_classified_pid_signal(restamped, false);
             }
             PidRouteRelation::NotLive => {
                 #[cfg(feature = "test-observability")]
@@ -1545,11 +1547,20 @@ impl Scheduler {
 
     fn apply_local_routed_pid_signal(&mut self, routed: RoutedPidSignal) {
         let (_, signal) = routed.into_parts();
-        let CrossSchedSignal::Wake { target } = signal else {
-            debug_assert!(false, "the exact delivery lane carried a non-wake record");
-            return;
-        };
-        self.apply_staged_delivery_wake(target);
+        match signal {
+            CrossSchedSignal::Wake { target } => self.apply_staged_delivery_wake(target),
+            CrossSchedSignal::ReleaseSuspend { target, suspender } => {
+                if self.local_pid_key(&target).is_none() {
+                    return;
+                }
+                self.kernel.with_resident_ops(|residents| {
+                    residents.release_suspend_of(&suspender, &target)
+                });
+            }
+            _ => {
+                debug_assert!(false, "the exact delivery lane carried another record");
+            }
+        }
     }
 
     fn apply_staged_delivery_wake(&mut self, target: DreamPid) {

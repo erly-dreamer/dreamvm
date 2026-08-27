@@ -29,6 +29,8 @@ use dreamvm_gc::{
     ProcessRegionOwnedTermImportBatchInstallPreparationFailure, ProcessRegionRootAdmission,
     ProcessTermScope, Rootset,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch};
 use dreamvm_term::Ref;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
@@ -3571,7 +3573,10 @@ impl StagedSignal {
 pub struct InboxProducer {
     /// Newly-arrived entries awaiting the consumer's next [`Inbox::ingest`], in
     /// producer-arrival (lock-acquisition) order.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     staged: Mutex<Vec<StagedEntry>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    staged: Mutex<OwnedBatchQueue<StagedEntry>>,
     /// Count of staged entries, maintained UNDER `staged`'s lock. Once this
     /// producer is initialized, [`Self::take_staged`] reads the count before
     /// locking so an empty staging buffer returns after one atomic load.
@@ -3595,6 +3600,112 @@ pub struct InboxProducer {
     nif_send_reservations_drained: Condvar,
 }
 
+/// One allocation-complete selected signal entry awaiting its exact producer.
+///
+/// The signal box and queue seal are both owned before a source process claims
+/// Directory Closing. Deferred exit-reason replacement may still rewrite the
+/// typed recipe in place; publication only moves this prepared entry into the
+/// producer queue.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentSignalBatch {
+    entry: Option<StagedEntry>,
+    batch: PreparedOwnedBatch<StagedEntry>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSignalBatch {
+    /// Prepare one resident signal recipe without touching its destination.
+    pub(crate) fn try_recipe(
+        recipe: ResidentSignalPublicationRecipe,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        let entry = StagedEntry::Signal(Box::new(StagedSignal::from_resident_recipe(recipe)));
+        let batch = PreparedOwnedBatch::try_with_capacity(1)?;
+        Ok(Self {
+            entry: Some(entry),
+            batch,
+        })
+    }
+
+    /// Prepare one rootless identity signal without touching its destination.
+    pub(crate) fn try_identity(signal: Signal) -> Result<Self, std::collections::TryReserveError> {
+        let entry = StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(signal)));
+        let batch = PreparedOwnedBatch::try_with_capacity(1)?;
+        Ok(Self {
+            entry: Some(entry),
+            batch,
+        })
+    }
+
+    pub(crate) fn owns_selected_owner_exit_reason(&self) -> bool {
+        let Some(StagedEntry::Signal(signal)) = self.entry.as_ref() else {
+            unreachable!("a prepared signal batch retains one signal entry")
+        };
+        match &signal.0 {
+            StagedSignalKind::Resident(recipe) => recipe.owns_selected_owner_exit_reason(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn replace_selected_owner_exit_reason(&mut self, roots: OwnedTermCohort) {
+        let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
+            unreachable!("a prepared signal batch retains one signal entry")
+        };
+        let StagedSignalKind::Resident(recipe) = &mut signal.0 else {
+            unreachable!("an owner-reason publication retains one resident recipe")
+        };
+        recipe.replace_selected_owner_exit_reason(roots);
+    }
+
+    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+        let Some(entry) = self.entry.take() else {
+            return Err(self);
+        };
+        if let Err(entry) = self.batch.try_push_prepared(entry) {
+            self.entry = Some(entry);
+            return Err(self);
+        }
+        Ok(self.batch)
+    }
+}
+
+/// One producer admission held while its paired wake becomes durable.
+///
+/// The signal remains private until the caller commits its allocation-complete
+/// wake. Dropping an uncommitted admission releases the producer lock before
+/// destroying the detached signal batch.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PreparedResidentSignalCommit<'producer> {
+    producer: &'producer InboxProducer,
+    staged: Option<std::sync::MutexGuard<'producer, OwnedBatchQueue<StagedEntry>>>,
+    batch: Option<PreparedOwnedBatch<StagedEntry>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSignalCommit<'_> {
+    /// Publish the signal after its paired wake has committed.
+    pub(crate) fn commit(mut self) {
+        let Some(batch) = self.batch.take() else {
+            return;
+        };
+        let Some(staged) = self.staged.as_mut() else {
+            drop(batch);
+            return;
+        };
+        staged.commit_prepared(batch);
+        self.producer.staged_signals.fetch_add(1, Ordering::Release);
+        self.producer.staged_len.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PreparedResidentSignalCommit<'_> {
+    fn drop(&mut self) {
+        drop(self.staged.take());
+        drop(self.batch.take());
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl StagedSignal {
     fn is_resident_recipe(&self) -> bool {
@@ -3614,8 +3725,10 @@ impl StagedSignal {
 #[doc(hidden)]
 pub struct GuardedResidentStagedDrain<'producer> {
     producer: &'producer InboxProducer,
-    staged: std::sync::MutexGuard<'producer, Vec<StagedEntry>>,
-    reversed: Vec<StagedEntry>,
+    staged: std::sync::MutexGuard<'producer, OwnedBatchQueue<StagedEntry>>,
+    drain: Option<OwnedBatchDrain<StagedEntry>>,
+    remaining_messages: usize,
+    remaining_signals: usize,
 }
 
 /// One unwind-safe staged front claim.
@@ -3624,6 +3737,7 @@ pub struct GuardedResidentStagedDrain<'producer> {
 pub struct GuardedResidentStagedFront<'drain, 'producer> {
     drain: &'drain mut GuardedResidentStagedDrain<'producer>,
     entry: Option<StagedEntry>,
+    is_message: bool,
 }
 
 /// Prepared rootless publication which restores its claimed source on unwind.
@@ -3693,6 +3807,19 @@ impl GuardedResidentStagedFront<'_, '_> {
             self.entry.is_none(),
             "a staged front cannot commit before source transit"
         );
+        if self.is_message {
+            self.drain.remaining_messages = self
+                .drain
+                .remaining_messages
+                .checked_sub(1)
+                .expect("one committed message was counted in the guarded drain");
+        } else {
+            self.drain.remaining_signals = self
+                .drain
+                .remaining_signals
+                .checked_sub(1)
+                .expect("one committed signal was counted in the guarded drain");
+        }
     }
 
     /// Seal admission and retire the current source plus untouched suffix.
@@ -3857,7 +3984,17 @@ impl Drop for GuardedResidentRootlessStagedPublication<'_, '_> {
 impl Drop for GuardedResidentStagedFront<'_, '_> {
     fn drop(&mut self) {
         if let Some(entry) = self.entry.take() {
-            self.drain.reversed.push(entry);
+            let drain = self
+                .drain
+                .drain
+                .as_mut()
+                .expect("an active guarded front retains its source drain");
+            if let Err(entry) = drain.restore_front(entry) {
+                // The front typestate proves the iterator has one empty slot.
+                // Do not run an arbitrary entry destructor while unwinding
+                // under the producer mutex if that invariant is corrupted.
+                std::mem::forget(entry);
+            }
         }
     }
 }
@@ -3879,9 +4016,12 @@ impl<'producer> GuardedResidentStagedDrain<'producer> {
     pub fn claim_front<'drain>(
         &'drain mut self,
     ) -> Option<GuardedResidentStagedFront<'drain, 'producer>> {
-        self.reversed.pop().map(|entry| GuardedResidentStagedFront {
+        let entry = self.drain.as_mut()?.next()?;
+        let is_message = matches!(entry, StagedEntry::ResidentMessage(_));
+        Some(GuardedResidentStagedFront {
             drain: self,
             entry: Some(entry),
+            is_message,
         })
     }
 
@@ -3891,42 +4031,53 @@ impl<'producer> GuardedResidentStagedDrain<'producer> {
         current: StagedEntry,
     ) -> Vec<StagedEntry> {
         self.producer.closed.store(true, Ordering::Relaxed);
-        self.reversed.push(current);
-        self.reversed.reverse();
-        std::mem::take(&mut self.reversed)
+        let mut retired = Vec::with_capacity(
+            self.drain
+                .as_ref()
+                .map_or(1, |drain| drain.len().saturating_add(1)),
+        );
+        retired.push(current);
+        if let Some(drain) = self.drain.take() {
+            retired.extend(drain);
+        }
+        self.remaining_messages = 0;
+        self.remaining_signals = 0;
+        retired
     }
 
     fn seal_admission_and_retire_suffix(&mut self) -> Vec<StagedEntry> {
         self.producer.closed.store(true, Ordering::Relaxed);
-        self.reversed.reverse();
-        std::mem::take(&mut self.reversed)
+        let retired = self.drain.take().map_or_else(Vec::new, Iterator::collect);
+        self.remaining_messages = 0;
+        self.remaining_signals = 0;
+        retired
     }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for GuardedResidentStagedDrain<'_> {
     fn drop(&mut self) {
-        if self.reversed.is_empty() {
-            return;
+        if let Some(drain) = self.drain.take() {
+            if let Err(drain) = self.staged.restore_front(drain) {
+                // This guard retains the producer mutex from drain to restore,
+                // so no writer can refill the destination. Preserve unwind
+                // containment rather than destroying entries under the lock
+                // if the generic queue invariant is nevertheless corrupted.
+                std::mem::forget(drain);
+            }
         }
-        self.reversed.reverse();
-        debug_assert!(self.staged.is_empty());
-        *self.staged = std::mem::take(&mut self.reversed);
-        let messages = self
-            .staged
-            .iter()
-            .filter(|entry| matches!(entry, StagedEntry::ResidentMessage(_)))
-            .count();
-        let signals = self.staged.len().saturating_sub(messages);
         self.producer
             .staged_messages
-            .store(messages, Ordering::Release);
+            .store(self.remaining_messages, Ordering::Release);
         self.producer
             .staged_signals
-            .store(signals, Ordering::Release);
-        self.producer
-            .staged_len
-            .store(self.staged.len(), Ordering::Release);
+            .store(self.remaining_signals, Ordering::Release);
+        self.producer.staged_len.store(
+            self.remaining_messages
+                .checked_add(self.remaining_signals)
+                .expect("the guarded staged census fits usize"),
+            Ordering::Release,
+        );
     }
 }
 
@@ -3951,7 +4102,10 @@ impl InboxProducer {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             nif_send_reservations_drained,
         } = self;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Mutex<Vec<StagedEntry>> = staged;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Mutex<OwnedBatchQueue<StagedEntry>> = staged;
         let _: &AtomicUsize = staged_len;
         let _: &AtomicUsize = staged_messages;
         let _: &AtomicUsize = staged_signals;
@@ -3966,7 +4120,10 @@ impl InboxProducer {
     /// A fresh, empty producer handle.
     fn new(closed: bool) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             staged: Mutex::new(Vec::new()),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            staged: Mutex::new(OwnedBatchQueue::new()),
             staged_len: AtomicUsize::new(0),
             staged_messages: AtomicUsize::new(0),
             staged_signals: AtomicUsize::new(0),
@@ -4117,7 +4274,7 @@ impl InboxProducer {
         }
         guard.push(StagedEntry::ResidentMessage(message));
         self.staged_messages.fetch_add(1, Ordering::Release);
-        self.staged_len.store(guard.len(), Ordering::Release);
+        self.staged_len.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -4130,6 +4287,39 @@ impl InboxProducer {
         recipe: ResidentSignalPublicationRecipe,
     ) -> bool {
         self.stage_detached_signal(StagedSignal::from_resident_recipe(recipe))
+    }
+
+    /// Commit one allocation-complete selected signal entry.
+    ///
+    /// Rejection returns ownership out of the staging lock before destruction.
+    /// The caller may therefore pair this with a prepared wake without a lock
+    /// re-entry or payload destructor running in the producer critical section.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn begin_prepared_resident_signal_commit(
+        &self,
+        prepared: PreparedResidentSignalBatch,
+    ) -> Option<PreparedResidentSignalCommit<'_>> {
+        let batch = match prepared.try_into_batch() {
+            Ok(batch) => batch,
+            Err(prepared) => {
+                drop(prepared);
+                return None;
+            }
+        };
+        let guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Relaxed) {
+            drop(guard);
+            drop(batch);
+            return None;
+        }
+        Some(PreparedResidentSignalCommit {
+            producer: self,
+            staged: Some(guard),
+            batch: Some(batch),
+        })
     }
 
     /// Stage one rootless ordered liveness barrier while owner admission is
@@ -4194,7 +4384,10 @@ impl InboxProducer {
         let signal = StagedSignal::from_identity_signal(signal);
         guard.push(StagedEntry::Signal(Box::new(signal)));
         self.staged_signals.fetch_add(1, Ordering::Release);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.staged_len.store(guard.len(), Ordering::Release);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.staged_len.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -4215,7 +4408,10 @@ impl InboxProducer {
         }
         guard.push(StagedEntry::Signal(Box::new(signal)));
         self.staged_signals.fetch_add(1, Ordering::Release);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.staged_len.store(guard.len(), Ordering::Release);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.staged_len.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -4242,7 +4438,11 @@ impl InboxProducer {
         self.staged_len.store(0, Ordering::Release);
         self.staged_messages.store(0, Ordering::Release);
         self.staged_signals.store(0, Ordering::Release);
-        std::mem::take(&mut *guard)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let staged = std::mem::take(&mut *guard);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let staged = guard.drain().collect();
+        staged
     }
 
     /// Fence and take one selected owner-side staged batch.
@@ -4258,15 +4458,16 @@ impl InboxProducer {
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining_messages = self.staged_messages.swap(0, Ordering::Release);
+        let remaining_signals = self.staged_signals.swap(0, Ordering::Release);
         self.staged_len.store(0, Ordering::Release);
-        self.staged_messages.store(0, Ordering::Release);
-        self.staged_signals.store(0, Ordering::Release);
-        let mut reversed = std::mem::take(&mut *staged);
-        reversed.reverse();
+        let drain = staged.drain();
         GuardedResidentStagedDrain {
             producer: self,
             staged,
-            reversed,
+            drain: Some(drain),
+            remaining_messages,
+            remaining_signals,
         }
     }
 
@@ -4312,7 +4513,11 @@ impl InboxProducer {
         self.staged_len.store(0, Ordering::Release);
         self.staged_messages.store(0, Ordering::Release);
         self.staged_signals.store(0, Ordering::Release);
-        std::mem::take(&mut *guard)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let staged = std::mem::take(&mut *guard);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let staged = guard.drain().collect();
+        staged
     }
 
     /// Number of messages admitted to the process but not folded into its
@@ -8367,8 +8572,19 @@ mod migration_tests {
 
         let mut drain = producer.begin_guarded_resident_drain();
         drain.seal_admission();
-        assert!(!producer.stage_relationship_signal(link_signal(late)));
+        let late_producer = Arc::clone(&producer);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let late_stage = std::thread::spawn(move || {
+            started_tx
+                .send(())
+                .expect("the owner waits for the late stage attempt");
+            late_producer.stage_relationship_signal(link_signal(late))
+        });
+        started_rx
+            .recv()
+            .expect("the late stager reaches producer admission");
         drop(drain);
+        assert!(!late_stage.join().expect("the late stager remains defined"));
 
         let observed: Vec<_> = inbox
             .take_staged()

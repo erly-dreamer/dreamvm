@@ -41,6 +41,56 @@ fn selected_staged_delivery_has_one_inventory_owned_terminal() {
 }
 
 #[test]
+fn routed_activation_applies_without_allocating_repost() {
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let routed = drain
+        .split_once("fn apply_routed_pid_signal(")
+        .expect("routed PID consumer remains present")
+        .1
+        .split_once("/// Route or apply a record whose observation was just classified")
+        .expect("routed classification precedes application")
+        .0;
+    let superseded = routed
+        .split_once("PidRouteRelation::Superseded { current }")
+        .expect("same-epoch activation remains classified")
+        .1
+        .split_once("PidRouteRelation::NotLive")
+        .expect("superseded arm is bounded")
+        .0;
+    assert!(superseded.contains("route_classified_pid_signal(restamped, false)"));
+    assert!(!superseded.contains("repost_routed_pid_signal"));
+
+    let beam = include_str!("../src/beam.rs");
+    let scheduler = beam
+        .split_once("pub struct Scheduler {")
+        .expect("scheduler owner remains present")
+        .1
+        .split_once("impl Scheduler")
+        .expect("scheduler fields precede implementation")
+        .0;
+    let kernel_at = scheduler
+        .find("kernel: ProcessKernel")
+        .expect("kernel field");
+    let io_at = scheduler
+        .find("io: SchedulerIo")
+        .expect("receiver owner field");
+    assert!(
+        kernel_at < io_at,
+        "resident close precedes receiver teardown"
+    );
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let drop = kernel
+        .split_once("impl Drop for ProcessKernel")
+        .expect("kernel owns contained resident teardown")
+        .1
+        .split_once("impl ProcessKernel")
+        .expect("drop precedes kernel methods")
+        .0;
+    assert!(drop.contains("shutdown_residents_contained()"));
+}
+
+#[test]
 fn selected_owner_exit_is_prepared_before_external_cleanup_and_close() {
     let kernel = include_str!("../src/process_kernel.rs");
     let prepare = kernel
@@ -365,7 +415,15 @@ fn selected_owner_exit_keeps_scalar_relationship_order_and_bounded_escalation() 
             && distribution < off_vm
     );
     assert!(prepare.contains("SelectedOwnerExitSupplementalRoles"));
-    assert!(process.contains("scheduler holder roles must be consumed before owner-exit commit"));
+    let commit = process
+        .split_once("pub fn commit_selected_owner_exit(")
+        .expect("selected owner-exit commit remains present")
+        .1
+        .split_once("fn cleanup_prepared_selected_owner_exit_metadata(")
+        .expect("selected owner-exit commit precedes cleanup")
+        .0;
+    assert!(commit.contains("if prepared.lifecycle.is_some()"));
+    assert!(commit.contains("return contain_prepared_selected_owner_exit(owner, prepared)"));
     assert!(
         !process.contains("PendingDistUnlinkAck"),
         "the connection-owned UNLINK_ID_ACK must not gain an exit-only duplicate carrier"
@@ -377,7 +435,10 @@ fn guarded_front_and_terminal_holder_settlement_are_event_driven() {
     let process = include_str!("../../dreamvm-process/src/inbox.rs");
     assert!(process.contains("pub struct GuardedResidentStagedFront"));
     assert!(process.contains("seal_admission_and_retire_current_and_suffix"));
-    assert!(process.contains("self.drain.reversed.push(entry)"));
+    assert!(process.contains("drain.restore_front(entry)"));
+    assert!(process.contains("self.staged.restore_front(drain)"));
+    assert!(process.contains("std::mem::forget(entry)"));
+    assert!(process.contains("std::mem::forget(drain)"));
     assert!(process.contains("self.producer.closed.store(true"));
 
     let drain = include_str!("../src/run_loop/drain.rs");
@@ -423,6 +484,52 @@ fn guarded_front_and_terminal_holder_settlement_are_event_driven() {
     assert!(!claim.contains("if deadline == u64::MAX"));
     assert!(kernel.contains("fn due_pending_owner_exit_pid("));
     assert!(kernel.contains("residents.rotate_pending_owner_exit_front()"));
+}
+
+#[test]
+fn selected_owner_down_hook_cannot_overtake_physical_close() {
+    let kernel = include_str!("../src/process_kernel.rs");
+    let contained = kernel
+        .split_once("pub(crate) fn finish_contained_prepared_selected_resident_terminal(")
+        .expect("contained selected close remains present")
+        .1
+        .split_once("pub(crate) fn finish_prepared_selected_resident_terminal(")
+        .expect("contained close precedes ordinary close")
+        .0;
+    let ordinary = kernel
+        .split_once("pub(crate) fn finish_prepared_selected_resident_terminal(")
+        .expect("ordinary selected close remains present")
+        .1
+        .split_once("pub(crate) fn exit_process(")
+        .expect("ordinary close precedes direct exit")
+        .0;
+
+    for (tail, relationship) in [
+        (contained, "contain_prepared_selected_owner_exit"),
+        (ordinary, "commit_selected_owner_exit"),
+    ] {
+        let catch_at = tail
+            .find("let owner_down = std::panic::catch_unwind")
+            .expect("owner-down hooks are contained");
+        let hook_at = tail
+            .find("resource_owner_registry.fire_owner_down(&pid)")
+            .expect("owner-down still fires exactly once");
+        let relationship_at = tail
+            .find(relationship)
+            .expect("relationship retirement remains present");
+        let close_at = tail
+            .find("finish_prepared_resident_terminal(")
+            .expect("physical close remains present");
+        let replay_at = tail
+            .find("std::panic::resume_unwind(payload)")
+            .expect("the earliest incident is replayed");
+        assert!(
+            catch_at < hook_at
+                && hook_at < relationship_at
+                && relationship_at < close_at
+                && close_at < replay_at
+        );
+    }
 }
 
 #[test]

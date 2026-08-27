@@ -2055,12 +2055,26 @@ impl<T> PreparedOwnedBatch<T> {
     /// [`Self::try_from_vec`] begins full and therefore cannot accept another
     /// entry.
     pub fn push_prepared(&mut self, entry: T) {
-        assert!(
-            self.entries.len() < self.limit,
-            "a prepared owned batch cannot exceed its reserved census"
-        );
+        self.try_push_prepared(entry)
+            .unwrap_or_else(|_| panic!("a prepared owned batch cannot exceed its reserved census"));
+    }
+
+    /// Add one entry when the prepared census still has a vacant slot.
+    ///
+    /// This is the non-panicking form used by lifecycle commits which must
+    /// retain their close authority even when an internal census is stale. It
+    /// performs no allocation and returns the exact entry on rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns `entry` unchanged when the prepared census is already full.
+    pub fn try_push_prepared(&mut self, entry: T) -> Result<(), T> {
+        if self.entries.len() >= self.limit {
+            return Err(entry);
+        }
         debug_assert!(self.entries.len() < self.entries.capacity());
         self.entries.push(entry);
+        Ok(())
     }
 
     /// Number of entries currently retained by this batch.
@@ -2723,6 +2737,15 @@ mod owned_batch_tests {
         queue.commit_prepared(batch);
         assert_eq!(queue.drain().collect::<Vec<_>>(), vec![1, 2, 3]);
     }
+
+    #[test]
+    fn prepared_builder_returns_an_entry_beyond_its_census() {
+        let mut batch = PreparedOwnedBatch::try_with_capacity(1)
+            .expect("the focused fixture reserves its exact census");
+        assert_eq!(batch.try_push_prepared(1), Ok(()));
+        assert_eq!(batch.try_push_prepared(2), Err(2));
+        assert_eq!(batch.len(), 1);
+    }
 }
 
 // Channel<T> - the MPSC transport for each scheduler inbox.
@@ -2825,6 +2848,69 @@ impl<T> Sender<T> {
         guard.commit_prepared(batch);
         self.0.queued.fetch_add(len, Ordering::Release);
         Ok(())
+    }
+
+    /// Hold receiver admission while a paired publication becomes durable.
+    ///
+    /// The batch stays private until [`PreparedSendCommit::commit`]. A caller
+    /// can therefore publish a destination payload while this guard prevents a
+    /// concurrent receiver close from overtaking the paired wake. Dropping an
+    /// uncommitted guard unlocks the channel before destroying the batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns `batch` unchanged when the receiver has already closed.
+    #[doc(hidden)]
+    pub fn begin_prepared_commit(
+        &self,
+        batch: PreparedOwnedBatch<T>,
+    ) -> Result<PreparedSendCommit<'_, T>, PreparedOwnedBatch<T>> {
+        let guard = self
+            .0
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.0.receiver_open.load(Ordering::Acquire) {
+            drop(guard);
+            return Err(batch);
+        }
+        Ok(PreparedSendCommit {
+            shared: &self.0,
+            queue: Some(guard),
+            batch: Some(batch),
+        })
+    }
+}
+
+/// One prepared channel batch holding receiver admission.
+#[doc(hidden)]
+#[must_use = "a prepared send commit must be committed or explicitly dropped"]
+pub struct PreparedSendCommit<'sender, T> {
+    shared: &'sender ChannelInner<T>,
+    queue: Option<std::sync::MutexGuard<'sender, OwnedBatchQueue<T>>>,
+    batch: Option<PreparedOwnedBatch<T>>,
+}
+
+impl<T> PreparedSendCommit<'_, T> {
+    /// Publish the prepared batch and release receiver admission.
+    pub fn commit(mut self) {
+        let Some(batch) = self.batch.take() else {
+            return;
+        };
+        let len = batch.len();
+        let Some(queue) = self.queue.as_mut() else {
+            drop(batch);
+            return;
+        };
+        queue.commit_prepared(batch);
+        self.shared.queued.fetch_add(len, Ordering::Release);
+    }
+}
+
+impl<T> Drop for PreparedSendCommit<'_, T> {
+    fn drop(&mut self) {
+        drop(self.queue.take());
+        drop(self.batch.take());
     }
 }
 
@@ -3042,6 +3128,45 @@ mod tests {
         assert_eq!(drops.load(Ordering::Relaxed), 0);
         drop(returned);
         assert_eq!(drops.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn prepared_channel_admission_fences_receiver_close_until_commit() {
+        struct DropProbe(Arc<AtomicUsize>);
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = Channel::<DropProbe>::new();
+        let batch = PreparedOwnedBatch::try_from_vec(vec![DropProbe(Arc::clone(&drops))])
+            .unwrap_or_else(|_| panic!("the focused batch allocates its seal"));
+        let commit = tx
+            .begin_prepared_commit(batch)
+            .unwrap_or_else(|_| panic!("the receiver remains open"));
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let closer = std::thread::spawn(move || {
+            started_tx
+                .send(())
+                .expect("the test owner waits for the close attempt");
+            drop(rx);
+        });
+
+        started_rx
+            .recv()
+            .expect("the receiver close attempt begins");
+        assert!(tx.0.receiver_open.load(Ordering::Acquire));
+        assert_eq!(tx.0.queued.load(Ordering::Acquire), 0);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        commit.commit();
+        closer.join().expect("the receiver closes after commit");
+        assert!(!tx.0.receiver_open.load(Ordering::Acquire));
+        assert_eq!(tx.0.queued.load(Ordering::Acquire), 0);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
     #[test]

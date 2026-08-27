@@ -1329,7 +1329,9 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn queue_wakeups(&mut self, wakeups: &mut dyn Iterator<Item = Pid>) {
-        self.pending_wakeups.extend(wakeups);
+        for wake in wakeups {
+            self.pending_wakeups.push(wake);
+        }
     }
 
     fn queue_dist_monitor(&mut self, pending: PendingDistMonitor) {

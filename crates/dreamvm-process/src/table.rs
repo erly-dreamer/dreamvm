@@ -68,6 +68,8 @@ use dreamvm_bif_traits::{
 use dreamvm_mailbox::SweepAction;
 use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
 use dreamvm_resources::cross_sched::{CrossSchedSignal, CrossSchedulerActivity};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::{OwnedBatchQueue, PreparedOwnedBatch};
 
 /// A cross-scheduler inbox sender carrying [`CrossSchedSignal`] (multi-scheduler R2).
 type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
@@ -136,7 +138,7 @@ use dreamvm_term::{
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     ExecutionWord, OwnedTerm, OwnedTermCohort, SchedulerTermLease, TermDomainOwner,
-    VmIdentityRuntimeOwner,
+    VmIdentityRuntimeOwner, VmWireIdentity,
 };
 use dreamvm_timer::{TimerRootAuthority, TimerWheel};
 use erly_symbols::NodeName;
@@ -2660,7 +2662,10 @@ pub struct ProcessState {
     /// Pending outbound `DOP_DEMONITOR_P` requests accumulated by
     /// `erlang:demonitor/{1,2}` when the monitor's target is a remote
     /// pid. Mirrors `pending_dist_monitors`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub pending_dist_demonitors: Vec<PendingDistDemonitor>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub pending_dist_demonitors: OwnedBatchQueue<PendingDistDemonitor>,
 
     /// Pending outbound `DOP_LINK` requests accumulated by `erlang:link/1,2`
     /// when the target pid lives on a remote node. The BIF has already added
@@ -2680,12 +2685,18 @@ pub struct ProcessState {
     /// remote link. Routed by the daemon through
     /// `DreamNode::flush_local_link_exit`; drained via
     /// [`ProcessState::take_pending_dist_link_exits`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub pending_dist_link_exits: Vec<PendingDistLinkExit>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub pending_dist_link_exits: OwnedBatchQueue<PendingDistLinkExit>,
 
     /// Exact queued remote link/monitor operations that must receive `noproc`
     /// before the dying process's established relationships receive its actual
     /// exit reason.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub pending_dist_relationship_noprocs: Vec<PendingDistRelationshipNoproc>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub pending_dist_relationship_noprocs: OwnedBatchQueue<PendingDistRelationshipNoproc>,
 
     /// Pending outbound `DOP_UNLINK_ID` requests accumulated by
     /// `erlang:unlink/1` when the target pid lives on a remote node. The link
@@ -2998,9 +3009,51 @@ enum SelectedOwnerExitDestination {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnerExitPublication {
-    FixedRecipe(Pid, crate::ResidentSignalPublicationRecipe),
-    OwnerReasonRecipe(Pid, crate::ResidentSignalPublicationRecipe),
-    Identity(Pid, Signal),
+    FixedRecipe(
+        Option<SelectedOwnerExitPublicationRoute>,
+        crate::inbox::PreparedResidentSignalBatch,
+    ),
+    OwnerReasonRecipe(
+        Option<SelectedOwnerExitPublicationRoute>,
+        crate::inbox::PreparedResidentSignalBatch,
+    ),
+    Identity(
+        Option<SelectedOwnerExitPublicationRoute>,
+        crate::inbox::PreparedResidentSignalBatch,
+    ),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedOwnerExitPublicationRoute {
+    producer: Arc<crate::InboxProducer>,
+    wake: SelectedOwnerExitWake,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedOwnerExitSuspendRelease {
+    Local {
+        target: Pid,
+        wake: PreparedOwnedBatch<Pid>,
+    },
+    Routed {
+        home: usize,
+        batch: PreparedOwnedBatch<crate::RoutedPidSignal>,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedOwnerExitRoutePrepareError {
+    Storage,
+    Unavailable,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedOwnerExitWake {
+    Local(PreparedOwnedBatch<Pid>),
+    Routed {
+        home: usize,
+        batch: PreparedOwnedBatch<crate::RoutedPidSignal>,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3010,6 +3063,10 @@ struct SelectedOwnerExitSnapshot {
     monitors_out: Vec<(DreamRef, OutgoingMonitorTarget)>,
     port_monitors_out: Vec<(DreamRef, PortMonitorOut)>,
     suspended_by: Vec<Pid>,
+    suspending: Vec<Pid>,
+    suspending_remote: Vec<Pid>,
+    dist_busy_ports: Vec<DreamPort>,
+    fiber_apply_runner: Option<Pid>,
     trace: Option<PreparedResidentSeqTraceExit>,
     queued_relationships: Vec<crate::inbox::SelectedQueuedExitRelationship>,
 }
@@ -3023,7 +3080,9 @@ struct SelectedOwnerExitDetached {
     publications: Vec<SelectedOwnerExitPublication>,
     dist_link_exit: Option<PendingDistLinkExit>,
     off_vm_reasons: Vec<OwnedTerm>,
-    dist_relationship_noprocs: Vec<PendingDistRelationshipNoproc>,
+    dist_relationship_noprocs: PreparedOwnedBatch<PendingDistRelationshipNoproc>,
+    dist_link_exit_batch: PreparedOwnedBatch<PendingDistLinkExit>,
+    dist_demonitors: PreparedOwnedBatch<PendingDistDemonitor>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3211,10 +3270,16 @@ pub struct PreparedSelectedOwnerExit {
     publications: Vec<SelectedOwnerExitPublication>,
     dist_link_exit: Option<PendingDistLinkExit>,
     off_vm_reasons: Vec<OwnedTerm>,
-    dist_relationship_noprocs: Vec<PendingDistRelationshipNoproc>,
+    dist_relationship_noprocs: PreparedOwnedBatch<PendingDistRelationshipNoproc>,
+    dist_link_exit_batch: PreparedOwnedBatch<PendingDistLinkExit>,
+    dist_demonitors: PreparedOwnedBatch<PendingDistDemonitor>,
+    dist_wire_identity: Option<VmWireIdentity>,
     monitors_out: Vec<(DreamRef, OutgoingMonitorTarget)>,
     port_monitors_out: Vec<(DreamRef, PortMonitorOut)>,
     suspended_by: Vec<Pid>,
+    suspend_releases: Vec<SelectedOwnerExitSuspendRelease>,
+    dist_busy_ports: Vec<DreamPort>,
+    fiber_apply_cancel: PreparedOwnedBatch<Pid>,
     lifecycle: Option<PreparedSelectedOwnerExitLifecycle>,
 }
 
@@ -3570,12 +3635,31 @@ pub fn prepare_selected_owner_exit<DetachError>(
             let suspended_by = process
                 .rare_opt()
                 .map_or_else(Vec::new, |rare| rare.suspenders.keys().cloned().collect());
+            let suspending = process
+                .rare_opt()
+                .map_or_else(Vec::new, |rare| rare.suspending.iter().cloned().collect());
+            let suspending_remote = process.rare_opt().map_or_else(Vec::new, |rare| {
+                rare.suspending_remote.iter().cloned().collect()
+            });
+            let dist_busy_ports = process.rare_opt().map_or_else(Vec::new, |rare| {
+                rare.dist_busy_ports.iter().cloned().collect()
+            });
+            let fiber_apply_runner = process.fiber_park().and_then(|park| match park {
+                FiberPark::ResolverPending { runner } | FiberPark::EvalPending { runner, .. } => {
+                    runner.clone()
+                }
+                _ => None,
+            });
             Ok::<_, std::collections::TryReserveError>(SelectedOwnerExitSnapshot {
                 links,
                 monitors_in,
                 monitors_out,
                 port_monitors_out,
                 suspended_by,
+                suspending,
+                suspending_remote,
+                dist_busy_ports,
+                fiber_apply_runner,
                 trace: process.prepare_resident_seq_trace_for_exit(),
                 queued_relationships,
             })
@@ -3585,7 +3669,89 @@ pub fn prepare_selected_owner_exit<DetachError>(
         Ok(snapshot) => snapshot,
         Err(_) => return Err(SelectedOwnerExitPrepareError::Storage),
     };
+    let local_relationship_publications =
+        snapshot
+            .queued_relationships
+            .iter()
+            .filter_map(|queued| match queued {
+                crate::inbox::SelectedQueuedExitRelationship::Link { from }
+                | crate::inbox::SelectedQueuedExitRelationship::Unlink { from, .. }
+                | crate::inbox::SelectedQueuedExitRelationship::Monitor { by: from, .. }
+                    if from.local_parts(&owner.state().identity_domain).is_some() =>
+                {
+                    Some(from)
+                }
+                _ => None,
+            });
+    let publication_count = snapshot
+        .links
+        .len()
+        .checked_add(snapshot.monitors_in.len())
+        .and_then(|count| {
+            count.checked_add(
+                snapshot
+                    .queued_relationships
+                    .iter()
+                    .filter(|queued| match queued {
+                        crate::inbox::SelectedQueuedExitRelationship::Link { from }
+                        | crate::inbox::SelectedQueuedExitRelationship::Unlink { from, .. }
+                        | crate::inbox::SelectedQueuedExitRelationship::Monitor {
+                            by: from, ..
+                        } => from.local_parts(&owner.state().identity_domain).is_some(),
+                        _ => false,
+                    })
+                    .count(),
+            )
+        })
+        .ok_or(SelectedOwnerExitPrepareError::Storage)?;
+    let mut publication_routes = Vec::new();
+    publication_routes
+        .try_reserve_exact(publication_count)
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
+    for target in local_relationship_publications
+        .chain(snapshot.links.iter())
+        .chain(snapshot.monitors_in.iter().map(|(_, observer, _)| observer))
+    {
+        publication_routes.push(
+            owner
+                .state()
+                .prepare_selected_owner_exit_publication_route(target)
+                .map_err(|_| SelectedOwnerExitPrepareError::Storage)?,
+        );
+    }
+    let mut publication_routes = publication_routes.into_iter();
+    let suspend_release_count = snapshot
+        .suspending
+        .len()
+        .checked_add(snapshot.suspending_remote.len())
+        .ok_or(SelectedOwnerExitPrepareError::Storage)?;
+    let mut suspend_releases = Vec::new();
+    suspend_releases
+        .try_reserve_exact(suspend_release_count)
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
+    for target in snapshot
+        .suspending
+        .iter()
+        .chain(snapshot.suspending_remote.iter())
+    {
+        if let Some(release) = owner
+            .state()
+            .prepare_selected_owner_exit_suspend_release(&exact_pid, target)
+            .map_err(|_| SelectedOwnerExitPrepareError::Storage)?
+        {
+            suspend_releases.push(release);
+        }
+    }
+    let mut fiber_apply_cancel =
+        PreparedOwnedBatch::try_with_capacity(usize::from(snapshot.fiber_apply_runner.is_some()))
+            .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
+    if let Some(runner) = snapshot.fiber_apply_runner.as_ref() {
+        fiber_apply_cancel.push_prepared(runner.clone());
+    }
     let distributed = owner.state().has_distribution_identity();
+    let dist_wire_identity = distributed
+        .then(|| owner.state().identity_domain.active_wire_identity().ok())
+        .flatten();
     let identity_domain = owner.state().identity_domain.clone();
     // `system_limit` is the selected containment terminal for an exhausted
     // representation bound. Keep its second preparation rootless: retaining
@@ -3602,24 +3768,6 @@ pub fn prepare_selected_owner_exit<DetachError>(
         generation,
         false,
         |term_domain_lease, off_vm_count| {
-            let local_relationship_publications = snapshot
-                .queued_relationships
-                .iter()
-                .filter(|queued| match queued {
-                    crate::inbox::SelectedQueuedExitRelationship::Link { from }
-                    | crate::inbox::SelectedQueuedExitRelationship::Unlink { from, .. }
-                    | crate::inbox::SelectedQueuedExitRelationship::Monitor { by: from, .. } => {
-                        from.local_parts(&identity_domain).is_some()
-                    }
-                    _ => false,
-                })
-                .count();
-            let publication_count = snapshot
-                .links
-                .len()
-                .checked_add(snapshot.monitors_in.len())
-                .and_then(|count| count.checked_add(local_relationship_publications))
-                .ok_or(SelectedOwnerExitPrepareCause::Storage)?;
             let mut publications = Vec::new();
             publications
                 .try_reserve_exact(publication_count)
@@ -3658,16 +3806,21 @@ pub fn prepare_selected_owner_exit<DetachError>(
                     crate::inbox::SelectedQueuedExitRelationship::Link { from } => {
                         if from.local_parts(&identity_domain).is_some() {
                             publications.push(SelectedOwnerExitPublication::FixedRecipe(
-                                from.clone(),
-                                crate::ResidentSignalPublicationRecipe::abnormal_exit(
-                                    exact_pid.clone(),
-                                    noproc_cohort()?,
-                                    None,
-                                    true,
-                                    false,
-                                    false,
+                                publication_routes.next().expect(
+                                    "each local queued relationship retains one prepared route",
+                                ),
+                                crate::inbox::PreparedResidentSignalBatch::try_recipe(
+                                    crate::ResidentSignalPublicationRecipe::abnormal_exit(
+                                        exact_pid.clone(),
+                                        noproc_cohort()?,
+                                        None,
+                                        true,
+                                        false,
+                                        false,
+                                    )
+                                    .expect("noproc link cleanup retains one reason"),
                                 )
-                                .expect("noproc link cleanup retains one reason"),
+                                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                             ));
                         } else {
                             dist_relationship_noprocs.push(PendingDistRelationshipNoproc::Link {
@@ -3679,11 +3832,16 @@ pub fn prepare_selected_owner_exit<DetachError>(
                     crate::inbox::SelectedQueuedExitRelationship::Unlink { from, id } => {
                         if from.local_parts(&identity_domain).is_some() {
                             publications.push(SelectedOwnerExitPublication::Identity(
-                                from.clone(),
-                                Signal::UnlinkAck {
-                                    from: exact_pid.clone(),
-                                    id: *id,
-                                },
+                                publication_routes.next().expect(
+                                    "each local queued relationship retains one prepared route",
+                                ),
+                                crate::inbox::PreparedResidentSignalBatch::try_identity(
+                                    Signal::UnlinkAck {
+                                        from: exact_pid.clone(),
+                                        id: *id,
+                                    },
+                                )
+                                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                             ));
                         }
                         // The selected connection owns the remote
@@ -3705,13 +3863,18 @@ pub fn prepare_selected_owner_exit<DetachError>(
                         );
                         if by.local_parts(&identity_domain).is_some() {
                             publications.push(SelectedOwnerExitPublication::FixedRecipe(
-                                by.clone(),
-                                crate::ResidentSignalPublicationRecipe::down(
-                                    ref_id.clone(),
-                                    object,
-                                    noproc_cohort()?,
+                                publication_routes.next().expect(
+                                    "each local queued relationship retains one prepared route",
+                                ),
+                                crate::inbox::PreparedResidentSignalBatch::try_recipe(
+                                    crate::ResidentSignalPublicationRecipe::down(
+                                        ref_id.clone(),
+                                        object,
+                                        noproc_cohort()?,
+                                    )
+                                    .expect("noproc monitor cleanup retains one reason"),
                                 )
-                                .expect("noproc monitor cleanup retains one reason"),
+                                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                             ));
                         } else {
                             dist_relationship_noprocs.push(
@@ -3902,7 +4065,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                         rust_host_attachment_reason =
                             Some(SelectedRustHostAttachmentReason(one_owned_role(cohort)));
                     }
-                    SelectedOwnerExitDestination::Link(target) => {
+                    SelectedOwnerExitDestination::Link(_target) => {
                         let recipe = selected_link_exit_recipe(
                             kind,
                             exact_pid.clone(),
@@ -3910,11 +4073,15 @@ pub fn prepare_selected_owner_exit<DetachError>(
                             trace_metadata.clone(),
                         );
                         publications.push(SelectedOwnerExitPublication::OwnerReasonRecipe(
-                            target, recipe,
+                            publication_routes
+                                .next()
+                                .expect("each established link retains one prepared route"),
+                            crate::inbox::PreparedResidentSignalBatch::try_recipe(recipe)
+                                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                         ));
                     }
                     SelectedOwnerExitDestination::Monitor {
-                        observer,
+                        observer: _,
                         reference,
                         object,
                     } => {
@@ -3922,7 +4089,11 @@ pub fn prepare_selected_owner_exit<DetachError>(
                             crate::ResidentSignalPublicationRecipe::down(reference, object, cohort)
                                 .expect("a monitor destination retains one reason role");
                         publications.push(SelectedOwnerExitPublication::OwnerReasonRecipe(
-                            observer, recipe,
+                            publication_routes
+                                .next()
+                                .expect("each inbound monitor retains one prepared route"),
+                            crate::inbox::PreparedResidentSignalBatch::try_recipe(recipe)
+                                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                         ));
                     }
                     SelectedOwnerExitDestination::Distribution => {
@@ -3958,15 +4129,20 @@ pub fn prepare_selected_owner_exit<DetachError>(
             }
 
             if kind != SelectedOwnerExitReasonKind::Abnormal && trace_parts.is_none() {
-                for target in &snapshot.links {
+                for _target in &snapshot.links {
                     publications.push(SelectedOwnerExitPublication::OwnerReasonRecipe(
-                        target.clone(),
-                        selected_link_exit_recipe(kind, exact_pid.clone(), None, None),
+                        publication_routes
+                            .next()
+                            .expect("each established link retains one prepared route"),
+                        crate::inbox::PreparedResidentSignalBatch::try_recipe(
+                            selected_link_exit_recipe(kind, exact_pid.clone(), None, None),
+                        )
+                        .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                     ));
                 }
             }
             if kind != SelectedOwnerExitReasonKind::Abnormal {
-                for (reference, observer, object) in &snapshot.monitors_in {
+                for (reference, _observer, object) in &snapshot.monitors_in {
                     let recipe = crate::ResidentSignalPublicationRecipe::down(
                         reference.clone(),
                         object.clone(),
@@ -3975,11 +4151,35 @@ pub fn prepare_selected_owner_exit<DetachError>(
                     )
                     .expect("a scalar monitor reason has one exact root");
                     publications.push(SelectedOwnerExitPublication::OwnerReasonRecipe(
-                        observer.clone(),
-                        recipe,
+                        publication_routes
+                            .next()
+                            .expect("each inbound monitor retains one prepared route"),
+                        crate::inbox::PreparedResidentSignalBatch::try_recipe(recipe)
+                            .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                     ));
                 }
             }
+            assert!(
+                publication_routes.next().is_none(),
+                "every local owner-exit destination consumes one prepared route"
+            );
+            let dist_relationship_noprocs =
+                PreparedOwnedBatch::try_from_vec(dist_relationship_noprocs)
+                    .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            let dist_link_exit_batch =
+                PreparedOwnedBatch::try_with_capacity(usize::from(distributed))
+                    .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            let remote_monitor_count = snapshot
+                .monitors_out
+                .iter()
+                .filter(|(_, target)| {
+                    target
+                        .process_pid()
+                        .is_none_or(|target| target.local_parts(&identity_domain).is_none())
+                })
+                .count();
+            let dist_demonitors = PreparedOwnedBatch::try_with_capacity(remote_monitor_count)
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
             let mut detached = SelectedOwnerExitDetached {
                 external_reason: external_reason
                     .expect("every owner exit retains one external cleanup reason"),
@@ -3990,6 +4190,8 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 dist_link_exit,
                 off_vm_reasons,
                 dist_relationship_noprocs,
+                dist_link_exit_batch,
+                dist_demonitors,
             };
             if let Some(replacement) = preselection_replacement.take() {
                 if let Err(failure) = replace_selected_owner_exit_reason_owners(
@@ -4038,9 +4240,15 @@ pub fn prepare_selected_owner_exit<DetachError>(
         dist_link_exit: detached.dist_link_exit,
         off_vm_reasons: detached.off_vm_reasons,
         dist_relationship_noprocs: detached.dist_relationship_noprocs,
+        dist_link_exit_batch: detached.dist_link_exit_batch,
+        dist_demonitors: detached.dist_demonitors,
+        dist_wire_identity,
         monitors_out: snapshot.monitors_out,
         port_monitors_out: snapshot.port_monitors_out,
         suspended_by: snapshot.suspended_by,
+        suspend_releases,
+        dist_busy_ports: snapshot.dist_busy_ports,
+        fiber_apply_cancel,
         lifecycle: Some(PreparedSelectedOwnerExitLifecycle {
             status_reason,
             trace: snapshot.trace,
@@ -4102,68 +4310,104 @@ pub fn commit_selected_owner_exit(
     owner: &mut impl ResidentOwner,
     prepared: PreparedSelectedOwnerExit,
 ) -> (ResidentRetirement, std::thread::Result<()>) {
+    if prepared.lifecycle.is_some()
+        || prepared.startup_close_reason.is_some()
+        || prepared.rust_host_callback_reason.is_some()
+        || prepared.rust_host_attachment_reason.is_some()
+    {
+        return contain_prepared_selected_owner_exit(owner, prepared);
+    }
     let PreparedSelectedOwnerExit {
         pid,
         mut close,
         external_reason: _,
-        startup_close_reason,
-        rust_host_callback_reason,
-        rust_host_attachment_reason,
+        startup_close_reason: _,
+        rust_host_callback_reason: _,
+        rust_host_attachment_reason: _,
         publications,
         dist_link_exit,
         off_vm_reasons,
         dist_relationship_noprocs,
+        mut dist_link_exit_batch,
+        mut dist_demonitors,
+        dist_wire_identity,
         monitors_out,
         port_monitors_out: _,
         suspended_by,
-        lifecycle,
+        suspend_releases,
+        dist_busy_ports,
+        fiber_apply_cancel,
+        lifecycle: _,
     } = prepared;
-    assert!(
-        lifecycle.is_none(),
-        "ordinary owner-exit publication follows lifecycle commit"
-    );
-    assert!(
-        startup_close_reason.is_none()
-            && rust_host_callback_reason.is_none()
-            && rust_host_attachment_reason.is_none(),
-        "scheduler holder roles must be consumed before owner-exit commit"
-    );
 
     let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        cleanup_prepared_selected_owner_exit_metadata(owner, &pid, &monitors_out, suspended_by);
+        cleanup_prepared_selected_owner_exit_metadata(
+            owner,
+            &pid,
+            &monitors_out,
+            suspended_by,
+            suspend_releases,
+            dist_busy_ports,
+            fiber_apply_cancel,
+            &mut dist_demonitors,
+        )
     }));
+    let mut incident = match cleanup {
+        Ok(Ok(())) => None,
+        Ok(Err(incident)) | Err(incident) => Some(incident),
+    };
 
-    if cleanup.is_ok() {
-        for publication in publications {
-            match publication {
-                SelectedOwnerExitPublication::FixedRecipe(target, recipe)
-                | SelectedOwnerExitPublication::OwnerReasonRecipe(target, recipe) => {
-                    let _ = owner.stage_resident_signal_recipe(&target, recipe);
-                }
-                SelectedOwnerExitPublication::Identity(target, signal) => {
-                    let _ = owner.stage_resident_identity_signal(&target, signal);
-                }
+    for publication in publications {
+        let published = match publication {
+            SelectedOwnerExitPublication::FixedRecipe(route, signal)
+            | SelectedOwnerExitPublication::OwnerReasonRecipe(route, signal)
+            | SelectedOwnerExitPublication::Identity(route, signal) => {
+                commit_selected_owner_exit_publication(owner, route, signal)
+            }
+        };
+        if incident.is_none() {
+            incident = published.err();
+        }
+    }
+    let same_dist_incarnation = dist_wire_identity.as_ref().is_some_and(|prepared| {
+        owner
+            .state()
+            .identity_domain
+            .active_wire_identity()
+            .as_ref()
+            == Ok(prepared)
+    });
+    if same_dist_incarnation {
+        owner
+            .state_mut()
+            .commit_selected_owner_exit_dist_relationship_noprocs(dist_relationship_noprocs);
+        if let Some(pending) = dist_link_exit {
+            if let Err(pending) = dist_link_exit_batch.try_push_prepared(pending) {
+                drop(pending);
             }
         }
         owner
             .state_mut()
-            .pending_dist_relationship_noprocs
-            .extend(dist_relationship_noprocs);
-        if let Some(pending) = dist_link_exit {
-            owner.state_mut().pending_dist_link_exits.push(pending);
-        }
+            .commit_selected_owner_exit_dist_link_exits(dist_link_exit_batch);
+        owner
+            .state_mut()
+            .commit_selected_owner_exit_dist_demonitors(dist_demonitors);
     } else {
-        drop(publications);
         drop(dist_relationship_noprocs);
         drop(dist_link_exit);
+        drop(dist_link_exit_batch);
+        drop(dist_demonitors);
     }
     let notification = close.notify_off_vm_callers_owned(off_vm_reasons);
+    if incident.is_none() {
+        incident = notification.err();
+    }
     (
         ResidentRetirement {
             pid,
             directory: close.take_directory_claim(),
         },
-        cleanup.and(notification),
+        incident.map_or(Ok(()), Err),
     )
 }
 
@@ -4178,8 +4422,12 @@ fn cleanup_prepared_selected_owner_exit_metadata(
     pid: &Pid,
     monitors_out: &[(DreamRef, OutgoingMonitorTarget)],
     suspended_by: Vec<Pid>,
-) {
-    queue_fiber_apply_cancel(owner, pid);
+    suspend_releases: Vec<SelectedOwnerExitSuspendRelease>,
+    dist_busy_ports: Vec<DreamPort>,
+    fiber_apply_cancel: PreparedOwnedBatch<Pid>,
+    dist_demonitors: &mut PreparedOwnedBatch<PendingDistDemonitor>,
+) -> std::thread::Result<()> {
+    owner.commit_prepared_fiber_apply_cancels(fiber_apply_cancel);
     owner
         .state()
         .inbound_dist_name_monitors
@@ -4211,20 +4459,35 @@ fn cleanup_prepared_selected_owner_exit_metadata(
             .state_mut()
             .cancel_pending_dist_monitor(pid, &target, reference)
         {
-            owner
-                .state_mut()
-                .pending_dist_demonitors
-                .push(PendingDistDemonitor {
-                    watcher: pid.clone(),
-                    target,
-                    ref_: reference.clone(),
-                });
+            let pending = PendingDistDemonitor {
+                watcher: pid.clone(),
+                target,
+                ref_: reference.clone(),
+            };
+            if let Err(pending) = dist_demonitors.try_push_prepared(pending) {
+                drop(pending);
+            }
         }
     }
 
-    release_suspends_by(owner, pid);
-    release_remote_suspends_by(owner, pid);
-    release_dist_parks_of(owner, pid);
+    let mut incident = None;
+    for release in suspend_releases {
+        if let Err(release_incident) =
+            commit_selected_owner_exit_suspend_release(owner, pid, release)
+            && incident.is_none()
+        {
+            incident = Some(release_incident);
+        }
+    }
+    let state = owner.state_mut();
+    for port in dist_busy_ports {
+        if let Some(set) = state.dist_port_suspends.get_mut(&port) {
+            set.remove(pid);
+            if set.is_empty() {
+                state.dist_port_suspends.remove(&port);
+            }
+        }
+    }
     for suspender in suspended_by {
         owner.with_resident_mut(&suspender, |process| {
             if let Some(rare) = process.rare_opt_mut() {
@@ -4232,6 +4495,7 @@ fn cleanup_prepared_selected_owner_exit_metadata(
             }
         });
     }
+    incident.map_or(Ok(()), Err)
 }
 
 /// Consume one structurally failed prepared exit while retiring peers.
@@ -4255,6 +4519,175 @@ pub fn contain_prepared_selected_owner_exit(
     drop(prepared.take_rust_host_callback_reason());
     drop(prepared.take_rust_host_attachment_reason());
     commit_selected_owner_exit(owner, prepared)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessState {
+    fn prepare_selected_owner_exit_publication_route(
+        &self,
+        target: &Pid,
+    ) -> Result<Option<SelectedOwnerExitPublicationRoute>, SelectedOwnerExitRoutePrepareError> {
+        let route = match self.pid_directory.resolve_route(target) {
+            Ok(route) => route,
+            Err(crate::PidMigrationError::NotLive | crate::PidMigrationError::StaleGeneration) => {
+                return Ok(None);
+            }
+            Err(_) => return Err(SelectedOwnerExitRoutePrepareError::Unavailable),
+        };
+        let producer = Arc::clone(route.producer());
+        let wake = if let Some(outbox) = self.cross_sched.as_ref() {
+            let Some(home) = outbox.prepared_signal_home(&route) else {
+                return Err(SelectedOwnerExitRoutePrepareError::Unavailable);
+            };
+            if outbox
+                .routed_senders
+                .as_ref()
+                .and_then(|senders| senders.get(home))
+                .is_none()
+            {
+                return Err(SelectedOwnerExitRoutePrepareError::Unavailable);
+            }
+            let target = route.key().pid().clone();
+            let routed = crate::RoutedPidSignal::new(route, CrossSchedSignal::Wake { target })
+                .map_err(|_| SelectedOwnerExitRoutePrepareError::Unavailable)?;
+            let mut batch = PreparedOwnedBatch::try_with_capacity(1)
+                .map_err(|_| SelectedOwnerExitRoutePrepareError::Storage)?;
+            batch.push_prepared(routed);
+            SelectedOwnerExitWake::Routed { home, batch }
+        } else {
+            let mut batch = PreparedOwnedBatch::try_with_capacity(1)
+                .map_err(|_| SelectedOwnerExitRoutePrepareError::Storage)?;
+            batch.push_prepared(route.key().pid().clone());
+            SelectedOwnerExitWake::Local(batch)
+        };
+        Ok(Some(SelectedOwnerExitPublicationRoute { producer, wake }))
+    }
+
+    fn prepare_selected_owner_exit_suspend_release(
+        &self,
+        suspender: &Pid,
+        target: &Pid,
+    ) -> Result<Option<SelectedOwnerExitSuspendRelease>, SelectedOwnerExitRoutePrepareError> {
+        let Some(outbox) = self.cross_sched.as_ref() else {
+            let mut wake = PreparedOwnedBatch::try_with_capacity(1)
+                .map_err(|_| SelectedOwnerExitRoutePrepareError::Storage)?;
+            wake.push_prepared(target.clone());
+            return Ok(Some(SelectedOwnerExitSuspendRelease::Local {
+                target: target.clone(),
+                wake,
+            }));
+        };
+        let route = match self.pid_directory.resolve_route(target) {
+            Ok(route) => route,
+            Err(crate::PidMigrationError::NotLive | crate::PidMigrationError::StaleGeneration) => {
+                return Ok(None);
+            }
+            Err(_) => return Err(SelectedOwnerExitRoutePrepareError::Unavailable),
+        };
+        let Some(home) = outbox.prepared_signal_home(&route) else {
+            return Err(SelectedOwnerExitRoutePrepareError::Unavailable);
+        };
+        if outbox
+            .routed_senders
+            .as_ref()
+            .and_then(|senders| senders.get(home))
+            .is_none()
+        {
+            return Err(SelectedOwnerExitRoutePrepareError::Unavailable);
+        }
+        let routed = crate::RoutedPidSignal::new(
+            route,
+            CrossSchedSignal::ReleaseSuspend {
+                target: target.clone(),
+                suspender: suspender.clone(),
+            },
+        )
+        .map_err(|_| SelectedOwnerExitRoutePrepareError::Unavailable)?;
+        let mut batch = PreparedOwnedBatch::try_with_capacity(1)
+            .map_err(|_| SelectedOwnerExitRoutePrepareError::Storage)?;
+        batch.push_prepared(routed);
+        Ok(Some(SelectedOwnerExitSuspendRelease::Routed {
+            home,
+            batch,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn commit_selected_owner_exit_publication(
+    owner: &mut impl ResidentOwner,
+    route: Option<SelectedOwnerExitPublicationRoute>,
+    signal: crate::inbox::PreparedResidentSignalBatch,
+) -> std::thread::Result<bool> {
+    let Some(SelectedOwnerExitPublicationRoute { producer, wake }) = route else {
+        drop(signal);
+        return Ok(false);
+    };
+    let Some(signal_commit) = producer.begin_prepared_resident_signal_commit(signal) else {
+        drop(wake);
+        return Ok(false);
+    };
+    match wake {
+        SelectedOwnerExitWake::Local(batch) => {
+            owner.commit_prepared_local_wakeup(batch);
+            signal_commit.commit();
+            Ok(true)
+        }
+        SelectedOwnerExitWake::Routed { home, batch } => {
+            let Some(outbox) = owner.state().cross_sched.as_ref() else {
+                drop(signal_commit);
+                drop(batch);
+                return Ok(false);
+            };
+            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
+                Ok(wake_commit) => wake_commit,
+                Err(batch) => {
+                    drop(signal_commit);
+                    drop(batch);
+                    return Ok(false);
+                }
+            };
+            signal_commit.commit();
+            wake_commit.commit();
+            outbox.finish_prepared_routed_wake(home)?;
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn commit_selected_owner_exit_suspend_release(
+    owner: &mut impl ResidentOwner,
+    suspender: &Pid,
+    release: SelectedOwnerExitSuspendRelease,
+) -> std::thread::Result<bool> {
+    match release {
+        SelectedOwnerExitSuspendRelease::Local { target, wake } => {
+            if release_suspend_of_without_wake(owner, suspender, &target) {
+                owner.commit_prepared_local_wakeup(wake);
+                Ok(true)
+            } else {
+                drop(wake);
+                Ok(false)
+            }
+        }
+        SelectedOwnerExitSuspendRelease::Routed { home, batch } => {
+            let Some(outbox) = owner.state().cross_sched.as_ref() else {
+                drop(batch);
+                return Ok(false);
+            };
+            let commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
+                Ok(commit) => commit,
+                Err(batch) => {
+                    drop(batch);
+                    return Ok(false);
+                }
+            };
+            commit.commit();
+            outbox.finish_prepared_routed_wake(home)?;
+            Ok(true)
+        }
+    }
 }
 
 /// Move-only terminal result of one common resident removal walk.
@@ -4676,11 +5109,20 @@ impl ProcessState {
             pending_off_vm_remote_channel_demonitors: Vec::new(),
             pending_dist_name_monitor_binds: Vec::new(),
             inbound_dist_name_monitors: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_dist_demonitors: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_dist_demonitors: OwnedBatchQueue::new(),
             pending_dist_links: Vec::new(),
             pending_dist_exits: Vec::new(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_dist_link_exits: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_dist_link_exits: OwnedBatchQueue::new(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_dist_relationship_noprocs: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_dist_relationship_noprocs: OwnedBatchQueue::new(),
             pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
             pending_dist_spawn_links: Vec::new(),
@@ -5260,6 +5702,34 @@ impl ProcessState {
         self.pending_dist_relationship_noprocs.push(pending);
     }
 
+    /// Commit one allocation-complete owner-exit demonitor batch.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_selected_owner_exit_dist_demonitors(
+        &mut self,
+        pending: PreparedOwnedBatch<PendingDistDemonitor>,
+    ) {
+        self.pending_dist_demonitors.commit_prepared(pending);
+    }
+
+    /// Commit one allocation-complete owner-exit link-retirement batch.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_selected_owner_exit_dist_link_exits(
+        &mut self,
+        pending: PreparedOwnedBatch<PendingDistLinkExit>,
+    ) {
+        self.pending_dist_link_exits.commit_prepared(pending);
+    }
+
+    /// Commit one allocation-complete queued relationship response batch.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_selected_owner_exit_dist_relationship_noprocs(
+        &mut self,
+        pending: PreparedOwnedBatch<PendingDistRelationshipNoproc>,
+    ) {
+        self.pending_dist_relationship_noprocs
+            .commit_prepared(pending);
+    }
+
     #[doc(hidden)]
     pub fn queue_dist_spawn_link(&mut self, pending: PendingDistSpawnLink) {
         self.pending_dist_spawn_links.push(pending);
@@ -5321,6 +5791,7 @@ impl ProcessState {
 
     /// Observe demonitor requests awaiting distribution transport.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn pending_dist_demonitors(&self) -> &[PendingDistDemonitor] {
         &self.pending_dist_demonitors
     }
@@ -5359,7 +5830,11 @@ impl ProcessState {
     /// Drain demonitor requests awaiting distribution transport.
     #[doc(hidden)]
     pub fn take_pending_dist_demonitors(&mut self) -> Vec<PendingDistDemonitor> {
-        std::mem::take(&mut self.pending_dist_demonitors)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let pending = std::mem::take(&mut self.pending_dist_demonitors);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let pending = self.pending_dist_demonitors.drain().collect();
+        pending
     }
 
     /// Drain exit requests awaiting distribution transport.
@@ -5469,13 +5944,21 @@ impl ProcessState {
     /// the entries. The local link half was already torn down by
     /// [`ProcessTable::exit_process`].
     pub fn take_pending_dist_link_exits(&mut self) -> Vec<PendingDistLinkExit> {
-        std::mem::take(&mut self.pending_dist_link_exits)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let pending = std::mem::take(&mut self.pending_dist_link_exits);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let pending = self.pending_dist_link_exits.drain().collect();
+        pending
     }
 
     /// Drain queued inbound distribution relationships that must receive an
     /// exact `noproc` response before the ordinary local-exit fanout.
     pub fn take_pending_dist_relationship_noprocs(&mut self) -> Vec<PendingDistRelationshipNoproc> {
-        std::mem::take(&mut self.pending_dist_relationship_noprocs)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let pending = std::mem::take(&mut self.pending_dist_relationship_noprocs);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let pending = self.pending_dist_relationship_noprocs.drain().collect();
+        pending
     }
 
     /// Drain accumulated `PendingDistSpawnRequest` entries. Daemon-side
@@ -6089,11 +6572,20 @@ impl ProcessState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.pending_dist_demonitors.clear();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(self.pending_dist_demonitors.drain());
         self.pending_dist_links.clear();
         self.pending_dist_exits.clear();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.pending_dist_link_exits.clear();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(self.pending_dist_link_exits.drain());
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.pending_dist_relationship_noprocs.clear();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(self.pending_dist_relationship_noprocs.drain());
         self.pending_dist_unlinks.clear();
         self.pending_dist_spawn_requests.clear();
         self.pending_dist_spawn_links.clear();
@@ -7032,14 +7524,21 @@ pub struct ProcessTable {
     /// wake a Waiting process. We approximate this by stashing the PID here so
     /// the scheduler can publish its resident-store wake at the end of the
     /// time-slot.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub pending_wakeups: Vec<Pid>,
+    /// Allocation-complete selected wake nominations in mutation FIFO order.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub pending_wakeups: OwnedBatchQueue<Pid>,
 
     /// Transient BEAM runners abandoned when their owning fiber exits.
     ///
     /// The standalone reference table discovers ownership while it still has
     /// the fiber's park state. Its harness drains this queue at the next slot
     /// boundary because only the scheduler owns apply-result routes.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pending_fiber_apply_cancels: Vec<Pid>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_fiber_apply_cancels: OwnedBatchQueue<Pid>,
 
     /// PIDs that may have scheduler-side pending work.
     ///
@@ -7173,6 +7672,11 @@ impl crate::ResidentOwner for ProcessTable {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>) {
+        self.pending_fiber_apply_cancels.commit_prepared(runners);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn stage_resident_signal_recipe(
         &mut self,
         target: &Pid,
@@ -7198,6 +7702,11 @@ impl crate::ResidentOwner for ProcessTable {
             return true;
         }
         self.state.stage_nonresident_identity_signal(target, signal)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_prepared_local_wakeup(&mut self, wake: PreparedOwnedBatch<Pid>) {
+        self.pending_wakeups.commit_prepared(wake);
     }
 
     fn take_monitor_tag(&mut self, observer: &Pid, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
@@ -8052,7 +8561,53 @@ impl CrossSchedOutbox {
         true
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn begin_prepared_routed_wake_commit(
+        &self,
+        home: usize,
+        batch: PreparedOwnedBatch<crate::RoutedPidSignal>,
+    ) -> Result<
+        dreamvm_resources::PreparedSendCommit<'_, crate::RoutedPidSignal>,
+        PreparedOwnedBatch<crate::RoutedPidSignal>,
+    > {
+        let Some(sender) = self
+            .routed_senders
+            .as_ref()
+            .and_then(|senders| senders.get(home))
+        else {
+            return Err(batch);
+        };
+        sender.begin_prepared_commit(batch)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_prepared_routed_wake(&self, home: usize) -> std::thread::Result<()> {
+        self.record_activity();
+        self.record_delivery_stage();
+        #[cfg(feature = "test-observability")]
+        self.authority_observation.record_exact_wake_post();
+        if let Some(wake) = &self.wake_home {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake(home)))?;
+        }
+        Ok(())
+    }
+
     fn staged_wake_home(&self, route: &ResolvedPidRoute) -> Option<usize> {
+        self.placement_home
+            .as_ref()
+            .and_then(|resolve| resolve(route.key().pid()))
+            .or_else(|| match route.state() {
+                ResolvedPidRouteState::PendingSpawn { home }
+                | ResolvedPidRouteState::Active { home } => Some(home),
+                ResolvedPidRouteState::Moving { .. } => None,
+            })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepared_signal_home(&self, route: &ResolvedPidRoute) -> Option<usize> {
+        if matches!(route.state(), ResolvedPidRouteState::Moving { .. }) {
+            return None;
+        }
         self.placement_home
             .as_ref()
             .and_then(|resolve| resolve(route.key().pid()))
@@ -8596,11 +9151,20 @@ impl ProcessState {
         let _: &Vec<PendingOffVmRemoteChannelDemonitor> = pending_off_vm_remote_channel_demonitors;
         let _: &Vec<PendingDistNameMonitorBind> = pending_dist_name_monitor_binds;
         let _: &SharedInboundDistNameMonitors = inbound_dist_name_monitors;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<PendingDistDemonitor> = pending_dist_demonitors;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &OwnedBatchQueue<PendingDistDemonitor> = pending_dist_demonitors;
         let _: &Vec<PendingDistLink> = pending_dist_links;
         let _: &Vec<PendingDistExit> = pending_dist_exits;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<PendingDistLinkExit> = pending_dist_link_exits;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &OwnedBatchQueue<PendingDistLinkExit> = pending_dist_link_exits;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<PendingDistRelationshipNoproc> = pending_dist_relationship_noprocs;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &OwnedBatchQueue<PendingDistRelationshipNoproc> = pending_dist_relationship_noprocs;
         let _: &Vec<PendingDistUnlink> = pending_dist_unlinks;
         let _: &Vec<PendingDistSpawnRequest> = pending_dist_spawn_requests;
         let _: &Vec<PendingDistSpawnLink> = pending_dist_spawn_links;
@@ -8967,8 +9531,14 @@ impl ProcessTable {
             processes: LocalPidMap::new(),
             pending_work_limited_processes: HashSet::new(),
             table_seat_authority: Arc::new(ProcessTableSeatAuthority),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_wakeups: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_wakeups: OwnedBatchQueue::new(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_fiber_apply_cancels: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_fiber_apply_cancels: OwnedBatchQueue::new(),
             pending_work: PendingWorkIndex::default(),
             monitor_tags: HashMap::new(),
             pending_self_gc: false,
@@ -9116,12 +9686,20 @@ impl ProcessTable {
     /// Called by `dreamvm-interp` after each process-BIF dispatch to merge
     /// shim-produced wakeups into `ProcessBifCtx::signal_wakeups`.
     pub fn take_pending_wakeups(&mut self) -> Vec<Pid> {
-        std::mem::take(&mut self.pending_wakeups)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let pending = std::mem::take(&mut self.pending_wakeups);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let pending = self.pending_wakeups.drain().collect();
+        pending
     }
 
     /// Drain transient apply runners abandoned by fibers that exited.
     pub fn take_pending_fiber_apply_cancels(&mut self) -> Vec<Pid> {
-        std::mem::take(&mut self.pending_fiber_apply_cancels)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let pending = std::mem::take(&mut self.pending_fiber_apply_cancels);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let pending = self.pending_fiber_apply_cancels.drain().collect();
+        pending
     }
 
     /// Install the VM-owned OS-signal state used by this table shard.
@@ -9172,9 +9750,12 @@ impl ProcessTable {
     /// -- so no wakeup is ever lost or reordered.
     pub fn restore_wakeups_buffer(&mut self, buf: Vec<Pid>) {
         debug_assert!(buf.is_empty(), "restore expects an already-drained buffer");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if self.pending_wakeups.is_empty() {
             self.pending_wakeups = buf;
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(buf);
     }
 
     /// Consume the one-shot self-GC request flag set by an explicit
@@ -9227,11 +9808,20 @@ impl ProcessTable {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.pending_dist_demonitors.clear();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(self.pending_dist_demonitors.drain());
         self.pending_dist_links.clear();
         self.pending_dist_exits.clear();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.pending_dist_link_exits.clear();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(self.pending_dist_link_exits.drain());
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.pending_dist_relationship_noprocs.clear();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(self.pending_dist_relationship_noprocs.drain());
         self.pending_dist_unlinks.clear();
         self.pending_dist_spawn_requests.clear();
         self.pending_dist_spawn_links.clear();
@@ -9263,8 +9853,14 @@ impl ProcessTable {
         let _: &LocalPidMap = processes;
         let _: &HashSet<PackedLocalPidKey> = pending_work_limited_processes;
         let _: &Arc<ProcessTableSeatAuthority> = table_seat_authority;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<Pid> = pending_wakeups;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &OwnedBatchQueue<Pid> = pending_wakeups;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<Pid> = pending_fiber_apply_cancels;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &OwnedBatchQueue<Pid> = pending_fiber_apply_cancels;
         let _: &PendingWorkIndex = pending_work;
         let _: &bool = pending_self_gc;
         let _: &bool = pending_self_system_task;
@@ -12925,14 +13521,14 @@ impl ProcessTable {
                         OutgoingMonitorTarget::Pid(pid)
                             if pid.local_parts(&self.identity_domain).is_none() =>
                         {
-                            self.pending_dist_demonitors.push(PendingDistDemonitor {
+                            self.queue_dist_demonitor(PendingDistDemonitor {
                                 watcher: observer.clone(),
                                 target: DistMonitorTarget::Pid(pid.clone()),
                                 ref_: reply_as_ref.clone(),
                             });
                         }
                         OutgoingMonitorTarget::Name { name, node, .. } => {
-                            self.pending_dist_demonitors.push(PendingDistDemonitor {
+                            self.queue_dist_demonitor(PendingDistDemonitor {
                                 watcher: observer.clone(),
                                 target: DistMonitorTarget::Name {
                                     node: node.atom().clone(),
@@ -13603,7 +14199,9 @@ impl ProcessTable {
         } else {
             (false, None)
         };
-        self.pending_wakeups.extend(wake);
+        if let Some(wake) = wake {
+            self.pending_wakeups.push(wake);
+        }
         if trace_receive {
             self.trace_message_enqueued(observer_pid, &down);
         }
@@ -13704,7 +14302,9 @@ impl ProcessTable {
             None
         };
         let delivered = wake.is_some();
-        self.pending_wakeups.extend(wake);
+        if let Some(wake) = wake {
+            self.pending_wakeups.push(wake);
+        }
         if delivered && owner == sender {
             self.pending_self_signal_drain = true;
         }
@@ -15950,7 +16550,7 @@ pub(crate) fn clean_up_exit_relationship_signals(owner: &mut impl ResidentOwner,
         match signal {
             Signal::Link { from } => {
                 if from.local_parts(&owner.state().identity_domain).is_none() {
-                    owner.state_mut().pending_dist_relationship_noprocs.push(
+                    owner.state_mut().queue_dist_relationship_noproc(
                         PendingDistRelationshipNoproc::Link {
                             local: dying_pid.clone(),
                             remote: from.clone(),
@@ -16036,7 +16636,7 @@ pub(crate) fn clean_up_exit_relationship_signals(owner: &mut impl ResidentOwner,
                 registered_name,
             } => {
                 if by.local_parts(&owner.state().identity_domain).is_none() {
-                    owner.state_mut().pending_dist_relationship_noprocs.push(
+                    owner.state_mut().queue_dist_relationship_noproc(
                         PendingDistRelationshipNoproc::Monitor {
                             local: dying_pid.clone(),
                             watcher: by.clone(),
@@ -16096,21 +16696,30 @@ pub(crate) fn clean_up_exit_relationship_signals(owner: &mut impl ResidentOwner,
 ///
 /// OTP: `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
 pub(crate) fn release_suspend_of(owner: &mut impl ResidentOwner, suspender: &Pid, target: &Pid) {
-    let resumed = owner.with_resident_mut(target, |tproc| {
-        if tproc
-            .rare_opt_mut()
-            .is_some_and(|r| r.suspenders.remove(suspender).is_some())
-            && !tproc.has_suspend_hold()
-            && tproc.status == ProcessStatus::Suspended
-        {
-            tproc.status = ProcessStatus::Runnable;
-            return true;
-        }
-        false
-    });
-    if resumed == Some(true) {
+    if release_suspend_of_without_wake(owner, suspender, target) {
         owner.queue_wakeup(target.clone());
     }
+}
+
+fn release_suspend_of_without_wake(
+    owner: &mut impl ResidentOwner,
+    suspender: &Pid,
+    target: &Pid,
+) -> bool {
+    owner
+        .with_resident_mut(target, |tproc| {
+            if tproc
+                .rare_opt_mut()
+                .is_some_and(|r| r.suspenders.remove(suspender).is_some())
+                && !tproc.has_suspend_hold()
+                && tproc.status == ProcessStatus::Suspended
+            {
+                tproc.status = ProcessStatus::Runnable;
+                return true;
+            }
+            false
+        })
+        .unwrap_or(false)
 }
 
 /// Drop every suspend `suspender` holds over a co-resident target.
@@ -24412,7 +25021,14 @@ mod tests {
         let _authorities = t.gc_root_authorities();
         assert_eq!(t.pending_dist_sends[0].msg, msg);
         assert_eq!(t.pending_dist_exits[0].reason, exit_reason);
-        assert_eq!(t.pending_dist_link_exits[0].reason, linkexit_reason);
+        assert_eq!(
+            t.pending_dist_link_exits
+                .iter()
+                .next()
+                .expect("one pending dist link exit")
+                .reason,
+            linkexit_reason
+        );
         assert_eq!(t.pending_dist_spawn_requests[0].args, spawn_args);
         assert!(matches!(
             &t.pending_dist_spawn_links[0].outcome,

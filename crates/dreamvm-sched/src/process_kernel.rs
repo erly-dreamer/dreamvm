@@ -382,6 +382,17 @@ impl ResidentAccess<'_> {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_prepared_fiber_apply_cancels(
+        &mut self,
+        runners: dreamvm_resources::PreparedOwnedBatch<DreamPid>,
+    ) {
+        match self {
+            Self::Current(lease) => lease.commit_prepared_fiber_apply_cancels(runners),
+            Self::Unleased(store) => store.commit_prepared_fiber_apply_cancels(runners),
+        }
+    }
+
     fn has_pending_wakeups(&self) -> bool {
         match self {
             Self::Current(lease) => lease.has_pending_wakeups(),
@@ -3139,6 +3150,14 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_prepared_fiber_apply_cancels(
+        &mut self,
+        runners: dreamvm_resources::PreparedOwnedBatch<DreamPid>,
+    ) {
+        self.residents.commit_prepared_fiber_apply_cancels(runners);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn stage_resident_signal_recipe(
         &mut self,
         target: &DreamPid,
@@ -3172,6 +3191,14 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             return true;
         }
         self.state.stage_nonresident_identity_signal(target, signal)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_prepared_local_wakeup(
+        &mut self,
+        wake: dreamvm_resources::PreparedOwnedBatch<DreamPid>,
+    ) {
+        self.residents.commit_prepared_wakeup(wake);
     }
 
     fn take_monitor_tag(
@@ -12075,7 +12102,12 @@ impl ProcessKernel {
             .lease_pid(&pid)
             .expect("a contained selected terminal retains Store identity")
             .expect("a contained selected terminal remains resident until close");
-        resource_owner_registry.fire_owner_down(&pid);
+        let owner_down = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resource_owner_registry.fire_owner_down(&pid);
+        }));
+        if first.is_none() {
+            first = owner_down.err();
+        }
         let (retirement, notification) = lease.with_exact_resident(|resident, _heap_scope| {
             let mut context = ResidentCallbackContext {
                 state,
@@ -12144,7 +12176,12 @@ impl ProcessKernel {
             prepared.directory,
             "a prepared selected terminal retains its directory generation"
         );
-        resource_owner_registry.fire_owner_down(&pid);
+        let owner_down = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resource_owner_registry.fire_owner_down(&pid);
+        }));
+        if first.is_none() {
+            first = owner_down.err();
+        }
         let (retirement, notification) = lease.with_exact_resident(|resident, _heap_scope| {
             let mut context = ResidentCallbackContext {
                 state,
@@ -15898,8 +15935,13 @@ impl ProcessKernel {
     /// [`Self::take_pending_wakeups`] consumes them, which a test asserting on
     /// the nomination a call just made cannot do without also changing what
     /// the drain under test then sees.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn pending_wakeup_nominations(&self) -> &[DreamPid] {
+        self.residents.pending_wakeup_nominations()
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn pending_wakeup_nominations(&self) -> Vec<DreamPid> {
         self.residents.pending_wakeup_nominations()
     }
 
