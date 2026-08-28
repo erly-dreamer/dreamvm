@@ -1,6 +1,6 @@
 //! Selected destination-completion recipe adapters.
 
-use crate::{OwnedException, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
+use crate::{Class, OwnedException, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_term::{BuiltTerm, DetachedTerm, OwnedTerm, RegionSetTermBuildRejection, TermBuilder};
 
 struct DestinationBuildRecipe<Build>(Build);
@@ -17,6 +17,29 @@ where
     ) -> Result<ResumeDisposition, ResumeFailure> {
         let Self(build) = *self;
         context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            build(builder)
+        })
+    }
+}
+
+struct DestinationRaiseRecipe<Build> {
+    class: Class,
+    build: Build,
+}
+
+impl<Build> ResumeRecipe for DestinationRaiseRecipe<Build>
+where
+    Build: Send
+        + 'static
+        + for<'build> FnOnce(&mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
+{
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let Self { class, build } = *self;
+        context.raise_term(class, |builder, roots| {
             debug_assert!(roots.is_empty());
             build(builder)
         })
@@ -73,6 +96,21 @@ where
         + for<'build> FnOnce(&mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
 {
     Box::new(DestinationBuildRecipe(build))
+}
+
+/// Build and raise one rootless reason at the selected resume destination.
+///
+/// The callback and every DTO it captures are consumed once. Branded build
+/// handles remain inside this invocation and cannot escape the destination
+/// transaction.
+#[must_use]
+pub fn raise_build<Build>(class: Class, build: Build) -> Box<dyn ResumeRecipe + Send>
+where
+    Build: Send
+        + 'static
+        + for<'build> FnOnce(&mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
+{
+    Box::new(DestinationRaiseRecipe { class, build })
 }
 
 /// Build and return one fixed-arity tuple at the selected destination.
@@ -170,7 +208,11 @@ mod tests {
             _class: Class,
             _plan: PreparedTermBuildPlan,
         ) -> Result<(), ResumeFailure> {
-            unreachable!("owned completion recipes do not build exception terms")
+            self.raises += 1;
+            if self.reject {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            Ok(())
         }
 
         fn install_raise_owned_exception(
@@ -213,6 +255,17 @@ mod tests {
         assert!(disposition.raised());
         assert_eq!(context.into_terminal(), ResumeContextTerminal::Raised);
         assert_eq!(destination.raises, 1);
+
+        let mut context = ResumeContext::new(&mut destination);
+        let disposition = raise_build(Class::Error, |builder| {
+            let badarg = builder.atom(erly_symbols::Atom::known("badarg"))?;
+            builder.select_result(badarg)
+        })
+        .resume(&mut context)
+        .unwrap();
+        assert!(disposition.raised());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Raised);
+        assert_eq!(destination.raises, 2);
     }
 
     #[test]

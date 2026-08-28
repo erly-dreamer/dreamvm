@@ -168,6 +168,120 @@ pub struct RamFilePort {
     pub binary_mode: bool,
     /// Replies queued for delivery to the owner's mailbox, in order.
     pending: Vec<RamReply>,
+    /// Selected unit-test fault for one exact transactional preflight seam.
+    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    fail_next_prepare: Option<RamFilePrepareFault>,
+}
+
+/// Predictable selected RAM-file command storage rejection.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RamFilePrepareError {
+    Storage,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum RamFilePrepareFaultKind {
+    Pending,
+    ReplyHead,
+    ReplyTail,
+    Buffer,
+}
+
+/// One selected test-only allocation seam.
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RamFilePrepareFault {
+    Pending,
+    ReplyHead,
+    ReplyTail,
+    Buffer,
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+impl RamFilePrepareFaultKind {
+    fn test_fault(self) -> Option<RamFilePrepareFault> {
+        Some(match self {
+            Self::Pending => RamFilePrepareFault::Pending,
+            Self::ReplyHead => RamFilePrepareFault::ReplyHead,
+            Self::ReplyTail => RamFilePrepareFault::ReplyTail,
+            Self::Buffer => RamFilePrepareFault::Buffer,
+        })
+    }
+}
+
+/// Allocation-complete selected RAM-file mutation and reply.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[must_use = "a prepared RAM-file command must commit before releasing its file borrow"]
+pub(crate) struct PreparedRamFileCommand<'file, 'command> {
+    file: &'file mut RamFilePort,
+    mutation: PreparedRamFileMutation<'command>,
+    reply: RamReply,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum PreparedRamFileMutation<'command> {
+    None,
+    Open {
+        flags: u32,
+        buffer: Vec<u8>,
+    },
+    Cursor {
+        position: usize,
+    },
+    Write {
+        at: usize,
+        data: &'command [u8],
+        needed: usize,
+        cursor: Option<usize>,
+    },
+    Truncate,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedRamFileCommand<'_, '_> {
+    /// Commit the already-reserved state change and append its reply.
+    pub(crate) fn commit(self) {
+        let Self {
+            file,
+            mutation,
+            reply,
+        } = self;
+        match mutation {
+            PreparedRamFileMutation::None => {}
+            PreparedRamFileMutation::Open { flags, buffer } => {
+                file.flags = flags;
+                file.end = buffer.len();
+                file.cur = 0;
+                file.buf = buffer;
+            }
+            PreparedRamFileMutation::Cursor { position } => file.cur = position,
+            PreparedRamFileMutation::Write {
+                at,
+                data,
+                needed,
+                cursor,
+            } => {
+                if needed > file.buf.len() {
+                    file.buf.resize(needed, 0);
+                }
+                file.buf[at..needed].copy_from_slice(data);
+                file.end = file.end.max(needed);
+                if let Some(cursor) = cursor {
+                    file.cur = cursor;
+                }
+            }
+            PreparedRamFileMutation::Truncate => {
+                if file.end > file.cur {
+                    file.buf[file.cur..file.end].fill(0);
+                }
+                file.end = file.cur;
+            }
+        }
+        debug_assert!(file.pending.len() < file.pending.capacity());
+        file.pending.push(reply);
+    }
 }
 
 impl RamFilePort {
@@ -183,6 +297,8 @@ impl RamFilePort {
             cur: 0,
             binary_mode,
             pending: Vec::new(),
+            #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+            fail_next_prepare: None,
         }
     }
 
@@ -214,6 +330,422 @@ impl RamFilePort {
         };
         self.pending.push(reply);
         true
+    }
+
+    /// Prepare one selected command without changing semantic file state.
+    ///
+    /// The complete reply, pending slot, and any new file-buffer capacity are
+    /// owned or reserved before this returns. Commit therefore changes flags,
+    /// buffer bytes, cursor, valid length, and the pending queue without an
+    /// allocation point between them.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_command<'file, 'command>(
+        &'file mut self,
+        cmd: &'command [u8],
+    ) -> Result<Option<PreparedRamFileCommand<'file, 'command>>, RamFilePrepareError> {
+        let Some((&op, args)) = cmd.split_first() else {
+            return Ok(None);
+        };
+        if !matches!(
+            op,
+            RAM_FILE_OPEN
+                | RAM_FILE_READ
+                | RAM_FILE_LSEEK
+                | RAM_FILE_WRITE
+                | RAM_FILE_PREAD
+                | RAM_FILE_PWRITE
+                | RAM_FILE_TRUNCATE
+                | RAM_FILE_GET
+                | RAM_FILE_SIZE
+                | RAM_FILE_FSYNC
+                | RAM_FILE_FDATASYNC
+                | RAM_FILE_ADVISE
+                | RAM_FILE_ALLOCATE
+        ) {
+            return Ok(None);
+        }
+        self.reserve_selected_pending_reply()?;
+        let (mutation, reply) = match op {
+            RAM_FILE_OPEN => self.prepare_selected_open(args)?,
+            RAM_FILE_READ => self.prepare_selected_read(args)?,
+            RAM_FILE_LSEEK => self.prepare_selected_lseek(args)?,
+            RAM_FILE_WRITE => self.prepare_selected_write(args)?,
+            RAM_FILE_PREAD => self.prepare_selected_pread(args)?,
+            RAM_FILE_PWRITE => self.prepare_selected_pwrite(args)?,
+            RAM_FILE_TRUNCATE => self.prepare_selected_truncate()?,
+            RAM_FILE_GET => self.prepare_selected_get()?,
+            RAM_FILE_SIZE => (
+                PreparedRamFileMutation::None,
+                self.try_selected_number(self.end as i64)?,
+            ),
+            RAM_FILE_FSYNC | RAM_FILE_FDATASYNC => {
+                let reply = if self.flags == 0 {
+                    self.try_selected_error("ebadf")?
+                } else {
+                    self.try_selected_ok()?
+                };
+                (PreparedRamFileMutation::None, reply)
+            }
+            RAM_FILE_ADVISE | RAM_FILE_ALLOCATE => {
+                let reply = if self.flags == 0 {
+                    self.try_selected_error("ebadf")?
+                } else {
+                    self.try_selected_ok()?
+                };
+                (PreparedRamFileMutation::None, reply)
+            }
+            _ => unreachable!("the selected RAM-file opcode was classified above"),
+        };
+        Ok(Some(PreparedRamFileCommand {
+            file: self,
+            mutation,
+            reply,
+        }))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_open<'command>(
+        &mut self,
+        args: &'command [u8],
+    ) -> Result<(PreparedRamFileMutation<'command>, RamReply), RamFilePrepareError> {
+        if args.len() < 4 {
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error("einval")?,
+            ));
+        }
+        let data = &args[4..];
+        let mut buffer = Vec::new();
+        self.maybe_fail_selected_prepare(RamFilePrepareFaultKind::Buffer)?;
+        buffer
+            .try_reserve_exact(data.len())
+            .map_err(|_| RamFilePrepareError::Storage)?;
+        buffer.extend_from_slice(data);
+        let reply = self.try_selected_number(0)?;
+        Ok((
+            PreparedRamFileMutation::Open {
+                flags: read_u32(args, 0),
+                buffer,
+            },
+            reply,
+        ))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_read<'command>(
+        &mut self,
+        args: &'command [u8],
+    ) -> Result<(PreparedRamFileMutation<'command>, RamReply), RamFilePrepareError> {
+        if self.flags & RAM_FILE_MODE_READ == 0 {
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error("ebadf")?,
+            ));
+        }
+        if args.len() < 4 {
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error("einval")?,
+            ));
+        }
+        let data = self.try_selected_read_bytes(self.cur, read_u32(args, 0) as usize)?;
+        let position = self
+            .cur
+            .checked_add(data.len())
+            .ok_or(RamFilePrepareError::Storage)?;
+        let reply = self.try_selected_data(data)?;
+        Ok((PreparedRamFileMutation::Cursor { position }, reply))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_pread<'command>(
+        &mut self,
+        args: &'command [u8],
+    ) -> Result<(PreparedRamFileMutation<'command>, RamReply), RamFilePrepareError> {
+        if args.len() < 8 {
+            let reason = if self.flags & RAM_FILE_MODE_READ == 0 {
+                "ebadf"
+            } else {
+                "einval"
+            };
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error(reason)?,
+            ));
+        }
+        let at = read_i32(args, 0);
+        if at < 0 {
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error("einval")?,
+            ));
+        }
+        if self.flags & RAM_FILE_MODE_READ == 0 {
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error("ebadf")?,
+            ));
+        }
+        let data = self.try_selected_read_bytes(at as usize, read_u32(args, 4) as usize)?;
+        Ok((PreparedRamFileMutation::None, self.try_selected_data(data)?))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_write<'command>(
+        &mut self,
+        data: &'command [u8],
+    ) -> Result<(PreparedRamFileMutation<'command>, RamReply), RamFilePrepareError> {
+        if self.flags & RAM_FILE_MODE_WRITE == 0 {
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error("ebadf")?,
+            ));
+        }
+        let needed = self
+            .cur
+            .checked_add(data.len())
+            .ok_or(RamFilePrepareError::Storage)?;
+        self.reserve_selected_buffer(needed)?;
+        let reply = self.try_selected_number(data.len() as i64)?;
+        Ok((
+            PreparedRamFileMutation::Write {
+                at: self.cur,
+                data,
+                needed,
+                cursor: Some(needed),
+            },
+            reply,
+        ))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_pwrite<'command>(
+        &mut self,
+        args: &'command [u8],
+    ) -> Result<(PreparedRamFileMutation<'command>, RamReply), RamFilePrepareError> {
+        if args.len() < 4 {
+            let reason = if self.flags & RAM_FILE_MODE_WRITE == 0 {
+                "ebadf"
+            } else {
+                "einval"
+            };
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error(reason)?,
+            ));
+        }
+        let at = read_i32(args, 0);
+        if at < 0 {
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error("einval")?,
+            ));
+        }
+        if self.flags & RAM_FILE_MODE_WRITE == 0 {
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error("ebadf")?,
+            ));
+        }
+        let at = at as usize;
+        let data = &args[4..];
+        let needed = at
+            .checked_add(data.len())
+            .ok_or(RamFilePrepareError::Storage)?;
+        self.reserve_selected_buffer(needed)?;
+        let reply = self.try_selected_number(data.len() as i64)?;
+        Ok((
+            PreparedRamFileMutation::Write {
+                at,
+                data,
+                needed,
+                cursor: None,
+            },
+            reply,
+        ))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_lseek<'command>(
+        &mut self,
+        args: &'command [u8],
+    ) -> Result<(PreparedRamFileMutation<'command>, RamReply), RamFilePrepareError> {
+        if self.flags == 0 {
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error("ebadf")?,
+            ));
+        }
+        if args.len() < 8 {
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error("einval")?,
+            ));
+        }
+        let offset = read_u32(args, 0) as i32 as i64;
+        let base = match read_u32(args, 4) {
+            RAM_FILE_SEEK_SET => 0_i64,
+            RAM_FILE_SEEK_CUR => i64::try_from(self.cur).unwrap_or(i64::MAX),
+            RAM_FILE_SEEK_END => i64::try_from(self.end).unwrap_or(i64::MAX),
+            _ => {
+                return Ok((
+                    PreparedRamFileMutation::None,
+                    self.try_selected_error("einval")?,
+                ));
+            }
+        };
+        let Some(position) = base.checked_add(offset).filter(|position| *position >= 0) else {
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error("einval")?,
+            ));
+        };
+        let position = usize::try_from(position).map_err(|_| RamFilePrepareError::Storage)?;
+        Ok((
+            PreparedRamFileMutation::Cursor { position },
+            self.try_selected_number(position as i64)?,
+        ))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_truncate<'command>(
+        &mut self,
+    ) -> Result<(PreparedRamFileMutation<'command>, RamReply), RamFilePrepareError> {
+        if self.flags & RAM_FILE_MODE_WRITE == 0 {
+            return Ok((
+                PreparedRamFileMutation::None,
+                self.try_selected_error("eacces")?,
+            ));
+        }
+        Ok((PreparedRamFileMutation::Truncate, self.try_selected_ok()?))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_get<'command>(
+        &mut self,
+    ) -> Result<(PreparedRamFileMutation<'command>, RamReply), RamFilePrepareError> {
+        let data = self.try_selected_read_bytes(0, self.end)?;
+        Ok((PreparedRamFileMutation::None, self.try_selected_data(data)?))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn reserve_selected_pending_reply(&mut self) -> Result<(), RamFilePrepareError> {
+        self.maybe_fail_selected_prepare(RamFilePrepareFaultKind::Pending)?;
+        self.pending
+            .try_reserve(1)
+            .map_err(|_| RamFilePrepareError::Storage)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn reserve_selected_buffer(&mut self, needed: usize) -> Result<(), RamFilePrepareError> {
+        if needed <= self.buf.len() {
+            return Ok(());
+        }
+        self.maybe_fail_selected_prepare(RamFilePrepareFaultKind::Buffer)?;
+        self.buf
+            .try_reserve(needed - self.buf.len())
+            .map_err(|_| RamFilePrepareError::Storage)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_selected_read_bytes(
+        &mut self,
+        at: usize,
+        len: usize,
+    ) -> Result<Vec<u8>, RamFilePrepareError> {
+        let take = if at >= self.end {
+            0
+        } else {
+            len.min(self.end - at)
+        };
+        if take != 0 {
+            self.maybe_fail_selected_prepare(RamFilePrepareFaultKind::ReplyTail)?;
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(take)
+            .map_err(|_| RamFilePrepareError::Storage)?;
+        if take != 0 {
+            data.extend_from_slice(&self.buf[at..at + take]);
+        }
+        Ok(data)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_selected_ok(&mut self) -> Result<RamReply, RamFilePrepareError> {
+        self.try_selected_reply(&[RAM_FILE_RESP_OK], None)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_selected_error(&mut self, name: &str) -> Result<RamReply, RamFilePrepareError> {
+        let mut bytes = [0_u8; 1];
+        bytes[0] = RAM_FILE_RESP_ERROR;
+        self.try_selected_reply_parts(&bytes, name.as_bytes(), None)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_selected_number(&mut self, number: i64) -> Result<RamReply, RamFilePrepareError> {
+        let value = (number as u32).to_be_bytes();
+        self.try_selected_reply(
+            &[RAM_FILE_RESP_NUMBER, value[0], value[1], value[2], value[3]],
+            None,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_selected_data(&mut self, data: Vec<u8>) -> Result<RamReply, RamFilePrepareError> {
+        let size = (data.len() as u32).to_be_bytes();
+        self.try_selected_reply(
+            &[RAM_FILE_RESP_DATA, size[0], size[1], size[2], size[3]],
+            Some(data),
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_selected_reply(
+        &mut self,
+        head: &[u8],
+        binary_tail: Option<Vec<u8>>,
+    ) -> Result<RamReply, RamFilePrepareError> {
+        self.try_selected_reply_parts(head, &[], binary_tail)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_selected_reply_parts(
+        &mut self,
+        first: &[u8],
+        second: &[u8],
+        binary_tail: Option<Vec<u8>>,
+    ) -> Result<RamReply, RamFilePrepareError> {
+        self.maybe_fail_selected_prepare(RamFilePrepareFaultKind::ReplyHead)?;
+        let capacity = first
+            .len()
+            .checked_add(second.len())
+            .ok_or(RamFilePrepareError::Storage)?;
+        let mut head = Vec::new();
+        head.try_reserve_exact(capacity)
+            .map_err(|_| RamFilePrepareError::Storage)?;
+        head.extend_from_slice(first);
+        head.extend_from_slice(second);
+        Ok(RamReply { head, binary_tail })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn maybe_fail_selected_prepare(
+        &mut self,
+        point: RamFilePrepareFaultKind,
+    ) -> Result<(), RamFilePrepareError> {
+        #[cfg(test)]
+        if self.fail_next_prepare == point.test_fault() {
+            self.fail_next_prepare = None;
+            return Err(RamFilePrepareError::Storage);
+        }
+        let _ = point;
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    pub(crate) fn fail_next_prepare_for_test(&mut self, fault: RamFilePrepareFault) {
+        self.fail_next_prepare = Some(fault);
     }
 
     /// `RAM_FILE_OPEN`: `<<Mode:32, Data/binary>>`. Installs the initial buffer
@@ -440,6 +972,122 @@ fn read_i32(buf: &[u8], off: usize) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn assert_selected_state(
+        file: &RamFilePort,
+        flags: u32,
+        buffer: &[u8],
+        end: usize,
+        cursor: usize,
+    ) {
+        assert_eq!(file.flags, flags);
+        assert_eq!(file.buf, buffer);
+        assert_eq!(file.end, end);
+        assert_eq!(file.cur, cursor);
+        assert!(file.pending.is_empty());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_open_storage_rejection_preserves_the_previous_file() {
+        let mut file = RamFilePort::new(true);
+        file.flags = RAM_FILE_MODE_READ;
+        file.buf = b"old".to_vec();
+        file.end = 3;
+        file.cur = 2;
+        file.fail_next_prepare_for_test(RamFilePrepareFault::Buffer);
+        let mut command = vec![RAM_FILE_OPEN];
+        command.extend_from_slice(&RAM_FILE_MODE_WRITE.to_be_bytes());
+        command.extend_from_slice(b"replacement");
+
+        assert!(matches!(
+            file.prepare_command(&command),
+            Err(RamFilePrepareError::Storage)
+        ));
+        assert_selected_state(&file, RAM_FILE_MODE_READ, b"old", 3, 2);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_read_reply_rejection_does_not_advance_the_cursor() {
+        let mut file = RamFilePort::new(true);
+        file.flags = RAM_FILE_MODE_READ;
+        file.buf = b"abcdef".to_vec();
+        file.end = 6;
+        file.cur = 1;
+        file.fail_next_prepare_for_test(RamFilePrepareFault::ReplyTail);
+        let mut command = vec![RAM_FILE_READ];
+        command.extend_from_slice(&3_u32.to_be_bytes());
+
+        assert!(matches!(
+            file.prepare_command(&command),
+            Err(RamFilePrepareError::Storage)
+        ));
+        assert_selected_state(&file, RAM_FILE_MODE_READ, b"abcdef", 6, 1);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_write_growth_rejection_preserves_bytes_and_cursor() {
+        let mut file = RamFilePort::new(true);
+        file.flags = RAM_FILE_MODE_WRITE;
+        file.buf = b"abc".to_vec();
+        file.end = 3;
+        file.cur = 3;
+        file.fail_next_prepare_for_test(RamFilePrepareFault::Buffer);
+        let mut command = vec![RAM_FILE_WRITE];
+        command.extend_from_slice(b"growth");
+
+        assert!(matches!(
+            file.prepare_command(&command),
+            Err(RamFilePrepareError::Storage)
+        ));
+        assert_selected_state(&file, RAM_FILE_MODE_WRITE, b"abc", 3, 3);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_get_and_pread_rejection_preserve_the_file() {
+        for command in [vec![RAM_FILE_GET], {
+            let mut command = vec![RAM_FILE_PREAD];
+            command.extend_from_slice(&1_i32.to_be_bytes());
+            command.extend_from_slice(&2_u32.to_be_bytes());
+            command
+        }] {
+            let mut file = RamFilePort::new(true);
+            file.flags = RAM_FILE_MODE_READ;
+            file.buf = b"abcd".to_vec();
+            file.end = 4;
+            file.cur = 3;
+            file.fail_next_prepare_for_test(RamFilePrepareFault::ReplyTail);
+
+            assert!(matches!(
+                file.prepare_command(&command),
+                Err(RamFilePrepareError::Storage)
+            ));
+            assert_selected_state(&file, RAM_FILE_MODE_READ, b"abcd", 4, 3);
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_pending_and_reply_head_rejection_are_precommit() {
+        for fault in [RamFilePrepareFault::Pending, RamFilePrepareFault::ReplyHead] {
+            let mut file = RamFilePort::new(true);
+            file.flags = RAM_FILE_MODE_READ;
+            file.buf = b"stable".to_vec();
+            file.end = 6;
+            file.cur = 4;
+            file.fail_next_prepare_for_test(fault);
+
+            assert!(matches!(
+                file.prepare_command(&[RAM_FILE_SIZE]),
+                Err(RamFilePrepareError::Storage)
+            ));
+            assert_selected_state(&file, RAM_FILE_MODE_READ, b"stable", 6, 4);
+        }
+    }
 
     /// The `erl_tar:extract({binary, _}, [memory])` path: open read-only,
     /// SIZE, READ, LSEEK. Confirms the exact reply shapes probed from OTP.

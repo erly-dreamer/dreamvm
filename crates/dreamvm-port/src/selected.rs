@@ -1,0 +1,1335 @@
+//! Selected lexical port-call protocol.
+//!
+//! The active interpreter decodes process words while it owns the sole
+//! process-term lender, then moves one of these host-valued calls into the
+//! port settlement frame. Arbitrary values cross that boundary only through
+//! `OwnedTerm`; argument-return terminals retain an ordinal instead.
+
+use dreamvm_term::{
+    AtomIndex, BuiltTerm, OwnedBinaryBytes, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitFailure,
+    OwnedTermVisitor, Pid, Port, PreparedTermBuildPlan, Ref, RegionSetTermBuildRejection,
+    TermBuilder,
+};
+use erly_symbols::Atom;
+
+use crate::{PortConfig, PortWrite, SelectedPortDataSnapshot, SelectedPortWriteOutcome};
+
+fn selected_port_byte_list<'build>(
+    builder: &mut TermBuilder<'build>,
+    bytes: &[u8],
+    mut tail: BuiltTerm<'build>,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    for byte in bytes.iter().rev().copied() {
+        let byte = builder.small(i64::from(byte))?;
+        tail = builder.cons(byte, tail)?;
+    }
+    Ok(tail)
+}
+
+/// Prepare one destination-owner build for a guarded port delivery.
+///
+/// The host message is cloned while its exact FIFO source remains installed.
+/// The returned semantic plan owns every byte needed by destination import,
+/// so the scheduler can publish it before committing and retiring that source.
+#[doc(hidden)]
+pub fn prepare_selected_port_message_plan(
+    port: &Port,
+    message: &crate::PortMessage,
+    binary_mode: bool,
+) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+    let port = port.clone();
+    let message = message.clone();
+    PreparedTermBuildPlan::build(0, move |builder, roots| {
+        if !roots.is_empty() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let port = builder.port(port)?;
+        let result = match message {
+            crate::PortMessage::Data(bytes) => {
+                let payload = if binary_mode {
+                    builder.binary(OwnedBinaryBytes::from_vec(bytes))?
+                } else {
+                    let nil = builder.nil()?;
+                    selected_port_byte_list(builder, &bytes, nil)?
+                };
+                let data = builder.atom(Atom::known("data"))?;
+                let data = builder.tuple(&[data, payload])?;
+                builder.tuple(&[port, data])?
+            }
+            crate::PortMessage::LineData { bytes, eol } => {
+                let payload = if binary_mode {
+                    builder.binary(OwnedBinaryBytes::from_vec(bytes))?
+                } else {
+                    let nil = builder.nil()?;
+                    selected_port_byte_list(builder, &bytes, nil)?
+                };
+                let line_tag = builder.atom(Atom::known(if eol { "eol" } else { "noeol" }))?;
+                let line = builder.tuple(&[line_tag, payload])?;
+                let data = builder.atom(Atom::known("data"))?;
+                let data = builder.tuple(&[data, line])?;
+                builder.tuple(&[port, data])?
+            }
+            crate::PortMessage::RamReply(reply) => {
+                let tail = match reply.binary_tail {
+                    Some(bytes) if binary_mode => {
+                        builder.binary(OwnedBinaryBytes::from_vec(bytes))?
+                    }
+                    Some(bytes) => {
+                        let nil = builder.nil()?;
+                        selected_port_byte_list(builder, &bytes, nil)?
+                    }
+                    None => builder.nil()?,
+                };
+                let reply = selected_port_byte_list(builder, &reply.head, tail)?;
+                let data = builder.atom(Atom::known("data"))?;
+                let data = builder.tuple(&[data, reply])?;
+                builder.tuple(&[port, data])?
+            }
+            crate::PortMessage::Eof => {
+                let eof = builder.atom(Atom::known("eof"))?;
+                builder.tuple(&[port, eof])?
+            }
+            crate::PortMessage::ExitStatus(code) => {
+                let exit_status = builder.atom(Atom::known("exit_status"))?;
+                let code = builder.small(i64::from(code))?;
+                let status = builder.tuple(&[exit_status, code])?;
+                builder.tuple(&[port, status])?
+            }
+            crate::PortMessage::Closed => {
+                let closed = builder.atom(Atom::known("closed"))?;
+                builder.tuple(&[port, closed])?
+            }
+            crate::PortMessage::Connected => {
+                let connected = builder.atom(Atom::known("connected"))?;
+                builder.tuple(&[port, connected])?
+            }
+            crate::PortMessage::Exit => {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+        };
+        builder.select_result(result)
+    })
+}
+
+/// Prepare one destination-owner build for a guarded port-monitor DOWN.
+#[doc(hidden)]
+pub fn prepare_selected_port_monitor_down_plan(
+    down: &crate::PortMonitorDown,
+    local_node: &Atom,
+) -> Result<(PreparedTermBuildPlan, Vec<OwnedTerm>), RegionSetTermBuildRejection> {
+    let reference = down.mref.clone();
+    let object = down.object.clone();
+    let local_node = local_node.clone();
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(1)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    owned.push(down.reason.clone());
+    let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+        let reason = builder.existing(
+            roots
+                .get(0)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?;
+        let down = builder.atom(Atom::known("DOWN"))?;
+        let reference = builder.reference(reference)?;
+        let port_kind = builder.atom(Atom::known("port"))?;
+        let object = match object {
+            crate::PortDownObject::Handle(port) => builder.port(port)?,
+            crate::PortDownObject::Name(name) => {
+                let name = builder.atom(name.atom().clone())?;
+                let node = builder.atom(local_node)?;
+                builder.tuple(&[name, node])?
+            }
+        };
+        let result = builder.tuple(&[down, reference, port_kind, object, reason])?;
+        builder.select_result(result)
+    })?;
+    Ok((plan, owned))
+}
+
+/// Prepare `{monitor, SusPid, busy_port, Port}` for the system monitor.
+#[doc(hidden)]
+pub fn prepare_selected_busy_port_plan(
+    suspended: &Pid,
+    port: &Port,
+) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+    let suspended = suspended.clone();
+    let port = port.clone();
+    PreparedTermBuildPlan::build(0, move |builder, roots| {
+        if !roots.is_empty() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let monitor = builder.atom(Atom::known("monitor"))?;
+        let suspended = builder.pid(suspended)?;
+        let busy_port = builder.atom(Atom::known("busy_port"))?;
+        let port = builder.port(port)?;
+        let result = builder.tuple(&[monitor, suspended, busy_port, port])?;
+        builder.select_result(result)
+    })
+}
+
+/// Host-valued open target decoded before the port table changes.
+#[doc(hidden)]
+pub enum ResidentPortOpen {
+    Spawn(PortConfig),
+    FileDescriptor {
+        input: i64,
+        output: i64,
+        config: PortConfig,
+    },
+    RamFile {
+        binary_mode: bool,
+    },
+    IpTracer {
+        port_no: u16,
+        queue_size: usize,
+        name: String,
+    },
+}
+
+/// Typed selected open failure before a process-local exception is built.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum ResidentPortOpenError {
+    Badarg,
+    SystemLimit,
+}
+
+/// Terminal selected by one lexical port operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum ResidentPortReturnRole {
+    /// Return the immediate atom `true`.
+    True,
+    /// Return the immediate atom `false`.
+    False,
+    /// Return a fixed atom chosen by the lower operation.
+    Atom,
+    /// Return the process argument at this lexical ordinal.
+    Argument(u16),
+}
+
+/// Decoded `port_command/3` policy.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[doc(hidden)]
+pub struct ResidentPortCommandPolicy {
+    /// Request the OTP force path. DREAM reports `notsup` for current drivers.
+    pub force: bool,
+    /// Reject an already-busy port with `false` instead of parking.
+    pub nosuspend: bool,
+}
+
+/// Selected host admission for one decoded port command.
+#[doc(hidden)]
+pub enum ResidentPortCommandAdmission {
+    /// `nosuspend` observed an already-busy live port; no bytes were accepted.
+    Busy,
+    /// The driver accepted or parked the exact command.
+    Write(PortWrite),
+}
+
+/// Typed selected command rejection before a process-local exception exists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum ResidentPortCommandError {
+    Badarg,
+    Notsup,
+    SystemLimit,
+}
+
+/// Typed selected control rejection before a process-local exception exists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum ResidentPortControlError {
+    Badarg,
+    SystemLimit,
+}
+
+/// Typed prepublication failure from one decoded selected port call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum ResidentPortCallError {
+    Badarg,
+    Notsup,
+    SystemLimit,
+}
+
+/// Consume one detached selected value as Erlang iodata.
+///
+/// The lexical interpreter retains only the argument ordinal. The scheduler
+/// first detaches that exact argument under its one running inventory, then
+/// calls this decoder after the process-term read has ended. All traversal
+/// and output growth is therefore source-owned host work, never allocation
+/// inside a resident term read.
+#[doc(hidden)]
+pub fn decode_owned_port_iodata(source: OwnedTerm) -> Result<Vec<u8>, ResidentPortCallError> {
+    #[derive(Clone, Copy)]
+    struct ConsFrame {
+        next_child: u8,
+    }
+
+    struct IodataVisitor {
+        bytes: Vec<u8>,
+        stack: Vec<ConsFrame>,
+        root_complete: bool,
+    }
+
+    impl IodataVisitor {
+        fn role_allows_byte(&self) -> bool {
+            matches!(self.stack.last(), Some(ConsFrame { next_child: 0 }))
+        }
+
+        fn value_allowed(&self) -> bool {
+            !self.root_complete && self.stack.last().is_none_or(|frame| frame.next_child < 2)
+        }
+
+        fn complete_value(&mut self) -> Result<(), ResidentPortCallError> {
+            if let Some(parent) = self.stack.last_mut() {
+                parent.next_child = parent
+                    .next_child
+                    .checked_add(1)
+                    .ok_or(ResidentPortCallError::Badarg)?;
+                if parent.next_child > 2 {
+                    return Err(ResidentPortCallError::Badarg);
+                }
+            } else if self.root_complete {
+                return Err(ResidentPortCallError::Badarg);
+            } else {
+                self.root_complete = true;
+            }
+            Ok(())
+        }
+    }
+
+    impl OwnedTermVisitor for IodataVisitor {
+        type Error = ResidentPortCallError;
+
+        fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+            if !matches!(event, OwnedTermVisitEvent::End) && !self.value_allowed() {
+                return Err(ResidentPortCallError::Badarg);
+            }
+            match event {
+                OwnedTermVisitEvent::BeginCons => {
+                    self.stack
+                        .try_reserve(1)
+                        .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                    self.stack.push(ConsFrame { next_child: 0 });
+                    Ok(())
+                }
+                OwnedTermVisitEvent::End => {
+                    let frame = self.stack.pop().ok_or(ResidentPortCallError::Badarg)?;
+                    if frame.next_child != 2 {
+                        return Err(ResidentPortCallError::Badarg);
+                    }
+                    self.complete_value()
+                }
+                OwnedTermVisitEvent::Nil => self.complete_value(),
+                OwnedTermVisitEvent::Small(value)
+                    if self.role_allows_byte() && (0..=255).contains(&value) =>
+                {
+                    self.bytes
+                        .try_reserve(1)
+                        .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                    self.bytes.push(value as u8);
+                    self.complete_value()
+                }
+                OwnedTermVisitEvent::Binary {
+                    bytes,
+                    tail_bits: 0,
+                } => {
+                    self.bytes
+                        .try_reserve(bytes.len())
+                        .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                    self.bytes.extend_from_slice(&bytes);
+                    self.complete_value()
+                }
+                OwnedTermVisitEvent::Atom(_)
+                | OwnedTermVisitEvent::Small(_)
+                | OwnedTermVisitEvent::Float(_)
+                | OwnedTermVisitEvent::BigInt { .. }
+                | OwnedTermVisitEvent::Reference(_)
+                | OwnedTermVisitEvent::Port(_)
+                | OwnedTermVisitEvent::Pid(_)
+                | OwnedTermVisitEvent::Binary { .. }
+                | OwnedTermVisitEvent::BeginTuple { .. }
+                | OwnedTermVisitEvent::BeginMap { .. }
+                | OwnedTermVisitEvent::BeginFun(_)
+                | OwnedTermVisitEvent::BeginNativeRecord(_) => Err(ResidentPortCallError::Badarg),
+            }
+        }
+    }
+
+    let mut visitor = IodataVisitor {
+        bytes: Vec::new(),
+        stack: Vec::new(),
+        root_complete: false,
+    };
+    source
+        .visit_consuming(&mut visitor)
+        .map_err(|failure| match failure {
+            OwnedTermVisitFailure::Visitor(error) => error,
+            OwnedTermVisitFailure::Storage => ResidentPortCallError::SystemLimit,
+            OwnedTermVisitFailure::Projection
+            | OwnedTermVisitFailure::Resource
+            | OwnedTermVisitFailure::PrivateTerm
+            | OwnedTermVisitFailure::MagicReferenceSave(_) => ResidentPortCallError::Badarg,
+        })?;
+    if !visitor.root_complete || !visitor.stack.is_empty() {
+        return Err(ResidentPortCallError::Badarg);
+    }
+    Ok(visitor.bytes)
+}
+
+/// Consume one detached `port_command/3` option list.
+///
+/// The process-term lender is closed before this traversal. The visitor owns
+/// the exact option source and retains only the two scalar policy bits, so no
+/// list node or atom handle crosses into the port-table transaction.
+#[doc(hidden)]
+pub fn decode_owned_port_command_policy(
+    source: OwnedTerm,
+) -> Result<ResidentPortCommandPolicy, ResidentPortCallError> {
+    #[derive(Clone, Copy)]
+    struct ConsFrame {
+        next_child: u8,
+    }
+
+    struct PolicyVisitor {
+        policy: ResidentPortCommandPolicy,
+        stack: Vec<ConsFrame>,
+        root_complete: bool,
+    }
+
+    impl PolicyVisitor {
+        fn value_allowed(&self) -> bool {
+            !self.root_complete && self.stack.last().is_none_or(|frame| frame.next_child < 2)
+        }
+
+        fn complete_value(&mut self) -> Result<(), ResidentPortCallError> {
+            if let Some(parent) = self.stack.last_mut() {
+                parent.next_child = parent
+                    .next_child
+                    .checked_add(1)
+                    .ok_or(ResidentPortCallError::Badarg)?;
+                if parent.next_child > 2 {
+                    return Err(ResidentPortCallError::Badarg);
+                }
+            } else if self.root_complete {
+                return Err(ResidentPortCallError::Badarg);
+            } else {
+                self.root_complete = true;
+            }
+            Ok(())
+        }
+    }
+
+    impl OwnedTermVisitor for PolicyVisitor {
+        type Error = ResidentPortCallError;
+
+        fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+            if !matches!(event, OwnedTermVisitEvent::End) && !self.value_allowed() {
+                return Err(ResidentPortCallError::Badarg);
+            }
+            match event {
+                OwnedTermVisitEvent::BeginCons => {
+                    if matches!(self.stack.last(), Some(ConsFrame { next_child: 0 })) {
+                        return Err(ResidentPortCallError::Badarg);
+                    }
+                    self.stack
+                        .try_reserve(1)
+                        .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                    self.stack.push(ConsFrame { next_child: 0 });
+                    Ok(())
+                }
+                OwnedTermVisitEvent::End => {
+                    let frame = self.stack.pop().ok_or(ResidentPortCallError::Badarg)?;
+                    if frame.next_child != 2 {
+                        return Err(ResidentPortCallError::Badarg);
+                    }
+                    self.complete_value()
+                }
+                OwnedTermVisitEvent::Nil => {
+                    if matches!(self.stack.last(), Some(ConsFrame { next_child: 0 })) {
+                        return Err(ResidentPortCallError::Badarg);
+                    }
+                    self.complete_value()
+                }
+                OwnedTermVisitEvent::Atom(option)
+                    if matches!(self.stack.last(), Some(ConsFrame { next_child: 0 })) =>
+                {
+                    match option.as_str() {
+                        "force" => self.policy.force = true,
+                        "nosuspend" => self.policy.nosuspend = true,
+                        _ => return Err(ResidentPortCallError::Badarg),
+                    }
+                    self.complete_value()
+                }
+                OwnedTermVisitEvent::Atom(_)
+                | OwnedTermVisitEvent::Small(_)
+                | OwnedTermVisitEvent::Float(_)
+                | OwnedTermVisitEvent::BigInt { .. }
+                | OwnedTermVisitEvent::Reference(_)
+                | OwnedTermVisitEvent::Port(_)
+                | OwnedTermVisitEvent::Pid(_)
+                | OwnedTermVisitEvent::Binary { .. }
+                | OwnedTermVisitEvent::BeginTuple { .. }
+                | OwnedTermVisitEvent::BeginMap { .. }
+                | OwnedTermVisitEvent::BeginFun(_)
+                | OwnedTermVisitEvent::BeginNativeRecord(_) => Err(ResidentPortCallError::Badarg),
+            }
+        }
+    }
+
+    let mut visitor = PolicyVisitor {
+        policy: ResidentPortCommandPolicy::default(),
+        stack: Vec::new(),
+        root_complete: false,
+    };
+    source
+        .visit_consuming(&mut visitor)
+        .map_err(|failure| match failure {
+            OwnedTermVisitFailure::Visitor(error) => error,
+            OwnedTermVisitFailure::Storage => ResidentPortCallError::SystemLimit,
+            OwnedTermVisitFailure::Projection
+            | OwnedTermVisitFailure::Resource
+            | OwnedTermVisitFailure::PrivateTerm
+            | OwnedTermVisitFailure::MagicReferenceSave(_) => ResidentPortCallError::Badarg,
+        })?;
+    if !visitor.root_complete || !visitor.stack.is_empty() {
+        return Err(ResidentPortCallError::Badarg);
+    }
+    Ok(visitor.policy)
+}
+
+/// Host-owned value shape used only while decoding `open_port/2`.
+///
+/// This is not a VM term representation. It is a short-lived semantic tree
+/// built after both resident arguments have been detached and the process-term
+/// read has ended.
+enum OwnedPortOpenValue {
+    Atom(Atom),
+    Small(i64),
+    Binary(Vec<u8>),
+    Nil,
+    Cons(Box<[OwnedPortOpenValue; 2]>),
+    Tuple(Vec<OwnedPortOpenValue>),
+}
+
+enum OwnedPortOpenFrame {
+    Cons(Vec<OwnedPortOpenValue>),
+    Tuple {
+        arity: usize,
+        fields: Vec<OwnedPortOpenValue>,
+    },
+}
+
+struct OwnedPortOpenVisitor {
+    stack: Vec<OwnedPortOpenFrame>,
+    root: Option<OwnedPortOpenValue>,
+}
+
+impl OwnedPortOpenVisitor {
+    fn push_value(&mut self, value: OwnedPortOpenValue) -> Result<(), ResidentPortCallError> {
+        match self.stack.last_mut() {
+            Some(OwnedPortOpenFrame::Cons(values)) => {
+                if values.len() >= 2 {
+                    return Err(ResidentPortCallError::Badarg);
+                }
+                values.push(value);
+            }
+            Some(OwnedPortOpenFrame::Tuple { arity, fields }) => {
+                if fields.len() >= *arity {
+                    return Err(ResidentPortCallError::Badarg);
+                }
+                fields.push(value);
+            }
+            None if self.root.is_none() => self.root = Some(value),
+            None => return Err(ResidentPortCallError::Badarg),
+        }
+        Ok(())
+    }
+}
+
+impl OwnedTermVisitor for OwnedPortOpenVisitor {
+    type Error = ResidentPortCallError;
+
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        match event {
+            OwnedTermVisitEvent::BeginCons => {
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(2)
+                    .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                self.stack
+                    .try_reserve(1)
+                    .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                self.stack.push(OwnedPortOpenFrame::Cons(values));
+            }
+            OwnedTermVisitEvent::BeginTuple { arity } => {
+                let mut fields = Vec::new();
+                fields
+                    .try_reserve_exact(arity)
+                    .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                self.stack
+                    .try_reserve(1)
+                    .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                self.stack.push(OwnedPortOpenFrame::Tuple { arity, fields });
+            }
+            OwnedTermVisitEvent::End => {
+                let frame = self.stack.pop().ok_or(ResidentPortCallError::Badarg)?;
+                let value = match frame {
+                    OwnedPortOpenFrame::Cons(values) if values.len() == 2 => {
+                        let mut values = values.into_iter();
+                        OwnedPortOpenValue::Cons(Box::new([
+                            values.next().expect("validated cons head"),
+                            values.next().expect("validated cons tail"),
+                        ]))
+                    }
+                    OwnedPortOpenFrame::Tuple { arity, fields } if fields.len() == arity => {
+                        OwnedPortOpenValue::Tuple(fields)
+                    }
+                    _ => return Err(ResidentPortCallError::Badarg),
+                };
+                self.push_value(value)?;
+            }
+            OwnedTermVisitEvent::Atom(atom) => {
+                self.push_value(OwnedPortOpenValue::Atom(atom))?;
+            }
+            OwnedTermVisitEvent::Small(value) => {
+                self.push_value(OwnedPortOpenValue::Small(value))?;
+            }
+            OwnedTermVisitEvent::Nil => self.push_value(OwnedPortOpenValue::Nil)?,
+            OwnedTermVisitEvent::Binary {
+                bytes,
+                tail_bits: 0,
+            } => self.push_value(OwnedPortOpenValue::Binary(bytes))?,
+            OwnedTermVisitEvent::Float(_)
+            | OwnedTermVisitEvent::BigInt { .. }
+            | OwnedTermVisitEvent::Reference(_)
+            | OwnedTermVisitEvent::Port(_)
+            | OwnedTermVisitEvent::Pid(_)
+            | OwnedTermVisitEvent::Binary { .. }
+            | OwnedTermVisitEvent::BeginMap { .. }
+            | OwnedTermVisitEvent::BeginFun(_)
+            | OwnedTermVisitEvent::BeginNativeRecord(_) => {
+                return Err(ResidentPortCallError::Badarg);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn decode_owned_port_open_value(
+    source: OwnedTerm,
+) -> Result<OwnedPortOpenValue, ResidentPortCallError> {
+    let mut visitor = OwnedPortOpenVisitor {
+        stack: Vec::new(),
+        root: None,
+    };
+    source
+        .visit_consuming(&mut visitor)
+        .map_err(|failure| match failure {
+            OwnedTermVisitFailure::Visitor(error) => error,
+            OwnedTermVisitFailure::Storage => ResidentPortCallError::SystemLimit,
+            OwnedTermVisitFailure::Projection
+            | OwnedTermVisitFailure::Resource
+            | OwnedTermVisitFailure::PrivateTerm
+            | OwnedTermVisitFailure::MagicReferenceSave(_) => ResidentPortCallError::Badarg,
+        })?;
+    if !visitor.stack.is_empty() {
+        return Err(ResidentPortCallError::Badarg);
+    }
+    visitor.root.ok_or(ResidentPortCallError::Badarg)
+}
+
+fn owned_port_open_string(value: &OwnedPortOpenValue) -> Result<String, ResidentPortCallError> {
+    match value {
+        OwnedPortOpenValue::Binary(bytes) => {
+            let mut copied = Vec::new();
+            copied
+                .try_reserve_exact(bytes.len())
+                .map_err(|_| ResidentPortCallError::SystemLimit)?;
+            copied.extend_from_slice(bytes);
+            String::from_utf8(copied).map_err(|_| ResidentPortCallError::Badarg)
+        }
+        value => {
+            let mut bytes = Vec::new();
+            let mut cursor = value;
+            loop {
+                match cursor {
+                    OwnedPortOpenValue::Nil => break,
+                    OwnedPortOpenValue::Cons(pair) => {
+                        let OwnedPortOpenValue::Small(byte) = &pair[0] else {
+                            return Err(ResidentPortCallError::Badarg);
+                        };
+                        let byte =
+                            u8::try_from(*byte).map_err(|_| ResidentPortCallError::Badarg)?;
+                        bytes
+                            .try_reserve(1)
+                            .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                        bytes.push(byte);
+                        cursor = &pair[1];
+                    }
+                    _ => return Err(ResidentPortCallError::Badarg),
+                }
+            }
+            String::from_utf8(bytes).map_err(|_| ResidentPortCallError::Badarg)
+        }
+    }
+}
+
+fn owned_port_open_string_copy(value: &str) -> Result<String, ResidentPortCallError> {
+    let mut copied = String::new();
+    copied
+        .try_reserve_exact(value.len())
+        .map_err(|_| ResidentPortCallError::SystemLimit)?;
+    copied.push_str(value);
+    Ok(copied)
+}
+
+fn owned_port_open_list<'value>(
+    value: &'value OwnedPortOpenValue,
+) -> Result<Vec<&'value OwnedPortOpenValue>, ResidentPortCallError> {
+    let mut values = Vec::new();
+    let mut cursor = value;
+    loop {
+        match cursor {
+            OwnedPortOpenValue::Nil => return Ok(values),
+            OwnedPortOpenValue::Cons(pair) => {
+                values
+                    .try_reserve(1)
+                    .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                values.push(&pair[0]);
+                cursor = &pair[1];
+            }
+            _ => return Err(ResidentPortCallError::Badarg),
+        }
+    }
+}
+
+/// Decode detached `open_port/2` arguments after the lexical resident read.
+///
+/// Every potentially growing string, option list, and argument cohort is built
+/// from immutable owned sources. No allocator call occurs while a
+/// `ProcessTermContext` view is live.
+#[doc(hidden)]
+pub fn decode_owned_port_open(
+    name_source: OwnedTerm,
+    options_source: OwnedTerm,
+) -> Result<ResidentPortOpen, ResidentPortCallError> {
+    use crate::{Direction, PacketMode, PortConfig, SpawnIo};
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum NameKind {
+        Spawn,
+        SpawnExecutable,
+        FileDescriptor,
+    }
+
+    let name = decode_owned_port_open_value(name_source)?;
+    let options = decode_owned_port_open_value(options_source)?;
+    let OwnedPortOpenValue::Tuple(name_fields) = &name else {
+        return Err(ResidentPortCallError::Badarg);
+    };
+    let (kind, command, input, output) = match name_fields.as_slice() {
+        [OwnedPortOpenValue::Atom(tag), value]
+            if matches!(tag.as_str(), "spawn" | "spawn_executable") =>
+        {
+            (
+                if tag.as_str() == "spawn" {
+                    NameKind::Spawn
+                } else {
+                    NameKind::SpawnExecutable
+                },
+                owned_port_open_string(value)?,
+                0,
+                0,
+            )
+        }
+        [
+            OwnedPortOpenValue::Atom(tag),
+            OwnedPortOpenValue::Small(input),
+            OwnedPortOpenValue::Small(output),
+        ] if tag.as_str() == "fd" => (NameKind::FileDescriptor, String::new(), *input, *output),
+        _ => return Err(ResidentPortCallError::Badarg),
+    };
+
+    let mut config = PortConfig::default();
+    match kind {
+        NameKind::Spawn => {
+            config.name = owned_port_open_string_copy(&command)?;
+            config.program = owned_port_open_string_copy("/bin/sh")?;
+            config
+                .args
+                .try_reserve_exact(2)
+                .map_err(|_| ResidentPortCallError::SystemLimit)?;
+            config.args.push(owned_port_open_string_copy("-c")?);
+            config.args.push(owned_port_open_string_copy(&command)?);
+        }
+        NameKind::SpawnExecutable => {
+            config.name = owned_port_open_string_copy(&command)?;
+            config.program = owned_port_open_string_copy(&command)?;
+        }
+        NameKind::FileDescriptor => {
+            config.name = owned_port_open_string_copy("fd")?;
+            config.program = owned_port_open_string_copy("fd")?;
+        }
+    }
+    let mut read = false;
+    let mut write = false;
+    let mut line_set = false;
+    let mut packet_set = false;
+    for option in owned_port_open_list(&options)? {
+        match option {
+            OwnedPortOpenValue::Atom(atom) => match atom.as_str() {
+                "binary" => config.binary_mode = true,
+                "eof" => config.eof = true,
+                "exit_status" => config.exit_status = true,
+                "line" => {
+                    config.packet = PacketMode::Line(512);
+                    line_set = true;
+                }
+                "stream" | "hide" | "overlapped_io" => {}
+                "in" => read = true,
+                "out" => write = true,
+                "stderr_to_stdout" => config.stderr_to_stdout = true,
+                "use_stdio" => config.spawn_io = SpawnIo::Stdio,
+                "nouse_stdio" => config.spawn_io = SpawnIo::FileDescriptors3And4,
+                _ => return Err(ResidentPortCallError::Badarg),
+            },
+            OwnedPortOpenValue::Tuple(fields) if fields.len() == 2 => {
+                let OwnedPortOpenValue::Atom(key) = &fields[0] else {
+                    return Err(ResidentPortCallError::Badarg);
+                };
+                match key.as_str() {
+                    "args" if kind == NameKind::SpawnExecutable => {
+                        let args = owned_port_open_list(&fields[1])?;
+                        config
+                            .args
+                            .try_reserve(args.len())
+                            .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                        for arg in args {
+                            config.args.push(owned_port_open_string(arg)?);
+                        }
+                    }
+                    "arg0" if kind == NameKind::SpawnExecutable => {
+                        config.arg0 = Some(owned_port_open_string(&fields[1])?);
+                    }
+                    "cd" => config.cd = Some(owned_port_open_string(&fields[1])?),
+                    "packet" => {
+                        let OwnedPortOpenValue::Small(value) = fields[1] else {
+                            return Err(ResidentPortCallError::Badarg);
+                        };
+                        config.packet = match value {
+                            1 => PacketMode::N1,
+                            2 => PacketMode::N2,
+                            4 => PacketMode::N4,
+                            _ => return Err(ResidentPortCallError::Badarg),
+                        };
+                        packet_set = true;
+                    }
+                    "line" => {
+                        let OwnedPortOpenValue::Small(value) = fields[1] else {
+                            return Err(ResidentPortCallError::Badarg);
+                        };
+                        let value = usize::try_from(value)
+                            .ok()
+                            .filter(|value| *value > 0)
+                            .ok_or(ResidentPortCallError::Badarg)?;
+                        config.packet = PacketMode::Line(value);
+                        line_set = true;
+                    }
+                    "parallelism" => match &fields[1] {
+                        OwnedPortOpenValue::Atom(value)
+                            if matches!(value.as_str(), "true" | "false") => {}
+                        _ => return Err(ResidentPortCallError::Badarg),
+                    },
+                    _ => return Err(ResidentPortCallError::Badarg),
+                }
+            }
+            _ => return Err(ResidentPortCallError::Badarg),
+        }
+    }
+    if (line_set && packet_set)
+        || (config.stderr_to_stdout && matches!(config.spawn_io, SpawnIo::FileDescriptors3And4))
+    {
+        return Err(ResidentPortCallError::Badarg);
+    }
+    config.direction = match (read, write) {
+        (true, false) => Direction::ReadOnly,
+        (false, true) => Direction::WriteOnly,
+        _ => Direction::ReadWrite,
+    };
+    if kind == NameKind::Spawn && command == "ram_file_drv" {
+        return Ok(ResidentPortOpen::RamFile {
+            binary_mode: config.binary_mode,
+        });
+    }
+    Ok(match kind {
+        NameKind::Spawn | NameKind::SpawnExecutable => ResidentPortOpen::Spawn(config),
+        NameKind::FileDescriptor => ResidentPortOpen::FileDescriptor {
+            input,
+            output,
+            config,
+        },
+    })
+}
+
+/// Consume and validate one detached local `send/3` option list.
+///
+/// `noconnect` and `nosuspend` affect remote sends only, so a local port needs
+/// no retained policy bits after validating the exact proper-list shape.
+#[doc(hidden)]
+pub fn validate_owned_port_send_options(source: OwnedTerm) -> Result<(), ResidentPortCallError> {
+    #[derive(Clone, Copy)]
+    struct ConsFrame {
+        next_child: u8,
+    }
+
+    struct SendOptionVisitor {
+        stack: Vec<ConsFrame>,
+        root_complete: bool,
+    }
+
+    impl SendOptionVisitor {
+        fn complete_value(&mut self) -> Result<(), ResidentPortCallError> {
+            if let Some(parent) = self.stack.last_mut() {
+                parent.next_child += 1;
+                if parent.next_child > 2 {
+                    return Err(ResidentPortCallError::Badarg);
+                }
+            } else if self.root_complete {
+                return Err(ResidentPortCallError::Badarg);
+            } else {
+                self.root_complete = true;
+            }
+            Ok(())
+        }
+    }
+
+    impl OwnedTermVisitor for SendOptionVisitor {
+        type Error = ResidentPortCallError;
+
+        fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+            match event {
+                OwnedTermVisitEvent::BeginCons => {
+                    if matches!(self.stack.last(), Some(ConsFrame { next_child: 0 })) {
+                        return Err(ResidentPortCallError::Badarg);
+                    }
+                    self.stack
+                        .try_reserve(1)
+                        .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                    self.stack.push(ConsFrame { next_child: 0 });
+                    Ok(())
+                }
+                OwnedTermVisitEvent::End => {
+                    let frame = self.stack.pop().ok_or(ResidentPortCallError::Badarg)?;
+                    if frame.next_child != 2 {
+                        return Err(ResidentPortCallError::Badarg);
+                    }
+                    self.complete_value()
+                }
+                OwnedTermVisitEvent::Nil => {
+                    if matches!(self.stack.last(), Some(ConsFrame { next_child: 0 })) {
+                        return Err(ResidentPortCallError::Badarg);
+                    }
+                    self.complete_value()
+                }
+                OwnedTermVisitEvent::Atom(option)
+                    if matches!(self.stack.last(), Some(ConsFrame { next_child: 0 }))
+                        && matches!(option.as_str(), "noconnect" | "nosuspend") =>
+                {
+                    self.complete_value()
+                }
+                _ => Err(ResidentPortCallError::Badarg),
+            }
+        }
+    }
+
+    let mut visitor = SendOptionVisitor {
+        stack: Vec::new(),
+        root_complete: false,
+    };
+    source
+        .visit_consuming(&mut visitor)
+        .map_err(|failure| match failure {
+            OwnedTermVisitFailure::Visitor(error) => error,
+            OwnedTermVisitFailure::Storage => ResidentPortCallError::SystemLimit,
+            OwnedTermVisitFailure::Projection
+            | OwnedTermVisitFailure::Resource
+            | OwnedTermVisitFailure::PrivateTerm
+            | OwnedTermVisitFailure::MagicReferenceSave(_) => ResidentPortCallError::Badarg,
+        })?;
+    if !visitor.root_complete || !visitor.stack.is_empty() {
+        return Err(ResidentPortCallError::Badarg);
+    }
+    Ok(())
+}
+
+/// One supported `port_info/2` selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum ResidentPortInfoItem {
+    Connected,
+    Id,
+    Name,
+    OsPid,
+    RegisteredName,
+    Links,
+    Monitors,
+    MonitoredBy,
+    Input,
+    Output,
+    Memory,
+    QueueSize,
+    Parallelism,
+    Locking,
+}
+
+/// Allocation-complete selected metadata for one live port.
+///
+/// The name is retained only when the requested item set needs it. Every
+/// other field is scalar or identity-valued, so item-specific queries avoid
+/// copying an unrelated command string merely to prove that the port is live.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct ResidentPortInfoSnapshot {
+    pub id: Port,
+    pub owner: Pid,
+    pub owner_linked: bool,
+    pub name: Option<String>,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub queue_bytes: u64,
+    pub os_pid: Option<u32>,
+}
+
+/// Decoded options for a port demonitor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[doc(hidden)]
+pub struct ResidentPortDemonitorOptions {
+    pub flush: bool,
+    pub info: bool,
+}
+
+/// One allocation-free decoded `Port ! Message` operation.
+#[doc(hidden)]
+pub enum ResidentPortBang {
+    /// `{Connected, {command, Iodata}}`; the upper frame detaches the nested
+    /// iodata role only after the lexical read closes.
+    Command { connected: Pid },
+    /// `{Sender, close}`.
+    Close { connected: Pid },
+    /// `{Sender, {connect, NewOwner}}`.
+    Connect { connected: Pid, new_owner: Pid },
+    /// Any other port message, which selects OTP's `badsig` behavior.
+    BadSignal,
+}
+
+/// Exact value returned by a selected port-targeted send.
+#[doc(hidden)]
+pub enum ResidentPortSendReturn {
+    /// `send/2` and the send opcode return their lexical message.
+    Message(OwnedTerm),
+    /// `send/3` returns the rootless atom `ok`.
+    Ok,
+}
+
+/// One complete selected lexical port call.
+///
+/// This protocol contains no `Term`, `OffHeapTerm`, execution word, raw word,
+/// or table borrow. `Close` and `Exit` are only decoded intentions; the upper
+/// settlement frame must keep `PreparedPortClose<'_>` borrowed from the exact
+/// `PortTable` until commit.
+#[doc(hidden)]
+#[must_use = "a resident port call must settle exactly once"]
+pub enum ResidentPortCall {
+    Ports,
+    Open {
+        owner: Pid,
+        target: ResidentPortOpen,
+    },
+    Command {
+        port: Port,
+        data: Vec<u8>,
+        policy: ResidentPortCommandPolicy,
+        return_role: ResidentPortReturnRole,
+    },
+    Control {
+        port: Port,
+        operation: u32,
+        data: Vec<u8>,
+    },
+    Close {
+        port: Port,
+    },
+    Connect {
+        port: Port,
+        new_owner: Pid,
+    },
+    Info {
+        port: Port,
+        item: Option<ResidentPortInfoItem>,
+        registered_name: Option<AtomIndex>,
+    },
+    GetData {
+        port: Port,
+    },
+    SetData {
+        port: Port,
+        source: OwnedTerm,
+    },
+    Send {
+        port: Port,
+        sender: Pid,
+        operation: ResidentPortBang,
+        return_value: ResidentPortSendReturn,
+    },
+    Monitor {
+        port: Port,
+        registered_name: Option<AtomIndex>,
+    },
+    Demonitor {
+        reference: Ref,
+        options: ResidentPortDemonitorOptions,
+    },
+    Unlink {
+        port: Port,
+    },
+    Exit {
+        port: Port,
+        reason: OwnedTerm,
+    },
+}
+
+impl ResidentPortCall {
+    /// Retire an uncommitted lexical call after all owner borrows are restored.
+    ///
+    /// Calls carrying opaque data, send returns, or exit reasons may own an
+    /// immutable term source. The upper dispatcher retains the returned panic
+    /// payload in its chronological containment path instead of unwinding
+    /// through process or port-table authority.
+    pub fn retire(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+    }
+}
+
+/// Destination build inputs produced by a selected port call.
+#[doc(hidden)]
+#[must_use = "a port build plan must build or retire its retained sources"]
+pub enum ResidentPortBuildPlan {
+    /// Unordered live-port identity list for `ports/0`.
+    Ports(Vec<Port>),
+    /// Binary bytes returned by `port_control/3`.
+    Control(Vec<u8>),
+    /// Complete or item-specific metadata for a live port.
+    Info {
+        snapshot: Option<ResidentPortInfoSnapshot>,
+        item: Option<ResidentPortInfoItem>,
+        registered_name: Option<AtomIndex>,
+        monitored_by: Vec<Pid>,
+    },
+    /// Immutable selected value for `port_get_data/1`.
+    Data(SelectedPortDataSnapshot),
+}
+
+impl ResidentPortBuildPlan {
+    /// Retire a destination plan which did not publish.
+    pub fn retire(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+    }
+}
+
+/// Root-safe effect whose mutation and publication share one upper frame.
+#[doc(hidden)]
+#[must_use = "a port effect must commit or retire"]
+pub enum ResidentPortEffectPlan {
+    Close {
+        port: Port,
+    },
+    Connect {
+        port: Port,
+        new_owner: Pid,
+    },
+    SetData {
+        port: Port,
+        source: OwnedTerm,
+    },
+    Send {
+        port: Port,
+        sender: Pid,
+        operation: ResidentPortBang,
+        return_value: ResidentPortSendReturn,
+    },
+    Monitor {
+        port: Port,
+        registered_name: Option<AtomIndex>,
+    },
+    Demonitor {
+        reference: Ref,
+        options: ResidentPortDemonitorOptions,
+    },
+    Unlink {
+        port: Port,
+    },
+    Exit {
+        port: Port,
+        reason: OwnedTerm,
+    },
+}
+
+impl ResidentPortEffectPlan {
+    /// Retire one prepared effect after restoring every borrowed authority.
+    pub fn retire(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+    }
+}
+
+/// Purpose-neutral settlement selected after one resident port body runs.
+#[doc(hidden)]
+#[must_use = "a resident port settlement must publish exactly one terminal"]
+pub enum ResidentPortSettlementPlan {
+    Bool(bool),
+    Atom(Atom),
+    Port(Port),
+    Ref(Ref),
+    Argument(u16),
+    Build(ResidentPortBuildPlan),
+    Write {
+        outcome: SelectedPortWriteOutcome,
+        suspended: bool,
+        /// Exact lexical terminal selected before write admission.
+        return_role: ResidentPortReturnRole,
+    },
+    Effect(ResidentPortEffectPlan),
+}
+
+impl ResidentPortSettlementPlan {
+    /// Retire a validated settlement which could not install its terminal.
+    pub fn retire(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+    }
+}
+
+/// Invoke the host-only portion of one selected lexical port call exactly once.
+///
+/// Calls whose visible mutation must be paired with a prepared process route
+/// are returned as [`ResidentPortSettlementPlan::Effect`]. The scheduler owns
+/// that commit frame. Synchronous table reads and write admission complete
+/// here and return only host-valued terminal recipes.
+#[doc(hidden)]
+pub fn invoke_resident_port_call(
+    call: ResidentPortCall,
+    table: &mut crate::PortTable,
+    handle: &tokio::runtime::Handle,
+) -> Result<ResidentPortSettlementPlan, ResidentPortCallError> {
+    let identity_error = |error| match error {
+        crate::PortIdentityError::Storage => ResidentPortCallError::SystemLimit,
+        crate::PortIdentityError::NonLocalPid
+        | crate::PortIdentityError::NonLocalPort
+        | crate::PortIdentityError::NonLocalRef => ResidentPortCallError::Badarg,
+    };
+    match call {
+        ResidentPortCall::Ports => table
+            .selected_ports_plan()
+            .map(ResidentPortSettlementPlan::Build)
+            .map_err(identity_error),
+        ResidentPortCall::Open { owner, target } => {
+            crate::open_port_selected(target, owner, table, handle)
+                .map(ResidentPortSettlementPlan::Port)
+                .map_err(|error| match error {
+                    ResidentPortOpenError::Badarg => ResidentPortCallError::Badarg,
+                    ResidentPortOpenError::SystemLimit => ResidentPortCallError::SystemLimit,
+                })
+        }
+        ResidentPortCall::Command {
+            port,
+            data,
+            policy,
+            return_role,
+        } => {
+            match crate::port_command_owned_policy(&port, data, policy, table).map_err(|error| {
+                match error {
+                    ResidentPortCommandError::Badarg => ResidentPortCallError::Badarg,
+                    ResidentPortCommandError::Notsup => ResidentPortCallError::Notsup,
+                    ResidentPortCommandError::SystemLimit => ResidentPortCallError::SystemLimit,
+                }
+            })? {
+                ResidentPortCommandAdmission::Busy => Ok(ResidentPortSettlementPlan::Bool(false)),
+                ResidentPortCommandAdmission::Write(write) => {
+                    Ok(ResidentPortSettlementPlan::Write {
+                        outcome: write.outcome,
+                        suspended: write.suspended,
+                        return_role,
+                    })
+                }
+            }
+        }
+        ResidentPortCall::Control {
+            port,
+            operation,
+            data,
+        } => crate::port_control_identity(&port, operation, data, table)
+            .map(|bytes| ResidentPortSettlementPlan::Build(ResidentPortBuildPlan::Control(bytes)))
+            .map_err(|error| match error {
+                ResidentPortControlError::Badarg => ResidentPortCallError::Badarg,
+                ResidentPortControlError::SystemLimit => ResidentPortCallError::SystemLimit,
+            }),
+        ResidentPortCall::Info {
+            port,
+            item,
+            registered_name,
+        } => table
+            .selected_port_info_plan(&port, item, registered_name)
+            .map(ResidentPortSettlementPlan::Build)
+            .map_err(identity_error),
+        ResidentPortCall::GetData { port } => table
+            .selected_port_data_plan(&port)
+            .map_err(identity_error)?
+            .map(ResidentPortSettlementPlan::Build)
+            .ok_or(ResidentPortCallError::Badarg),
+        ResidentPortCall::Close { port } => Ok(ResidentPortSettlementPlan::Effect(
+            ResidentPortEffectPlan::Close { port },
+        )),
+        ResidentPortCall::Connect { port, new_owner } => Ok(ResidentPortSettlementPlan::Effect(
+            ResidentPortEffectPlan::Connect { port, new_owner },
+        )),
+        ResidentPortCall::SetData { port, source } => Ok(ResidentPortSettlementPlan::Effect(
+            ResidentPortEffectPlan::SetData { port, source },
+        )),
+        ResidentPortCall::Send {
+            port,
+            sender,
+            operation,
+            return_value,
+        } => Ok(ResidentPortSettlementPlan::Effect(
+            ResidentPortEffectPlan::Send {
+                port,
+                sender,
+                operation,
+                return_value,
+            },
+        )),
+        ResidentPortCall::Monitor {
+            port,
+            registered_name,
+        } => Ok(ResidentPortSettlementPlan::Effect(
+            ResidentPortEffectPlan::Monitor {
+                port,
+                registered_name,
+            },
+        )),
+        ResidentPortCall::Demonitor { reference, options } => {
+            Ok(ResidentPortSettlementPlan::Effect(
+                ResidentPortEffectPlan::Demonitor { reference, options },
+            ))
+        }
+        ResidentPortCall::Unlink { port } => Ok(ResidentPortSettlementPlan::Effect(
+            ResidentPortEffectPlan::Unlink { port },
+        )),
+        ResidentPortCall::Exit { port, reason } => Ok(ResidentPortSettlementPlan::Effect(
+            ResidentPortEffectPlan::Exit { port, reason },
+        )),
+    }
+}

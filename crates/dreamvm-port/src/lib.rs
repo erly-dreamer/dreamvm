@@ -93,15 +93,58 @@ pub mod ops;
 mod port;
 mod port_id;
 pub mod ram_file;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected;
 mod table;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use ip_tracer::SelectedEncodedTraceAdmission;
 pub use ip_tracer::{IpTracerPort, OP_BINARY, OP_DROP, frame_binary, frame_drop};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use ops::{BangOpResult, dispatch_bang_op, port_connected_message};
-pub use port::{PacketMode, Port, PortConfig, PortMessage, PortWrite, SpawnIo};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use ops::{
+    PreparedOwnedPortExit, PreparedPortLinkExit, SelectedCommittedPortExit,
+    SelectedPortExitPreparation, SelectedPortExitRejection, open_port_selected,
+    port_command_owned_policy, port_control_identity, port_unlink_identity,
+    prepare_port_exit_owned,
+};
+pub use port::{
+    BusyLimits, Direction, PacketMode, Port, PortConfig, PortMessage, PortWrite, SpawnIo,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use port::{
+    PortWriteCompletion, SelectedPortWriteError, SelectedPortWriteOutcome, SelectedPortWriteReturn,
+};
 pub use port_id::PortIdGenerator;
 pub use ram_file::{RamFilePort, RamReply};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use selected::{
+    ResidentPortBang, ResidentPortBuildPlan, ResidentPortCall, ResidentPortCallError,
+    ResidentPortCommandAdmission, ResidentPortCommandError, ResidentPortCommandPolicy,
+    ResidentPortControlError, ResidentPortDemonitorOptions, ResidentPortEffectPlan,
+    ResidentPortInfoItem, ResidentPortInfoSnapshot, ResidentPortOpen, ResidentPortOpenError,
+    ResidentPortReturnRole, ResidentPortSendReturn, ResidentPortSettlementPlan,
+    decode_owned_port_command_policy, decode_owned_port_iodata, decode_owned_port_open,
+    invoke_resident_port_call, prepare_selected_busy_port_plan, prepare_selected_port_message_plan,
+    prepare_selected_port_monitor_down_plan, validate_owned_port_send_options,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use table::{
+    GuardedBusyPortSuspends, GuardedPortDeliveries, GuardedPortMonitorDowns, PortInfoSnapshot,
+    PreparedPortCommand, PreparedPortConnect, PreparedPortDataSet, PreparedPortDemonitor,
+    PreparedPortMonitor, PreparedPortMonitorNoproc, PreparedPortOpenCommit,
+    PreparedPortOpenIdentity, PreparedPortRamCommand, PreparedPortUnlink, SelectedClosedPort,
+    SelectedPortCommandPreparation, SelectedPortDataPreparation, SelectedPortDataSet,
+    SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery, SelectedPortRemoval,
+};
 pub use table::{
     PortDownObject, PortIdentityError, PortMonitor, PortMonitorDown, PortSnapshot, PortTable,
 };

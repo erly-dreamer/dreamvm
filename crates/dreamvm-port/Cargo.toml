@@ -12,7 +12,10 @@ default = []
 # The scheduler selects this for the complete process-owned term stack.
 term-heap-kernel-migration = [
     "dreamvm-bif-inet/term-heap-kernel-migration",
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-etf/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
+    "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-term/term-heap-kernel-migration",
 ]
 

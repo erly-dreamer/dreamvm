@@ -44,6 +44,33 @@ use crate::async_bif;
 use crate::cancel::{CancelOnDrop, CancelToken};
 use crate::socket_delivery::{self, SocketDeliveryWaker};
 
+/// Selected admission of one host-valued asynchronous operation.
+///
+/// Off a scheduler slot the host result remains a plain value. On a slot the
+/// future owns only host state and rejoins the process through one
+/// destination-scoped [`ResumeRecipe`]. No process-local term crosses either
+/// branch.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "an admitted host operation must complete or install its trap"]
+pub enum SelectedTrapAdmission<T> {
+    /// The off-slot driver completed synchronously with host data.
+    Immediate(T),
+    /// The attributed call parked with one destination-scoped completion.
+    Trap(dreamvm_error::TrapFuture),
+}
+
+/// Rootless rejection before a selected host trap owns a process wait.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum SelectedTrapAdmissionError {
+    /// The caller has no current Tokio runtime to drive the operation.
+    NoRuntime,
+    /// The off-slot driver thread could not be allocated.
+    Storage,
+}
+
 /// A process-attributed send staged while a trap builds its completion.
 ///
 /// The scheduler drains these sends immediately after polling the trap, while
@@ -398,6 +425,24 @@ where
     B: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
     D: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
 {
+    NativeOutcome::Trap(finish_slot_resume_future(
+        slot, producer, guard, build, dead,
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn finish_slot_resume_future<T, B, D>(
+    slot: Arc<Mutex<Option<T>>>,
+    producer: TrapProducer,
+    guard: Option<CancelOnDrop>,
+    build: B,
+    dead: D,
+) -> dreamvm_error::TrapFuture
+where
+    T: Send + 'static,
+    B: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+    D: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+{
     let mut build = Some(build);
     let mut dead = Some(dead);
     let trap: dreamvm_error::TrapFuture = Box::pin(std::future::poll_fn(move |_cx| {
@@ -418,7 +463,79 @@ where
             SlotPoll::Pending => Poll::Pending,
         }
     }));
-    NativeOutcome::Trap(trap)
+    trap
+}
+
+/// Drive one selected async operation without constructing an off-slot term.
+///
+/// The scheduler-attributed branch owns a destination-scoped trap. The
+/// off-slot branch returns the exact plain host result, including the
+/// caller-provided dead-driver fallback, so a lexical adapter can choose its
+/// terminal without creating a compatibility [`Term`] first.
+///
+/// # Errors
+///
+/// Returns [`SelectedTrapAdmissionError::NoRuntime`] when no Tokio runtime is
+/// current, or [`SelectedTrapAdmissionError::Storage`] when the off-slot
+/// driver thread cannot be created.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn trap_future_resume_host<F, T, DeadHost, Build, Dead>(
+    io: F,
+    off_slot_dead: DeadHost,
+    build: Build,
+    dead: Dead,
+) -> Result<SelectedTrapAdmission<T>, SelectedTrapAdmissionError>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+    DeadHost: FnOnce() -> T,
+    Build: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+    Dead: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+{
+    let handle =
+        tokio::runtime::Handle::try_current().map_err(|_| SelectedTrapAdmissionError::NoRuntime)?;
+
+    if async_bif::owning_pid_attribution().is_some() {
+        let wake = socket_delivery::waker();
+        let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+        let store = Arc::clone(&slot);
+        let join_handle = handle.spawn(async move {
+            let data = io.await;
+            store_and_wake(&store, &wake, data);
+        });
+        tracing::trace!(target: "dreamvm_resources::trap", "host_trap_future_resume_armed");
+        return Ok(SelectedTrapAdmission::Trap(finish_slot_resume_future(
+            slot,
+            TrapProducer::Tokio(join_handle),
+            None,
+            build,
+            dead,
+        )));
+    }
+
+    assert_off_scheduler_slot();
+    let driver = std::thread::Builder::new()
+        .name("dream-native-trap".to_owned())
+        .spawn(move || handle.block_on(io))
+        .map_err(|error| {
+            tracing::warn!(
+                target: "dreamvm_resources::trap",
+                ?error,
+                "could not start the selected host-valued off-slot future driver"
+            );
+            SelectedTrapAdmissionError::Storage
+        })?;
+    match driver.join() {
+        Ok(data) => Ok(SelectedTrapAdmission::Immediate(data)),
+        Err(_) => {
+            tracing::warn!(
+                target: "dreamvm_resources::trap",
+                "selected host-valued off-slot driver ended without a result"
+            );
+            Ok(SelectedTrapAdmission::Immediate(off_slot_dead()))
+        }
+    }
 }
 
 /// Drive an async future as a trap, keeping host work separate from term
@@ -1260,6 +1377,19 @@ mod resume_tests {
         dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
     }
 
+    #[test]
+    fn selected_host_admission_returns_plain_off_slot_data() {
+        use std::sync::OnceLock;
+        static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        let runtime = RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("test runtime"));
+        let _guard = runtime.enter();
+
+        let admitted =
+            trap_future_resume_host(async { 42_u32 }, || 7_u32, |_| return_ok(), return_ok)
+                .expect("off-slot host operation");
+        assert!(matches!(admitted, SelectedTrapAdmission::Immediate(42)));
+    }
+
     async fn await_completion(outcome: NativeOutcome) -> TrapCompletion {
         let NativeOutcome::Trap(mut completion) = outcome else {
             panic!("an attributed blocking call must park")
@@ -1432,7 +1562,7 @@ mod resume_tests {
             .split("fn finish_slot_resume_trap")
             .nth(1)
             .expect("selected completion holder")
-            .split("/// Drive an async future")
+            .split("/// Drive one selected async operation")
             .next()
             .expect("selected completion holder end");
 

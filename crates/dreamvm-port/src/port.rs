@@ -46,9 +46,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 use command_fds::{CommandFdExt, FdMapping};
-use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+use dreamvm_error::Exception;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::NativeOutcome;
 use dreamvm_resources::env_store::EnvStore;
 use dreamvm_resources::io_accounting::IoAccounting;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 #[cfg(unix)]
 use std::os::fd::AsFd;
@@ -181,16 +187,22 @@ impl Default for BusyLimits {
 ///   suspended on the port (`erts_suspend(p, ERTS_PROC_LOCK_MAIN, pt)`) and the
 ///   send yields.
 ///
-/// DREAM cannot read that distinction back out of a [`NativeOutcome`], because
-/// every write on a scheduler slot returns `NativeOutcome::Trap` whether or not
-/// the port was busy: the trap is the *write*, not the *suspend*. Carrying the
-/// answer explicitly is what lets `Port ! {Owner, {command, Data}}` discard the
-/// trap for an accepted command and park the sender on a busy one.
+/// The default runtime cannot read that distinction back out of a
+/// [`dreamvm_error::NativeOutcome`], and the selected runtime's host-valued
+/// admission has the same ambiguity: every write on a scheduler slot traps
+/// whether or not the port was busy. The trap is the *write*, not the
+/// *suspend*. Carrying the answer explicitly is what lets
+/// `Port ! {Owner, {command, Data}}` discard the trap for an accepted command
+/// and park the sender on a busy one.
 pub struct PortWrite {
     /// The write outcome. `NativeOutcome::Trap` on a scheduler slot (the write
     /// runs on its own spawned task, so dropping the trap does not cancel it),
     /// `NativeOutcome::Return` off-slot.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub outcome: NativeOutcome,
+    /// Host-valued immediate completion or destination-scoped trap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub outcome: SelectedPortWriteOutcome,
     /// OTP's `ERTS_PORT_OP_BUSY`: the port was already busy at the single
     /// busy-flag read that governs this command, so its sender must suspend on
     /// the port. That read is taken once, before the command's iodata is
@@ -199,17 +211,159 @@ pub struct PortWrite {
     pub suspended: bool,
 }
 
+/// Dormant selected OS-port write prepared before lexical trap publication.
+///
+/// The host worker is admitted but waits on a private start latch. Dropping
+/// this value leaves queue accounting, busy state, stdin, and byte counters
+/// untouched. After the scheduler installs the exact pending trap and commits
+/// its continuation, [`Self::commit`] publishes the queue edge and releases
+/// the worker without another allocation point.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared selected port write must install or retire its trap"]
+pub(crate) struct PreparedSelectedPortWrite {
+    future: Option<dreamvm_error::TrapFuture>,
+    start: Option<oneshot::Sender<()>>,
+    io_accounting: Arc<IoAccounting>,
+    out_queue_bytes: Arc<AtomicU64>,
+    busy: Arc<AtomicBool>,
+    limits: BusyLimits,
+    queued_len: u64,
+    payload_len: usize,
+    already_busy: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSelectedPortWrite {
+    /// Withdraw the destination-scoped trap before the write can start.
+    pub(crate) fn take_trap(&mut self) -> dreamvm_error::TrapFuture {
+        self.future
+            .take()
+            .expect("one prepared selected write owns one trap")
+    }
+
+    /// Replace the command completion with one exact lexical send value.
+    pub(crate) fn take_return_trap(
+        &mut self,
+        return_value: SelectedPortWriteReturn,
+    ) -> dreamvm_error::TrapFuture {
+        let completion = self.take_trap();
+        Box::pin(async move {
+            let _host_completion = completion.await;
+            dreamvm_error::TrapCompletion::Resume(return_value.into_resume_recipe())
+        })
+    }
+
+    /// Publish queue/accounting state and release the already-admitted worker.
+    pub(crate) fn commit(mut self) {
+        debug_assert!(self.future.is_none());
+        self.io_accounting.record_output(self.payload_len);
+        if !self.already_busy {
+            let queued = self
+                .out_queue_bytes
+                .fetch_add(self.queued_len, Ordering::AcqRel)
+                + self.queued_len;
+            if !self.limits.is_disabled() && queued > self.limits.high {
+                self.busy.store(true, Ordering::Release);
+            }
+        }
+        let start = self
+            .start
+            .take()
+            .expect("one prepared selected write releases its worker once");
+        let _ = start.send(());
+    }
+}
+
+/// Selected completion authority for one port write.
+///
+/// Direct `port_command` calls observe the host completion. A port-targeted
+/// send instead returns its lexical message or fixed atom even when a busy
+/// write parks, so that exact return source moves into the trap recipe.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum SelectedPortWriteOutcome {
+    /// `port_command` observes the child-input completion.
+    Command(dreamvm_resources::native_trap::SelectedTrapAdmission<PortWriteCompletion>),
+    /// A send returns one source selected before the write starts.
+    Return(dreamvm_resources::native_trap::SelectedTrapAdmission<SelectedPortWriteReturn>),
+}
+
+/// Exact selected return source retained across a busy port write.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum SelectedPortWriteReturn {
+    /// Rootless fixed atom, for example `ok` from `send/3`.
+    Atom(erly_symbols::Atom),
+    /// Immutable lexical message returned by `send/2` or the send opcode.
+    Owned(OwnedTerm),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum SelectedPortWriteError {
+    /// The port identity, packet shape, or write capability is invalid.
+    Badarg,
+    /// Exact storage or host trap admission failed before publication.
+    SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<dreamvm_resources::native_trap::SelectedTrapAdmissionError> for SelectedPortWriteError {
+    fn from(error: dreamvm_resources::native_trap::SelectedTrapAdmissionError) -> Self {
+        match error {
+            dreamvm_resources::native_trap::SelectedTrapAdmissionError::NoRuntime => Self::Badarg,
+            dreamvm_resources::native_trap::SelectedTrapAdmissionError::Storage => {
+                Self::SystemLimit
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+type PortWriteFailure = SelectedPortWriteError;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type PortWriteFailure = Exception;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedPortWriteReturn {
+    fn into_resume_recipe(self) -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+        match self {
+            Self::Atom(atom) => dreamvm_error::resume::return_build(move |builder| {
+                let result = builder.atom(atom)?;
+                builder.select_result(result)
+            }),
+            Self::Owned(source) => dreamvm_error::resume::return_owned(source),
+        }
+    }
+}
+
 /// Process-independent result of one child-input write.
 ///
 /// The selected trap producer may cross a scheduler boundary, so it carries
 /// this host value instead of constructing a process-local [`Term`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PortWriteCompletion {
     Success,
     Error,
 }
 
+/// Process-independent result of one selected child-input write.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum PortWriteCompletion {
+    /// The port accepted and flushed the command.
+    Success,
+    /// The port closed or the command descriptor rejected the write.
+    Error,
+}
+
 impl PortWriteCompletion {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn into_term(self) -> Term {
         let name = match self {
             Self::Success => "true",
@@ -442,6 +596,8 @@ pub enum PortMessage {
     ExitStatus(i32),
     /// Port was closed (port_close/1 or owner exit).
     Closed,
+    /// Bang-op ownership transfer acknowledgement `{Port, connected}`.
+    Connected,
     /// The port terminated on natural EOF (no `eof` option).
     ///
     /// Both producers are clean-EOF paths and therefore always mean the atom
@@ -622,6 +778,13 @@ pub struct Port {
     /// DREAM parks the senders as async traps awaiting this `Notify` rather
     /// than moving them through a per-port `ErtsProcList`.
     pub busy_notify: Arc<Notify>,
+
+    /// Command-side close gate shared with writers waiting on a busy port.
+    ///
+    /// Explicit or owner close sets the gate before waking waiters. A command
+    /// that had not yet entered the output queue then completes as an error
+    /// without enqueueing after the destructive close boundary.
+    command_closed: Arc<AtomicBool>,
 }
 
 impl Port {
@@ -902,6 +1065,7 @@ impl Port {
         let out_queue_bytes = Arc::new(AtomicU64::new(0));
         let busy = Arc::new(AtomicBool::new(false));
         let busy_notify = Arc::new(Notify::new());
+        let command_closed = Arc::new(AtomicBool::new(false));
 
         // Spawn the stdout-reader task.
         //
@@ -1040,6 +1204,7 @@ impl Port {
                 out_queue_bytes,
                 busy,
                 busy_notify,
+                command_closed,
             });
         }
 
@@ -1062,6 +1227,7 @@ impl Port {
             out_queue_bytes,
             busy,
             busy_notify,
+            command_closed,
         })
     }
 
@@ -1231,6 +1397,7 @@ impl Port {
             out_queue_bytes: Arc::new(AtomicU64::new(0)),
             busy: Arc::new(AtomicBool::new(false)),
             busy_notify: Arc::new(Notify::new()),
+            command_closed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1350,23 +1517,241 @@ impl Port {
     ///
     /// Returns `Exception::badarg` if the payload is too large for the packet
     /// header width.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn write(&mut self, data: &[u8]) -> Result<PortWrite, Exception> {
         let already_busy = self.read_busy_flag();
         self.io_accounting.record_output(data.len());
         let payload_len = data.len();
         let framed = frame_packet_output(self.packet, data)?;
-        self.write_framed(framed, payload_len, already_busy)
+        let result = self.write_framed(framed, payload_len, already_busy);
+        result
     }
 
-    /// Write an owned payload without copying it on the port-command hot path.
+    /// Copy and write a borrowed selected payload without a legacy exception.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn write(&mut self, data: &[u8]) -> Result<PortWrite, SelectedPortWriteError> {
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(data.len())
+            .map_err(|_| SelectedPortWriteError::SystemLimit)?;
+        owned.extend_from_slice(data);
+        self.write_owned(owned)
+    }
+
+    /// Write an owned default payload without copying it on the hot path.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn write_owned(&mut self, data: Vec<u8>) -> Result<PortWrite, Exception> {
         let already_busy = self.read_busy_flag();
+        self.write_owned_with_busy_snapshot(data, already_busy)
+    }
+
+    /// Write an owned selected payload without a process-local error value.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn write_owned(
+        &mut self,
+        data: Vec<u8>,
+    ) -> Result<PortWrite, SelectedPortWriteError> {
+        let already_busy = self.read_busy_flag();
+        self.write_owned_with_busy_snapshot(data, already_busy)
+    }
+
+    /// Snapshot the selected busy edge before applying `nosuspend`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_busy_snapshot(&self) -> bool {
+        self.read_busy_flag()
+    }
+
+    /// Write owned bytes using one already-observed busy state.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub(crate) fn write_owned_with_busy_snapshot(
+        &mut self,
+        data: Vec<u8>,
+        already_busy: bool,
+    ) -> Result<PortWrite, Exception> {
         // OTP attributes the command payload when it enters the port command
         // path, before the possibly-off-thread OS write completes.
         self.io_accounting.record_output(data.len());
         let payload_len = data.len();
         let framed = frame_packet_output_owned(self.packet, data)?;
+        let result = self.write_framed(framed, payload_len, already_busy);
+        result
+    }
+
+    /// Write selected bytes using one already-observed busy state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn write_owned_with_busy_snapshot(
+        &mut self,
+        data: Vec<u8>,
+        already_busy: bool,
+    ) -> Result<PortWrite, SelectedPortWriteError> {
+        let payload_len = data.len();
+        let framed = frame_packet_output_owned_selected(self.packet, data)?;
+        self.io_accounting.record_output(payload_len);
         self.write_framed(framed, payload_len, already_busy)
+    }
+
+    /// Prepare an OS-port write whose worker remains dormant until commit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_owned_with_busy_snapshot(
+        &self,
+        data: Vec<u8>,
+        already_busy: bool,
+    ) -> Result<PreparedSelectedPortWrite, SelectedPortWriteError> {
+        if dreamvm_resources::async_bif::owning_pid_attribution().is_none() {
+            return Err(SelectedPortWriteError::SystemLimit);
+        }
+        let payload_len = data.len();
+        let framed = frame_packet_output_owned_selected(self.packet, data)?;
+        let queued_len = framed.len() as u64;
+        let limits = self.busy_limits;
+        let stdin = Arc::clone(&self.stdin);
+        let bytes_out = Arc::clone(&self.bytes_out);
+        let out_queue_bytes = Arc::clone(&self.out_queue_bytes);
+        let busy = Arc::clone(&self.busy);
+        let commit_out_queue_bytes = Arc::clone(&self.out_queue_bytes);
+        let commit_busy = Arc::clone(&self.busy);
+        let commit_io_accounting = Arc::clone(&self.io_accounting);
+        let busy_notify = Arc::clone(&self.busy_notify);
+        let command_closed = Arc::clone(&self.command_closed);
+        let (start, ready) = oneshot::channel();
+        let future = async move {
+            if ready.await.is_err() {
+                return PortWriteCompletion::Error;
+            }
+            if already_busy {
+                loop {
+                    let notified = busy_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if command_closed.load(Ordering::Acquire) {
+                        return PortWriteCompletion::Error;
+                    }
+                    if !busy.load(Ordering::Acquire) {
+                        break;
+                    }
+                    notified.await;
+                }
+                if command_closed.load(Ordering::Acquire) {
+                    return PortWriteCompletion::Error;
+                }
+                let queued = out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
+                if !limits.is_disabled() && queued > limits.high {
+                    busy.store(true, Ordering::Release);
+                }
+            }
+
+            let mut guard = stdin.lock().await;
+            let result = match guard.as_mut() {
+                None => PortWriteCompletion::Error,
+                Some(stdin) => match stdin.write_all(&framed).await {
+                    Ok(()) => match stdin.flush().await {
+                        Ok(()) => {
+                            bytes_out.fetch_add(payload_len as u64, Ordering::Relaxed);
+                            PortWriteCompletion::Success
+                        }
+                        Err(_) => {
+                            *guard = None;
+                            PortWriteCompletion::Error
+                        }
+                    },
+                    Err(_) => {
+                        *guard = None;
+                        PortWriteCompletion::Error
+                    }
+                },
+            };
+            let remaining = out_queue_bytes
+                .fetch_sub(queued_len, Ordering::AcqRel)
+                .saturating_sub(queued_len);
+            if !limits.is_disabled()
+                && remaining <= limits.low
+                && busy.swap(false, Ordering::AcqRel)
+            {
+                busy_notify.notify_waiters();
+            }
+            result
+        };
+        let admission = dreamvm_resources::native_trap::trap_future_resume_host(
+            future,
+            || PortWriteCompletion::Error,
+            |completion| match completion {
+                PortWriteCompletion::Success => dreamvm_error::resume::return_build(|builder| {
+                    let result = builder.atom(erly_symbols::Atom::known("true"))?;
+                    builder.select_result(result)
+                }),
+                PortWriteCompletion::Error => selected_port_command_badarg_recipe(),
+            },
+            selected_port_command_badarg_recipe,
+        )
+        .map_err(SelectedPortWriteError::from)?;
+        let future = match admission {
+            dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(future) => future,
+            dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(_) => {
+                unreachable!("a scheduler-attributed prepared write always traps")
+            }
+        };
+        Ok(PreparedSelectedPortWrite {
+            future: Some(future),
+            start: Some(start),
+            io_accounting: commit_io_accounting,
+            out_queue_bytes: commit_out_queue_bytes,
+            busy: commit_busy,
+            limits,
+            queued_len,
+            payload_len,
+            already_busy,
+        })
+    }
+
+    /// Write owned bytes while retaining an exact selected send return.
+    #[cfg(all(feature = "term-heap-kernel-migration", test))]
+    pub(crate) fn write_owned_return(
+        &mut self,
+        data: Vec<u8>,
+        return_value: SelectedPortWriteReturn,
+    ) -> Result<PortWrite, (SelectedPortWriteError, SelectedPortWriteReturn)> {
+        let already_busy = self.read_busy_flag();
+        self.write_owned_return_with_busy_snapshot(data, return_value, already_busy)
+    }
+
+    /// Write owned bytes while retaining a selected return under one busy read.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn write_owned_return_with_busy_snapshot(
+        &mut self,
+        data: Vec<u8>,
+        return_value: SelectedPortWriteReturn,
+        already_busy: bool,
+    ) -> Result<PortWrite, (SelectedPortWriteError, SelectedPortWriteReturn)> {
+        let payload_len = data.len();
+        let framed = match frame_packet_output_owned_selected(self.packet, data) {
+            Ok(framed) => framed,
+            Err(error) => return Err((error, return_value)),
+        };
+        self.io_accounting.record_output(payload_len);
+        let write = match self.write_framed(framed, payload_len, already_busy) {
+            Ok(write) => write,
+            Err(error) => return Err((error, return_value)),
+        };
+        let SelectedPortWriteOutcome::Command(admission) = write.outcome else {
+            unreachable!("the host-only write cannot already retain a send return")
+        };
+        let outcome = match admission {
+            dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(_completion) => {
+                dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(return_value)
+            }
+            dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(completion) => {
+                let future: dreamvm_error::TrapFuture = Box::pin(async move {
+                    let _host_only = completion.await;
+                    dreamvm_error::TrapCompletion::Resume(return_value.into_resume_recipe())
+                });
+                dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(future)
+            }
+        };
+        Ok(PortWrite {
+            outcome: SelectedPortWriteOutcome::Return(outcome),
+            suspended: write.suspended,
+        })
     }
 
     /// The ONE busy-flag read that governs a single command.
@@ -1393,7 +1778,7 @@ impl Port {
         framed: Vec<u8>,
         payload_len: usize,
         already_busy: bool,
-    ) -> Result<PortWrite, Exception> {
+    ) -> Result<PortWrite, PortWriteFailure> {
         let queued_len = framed.len() as u64;
 
         let limits = self.busy_limits;
@@ -1430,6 +1815,7 @@ impl Port {
         let out_queue_bytes = Arc::clone(&self.out_queue_bytes);
         let busy = Arc::clone(&self.busy);
         let busy_notify = Arc::clone(&self.busy_notify);
+        let command_closed = Arc::clone(&self.command_closed);
         let fut = async move {
             // Chunk 2 -- suspend the sender on a busy port. This is DREAM's
             // analogue of OTP's `erts_suspend(BIF_P, .., prt)`: the process parks
@@ -1443,10 +1829,16 @@ impl Port {
                     let notified = busy_notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
+                    if command_closed.load(Ordering::Acquire) {
+                        return PortWriteCompletion::Error;
+                    }
                     if !busy.load(Ordering::Acquire) {
                         break;
                     }
                     notified.await;
+                }
+                if command_closed.load(Ordering::Acquire) {
+                    return PortWriteCompletion::Error;
                 }
                 // Un-busied: enqueue the retried command now (case (b) tail).
                 let q_after = out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
@@ -1518,21 +1910,23 @@ impl Port {
         let outcome = dreamvm_bif_inet::trap_io_build(fut, PortWriteCompletion::into_term)?;
 
         #[cfg(feature = "term-heap-kernel-migration")]
-        let outcome = dreamvm_bif_inet::trap_io(
-            fut,
-            PortWriteCompletion::into_term,
-            |completion, builder| {
-                let result = match completion {
+        let outcome = SelectedPortWriteOutcome::Command(
+            dreamvm_resources::native_trap::trap_future_resume_host(
+                fut,
+                || PortWriteCompletion::Error,
+                |completion| match completion {
                     PortWriteCompletion::Success => {
-                        builder.atom(erly_symbols::Atom::known("true"))?
+                        dreamvm_error::resume::return_build(move |builder| {
+                            let result = builder.atom(erly_symbols::Atom::known("true"))?;
+                            builder.select_result(result)
+                        })
                     }
-                    PortWriteCompletion::Error => {
-                        builder.atom(erly_symbols::Atom::known("error"))?
-                    }
-                };
-                builder.select_result(result)
-            },
-        )?;
+                    PortWriteCompletion::Error => selected_port_command_badarg_recipe(),
+                },
+                selected_port_command_badarg_recipe,
+            )
+            .map_err(SelectedPortWriteError::from)?,
+        );
 
         Ok(PortWrite {
             outcome,
@@ -1570,6 +1964,9 @@ impl Port {
     /// would freeze every other BEAM process while the OS reaps the child.
     pub fn close(&mut self, handle: &tokio::runtime::Handle) {
         self.closed = true;
+        self.command_closed.store(true, Ordering::Release);
+        self.busy.store(false, Ordering::Release);
+        self.busy_notify.notify_waiters();
         if let Some(close_tx) = self.close_tx.take() {
             let (data_closed_tx, data_closed_rx) = oneshot::channel();
             if close_tx.send(data_closed_tx).is_ok() {
@@ -1636,6 +2033,14 @@ impl Port {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_port_command_badarg_recipe() -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+    dreamvm_error::resume::raise_build(dreamvm_error::Class::Error, |builder| {
+        let reason = builder.atom(erly_symbols::Atom::known("badarg"))?;
+        builder.select_result(reason)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Packet-mode stdin framing
 // ---------------------------------------------------------------------------
@@ -1646,12 +2051,14 @@ impl Port {
 /// length header. `Raw` and `Line` modes write the payload unframed. A payload
 /// whose length does not fit the header width returns `badarg` (OTP fails the
 /// port with `EINVAL`; see [`Port::write`] for the deviation note).
+#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 fn frame_packet_output(mode: PacketMode, payload: &[u8]) -> Result<Vec<u8>, Exception> {
     frame_packet_output_owned(mode, payload.to_vec())
 }
 
 /// Frame an owned payload in place, retaining its allocation when capacity
 /// permits and always retaining it for raw and line modes.
+#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 fn frame_packet_output_owned(mode: PacketMode, mut payload: Vec<u8>) -> Result<Vec<u8>, Exception> {
     let pb = match mode {
         PacketMode::Raw | PacketMode::Line(_) => return Ok(payload),
@@ -1673,6 +2080,37 @@ fn frame_packet_output_owned(mode: PacketMode, mut payload: Vec<u8>) -> Result<V
     // Big-endian header: the low `pb` bytes of the 32-bit length.
     let be = (len as u32).to_be_bytes();
     payload.reserve(pb);
+    payload.resize(len + pb, 0);
+    payload.copy_within(..len, pb);
+    payload[..pb].copy_from_slice(&be[4 - pb..]);
+    Ok(payload)
+}
+
+/// Prepare selected packet framing before output accounting changes.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn frame_packet_output_owned_selected(
+    mode: PacketMode,
+    mut payload: Vec<u8>,
+) -> Result<Vec<u8>, SelectedPortWriteError> {
+    let pb = match mode {
+        PacketMode::Raw | PacketMode::Line(_) => return Ok(payload),
+        PacketMode::N1 => 1_usize,
+        PacketMode::N2 => 2,
+        PacketMode::N4 => 4,
+    };
+    let len = payload.len();
+    let max = match pb {
+        1 => 0xff,
+        2 => 0xffff,
+        _ => u32::MAX as usize,
+    };
+    if len > max {
+        return Err(SelectedPortWriteError::Badarg);
+    }
+    payload
+        .try_reserve_exact(pb)
+        .map_err(|_| SelectedPortWriteError::SystemLimit)?;
+    let be = (len as u32).to_be_bytes();
     payload.resize(len + pb, 0);
     payload.copy_within(..len, pb);
     payload[..pb].copy_from_slice(&be[4 - pb..]);
@@ -3185,14 +3623,26 @@ mod tests {
         };
         dreamvm_resources::async_bif::clear_current_pid();
 
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let trapped_without_suspend = matches!(
+            out,
+            Ok(PortWrite {
+                outcome: NativeOutcome::Trap(_),
+                suspended: false
+            })
+        );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let trapped_without_suspend = matches!(
+            out,
+            Ok(PortWrite {
+                outcome: SelectedPortWriteOutcome::Command(
+                    dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(_)
+                ),
+                suspended: false
+            })
+        );
         assert!(
-            matches!(
-                out,
-                Ok(PortWrite {
-                    outcome: NativeOutcome::Trap(_),
-                    suspended: false
-                })
-            ),
+            trapped_without_suspend,
             "an on-slot write to a NON-busy port must trap for the write itself \
              and report OTP's ERTS_PORT_OP_DONE, not a suspend"
         );
@@ -3205,6 +3655,116 @@ mod tests {
             port.is_busy(),
             "queueing 8 bytes past a high watermark of 2 must busy the port"
         );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_send_write_returns_exact_source_off_slot() {
+        let handle = local_handle();
+        let cfg = PortConfig {
+            binary_mode: true,
+            ..Default::default()
+        };
+        let mut port = Port::open_fd_streams(
+            tokio::io::empty(),
+            Box::new(tokio::io::sink()),
+            &cfg,
+            make_port_id(42),
+            test_owner(),
+            &handle,
+            Arc::new(Notify::new()),
+        );
+        let source = OwnedTerm::portable_atom(erly_symbols::Atom::known("exact_message"));
+        let write = match {
+            let _guard = handle.enter();
+            port.write_owned_return(vec![1, 2, 3], SelectedPortWriteReturn::Owned(source))
+        } {
+            Ok(write) => write,
+            Err(_) => panic!("off-slot sink write rejected"),
+        };
+        let SelectedPortWriteOutcome::Return(
+            dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(
+                SelectedPortWriteReturn::Owned(source),
+            ),
+        ) = write.outcome
+        else {
+            panic!("off-slot send write must return its retained source");
+        };
+        assert_eq!(
+            source.as_portable_atom().map(erly_symbols::Atom::as_str),
+            Some("exact_message")
+        );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_send_write_rejection_returns_exact_source() {
+        let handle = local_handle();
+        let cfg = PortConfig {
+            binary_mode: true,
+            packet: PacketMode::N1,
+            ..Default::default()
+        };
+        let mut port = Port::open_fd_streams(
+            tokio::io::empty(),
+            Box::new(tokio::io::sink()),
+            &cfg,
+            make_port_id(40),
+            test_owner(),
+            &handle,
+            Arc::new(Notify::new()),
+        );
+        let source = OwnedTerm::portable_atom(erly_symbols::Atom::known("retained"));
+        let Err((error, SelectedPortWriteReturn::Owned(source))) = port.write_owned_return(
+            vec![0; usize::from(u8::MAX) + 1],
+            SelectedPortWriteReturn::Owned(source),
+        ) else {
+            panic!("packet overflow must reject with its exact return source");
+        };
+        assert_eq!(error, SelectedPortWriteError::Badarg);
+        assert_eq!(
+            source.as_portable_atom().map(erly_symbols::Atom::as_str),
+            Some("retained")
+        );
+        assert_eq!(port.bytes_out.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_busy_send_write_installs_owned_return_trap() {
+        let (handle, mut port) = busy_sink_port(39);
+        dreamvm_resources::async_bif::set_current_pid(test_owner());
+        let write = {
+            let _guard = handle.enter();
+            port.write_owned_return(
+                b"hi".to_vec(),
+                SelectedPortWriteReturn::Owned(OwnedTerm::portable_atom(
+                    erly_symbols::Atom::known("parked_message"),
+                )),
+            )
+        };
+        dreamvm_resources::async_bif::clear_current_pid();
+        let write = match write {
+            Ok(write) => write,
+            Err(_) => panic!("busy send write rejected before trap admission"),
+        };
+        assert!(write.suspended);
+        let SelectedPortWriteOutcome::Return(
+            dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(future),
+        ) = write.outcome
+        else {
+            panic!("busy selected send must own its return through the trap");
+        };
+
+        port.close(&handle);
+        assert!(matches!(
+            handle
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(2), future).await
+                })
+                .expect("close must settle the retained send return"),
+            dreamvm_error::TrapCompletion::Resume(_)
+        ));
     }
 
     #[test]
@@ -3293,8 +3853,16 @@ mod tests {
             write.suspended,
             "a write that finds the port busy must report OTP's ERTS_PORT_OP_BUSY"
         );
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let NativeOutcome::Trap(fut) = write.outcome else {
             panic!("expected a Trap future for the suspended sender");
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let SelectedPortWriteOutcome::Command(
+            dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(fut),
+        ) = write.outcome
+        else {
+            panic!("expected a selected Trap future for the suspended sender");
         };
 
         let outcome = handle.block_on(async {
@@ -3323,8 +3891,16 @@ mod tests {
             port.write(b"hi")
         };
         dreamvm_resources::async_bif::clear_current_pid();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let NativeOutcome::Trap(fut) = trap.expect("on-slot write must trap").outcome else {
             panic!("expected a Trap future for the suspended sender");
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let SelectedPortWriteOutcome::Command(
+            dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(fut),
+        ) = trap.expect("on-slot write must trap").outcome
+        else {
+            panic!("expected a selected Trap future for the suspended sender");
         };
 
         // Drain the port below the low watermark and fire the resume notify,
@@ -3358,6 +3934,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn port_write_completion_preserves_return_atoms() {
         assert_eq!(
@@ -3367,6 +3944,42 @@ mod tests {
         assert_eq!(
             PortWriteCompletion::Error.into_term(),
             Term::atom(erly_symbols::Atom::known("error"))
+        );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_busy_close_wakes_without_enqueuing_the_suspended_command() {
+        let (handle, mut port) = busy_sink_port(45);
+
+        dreamvm_resources::async_bif::set_current_pid(test_owner());
+        let write = {
+            let _g = handle.enter();
+            port.write(b"hi")
+        }
+        .expect("selected busy write must trap");
+        dreamvm_resources::async_bif::clear_current_pid();
+        assert!(write.suspended);
+        let SelectedPortWriteOutcome::Command(
+            dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(future),
+        ) = write.outcome
+        else {
+            panic!("busy selected write must carry a destination trap");
+        };
+
+        port.close(&handle);
+        assert!(matches!(
+            handle
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(2), future).await
+                })
+                .expect("close must wake the suspended sender"),
+            dreamvm_error::TrapCompletion::Resume(_)
+        ));
+        assert_eq!(
+            port.queue_size(),
+            100,
+            "the command waiting at close never enters the output queue"
         );
     }
 }

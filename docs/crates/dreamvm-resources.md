@@ -640,6 +640,13 @@ recipe constructors. `trap_blocking_resume_with` additionally retains
 cooperative cancellation. A ready slot becomes exactly
 `TrapCompletion::Resume`; a producer that dies without publishing selects the
 caller's dead-worker recipe. Dropping a blocking holder requests cancellation.
+`trap_future_resume_host` is the corresponding lexical-adapter seam: an
+off-slot operation returns its plain host value, while an attributed operation
+returns only the destination-scoped trap. This keeps synchronous selected
+adapters from constructing a compatibility `Term` merely to select their
+terminal. Pre-admission failures are the rootless
+`SelectedTrapAdmissionError::{NoRuntime, Storage}` dispositions; the lexical
+owner decides which resident exception terminal each one selects.
 Neither the ready nor dead-worker recipe can carry `Term`, `OffHeapTerm`,
 `ExecutionWord`, or an exception with process-local words. The recipe is
 consumed later under an explicit `ResumeContext` and `TermBuilder`, which owns

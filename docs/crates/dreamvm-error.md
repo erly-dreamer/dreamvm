@@ -79,6 +79,11 @@ single-use destination terminals. The enclosing build is prepared before the
 destination attempt and the scheduler imports the owner under the resident's
 complete root inventory.
 
+Rootless asynchronous failures use `resume::raise_build`. Its callback runs
+only under that same single-use destination context, builds one fresh reason,
+and publishes the resident exception without retaining a term, execution
+word, or heap authority in the detached recipe.
+
 `ResidentExceptionInstallMetadata` also defines two allocation-complete
 resident schemas used by selected interpreter terminals. BIF `badarg` joins
 the reason, synthetic MFA frame, arguments, and EEP-54 error-info map in one

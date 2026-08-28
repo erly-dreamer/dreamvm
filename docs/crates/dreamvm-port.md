@@ -27,11 +27,74 @@ cold `RuntimeIntercept` cost-owner metadata; live port accounting does not read
 the metadata or borrow a charge from the fallback descriptor. The selected
 term-kernel composition uses the lexical BIF inventory and does not expose the
 legacy `BifFn` registry. Its live calls still use the same scheduler-aware
-intercept.
+intercept. The port feature selects every direct dependency whose term or trap
+protocol is feature-split, and the interpreter's selected feature forwards the
+port selection. Cargo therefore cannot compile the default registry or
+two-argument trap adapter against selected error and destination-build traits.
 
 Classic and modern network sockets belong to
 [`dreamvm-bif-inet`](dreamvm-bif-inet.md). This crate only owns the generic port
 mechanism and the linked-in drivers described below.
+
+The selected lexical boundary represents each live operation with a
+purpose-specific `ResidentPortCall`: listing, open, command, control, close,
+connect, info, opaque data, bang/send, monitor, demonitor, unlink, and exit are
+distinct variants. The open call further distinguishes spawned children,
+inherited descriptors, RAM files, and IP tracers, returning only a port
+identity or scalar `badarg`/`system_limit` disposition. Decoding completes
+before port mutation. Host command
+options and bytes remain ordinary Rust values; set-data and exit reasons use
+`OwnedTerm`; terminals that return a caller argument retain only its ordinal.
+A send that can park is the exception: its exact message return is detached
+once as `OwnedTerm` before the write begins, because the later trap destination
+has no lexical X-register authority. A nonbusy send launches the host write
+and returns that source immediately. Only an already-busy admission moves the
+source into the scheduler-held one-shot resume recipe; the Tokio worker and
+its completion slot carry only host state. `send/3` retains only its rootless
+`ok` role, and preparation rejection returns the exact retained source.
+Settlement chooses a cheap scalar terminal, a destination build plan, a
+host-valued write admission, or an upper-frame effect plan. A close plan never
+owns or boxes table authority: the exact upper frame borrows
+`PreparedPortClose` through route preparation and commit. Port-info plans
+reserve and own their exact `monitored_by` identity cohort before leaving the
+table view, so destination building never repeats mutable monitor lookup. An
+item-specific plan copies the driver name or monitor cohort only when that
+item requests it; each requested variable-size value is fallibly reserved
+before the plan leaves table authority.
+Selected port-exit preparation retains every reason source explicitly. A dead
+port returns its exact unconsumed reason, and a reservation rejection returns
+both the scalar error and that source. `kill` becomes the canonical `killed`
+reason shared by link and monitor publication, while the rewritten-away
+`kill` owner remains in the committed result. The upper containment path
+therefore retires the canonical reason, the original rewrite source, and any
+displaced port data only after table authority is restored.
+Calls, build plans, effects, and settlements expose consuming contained
+retirement terminals. The upper frame restores its process and port-table
+borrows before retiring any uncommitted arbitrary source and retains a caught
+destructor incident through ordinary selected close containment.
+A selected write reserves its possible busy-suspend monitor record before the
+driver can accept bytes, and unlink reserves the owner-link mark before the
+live link changes. Storage rejection therefore leaves both mutations wholly
+unpublished.
+A selected owner close likewise reserves the exact OS, RAM-file, and tracer
+identity cohorts, result cohort, and monitor-DOWN queue before removing its
+first live port.
+A new monitor target similarly retains a borrowing `PreparedPortMonitor` while
+the process origin half is prepared. The guard reserves both a new map entry
+and its first vector slot, or one exact existing-cohort slot, before either
+half becomes visible. The common append helper delegates to that prepared
+selected authority instead of growing the target cohort after admission.
+A selected demonitor first classifies only scalar port-monitor state: an active
+target half, an exact pending table DOWN, or the exact delivered mailbox-DOWN
+tag. It prepares its Boolean terminal and lexical continuation before changing
+any of them. Commit removes the target and process origin allocation-free;
+`flush` also removes the exact tagged mailbox entry and withdraws the exact
+queued DOWN source. The common discard helper uses that source-return path and
+catches retirement failure instead of dropping an owned reason through
+port-table authority. The lexical upper frame retains a queued reason's
+destructor incident through the chronological postpublication containment
+path. The `info` option reports whether the target half was still active, not
+whether an already pending or delivered DOWN could be found.
 
 ## Runtime model
 
@@ -40,6 +103,15 @@ share a `PortIdGenerator`, so every port receives a VM-wide unique numeric key
 without putting ordinary table access behind a global mutex. The table retains
 port IDs, owners, and monitor references as `dreamvm_term` wrappers rather than
 canonical `erly_symbols` values.
+
+Selected port creation reserves the exact OS, RAM-file, or IP-tracer table slot
+before minting an identity. A borrowing open guard exposes that fresh identity
+to the lexical destination transaction while the table still contains no port.
+Only after the destination and continuation are ready does the guard spawn a
+child, wrap descriptors, bind a listener, or construct a linked-in driver. The
+host-complete guard then inserts into the reserved slot without allocation. A
+storage or destination rejection therefore leaves the live-port set unchanged
+and does not create an untracked host resource.
 
 Each table also receives the VM's `VmIdentityDomain` at construction. This is
 the same handle held by ProcessState, the resident Store, and scheduler views. Public
@@ -74,9 +146,16 @@ watermarks implement OTP-style busy-port backpressure; `nosuspend` reports
 `false` instead of parking when a port is already busy. `force` returns
 `notsup` because DREAM's current drivers do not advertise the corresponding
 OTP capability. Under the selected term kernel, the future carries only a
-plain success or error value. The resumed process builds the corresponding
-`true` or `error` atom under its destination-scoped term authority. Worker
-death keeps the shared I/O trap's `{error, closed}` result.
+plain success or error value. The resumed process builds `true` or raises
+`badarg` under its destination-scoped term authority. Worker death selects the
+same `badarg` exception rather than returning a host-only closed tuple. An
+off-slot or linked-in command returns the same typed host disposition rather
+than first building a legacy `Term`.
+
+Selected command and control lower calls return only host admissions and typed
+`badarg`, `notsup`, or `system_limit` dispositions. They never construct a
+process-local `Exception`; the lexical owner chooses and publishes that
+terminal under the caller's sole process-term context.
 
 A command's busy state is decided by exactly ONE read of the port's busy flag,
 taken before the command's iodata is framed and carried to every consumer: the
@@ -124,6 +203,18 @@ and port data. Explicit close propagates the normal link exit and releases the
 port-side data descriptor before the command descriptor. It does not kill the
 child; an asynchronous waiter reaps the process after it exits.
 
+Selected close preparation borrows the port table through commit. It reserves
+the exact monitor-DOWN capacity while the port, owner link, monitor cohort, and
+opaque port data remain installed, then removes the validated port without
+further growth. Explicit close, owner close, and natural EOF all use the same
+reserve-before-removal law. Closing also gates the command side, clears the
+busy state, and wakes suspended writers; a command that had not entered the
+output queue completes as an error rather than enqueueing after close.
+An IP-tracer flush failure likewise returns the still-live port identity rather
+than removing it in the flush loop. The scheduler prepares its stable owner
+route and borrowing close authority before any link, monitor, or opaque-data
+source is displaced.
+
 A dying port hands every `erlang:monitor(port, _)` watching it to a
 pending-delivery queue, tagged with the reason that death carries: `normal` for
 an explicit `port_close/1` and for a natural child EOF, and the owner's own exit
@@ -134,6 +225,26 @@ The selected term-kernel composition retains that reason as one immutable
 retains the exiting process's word nor converts through the default
 `OffHeapTerm` carrier. The default feature composition keeps the existing
 public `Term` input and `OffHeapTerm` queue ABI.
+Selected monitor calls retain an optional registered-name identity alongside
+the resolved port, so by-name origin state and DOWN objects cannot silently
+degrade to the by-handle shape during lexical settlement.
+Selected monitor DOWNs and host port messages expose borrowing FIFO guards.
+The scheduler prepares the exact destination route and resident build before
+committing one front. Queue growth is reserved before a receiver or RAM-file
+reply source is withdrawn, and dropping a guard leaves every uncommitted source
+installed for retry. The selected opaque port-data slot likewise stores one
+immutable `OwnedTerm`; a first insert reserves map capacity before consuming
+that source, and replacement and every removal path return displaced ownership
+for retirement outside table authority. Committed host-message,
+monitor-DOWN, and opaque-data carriers expose contained retirement terminals,
+so a caught source destructor cannot unwind through the port-table borrow.
+Destination import and build terminals similarly report whether they contained
+a retirement panic after durable mailbox publication. The scheduler records
+that incident, commits and retires the exact guarded source once, and never
+replays a visible port message or monitor notification.
+Busy-port system-monitor events use the same borrowing-front law. Their pid and
+port identities remain installed until the monitor destination is prepared,
+rather than being withdrawn as a whole batch before message construction.
 The scheduler drains the queue at run-loop entry and again in the slot epilogue,
 so a DOWN never waits on an unrelated process happening to be scheduled, and a
 watcher of both an owner and its port sees the owner's process DOWN first.
@@ -198,16 +309,32 @@ Two OTP linked-in drivers have native DREAM implementations:
 - `ram_file_drv` backs `file:open(Binary, [ram, ...])`, `ram_file`, and
   in-memory `erl_tar` extraction. It implements OTP's binary command protocol
   over a VM-owned byte buffer and returns the same list or improper-list reply
-  shapes expected by `ram_file.erl`.
+  shapes expected by `ram_file.erl`. The selected command path prepares the
+  complete reply, pending slot, and any buffer growth before it changes open
+  flags, bytes, cursor, valid length, delivery accounting, or pending count.
+  A storage rejection therefore returns before the in-memory file observes a
+  partial command.
 - `trace_ip_drv` backs `dbg:trace_port(ip, ...)`. It accepts a trace client over
   TCP and writes OTP's five-byte IP-tracer frames. Its bounded queue coalesces
   drops, survives partial nonblocking writes, and does not stall the scheduler
   when a client is slow. Each binary queue record owns one framed buffer: the
   driver prepends the header in place to the ETF encoder's owned output rather
-  than retaining separate payload and wire copies.
+  than retaining separate payload and wire copies. The selected runtime
+  encodes under the trace process's resident read authority and transfers only
+  the owned ETF byte buffer into the driver. The port table never receives a
+  legacy `Term`, execution word, raw word, or detached term owner for tracing;
+  frame or queue storage rejection is accounted as an ordinary trace drop and
+  returns the exact encoded buffer to the upper containment boundary. A
+  missing or foreign tracer route returns the same source without rebuilding
+  a resident term.
 
 Both drivers use ordinary port identities, ownership, introspection, control,
 close, and owner-exit cleanup even though they do not own OS child processes.
+
+Selected host deliveries move into one table-owned FIFO only after its exact
+additional capacity is reserved. A scheduler retry leaves the uncommitted
+suffix in that same FIFO and order; it never tries to reinsert bytes into a
+Tokio receiver or a linked-in driver's reply queue.
 
 `ram_file.erl` emits a complete four-byte size word for every read command.
 Raw `port_command/2` callers can bypass that wrapper. DREAM checks read

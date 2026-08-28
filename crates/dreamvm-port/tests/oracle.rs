@@ -11,6 +11,8 @@
 //! defer to v0.4 when a hermetic child-process fixture runner is available.
 //! See the oracle TOML header for the full deferral rationale.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_port::ops::{port_closed_message, port_data_message, port_info_1, port_info_2};
 use dreamvm_port::{PortConfig, PortTable};
 use dreamvm_term::{Port as DreamPort, ReprOwned, ReprView, Term, VmIdentityDomain};

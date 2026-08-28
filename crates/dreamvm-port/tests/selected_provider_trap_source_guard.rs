@@ -1,15 +1,49 @@
 //! Source guards for the selected port registration and trap boundary.
 
 const MANIFEST: &str = include_str!("../Cargo.toml");
+const IP_TRACER_SOURCE: &str = include_str!("../src/ip_tracer.rs");
 const LIB_SOURCE: &str = include_str!("../src/lib.rs");
 const PORT_SOURCE: &str = include_str!("../src/port.rs");
+const RAM_FILE_SOURCE: &str = include_str!("../src/ram_file.rs");
+const OPS_SOURCE: &str = include_str!("../src/ops.rs");
+const SELECTED_SOURCE: &str = include_str!("../src/selected.rs");
+const TABLE_SOURCE: &str = include_str!("../src/table.rs");
+const NATIVE_TRAP_SOURCE: &str = include_str!("../../dreamvm-resources/src/native_trap.rs");
+
+fn declaration_body<'a>(source: &'a str, declaration: &str) -> &'a str {
+    let start = source.find(declaration).expect("declaration exists");
+    let open = start + source[start..].find('{').expect("declaration opens");
+    let mut depth = 0_usize;
+    for (offset, byte) in source[open..].bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..open + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("declaration closes")
+}
 
 #[test]
-fn selected_composition_forwards_the_process_owner_boundary() {
-    assert!(
-        MANIFEST.contains("dreamvm-process/term-heap-kernel-migration"),
-        "selected port composition omits the process owner"
-    );
+fn selected_composition_forwards_every_feature_split_direct_dependency() {
+    for dependency in [
+        "dreamvm-bif-inet",
+        "dreamvm-error",
+        "dreamvm-etf",
+        "dreamvm-process",
+        "dreamvm-resources",
+        "dreamvm-term",
+    ] {
+        assert!(
+            MANIFEST.contains(&format!("{dependency}/term-heap-kernel-migration")),
+            "selected port composition omits {dependency}"
+        );
+    }
 }
 
 #[test]
@@ -27,12 +61,104 @@ fn selected_composition_does_not_export_the_legacy_dispatch_table() {
 }
 
 #[test]
+fn selected_composition_hides_every_legacy_term_facing_port_entrypoint() {
+    let test_or_default = "#[cfg(any(test, not(feature = \"term-heap-kernel-migration\")))]";
+    for declaration in [
+        "pub fn port_data_message",
+        "pub fn port_data_payload",
+        "pub fn port_line_data_payload",
+        "pub fn port_eof_message",
+        "pub fn port_closed_message",
+        "pub fn port_exit_message",
+        "pub fn port_exit_status_message",
+        "pub fn open_port(",
+        "pub fn port_control(",
+        "pub fn port_unlink(",
+        "pub fn port_info_1(",
+        "pub fn port_info_2(",
+        "pub type PortConnectInfo",
+        "pub fn port_connect(",
+        "pub fn port_connected_message",
+        "fn atom(",
+        "fn atom_term(",
+        "fn badarg(",
+        "fn system_limit(",
+        "struct IpTracerSpec",
+        "fn ip_tracer_spec(",
+        "fn parse_trace_ip_drv_cmd(",
+        "fn is_ram_file_drv(",
+        "fn fd_port_fds(",
+        "fn opts_contains_binary(",
+        "fn open_ip_tracer_port(",
+        "pub(crate) enum PortNameTag",
+        "fn parse_port_name(",
+        "fn parse_port_opts(",
+        "struct OptAcc",
+        "fn parse_one_opt(",
+        "fn parse_env_list(",
+        "fn parse_packet_mode(",
+        "fn parse_busy_limits(",
+        "fn term_to_uint(",
+        "fn extract_pid(",
+        "fn extract_port(",
+        "fn local_port_term(",
+        "fn local_pid_term(",
+        "fn term_to_string(",
+        "enum IodataPosition",
+        "fn flatten_iodata(",
+        "fn list_to_strings(",
+        "fn info_pair(",
+        "fn string_to_charlist(",
+    ] {
+        let start = OPS_SOURCE.find(declaration).expect("legacy declaration");
+        assert!(
+            OPS_SOURCE[..start].ends_with(&format!("{test_or_default}\n")),
+            "selected production still exposes {declaration}"
+        );
+    }
+
+    let export = LIB_SOURCE
+        .find("pub use ops::{BangOpResult, dispatch_bang_op, port_connected_message};")
+        .expect("default connected-message export");
+    assert!(
+        LIB_SOURCE[..export].ends_with("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n")
+    );
+}
+
+#[test]
+fn selected_ip_tracer_consumes_only_preencoded_host_bytes() {
+    let route = declaration_body(TABLE_SOURCE, "pub fn route_encoded_trace_to_ip_tracer");
+    let feed = declaration_body(IP_TRACER_SOURCE, "pub fn feed_encoded");
+
+    assert!(route.contains("payload: Vec<u8>"));
+    assert!(route.contains("tracer.feed_encoded(payload)"));
+    assert!(!route.contains("Term"));
+    assert!(!route.contains("OffHeapTerm"));
+    assert!(route.contains("Err((error, payload))"));
+    assert!(route.contains("SelectedEncodedTraceAdmission::Dropped(payload)"));
+    assert!(
+        feed.find("self.queue.try_reserve(1)") < feed.find("TraceIpMessage::try_binary(payload)")
+    );
+    assert!(feed.contains("TraceIpMessage::try_binary(payload)"));
+    assert!(feed.contains("SelectedEncodedTraceAdmission::Dropped(payload)"));
+    assert!(!feed.contains("Term"));
+    assert!(!feed.contains("ExecutionWord"));
+
+    let legacy = TABLE_SOURCE
+        .find("pub fn route_trace_to_ip_tracer")
+        .expect("default IP-tracer route");
+    assert!(
+        TABLE_SOURCE[..legacy]
+            .ends_with("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    ")
+    );
+}
+
+#[test]
 fn selected_write_trap_carries_a_host_completion_into_the_destination() {
     let future_start = PORT_SOURCE
         .find("let fut = async move {")
         .expect("port write future");
-    let selected_marker = "#[cfg(feature = \"term-heap-kernel-migration\")]\n        let outcome = \
-         dreamvm_bif_inet::trap_io(";
+    let selected_marker = "#[cfg(feature = \"term-heap-kernel-migration\")]\n        let outcome = SelectedPortWriteOutcome::Command";
     let selected_start = PORT_SOURCE[future_start..]
         .find(selected_marker)
         .map(|offset| future_start + offset)
@@ -46,8 +172,414 @@ fn selected_write_trap_carries_a_host_completion_into_the_destination() {
     assert!(!producer.contains("Rc<"));
 
     let selected = &PORT_SOURCE[selected_start..];
-    assert!(selected.contains("PortWriteCompletion::into_term,"));
+    assert!(selected.contains("|| PortWriteCompletion::Error,"));
+    assert!(selected.contains("dreamvm_error::resume::return_build"));
     assert!(selected.contains("builder.atom(erly_symbols::Atom::known(\"true\"))?"));
-    assert!(selected.contains("builder.atom(erly_symbols::Atom::known(\"error\"))?"));
-    assert!(selected.contains("builder.select_result(result)"));
+    assert!(selected.contains("selected_port_command_badarg_recipe()"));
+    assert!(selected.contains("dreamvm_error::resume::raise_build"));
+    assert!(selected.contains("builder.atom(erly_symbols::Atom::known(\"badarg\"))?"));
+    assert!(!selected.contains("builder.atom(erly_symbols::Atom::known(\"error\"))?"));
+    assert!(!selected.contains("resume::return_tuple"));
+    assert!(!selected.contains("NativeOutcome::Return"));
+}
+
+#[test]
+fn selected_command_policy_uses_one_busy_snapshot_before_mutation() {
+    let policy = declaration_body(TABLE_SOURCE, "pub fn write_owned_command_policy");
+    assert!(policy.contains("policy.force"));
+    assert!(policy.contains("ResidentPortCommandError::Notsup"));
+    assert!(policy.contains("Port::selected_busy_snapshot"));
+    assert!(policy.contains("policy.nosuspend && already_busy"));
+    assert!(policy.contains("reserve_selected_busy_suspend(current_pid.is_some())"));
+    assert!(policy.contains("write_owned_with_busy_snapshot(data, already_busy)"));
+    assert_eq!(policy.matches("selected_busy_snapshot").count(), 1);
+    assert!(
+        policy.find("reserve_selected_busy_suspend").unwrap()
+            < policy.find("write_owned_with_busy_snapshot").unwrap()
+    );
+
+    let upper = declaration_body(OPS_SOURCE, "pub fn port_command_owned_policy");
+    assert!(upper.contains("ResidentPortCommandPolicy"));
+    assert!(upper.contains("ResidentPortCommandAdmission"));
+    assert!(upper.contains("ResidentPortCommandError"));
+    assert!(!upper.contains("Term"));
+    assert!(!upper.contains("OffHeapTerm"));
+    assert!(!OPS_SOURCE.contains("pub fn port_command_owned("));
+}
+
+#[test]
+fn selected_control_returns_only_host_bytes_and_typed_error() {
+    let control = declaration_body(OPS_SOURCE, "pub fn port_control_identity");
+    assert!(control.contains("Result<Vec<u8>, crate::ResidentPortControlError>"));
+    assert!(control.contains("try_reserve_exact(3)"));
+    assert!(!control.contains("Exception"));
+    assert!(!control.contains("Term"));
+    assert!(!control.contains("OffHeapTerm"));
+}
+
+#[test]
+fn selected_owned_port_decode_is_source_free_and_retains_owned_roles() {
+    let decoder = declaration_body(SELECTED_SOURCE, "pub fn decode_owned_port_iodata");
+    assert!(decoder.contains("source: OwnedTerm"));
+    assert!(decoder.contains("visit_consuming"));
+    assert!(decoder.contains("try_reserve"));
+    assert!(!decoder.contains("TermRef"));
+    assert!(!decoder.contains("ProcessTermContext"));
+}
+
+#[test]
+fn selected_lexical_call_and_settlement_are_word_free_and_complete() {
+    let call = declaration_body(SELECTED_SOURCE, "pub enum ResidentPortCall {");
+    for variant in [
+        "Ports",
+        "Open",
+        "Command",
+        "Control",
+        "Close",
+        "Connect",
+        "Info",
+        "GetData",
+        "SetData",
+        "Send",
+        "Monitor",
+        "Demonitor",
+        "Unlink",
+        "Exit",
+    ] {
+        assert!(call.contains(variant), "missing selected call {variant}");
+    }
+    for forbidden in ["OffHeapTerm", "ExecutionWord", "usize", "source: Term"] {
+        assert!(
+            !call.contains(forbidden),
+            "selected call contains {forbidden}"
+        );
+    }
+    assert!(call.contains("source: OwnedTerm"));
+    assert!(call.contains("reason: OwnedTerm"));
+    assert!(call.contains("return_value: ResidentPortSendReturn"));
+    assert!(call.contains("target: ResidentPortOpen"));
+    assert!(call.contains("registered_name: Option<AtomIndex>"));
+
+    let open = declaration_body(SELECTED_SOURCE, "pub enum ResidentPortOpen");
+    for target in ["Spawn", "FileDescriptor", "RamFile", "IpTracer"] {
+        assert!(
+            open.contains(target),
+            "missing selected open target {target}"
+        );
+    }
+    assert!(!open.contains("Term"));
+    assert!(!open.contains("OffHeapTerm"));
+
+    let send_return = declaration_body(SELECTED_SOURCE, "pub enum ResidentPortSendReturn");
+    assert!(send_return.contains("Message(OwnedTerm)"));
+    assert!(send_return.contains("Ok"));
+
+    let settlement = declaration_body(SELECTED_SOURCE, "pub enum ResidentPortSettlementPlan");
+    for terminal in [
+        "Bool(bool)",
+        "Atom(Atom)",
+        "Port(Port)",
+        "Ref(Ref)",
+        "Argument(u16)",
+        "Build(ResidentPortBuildPlan)",
+        "SelectedPortWriteOutcome",
+        "Effect(ResidentPortEffectPlan)",
+    ] {
+        assert!(settlement.contains(terminal), "missing terminal {terminal}");
+    }
+
+    for carrier in [
+        "impl ResidentPortCall",
+        "impl ResidentPortBuildPlan",
+        "impl ResidentPortEffectPlan",
+        "impl ResidentPortSettlementPlan",
+    ] {
+        let retire = declaration_body(SELECTED_SOURCE, carrier);
+        assert!(retire.contains("catch_unwind"));
+        assert!(retire.contains("drop(self)"));
+    }
+}
+
+#[test]
+fn selected_busy_send_retains_one_owned_return_source() {
+    let outcome = declaration_body(PORT_SOURCE, "pub enum SelectedPortWriteOutcome");
+    assert!(outcome.contains("SelectedTrapAdmission<PortWriteCompletion>"));
+    assert!(outcome.contains("SelectedTrapAdmission<SelectedPortWriteReturn>"));
+
+    let retained = declaration_body(
+        PORT_SOURCE,
+        "pub(crate) fn write_owned_return_with_busy_snapshot",
+    );
+    assert!(retained.contains("return_value: SelectedPortWriteReturn"));
+    assert!(retained.contains("Err((error, return_value))"));
+
+    let framing = declaration_body(PORT_SOURCE, "fn write_framed");
+    assert!(!framing.contains("SelectedPortWriteReturn"));
+    assert!(!framing.contains("return_value"));
+    assert!(!framing.contains("OffHeapTerm"));
+
+    let selected_frame = declaration_body(PORT_SOURCE, "fn frame_packet_output_owned_selected");
+    assert!(selected_frame.contains("try_reserve_exact(pb)"));
+    assert!(selected_frame.contains("SelectedPortWriteError::SystemLimit"));
+    assert!(!selected_frame.contains("Exception"));
+
+    let selected_write = declaration_body(
+        PORT_SOURCE,
+        "pub(crate) fn write_owned_return_with_busy_snapshot",
+    );
+    assert!(selected_write.contains("frame_packet_output_owned_selected"));
+    assert!(selected_write.contains("let _host_only = completion.await"));
+    assert!(selected_write.contains("return_value.into_resume_recipe()"));
+    assert!(!selected_write.contains("Arc<Mutex"));
+    assert!(
+        selected_write
+            .find("frame_packet_output_owned_selected")
+            .unwrap()
+            < selected_write.find("io_accounting.record_output").unwrap()
+    );
+    assert!(!selected_write.contains("Exception"));
+
+    let write = declaration_body(TABLE_SOURCE, "pub fn write_owned_return");
+    assert_eq!(write.matches("selected_busy_snapshot()").count(), 1);
+    assert!(write.contains("reserve_selected_busy_suspend(current_pid.is_some())"));
+    assert!(
+        write.find("reserve_selected_busy_suspend").unwrap()
+            < write
+                .find("port.write_owned_return_with_busy_snapshot")
+                .unwrap()
+    );
+    assert!(write.contains(
+        "SelectedTrapAdmission::Immediate(\n                                return_value"
+    ));
+    assert!(write.contains("write_owned_return_with_busy_snapshot(data, return_value, true)"));
+    assert!(!write.contains("Exception"));
+
+    let prepared = declaration_body(TABLE_SOURCE, "impl PreparedPortCommand");
+    assert!(
+        prepared.find("table.record_busy_suspend").unwrap()
+            < prepared.find("write.commit()").unwrap(),
+        "the selected busy event must exist before the dormant worker can run"
+    );
+
+    let guard = declaration_body(TABLE_SOURCE, "pub struct GuardedBusyPortSuspends");
+    assert!(guard.contains("&'table mut VecDeque<(DreamPid, DreamPort)>"));
+    let commit = declaration_body(
+        TABLE_SOURCE,
+        "pub fn commit_front(&mut self) -> Option<(DreamPid, DreamPort)>",
+    );
+    assert!(commit.contains("pending.pop_front()"));
+}
+
+#[test]
+fn selected_ram_file_prepares_every_growth_before_semantic_commit() {
+    let prepare = declaration_body(RAM_FILE_SOURCE, "pub(crate) fn prepare_command");
+    assert!(prepare.contains("reserve_selected_pending_reply()?"));
+    for operation in [
+        "prepare_selected_open",
+        "prepare_selected_read",
+        "prepare_selected_write",
+        "prepare_selected_pread",
+        "prepare_selected_pwrite",
+        "prepare_selected_get",
+    ] {
+        assert!(prepare.contains(operation), "missing selected {operation}");
+    }
+
+    let commit = declaration_body(RAM_FILE_SOURCE, "pub(crate) fn commit(self)");
+    assert!(commit.contains("file.pending.push(reply)"));
+    assert!(!commit.contains("try_reserve"));
+    assert!(!commit.contains("to_vec"));
+
+    let table = declaration_body(TABLE_SOURCE, "pub fn write_owned_return");
+    assert!(
+        table.find("ram.prepare_command(&data)").unwrap()
+            < table.find("io_accounting.record_output").unwrap()
+    );
+    assert!(
+        table.find("ram.prepare_command(&data)").unwrap()
+            < table.find("pending_messages.fetch_add").unwrap()
+    );
+}
+
+#[test]
+fn selected_info_plan_allocates_only_requested_owned_cohorts() {
+    let plan = declaration_body(TABLE_SOURCE, "pub fn selected_port_info_plan");
+    assert!(plan.contains("needs_monitored_by"));
+    assert!(plan.contains("try_reserve_exact(monitored.len())"));
+    assert!(plan.contains("selected_info_snapshot(id, item)?"));
+    assert!(!plan.contains("info_snapshot(port)?"));
+
+    let snapshot = declaration_body(TABLE_SOURCE, "fn selected_info_snapshot");
+    assert!(snapshot.contains("needs_name"));
+    assert!(snapshot.contains("try_reserve_exact(name.len())"));
+    assert!(snapshot.contains("name: try_name"));
+}
+
+#[test]
+fn selected_port_data_reserves_before_consuming_owned_source() {
+    let setter = declaration_body(TABLE_SOURCE, "pub fn set_port_data_owned");
+    assert!(setter.contains("self.port_data.try_reserve(1)"));
+    assert!(setter.contains("Err((PortIdentityError::Storage, data))"));
+    assert!(
+        setter.find("try_reserve(1)").unwrap() < setter.find("port_data.insert").unwrap(),
+        "the selected opaque source cannot enter a growing table"
+    );
+}
+
+#[test]
+fn selected_monitor_target_stays_borrowed_through_allocation_free_commit() {
+    let prepared = declaration_body(TABLE_SOURCE, "pub struct PreparedPortMonitor");
+    assert!(prepared.contains("&'table mut PortTable"));
+    assert!(prepared.contains("new_cohort: Option<Vec<PortMonitor>>"));
+
+    let prepare = declaration_body(TABLE_SOURCE, "pub fn prepare_port_monitor");
+    assert!(prepare.contains("try_reserve_exact(1)"));
+    let compact: String = prepare.split_whitespace().collect();
+    assert!(compact.contains("self.monitored_by.try_reserve(1)"));
+    assert!(
+        prepare.find("try_reserve").unwrap() < prepare.find("Ok(Some(PreparedPortMonitor").unwrap()
+    );
+
+    let commit = declaration_body(TABLE_SOURCE, "pub fn commit(self, monitor: PortMonitor)");
+    assert!(commit.contains("monitors.push(monitor)"));
+    assert!(!commit.contains("try_reserve"));
+
+    let compatibility = declaration_body(TABLE_SOURCE, "pub fn add_port_monitor");
+    assert!(compatibility.contains("self.prepare_port_monitor("));
+    assert!(compatibility.contains("prepared.commit(monitor)"));
+
+    let observers = declaration_body(TABLE_SOURCE, "pub fn port_monitored_by");
+    assert!(observers.contains("try_reserve_exact(monitored.len())"));
+    assert!(!observers.contains(".collect()"));
+}
+
+#[test]
+fn selected_demonitor_flush_returns_the_owned_down_source() {
+    let take = declaration_body(TABLE_SOURCE, "pub fn take_pending_monitor_down");
+    assert!(take.contains("Result<Option<PortMonitorDown>, PortIdentityError>"));
+    assert!(take.contains("pending_monitor_downs.remove(position)"));
+    assert!(!take.contains("retain("));
+    assert!(!take.contains("drop("));
+
+    let compatibility = declaration_body(TABLE_SOURCE, "pub fn discard_pending_monitor_down");
+    assert!(compatibility.contains("self.take_pending_monitor_down(mref)?"));
+    assert!(compatibility.contains(".retire()"));
+    assert!(compatibility.contains("PortIdentityError::Storage"));
+}
+
+#[test]
+fn selected_port_slot_reservation_precedes_host_or_table_mutation() {
+    let open = declaration_body(TABLE_SOURCE, "pub fn open_port");
+    assert!(open.contains("reserve_selected_port_slot(SelectedPortSlotKind::Os)"));
+    assert!(
+        open.find("reserve_selected_port_slot").unwrap()
+            < open.find("Port::spawn_with_pending_counter").unwrap()
+    );
+
+    let ram = declaration_body(TABLE_SOURCE, "pub fn register_ram_file");
+    assert!(ram.contains("reserve_selected_port_slot(SelectedPortSlotKind::Ram)"));
+    assert!(
+        ram.find("reserve_selected_port_slot").unwrap() < ram.find("ram_files.insert").unwrap()
+    );
+
+    let tracer = declaration_body(TABLE_SOURCE, "pub fn open_selected_ip_tracer");
+    assert!(
+        tracer.find("reserve_selected_port_slot").unwrap()
+            < tracer.find("TcpListener::bind").unwrap()
+    );
+
+    let reserve = declaration_body(TABLE_SOURCE, "pub fn prepare_selected_port_open");
+    assert!(reserve.contains("self.at_port_limit()"));
+    assert!(reserve.contains("reserve_selected_port_slot(kind)"));
+    assert!(reserve.contains("PreparedPortOpenIdentity"));
+    assert!(
+        reserve.find("reserve_selected_port_slot").unwrap() < reserve.find("mint_port").unwrap()
+    );
+
+    let host = declaration_body(TABLE_SOURCE, "pub fn prepare_host");
+    assert!(host.contains("PreparedPortOpenCommit"));
+    assert!(host.contains("Port::spawn_with_pending_counter"));
+    assert!(!host.contains(".insert("));
+
+    let commit = declaration_body(TABLE_SOURCE, "impl PreparedPortOpenCommit");
+    assert!(commit.contains("PreparedPortOpenSlot::Os"));
+    assert!(commit.contains("table.ports.insert"));
+
+    let selected_open = declaration_body(OPS_SOURCE, "pub fn open_port_selected");
+    assert!(selected_open.contains("prepare_selected_port_open"));
+    assert!(selected_open.contains("prepare_host(handle)"));
+    assert!(!selected_open.contains("Term"));
+    assert!(!selected_open.contains("OffHeapTerm"));
+}
+
+#[test]
+fn selected_close_keeps_table_authority_borrowed_and_reserves_before_removal() {
+    let close = declaration_body(TABLE_SOURCE, "pub struct PreparedPortClose");
+    assert!(close.contains("&'table mut PortTable"));
+
+    let prepare = declaration_body(TABLE_SOURCE, "pub fn prepare_port_close");
+    assert!(prepare.contains("reserve_selected_monitor_downs(down_count)?"));
+    assert!(prepare.contains("table: self"));
+    assert!(
+        prepare.find("reserve_selected_monitor_downs").unwrap()
+            < prepare.find("Ok(Some(PreparedPortClose").unwrap()
+    );
+
+    let selected_exit = declaration_body(OPS_SOURCE, "pub fn prepare_port_exit_owned");
+    assert!(selected_exit.contains("SelectedPortExitPreparation"));
+    assert!(selected_exit.contains("SelectedPortExitRejection"));
+    assert!(selected_exit.contains("SelectedPortExitPreparation::Missing(reason)"));
+    assert!(selected_exit.contains("source: reason"));
+    assert!(selected_exit.contains("Some(reason)"));
+    assert!(selected_exit.contains("table.prepare_port_close(&port)"));
+    assert!(
+        selected_exit
+            .find("table.prepare_port_close(&port)")
+            .unwrap()
+            < selected_exit.find("OwnedTerm::portable_atom").unwrap()
+    );
+    assert!(!selected_exit.contains("port_term"));
+    assert!(!selected_exit.contains("reason: Term"));
+    assert!(!selected_exit.contains("OffHeapTerm"));
+
+    let owner_close = declaration_body(TABLE_SOURCE, "fn close_ports_for_owner_selected");
+    assert!(owner_close.contains("try_reserve_exact(os_count)"));
+    assert!(owner_close.contains("try_reserve_exact(ram_count)"));
+    assert!(owner_close.contains("try_reserve_exact(tracer_count)"));
+    assert!(owner_close.contains("reserve_selected_monitor_downs(down_count)?"));
+    assert!(!owner_close.contains(".collect()"));
+    assert!(
+        owner_close.find("try_reserve_exact(os_count)").unwrap()
+            < owner_close.find("self.port_data.remove").unwrap()
+    );
+}
+
+#[test]
+fn selected_failed_ip_tracer_flush_retains_the_live_close_source() {
+    let flush = declaration_body(
+        TABLE_SOURCE,
+        "pub fn flush_ip_tracers(&mut self) -> Result<Vec<DreamPort>, PortIdentityError>",
+    );
+    let compact: String = flush.split_whitespace().collect();
+    assert!(compact.contains("try_reserve_exact(self.ip_tracers.len())"));
+    assert!(flush.contains("failed.push(port.clone())"));
+    assert!(!flush.contains("ip_tracers.remove"));
+    assert!(!flush.contains("drain_monitors_to_downs"));
+}
+
+#[test]
+fn selected_unlink_reserves_before_removing_the_live_owner_link() {
+    let unlink = declaration_body(TABLE_SOURCE, "pub fn drop_owner_link");
+    let compact: String = unlink.split_whitespace().collect();
+    assert!(compact.contains("self.owner_unlinked.try_reserve(1)"));
+    assert!(unlink.find("try_reserve(1)").unwrap() < unlink.find("owner_unlinked.insert").unwrap());
+}
+
+#[test]
+fn selected_host_trap_admission_has_no_off_slot_term_terminal() {
+    let admission = declaration_body(NATIVE_TRAP_SOURCE, "pub fn trap_future_resume_host");
+    assert!(admission.contains("SelectedTrapAdmission::Immediate(data)"));
+    assert!(admission.contains("SelectedTrapAdmission::Trap"));
+    assert!(!admission.contains("NativeOutcome::Return"));
+    assert!(!admission.contains("Term::"));
 }
