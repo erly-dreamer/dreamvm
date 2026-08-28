@@ -745,10 +745,17 @@ fanout. An untraced signal keeps the ordinary one-backing cohort. A traced link
 retains its already-clocked label beside the replacement reason in a private
 mixed-root recipe, and destination installation consumes that pair through the
 guarded multi-backing import. Fixed queued `noproc` replies never participate,
-and replacement does not advance the sequence clock. Scheduler callback
-wiring for that replacement and the remaining queued system task suffix still
-need their complete selected cutover. Native rooted destination inventory and
-the remaining selected send producers remain outside this cut.
+and replacement does not advance the sequence clock. Selected system tasks
+retain their request IDs as resident roots while queued or pending. Completion
+detaches each ID only under the target's complete root inventory, then the
+requester's scheduler builds the exact `{Tag, Id, Result}` message in its
+destination heap. Owner exit prepares `false` replies for the queued prefix
+and both pending families before claiming close, removes those exact sources
+during lifecycle commit, and publishes their replies before relationship
+retirement in both ordinary and contained closes. A foreign requester is
+reply-silent, while a genuinely foreign target is rejected at the BIF
+boundary as OTP requires. Native rooted destination inventory and the
+remaining selected send producers remain outside this cut.
 
 The selected process types do not complete every publisher. Direct, exit,
 distribution, timer, socket, native-inbox, and remaining raw

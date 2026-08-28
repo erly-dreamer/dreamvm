@@ -73,6 +73,8 @@ use crate::pending::PendingMessageTracker;
 use crate::pending_work_limits::PendingWorkLimits;
 use crate::signal_queue::Signal;
 #[cfg(feature = "term-heap-kernel-migration")]
+use crate::signal_queue::{ResidentSignalRoot, SystemTaskKind};
+#[cfg(feature = "term-heap-kernel-migration")]
 use crate::signals::ExitReason;
 
 // ---------------------------------------------------------------------------
@@ -801,9 +803,9 @@ pub struct PendingSystemGc {
     /// Opaque caller-provided correlation value, detached from process heaps.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub request_id: dreamvm_term::OffHeapTerm,
-    /// Move-only request identifier retained through collection completion.
+    /// Resident request identifier retained through collection completion.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub request_id: DetachedTerm,
+    pub request_id: ResidentSignalRoot,
 }
 
 impl PendingSystemGc {
@@ -817,7 +819,7 @@ impl PendingSystemGc {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &dreamvm_term::OffHeapTerm = request_id;
         #[cfg(feature = "term-heap-kernel-migration")]
-        let _: &DetachedTerm = request_id;
+        let _: &ResidentSignalRoot = request_id;
     }
 }
 
@@ -829,9 +831,9 @@ pub struct PendingSystemCodeCheck {
     /// Opaque caller-provided correlation value, detached from process heaps.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub request_id: dreamvm_term::OffHeapTerm,
-    /// Move-only request identifier retained through code-state inspection.
+    /// Resident request identifier retained through code-state inspection.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub request_id: DetachedTerm,
+    pub request_id: ResidentSignalRoot,
     /// Module whose old generation is being checked.
     pub module: AtomIndex,
 }
@@ -848,9 +850,27 @@ impl PendingSystemCodeCheck {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &dreamvm_term::OffHeapTerm = request_id;
         #[cfg(feature = "term-heap-kernel-migration")]
-        let _: &DetachedTerm = request_id;
+        let _: &ResidentSignalRoot = request_id;
         let _: &AtomIndex = module;
     }
+}
+
+/// Immutable metadata for one accepted selected system task whose reply has
+/// not yet been published.
+///
+/// The request identifier remains rooted in the target process. Scheduler
+/// code may use this snapshot only to prepare a destination-owned reply and
+/// must commit removal through the matching [`Process`] method afterwards.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SelectedPendingSystemTask {
+    /// Exact target-resident request identifier.
+    pub request_id: dreamvm_term::ExecutionWord,
+    /// Process that receives the result tuple.
+    pub requester: Pid,
+    /// Validated task kind and reply tag.
+    pub kind: crate::SystemTaskKind,
 }
 
 /// The in-flight fan-out state of a `soft_purge` / `purge` orchestration (ADR
@@ -4689,6 +4709,10 @@ pub enum ProcessExecutionRootKind {
     InboxSignalDownReason,
     /// Opaque request identifier retained by a resident system task.
     InboxSignalSystemTaskRequestId,
+    /// Opaque request identifier retained by a pending system collection.
+    PendingSystemGcRequestId,
+    /// Opaque request identifier retained by a pending process-code check.
+    PendingSystemCodeCheckRequestId,
     /// Alias-message payload retained by a resident signal.
     InboxSignalAliasMessage,
     /// Sequential-trace label retained by a resident alias message.
@@ -4707,7 +4731,7 @@ pub enum ProcessExecutionRootKind {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessExecutionRootKind {
-    const COUNT: usize = 14;
+    const COUNT: usize = 16;
 
     const fn ordinal(self) -> usize {
         match self {
@@ -4718,13 +4742,15 @@ impl ProcessExecutionRootKind {
             Self::InboxSignalSeqTraceLabel => 4,
             Self::InboxSignalDownReason => 5,
             Self::InboxSignalSystemTaskRequestId => 6,
-            Self::InboxSignalAliasMessage => 7,
-            Self::InboxSignalAliasSeqTraceLabel => 8,
-            Self::DeferredMessage => 9,
-            Self::PendingProcessDictionaryKey => 10,
-            Self::PendingProcessDictionaryValue => 11,
-            Self::IoOption => 12,
-            Self::PendingOwnerExitReason => 13,
+            Self::PendingSystemGcRequestId => 7,
+            Self::PendingSystemCodeCheckRequestId => 8,
+            Self::InboxSignalAliasMessage => 9,
+            Self::InboxSignalAliasSeqTraceLabel => 10,
+            Self::DeferredMessage => 11,
+            Self::PendingProcessDictionaryKey => 12,
+            Self::PendingProcessDictionaryValue => 13,
+            Self::IoOption => 14,
+            Self::PendingOwnerExitReason => 15,
         }
     }
 }
@@ -5070,6 +5096,15 @@ impl Process {
         self.inbox.prepare_selected_exit_relationships()
     }
 
+    /// Preflight queued selected system tasks before exit detaches their IDs.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_exit_system_tasks(
+        &self,
+    ) -> Result<Vec<crate::inbox::SelectedQueuedExitSystemTask>, std::collections::TryReserveError>
+    {
+        self.inbox.prepare_selected_exit_system_tasks()
+    }
+
     /// Commit the exact preflighted queued relationship suffix.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -5078,6 +5113,15 @@ impl Process {
         prepared: &[crate::inbox::SelectedQueuedExitRelationship],
     ) {
         self.inbox.commit_selected_exit_relationships(prepared);
+    }
+
+    /// Commit the exact queued system-task suffix selected by exit preflight.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_selected_exit_system_tasks(
+        &mut self,
+        prepared: &[crate::inbox::SelectedQueuedExitSystemTask],
+    ) {
+        self.inbox.commit_selected_exit_system_tasks(prepared);
     }
 
     /// Reserve and validate one selected stable-producer front.
@@ -5362,6 +5406,14 @@ impl Process {
                 rare.pending_pdict_writes.len(),
             );
             counts.set(ProcessExecutionRootKind::IoOption, rare.io_opts.len());
+            counts.set(
+                ProcessExecutionRootKind::PendingSystemGcRequestId,
+                rare.pending_system_gc.len(),
+            );
+            counts.set(
+                ProcessExecutionRootKind::PendingSystemCodeCheckRequestId,
+                rare.pending_system_code_checks.len(),
+            );
         }
         counts.set(
             ProcessExecutionRootKind::PendingOwnerExitReason,
@@ -5489,6 +5541,20 @@ impl Process {
             for value in rare.io_opts.values_mut() {
                 visit(ProcessExecutionRootKind::IoOption, value);
                 visited.increment(ProcessExecutionRootKind::IoOption);
+            }
+            for request in &mut rare.pending_system_gc {
+                visit(
+                    ProcessExecutionRootKind::PendingSystemGcRequestId,
+                    request.request_id.word_mut(),
+                );
+                visited.increment(ProcessExecutionRootKind::PendingSystemGcRequestId);
+            }
+            for request in &mut rare.pending_system_code_checks {
+                visit(
+                    ProcessExecutionRootKind::PendingSystemCodeCheckRequestId,
+                    request.request_id.word_mut(),
+                );
+                visited.increment(ProcessExecutionRootKind::PendingSystemCodeCheckRequestId);
             }
         }
         if let Some(slot) = pending_owner_exit_reason
@@ -6292,10 +6358,98 @@ impl Process {
         self.rare_mut().pending_system_gc.push(request);
     }
 
+    /// Accept one selected system task without consulting scheduler state.
+    ///
+    /// Taskless owner code already holds the exact resident lease and services
+    /// the request before releasing it. This narrow move avoids the ordinary
+    /// callback backend, whose self-task nomination requires a current BEAM
+    /// dispatcher slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn accept_selected_taskless_system_task(
+        &mut self,
+        requester: Pid,
+        request_id: crate::signal_queue::ResidentSignalRoot,
+        kind: SystemTaskKind,
+    ) {
+        match kind {
+            SystemTaskKind::GarbageCollect { mode } => {
+                self.request_gc(mode);
+                self.push_pending_system_gc(PendingSystemGc {
+                    requester,
+                    request_id,
+                });
+            }
+            SystemTaskKind::CheckProcessCode { module } => {
+                self.push_pending_system_code_check(PendingSystemCodeCheck {
+                    requester,
+                    request_id,
+                    module,
+                });
+            }
+        }
+    }
+
+    /// Whether successful collection replies remain to be published.
+    #[must_use]
+    pub fn has_pending_system_gc(&self) -> bool {
+        self.rare_opt()
+            .is_some_and(|rare| !rare.pending_system_gc.is_empty())
+    }
+
+    /// Whether one selected system task remains accepted but incomplete.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_pending_selected_system_tasks(&self) -> bool {
+        self.rare_opt().is_some_and(|rare| {
+            !rare.pending_system_gc.is_empty() || !rare.pending_system_code_checks.is_empty()
+        })
+    }
+
     /// Drain system-GC replies after the collection completes.
     pub fn drain_pending_system_gc(&mut self) -> Vec<PendingSystemGc> {
         self.rare_opt_mut()
             .map_or_else(Vec::new, |r| r.pending_system_gc.drain(..).collect())
+    }
+
+    /// Snapshot accepted selected collection replies without removing roots.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_pending_system_gc(
+        &self,
+    ) -> Result<Vec<SelectedPendingSystemTask>, std::collections::TryReserveError> {
+        let pending = self
+            .rare_opt()
+            .map_or(&[][..], |rare| rare.pending_system_gc.as_slice());
+        let mut prepared = Vec::new();
+        prepared.try_reserve_exact(pending.len())?;
+        prepared.extend(pending.iter().map(|request| SelectedPendingSystemTask {
+            request_id: request.request_id.word(),
+            requester: request.requester.clone(),
+            kind: crate::SystemTaskKind::GarbageCollect {
+                mode: crate::GcRequest::Major,
+            },
+        }));
+        Ok(prepared)
+    }
+
+    /// Remove the exact selected collection replies after every publication
+    /// carrier has been prepared.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_pending_system_gc(&mut self, prepared: &[SelectedPendingSystemTask]) {
+        let pending = self
+            .rare_opt()
+            .map_or(&[][..], |rare| rare.pending_system_gc.as_slice());
+        assert_eq!(pending.len(), prepared.len());
+        assert!(pending.iter().zip(prepared).all(|(request, snapshot)| {
+            request.request_id.word() == snapshot.request_id
+                && request.requester == snapshot.requester
+                && matches!(snapshot.kind, crate::SystemTaskKind::GarbageCollect { .. })
+        }));
+        if let Some(rare) = self.rare_opt_mut() {
+            rare.pending_system_gc.clear();
+        }
     }
 
     /// Queue a code check to be served with this target's interpreter state.
@@ -6314,6 +6468,53 @@ impl Process {
         self.rare_opt_mut().map_or_else(Vec::new, |r| {
             r.pending_system_code_checks.drain(..).collect()
         })
+    }
+
+    /// Snapshot accepted selected code-check replies without removing roots.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_pending_system_code_checks(
+        &self,
+    ) -> Result<Vec<SelectedPendingSystemTask>, std::collections::TryReserveError> {
+        let pending = self
+            .rare_opt()
+            .map_or(&[][..], |rare| rare.pending_system_code_checks.as_slice());
+        let mut prepared = Vec::new();
+        prepared.try_reserve_exact(pending.len())?;
+        prepared.extend(pending.iter().map(|request| SelectedPendingSystemTask {
+            request_id: request.request_id.word(),
+            requester: request.requester.clone(),
+            kind: crate::SystemTaskKind::CheckProcessCode {
+                module: request.module.clone(),
+            },
+        }));
+        Ok(prepared)
+    }
+
+    /// Remove the exact selected code checks after every publication carrier
+    /// has been prepared.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_pending_system_code_checks(
+        &mut self,
+        prepared: &[SelectedPendingSystemTask],
+    ) {
+        let pending = self
+            .rare_opt()
+            .map_or(&[][..], |rare| rare.pending_system_code_checks.as_slice());
+        assert_eq!(pending.len(), prepared.len());
+        assert!(pending.iter().zip(prepared).all(|(request, snapshot)| {
+            request.request_id.word() == snapshot.request_id
+                && request.requester == snapshot.requester
+                && matches!(
+                    &snapshot.kind,
+                    crate::SystemTaskKind::CheckProcessCode { module }
+                        if module == &request.module
+                )
+        }));
+        if let Some(rare) = self.rare_opt_mut() {
+            rare.pending_system_code_checks.clear();
+        }
     }
 
     /// Total suspend count across all suspenders.
@@ -6448,6 +6649,20 @@ impl Process {
     /// empty check.
     pub fn has_pending_signals(&self) -> bool {
         !self.inbox.signal_is_empty()
+    }
+
+    /// Whether selected scheduler service must accept queued system work.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_pending_system_task_signal(&self) -> bool {
+        self.inbox.has_system_task_signal()
+    }
+
+    /// Whether a direct kill must preempt selected parked owner service.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_high_priority_signal(&self) -> bool {
+        self.inbox.has_high_priority_signal()
     }
 
     /// Returns `true` if a queued exit signal would be observed by this process
@@ -7056,6 +7271,75 @@ mod migration_tests {
                 ProcessExecutionRootKind::PendingProcessDictionaryValue,
                 ProcessExecutionRootKind::IoOption,
             ]
+        );
+    }
+
+    #[test]
+    fn pending_system_task_snapshots_retain_order_and_clear_exact_roots() {
+        let mut fixture = process_admission();
+        let domain = fixture.0.process().identity_domain.clone();
+        let gc_requester = domain.mint_pid(2, 0).expect("GC requester");
+        let code_requester = domain.mint_pid(3, 0).expect("code requester");
+        let proof = dreamvm_term::execution_word_proof();
+        let gc_id = proof.small(41).expect("GC request identifier");
+        let code_id = proof.small(42).expect("code request identifier");
+        let process = fixture.0.process_mut();
+        process.push_pending_system_gc(PendingSystemGc {
+            requester: gc_requester.clone(),
+            request_id: ResidentSignalRoot::unpublished(gc_id),
+        });
+        process.push_pending_system_code_check(PendingSystemCodeCheck {
+            requester: code_requester.clone(),
+            request_id: ResidentSignalRoot::unpublished(code_id),
+            module: AtomIndex::pack(erly_symbols::Atom::known("fixture"), 0, 0),
+        });
+
+        let gc = process
+            .prepare_selected_pending_system_gc()
+            .expect("one GC snapshot");
+        let code = process
+            .prepare_selected_pending_system_code_checks()
+            .expect("one code snapshot");
+        assert_eq!(gc[0].request_id, gc_id);
+        assert_eq!(gc[0].requester, gc_requester);
+        assert!(matches!(
+            gc[0].kind,
+            crate::SystemTaskKind::GarbageCollect { .. }
+        ));
+        assert_eq!(code[0].request_id, code_id);
+        assert_eq!(code[0].requester, code_requester);
+        assert!(matches!(
+            code[0].kind,
+            crate::SystemTaskKind::CheckProcessCode { .. }
+        ));
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::PendingSystemGcRequestId),
+            1
+        );
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::PendingSystemCodeCheckRequestId),
+            1
+        );
+
+        process.commit_selected_pending_system_gc(&gc);
+        process.commit_selected_pending_system_code_checks(&code);
+        assert!(!process.has_pending_system_gc());
+        assert!(!process.has_pending_system_code_checks());
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::PendingSystemGcRequestId),
+            0
+        );
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::PendingSystemCodeCheckRequestId),
+            0
         );
     }
 

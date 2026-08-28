@@ -8,7 +8,7 @@ use dreamvm_error::{
     YieldingBifStart,
 };
 use dreamvm_term::{
-    BuiltTerm, OwnedBinaryBytes, PreparedTermBuildPlan, RegionSetNumber, RegionSetPinnedTerm,
+    BuiltTerm, OwnedBinaryBytes, Pid, PreparedTermBuildPlan, RegionSetNumber, RegionSetPinnedTerm,
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
     RegionSetTermRefRejection, TermBuildRootCohort, TermBuilder,
 };
@@ -171,6 +171,22 @@ impl TermRef<'_> {
                 RegionSetNumber::Float(value) => TermNumber::Float(value),
             })
         })
+    }
+
+    /// Lend one canonical PID identity for this callback invocation.
+    ///
+    /// Ports, references (including aliases), and non-PID values return
+    /// `Ok(None)` without invoking `read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection before invoking `read` when resident
+    /// storage is malformed.
+    pub fn with_pid<R>(
+        self,
+        read: impl for<'identity> FnOnce(&'identity Pid) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_pid(read)
     }
 
     /// Lend one whole-byte resident binary for this callback invocation.
@@ -1525,6 +1541,37 @@ mod tests {
         ResidentArgs { owner, lease, word }
     }
 
+    fn resident_pid() -> (ResidentArgs, Pid) {
+        let identity = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(identity.clone());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let pid = identity.mint_pid(17, 3).expect("fixture PID");
+        let mut owner = dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap();
+        let expected = pid.clone();
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let value = builder.pid(expected)?;
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> { unreachable!() },
+            term_crate::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                .unwrap(),
+        )
+        .unwrap();
+        let word = owner
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        (ResidentArgs { owner, lease, word }, pid)
+    }
+
     #[test]
     fn empty_argument_cohort_has_no_owning_term_array() {
         let brand = NativeCallBrand::new();
@@ -1574,6 +1621,28 @@ mod tests {
         })
         .unwrap();
         assert_eq!(callbacks.get(), 2);
+    }
+
+    #[test]
+    fn term_ref_facade_lends_canonical_pid_identity() {
+        let (resident, expected) = resident_pid();
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        let callbacks = Cell::new(0_usize);
+
+        let projected = args
+            .with_term_ref(0, |pid| {
+                pid.with_pid(|actual| {
+                    callbacks.set(callbacks.get() + 1);
+                    actual.clone()
+                })
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(projected, expected);
+        assert_eq!(callbacks.get(), 1);
     }
 
     #[test]

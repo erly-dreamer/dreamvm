@@ -115,6 +115,14 @@ classification needed by I/O geometry replies beside the selected detached
 body. The classification is complete before immutable ownership leaves the
 source and does not reopen the detached owner for projection.
 
+System-task dispatch uses the narrower tuple-child variant of the same law.
+After the native BIF outcome is validated, the running inventory admits the
+exact request tuple and `detach_owned_tuple_element` moves only its request-ID
+child into immutable ownership. Reply installation pairs that owner with a
+fixed semantic tuple-build plan under the requester's complete inventory; a
+temporary inventory, scratch, or allocation rejection retains the source for
+FIFO retry.
+
 Each preparation validates the exact scheduler term domain, resolves atoms,
 checks output arity, obtains the complete destination root inventory, and
 reserves root scratch before consuming a source or publishing a result. Typed

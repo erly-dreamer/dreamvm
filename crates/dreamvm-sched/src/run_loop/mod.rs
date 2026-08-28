@@ -2143,6 +2143,8 @@ impl Scheduler {
                 // to this drain, so the drain must run after the last signal-append of the
                 // slot, not before it.
                 self.drain_resident_signal_wakeups();
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.drain_pending_resident_services();
 
                 // Store dequeue validates the lane token, resident generation,
                 // and active BEAM execution together. A stale token is therefore
@@ -2195,6 +2197,8 @@ impl Scheduler {
                 continue;
             }
             let (kernel, mut slot) = self.split_beam_slot_driver();
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let selected_system_task_retry = std::cell::RefCell::new(None);
             let driven = kernel.drive_next_beam(|scope| {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let (task, mut heap_scope, mut active_kernel) = scope.into_parts();
@@ -2278,6 +2282,7 @@ impl Scheduler {
                     sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
                 }
                 running_slot.pending_introspect = !proc.pending_introspect_is_empty();
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 running_slot.pending_system_code_checks = proc.has_pending_system_code_checks();
                 let pending_purge = proc
                     .rare_opt()
@@ -2291,6 +2296,53 @@ impl Scheduler {
                 // `F_SENSITIVE`, every event bit clear).
                 task.interp.trace_flags = proc.flags.effective_trace_flags();
                 task.interp.save_calls_depth = proc.flags.save_calls_depth;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let terminal_signal_pending = {
+                    let process = active_kernel.process();
+                    process.has_high_priority_signal()
+                        || process.has_pending_fatal_exit()
+                };
+                let service_retry_pending = active_kernel.has_pending_resident_service();
+                let completed_gc_waiting = {
+                    let process = active_kernel.process();
+                    process.has_pending_system_gc() && process.flags.gc_request.is_none()
+                };
+                if completed_gc_waiting && !terminal_signal_pending && !service_retry_pending {
+                    if active_kernel
+                        .complete_running_selected_system_gc(task, &mut heap_scope)
+                        .is_err()
+                    {
+                        selected_system_task_retry.replace(Some(erl_pid.clone()));
+                    }
+                }
+                if !terminal_signal_pending
+                    && !service_retry_pending
+                    && !active_kernel.process().has_pending_system_gc()
+                    && active_kernel.process().has_pending_system_code_checks()
+                    && let Ok(reductions) = active_kernel
+                        .complete_running_selected_system_code_checks(
+                            task,
+                            &mut heap_scope,
+                            &slot.env.code_server,
+                        )
+                {
+                    task.interp
+                        .charge_resident_system_task_reductions(reductions);
+                } else if !terminal_signal_pending
+                    && !service_retry_pending
+                    && !active_kernel.process().has_pending_system_gc()
+                    && active_kernel.process().has_pending_system_code_checks()
+                {
+                    selected_system_task_retry.replace(Some(erl_pid.clone()));
+                }
+                if service_retry_pending
+                    && !terminal_signal_pending
+                    && active_kernel.process().has_pending_selected_system_tasks()
+                {
+                    finish_slot!(RunResult::Waiting(erl_pid));
+                }
             }
             if sigq_over_cap {
                 tracing::warn!(
@@ -3947,6 +3999,7 @@ impl Scheduler {
                 let mut gc_elapsed = std::time::Duration::ZERO;
                 let mut gc_heap_young: usize = 0;
                 let mut gc_heap_old: usize = 0;
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let mut completed_system_gcs: Vec<dreamvm_process::PendingSystemGc> = Vec::new();
 
                 // The exact Store lease projects the interpreter Task and Process
@@ -3991,6 +4044,7 @@ impl Scheduler {
                     );
                     #[cfg(not(feature = "unsafe-arena"))]
                     let root_plan = collection_root_plan;
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     let should_gc = active_kernel
                         .with_running_root_inventory(
                             task,
@@ -4153,6 +4207,57 @@ impl Scheduler {
                         },
                     )
                     .expect("an active BEAM resident cannot have a native execution owner");
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    let should_gc = active_kernel
+                        .with_running_root_inventory(
+                            task,
+                            x_root_extent,
+                            y_gc_extent,
+                            root_plan,
+                            |term_lease, inventory| {
+                                let observation = heap_scope.observation();
+                                let should_gc = observation.young_len >= observation.young_limit
+                                    || explicit_gc.is_some()
+                                    || heap_capacity_request.is_some()
+                                    || observation.bin_vheap >= observation.bin_vheap_size;
+                                if !should_gc {
+                                    drop(inventory);
+                                    return false;
+                                }
+                                gc_peak_cell.set(
+                                    observation.young_len.saturating_add(observation.old_len),
+                                );
+                                let kind = if explicit_major || reservation_on_empty_heap {
+                                    dreamvm_term::RegionSetCollectionKind::Full
+                                } else {
+                                    dreamvm_term::RegionSetCollectionKind::Minor
+                                };
+                                let mut retained_zero_roots = None;
+                                let commit = heap_scope
+                                    .collect_with_region_root_inventory(
+                                        term_lease,
+                                        kind,
+                                        |admission| {
+                                            let inventory = inventory.admit(admission)?;
+                                            let (roots, zero_roots) =
+                                                inventory.into_process_region_install_parts();
+                                            retained_zero_roots = Some(zero_roots);
+                                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                                roots,
+                                            )
+                                        },
+                                    )
+                                    .expect("the admitted running inventory must collect");
+                                drop(retained_zero_roots);
+                                if commit.retirement_incident {
+                                    panic!("running collection retired a contained destructor panic");
+                                }
+                                gc_reds_cell.set(commit.stats.reduction_cost());
+                                did_gc_cell.set(true);
+                                true
+                            },
+                        )
+                        .expect("an active BEAM resident cannot have a native execution owner");
                         if let Some(start) = gc_start {
                             gc_elapsed = start.elapsed();
                         }
@@ -4331,14 +4436,26 @@ impl Scheduler {
                         // Must happen inside this `proc` borrow before the borrow ends.
                         gc_heap_young = proc.heap.young_len();
                         gc_heap_old = proc.heap.old_len();
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         if did_gc_cell.get() {
                             completed_system_gcs = proc.drain_pending_system_gc();
                         }
                 }
 
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if did_gc_cell.get() {
+                    if active_kernel
+                        .complete_running_selected_system_gc(task, &mut heap_scope)
+                        .is_err()
+                    {
+                        selected_system_task_retry.replace(Some(erl_pid.clone()));
+                    }
+                }
+
                 // A successful system-GC notification is causally after the
                 // collection and its accounting update. `deliver_send` handles
                 // both resident and sibling-owned requesters.
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 for request in completed_system_gcs {
                     let reply = Term::tuple(vec![
                         Term::atom(
@@ -5258,9 +5375,13 @@ impl Scheduler {
                 self.schedule_timer_wake(delay);
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            let active_completion = driven.prepared_terminal.and_then(|prepared| {
-                self.finish_prepared_selected_process_immediately(prepared)
-            });
+            if let Some(pid) = selected_system_task_retry.borrow_mut().take() {
+                self.nominate_selected_resident_service(&pid, 0);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let active_completion = driven
+                .prepared_terminal
+                .and_then(|prepared| self.finish_prepared_selected_process_immediately(prepared));
             let (mut slot_result, post_effect) = driven.value;
             #[cfg(feature = "term-heap-kernel-migration")]
             if let Some(completion) = active_completion {

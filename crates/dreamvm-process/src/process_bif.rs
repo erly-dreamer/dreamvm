@@ -30,6 +30,28 @@ use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome as SelectedNativeOut
 
 use crate::ResidentOps;
 
+/// One root-bearing post-call effect selected by a lexical process BIF.
+///
+/// The body records only scalar identity and the lexical argument containing
+/// the request tuple. After panic and terminal validation, the scheduler owns
+/// the exact running inventory and detaches tuple element 1 into immutable
+/// transport ownership before publishing the effect.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum SelectedProcessBifEffect {
+    /// Queue one ordered system task or deliver its immediate false reply.
+    SystemTask {
+        /// Local process that must execute the task.
+        target: Pid,
+        /// Process that receives the tagged result.
+        requester: Pid,
+        /// Validated task semantics.
+        kind: crate::SystemTaskKind,
+        /// Lexical argument containing `{Tag, RequestId, Payload}`.
+        request_argument: usize,
+    },
+}
+
 /// Stable dense index of one process-aware BIF registration.
 ///
 /// The raw slot is private to the process dispatch table. Interpreter and
@@ -66,6 +88,7 @@ impl ProcessBifIndex {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub struct ProcessBifContext<'resident> {
     residents: ResidentOps<'resident>,
+    effect: Option<SelectedProcessBifEffect>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -74,7 +97,10 @@ impl<'resident> ProcessBifContext<'resident> {
     #[doc(hidden)]
     #[must_use]
     pub fn from_resident_ops(residents: ResidentOps<'resident>) -> Self {
-        Self { residents }
+        Self {
+            residents,
+            effect: None,
+        }
     }
 
     /// Return the current VM's wire-visible node atom.
@@ -87,6 +113,44 @@ impl<'resident> ProcessBifContext<'resident> {
     #[must_use]
     pub fn current_pid(&self) -> Option<&Pid> {
         self.residents.current_pid()
+    }
+
+    /// Whether one PID belongs to this VM's canonical identity domain.
+    ///
+    /// OTP rejects a genuinely remote system-task target with `badarg`, while
+    /// a stale PID from this VM remains a valid target that completes `false`.
+    /// Keeping that distinction at the lexical BIF boundary prevents the
+    /// later stable-route lookup from conflating locality with liveness.
+    #[must_use]
+    pub fn is_local_pid(&self, pid: &Pid) -> bool {
+        pid.local_parts(self.residents.identity_domain()).is_some()
+    }
+
+    /// Stage one validated system-task effect for post-call settlement.
+    #[doc(hidden)]
+    pub fn select_system_task(
+        &mut self,
+        target: Pid,
+        requester: Pid,
+        kind: crate::SystemTaskKind,
+        request_argument: usize,
+    ) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::SystemTask {
+            target,
+            requester,
+            kind,
+            request_argument,
+        });
+        Ok(())
+    }
+
+    /// Take the sole effect after the selected terminal passed validation.
+    #[doc(hidden)]
+    pub fn take_effect(&mut self) -> Option<SelectedProcessBifEffect> {
+        self.effect.take()
     }
 }
 

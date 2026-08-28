@@ -1,0 +1,238 @@
+//! Source guards for selected system-task request, reply, and exit cleanup.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("the scheduler crate lives below the workspace root")
+        .to_path_buf()
+}
+
+fn source(path: &str) -> String {
+    fs::read_to_string(workspace().join(path))
+        .unwrap_or_else(|error| panic!("failed to read {path}: {error}"))
+}
+
+fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
+    let start = source
+        .find(declaration)
+        .unwrap_or_else(|| panic!("missing declaration: {declaration}"));
+    let body_start = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("declaration body must open");
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
+        match *byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..body_start + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("declaration body must close: {declaration}")
+}
+
+#[test]
+fn selected_system_task_bif_preserves_otp_pid_classification() {
+    let bif = source("crates/dreamvm-bif-erlang/src/process.rs");
+    let selected = bif
+        .split_once("fn selected_system_task_kind(")
+        .expect("selected system-task parsing remains present")
+        .1
+        .split_once("// ---------------------------------------------------------------------------\n// erlang:alias")
+        .expect("selected system-task BIFs precede aliases")
+        .0;
+    assert_eq!(
+        selected.matches("!process.is_local_pid(&target)").count(),
+        2
+    );
+    assert!(!selected.contains("is_local_pid(&requester)"));
+    assert!(selected.contains("ExceptionSpec::Badarg"));
+    assert!(selected.contains("select_system_task(target, caller.clone(), kind, 2)"));
+    assert!(selected.contains("select_system_task(target, requester, kind, 3)"));
+
+    let process_bif = source("crates/dreamvm-process/src/process_bif.rs");
+    let locality = declaration_body(&process_bif, "pub fn is_local_pid(");
+    assert!(locality.contains("pid.local_parts(self.residents.identity_domain())"));
+}
+
+#[test]
+fn selected_system_task_effect_detaches_only_after_return_validation() {
+    let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
+    let prepare = declaration_body(&kernel, "fn prepare_running_selected_process_bif_effect(");
+    assert!(prepare.contains("detach_resident_stateless_bif_tuple_element"));
+    assert!(prepare.contains("request_argument,\n                        1,"));
+    assert!(prepare.contains("prepare_system_task_reply(request_id, &kind, false)"));
+    assert!(prepare.contains("prepare_system_task(roles, requester, kind, failure_reply.take())"));
+
+    let dispatch = declaration_body(
+        &kernel,
+        "pub(crate) fn install_running_resident_stateless_bif(",
+    );
+    let validate_at = dispatch
+        .find("invoke_resident_process_bif")
+        .expect("the selected process BIF outcome is validated");
+    let prepare_at = dispatch
+        .find("prepare_running_selected_process_bif_effect")
+        .expect("the post-call effect is prepared");
+    assert!(validate_at < prepare_at);
+}
+
+#[test]
+fn selected_system_task_reply_has_typed_retry_and_fatal_preparation() {
+    let inbox = source("crates/dreamvm-process/src/inbox.rs");
+    let preparation =
+        declaration_body(&inbox, "fn prepare_resident_system_task_reply_publication(");
+    assert!(preparation.contains("let output = placeholder"));
+    assert!(!preparation.contains("Box::new"));
+    for retryable in [
+        "Allocation(_)",
+        "ResidentInboxPublicationReservationRejection::Busy",
+    ] {
+        assert!(
+            preparation.contains(retryable),
+            "missing retry: {retryable}"
+        );
+    }
+    for fatal in [
+        "RootArity",
+        "CounterOverflow",
+        "ResidentInboxPublicationReservationRejection::EpochExhausted",
+    ] {
+        assert!(preparation.contains(fatal), "missing fatal: {fatal}");
+    }
+
+    let staged = declaration_body(&inbox, "pub(crate) fn prepare_selected_staged_publication(");
+    assert!(staged.contains("ResidentSystemTaskReplyPublicationPreparationFailure::Retry"));
+    assert!(staged.contains("ResidentSystemTaskReplyPublicationPreparationFailure::Fatal"));
+}
+
+#[test]
+fn selected_owner_exit_fails_queued_and_pending_tasks_before_relationships() {
+    let table = source("crates/dreamvm-process/src/table.rs");
+    let prepare = declaration_body(&table, "pub fn prepare_selected_owner_exit<");
+    for required in [
+        "prepare_selected_exit_system_tasks",
+        "pending_system_gc",
+        "pending_system_code_checks",
+        "system_task_roots",
+        "prepare_system_task_reply(request_id, &task.kind, false)",
+    ] {
+        assert!(
+            prepare.contains(required),
+            "missing exit preparation: {required}"
+        );
+    }
+
+    let lifecycle = declaration_body(
+        &table,
+        "pub fn commit_prepared_selected_owner_exit_lifecycle(",
+    );
+    assert!(lifecycle.contains("commit_selected_exit_system_tasks"));
+    assert!(lifecycle.contains("rare.pending_system_gc.clear()"));
+    assert!(lifecycle.contains("rare.pending_system_code_checks.clear()"));
+
+    let commit = declaration_body(&table, "pub fn commit_selected_owner_exit(");
+    let task_at = commit
+        .find("for failure in system_task_failures")
+        .expect("failed tasks publish through the common close tail");
+    let relationship_at = commit
+        .find("for publication in publications")
+        .expect("relationships publish after failed tasks");
+    assert!(task_at < relationship_at);
+
+    let containment = declaration_body(&table, "pub fn contain_prepared_selected_owner_exit(");
+    assert!(containment.contains("commit_selected_owner_exit(owner, prepared)"));
+}
+
+#[test]
+fn foreign_requesters_are_reply_silent_without_retrying_owner_exit() {
+    let table = source("crates/dreamvm-process/src/table.rs");
+    let route = declaration_body(&table, "fn prepare_selected_owner_exit_publication_route(");
+    assert!(route.contains("crate::PidMigrationError::ForeignPid"));
+    assert!(route.contains("return Ok(None)"));
+}
+
+#[test]
+fn selected_service_retry_is_preallocated_exact_and_post_ingress() {
+    let store = source("crates/dreamvm-sched/src/resident_store.rs");
+    let seat = declaration_body(&store, "fn prepare_seat_inner(");
+    assert!(seat.contains("prepare_live_resident_bound(self.index.len().saturating_add(1))"));
+    assert!(seat.contains("pending_owner_exit.prepare_insert(slot)"));
+    assert!(seat.contains("pending_service.prepare_insert(slot)"));
+
+    let nominate = declaration_body(&store, "pub(crate) fn nominate_pending_service(");
+    assert!(nominate.contains("pending.attempt.max(attempt)"));
+    assert!(nominate.contains("pending.retry_not_before_ms.min(retry_not_before_ms)"));
+    assert!(nominate.contains("ProcessStatus::Exiting(_) | ProcessStatus::Exited"));
+
+    for exact in [
+        declaration_body(&store, "pub(crate) fn renew_pending_service_front("),
+        declaration_body(&store, "pub(crate) fn complete_pending_service_front("),
+    ] {
+        assert!(exact.contains("address != observed.address"));
+        assert!(exact.contains("pending_service != Some(observed.retry)"));
+    }
+
+    let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
+    let native = declaration_body(&kernel, "pub(crate) fn drain_native_process_signals(");
+    assert!(native.contains("resident_has_pending_owner_exit"));
+    assert!(native.contains("!self.resident_has_pending_service"));
+    let due = declaration_body(&kernel, "pub(crate) fn pending_resident_service_due(");
+    assert!(due.contains("pending_service_front"));
+    assert!(!due.contains("take_front"));
+
+    let drain = source("crates/dreamvm-sched/src/run_loop/drain.rs");
+    let local = declaration_body(&drain, "pub(super) fn drain_resident_signal_wakeups(");
+    assert!(local.contains("resident_has_pending_owner_exit(&pid)"));
+    assert!(local.contains("ResidentStagedDrainOutcome::PendingSpawn"));
+    assert!(local.contains("ResidentStagedDrainOutcome::Parked"));
+    assert!(local.contains("nominate_selected_resident_service(&pid, 0)"));
+    assert!(local.contains("finish_drained_resident_signal_wakeup(&pid, false)"));
+    let routed = declaration_body(&drain, "fn apply_staged_delivery_wake(");
+    assert!(routed.contains("resident_has_pending_owner_exit(&target)"));
+    assert!(routed.contains("ResidentStagedDrainOutcome::PendingSpawn"));
+    assert!(routed.contains("ResidentStagedDrainOutcome::Parked"));
+    assert!(routed.contains("nominate_selected_resident_service(&target, 0)"));
+    let driver = declaration_body(&drain, "pub(super) fn drain_pending_resident_services(");
+    assert!(driver.contains("drain_selected_resident_staging"));
+    assert!(driver.contains("renew_pending_resident_service"));
+    assert!(driver.contains("complete_pending_resident_service"));
+    assert!(driver.contains("finish_drained_resident_signal_wakeup(&pid, true)"));
+
+    let wake_policy = declaration_body(&drain, "fn finish_drained_resident_signal_wakeup(");
+    assert!(wake_policy.contains("resident_has_pending_service"));
+    assert!(wake_policy.contains("service_authority || !service_already_pending"));
+
+    let commit_pending = declaration_body(&store, "pub(crate) fn commit_pending(");
+    assert!(commit_pending.contains("prepared.kind == PendingResidentKind::OwnerExit"));
+    assert!(commit_pending.contains("pending_service = None"));
+    assert!(kernel.matches("lease.clear_pending_service();").count() >= 3);
+
+    let run_loop = source("crates/dreamvm-sched/src/run_loop/mod.rs");
+    assert!(run_loop.contains("active_kernel.has_pending_resident_service()"));
+    assert!(run_loop.contains("selected_system_task_retry.replace(Some(erl_pid.clone()))"));
+    assert!(run_loop.contains("self.nominate_selected_resident_service(&pid, 0)"));
+    let post_ingress = run_loop
+        .split_once("The first wakeup drain at the top of this slot")
+        .expect("the second inbound wake drain remains documented")
+        .1
+        .split_once("Store dequeue validates the lane token")
+        .expect("service precedes Store dequeue")
+        .0;
+    let wake_at = post_ingress
+        .rfind("self.drain_resident_signal_wakeups();")
+        .expect("inbound wake drain");
+    let service_at = post_ingress
+        .find("self.drain_pending_resident_services();")
+        .expect("due service drain");
+    assert!(wake_at < service_at);
+}

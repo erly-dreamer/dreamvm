@@ -26,7 +26,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use dreamvm_gc::{
     ProcessDetachedMessageRootBatch, ProcessRegionFragmentInstallPreparationFailure,
     ProcessRegionOwnedTermCohortInstallPreparationFailure,
-    ProcessRegionOwnedTermImportBatchInstallPreparationFailure, ProcessRegionRootAdmission,
+    ProcessRegionOwnedTermImportBatchInstallPreparationFailure,
+    ProcessRegionOwnedTermTermBuildPreparationFailure, ProcessRegionRootAdmission,
     ProcessTermScope, Rootset,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -34,7 +35,8 @@ use dreamvm_resources::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch};
 use dreamvm_term::Ref;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    ExecutionWord, OwnedTerm, OwnedTermCohort, RegionSetFragmentInstallFailure, SchedulerTermLease,
+    ExecutionWord, OwnedTerm, OwnedTermCohort, PreparedTermBuildPlan,
+    RegionSetFragmentInstallFailure, RegionSetTermBuildRejection, SchedulerTermLease,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
@@ -545,6 +547,144 @@ impl ResidentStagedMessage {
 pub struct ResidentSignalPublicationRecipe {
     roots: Option<ResidentSignalOwnedRoots>,
     kind: ResidentSignalRecipeKind,
+}
+
+/// Destination-built reply for one completed or failed system task.
+///
+/// The opaque request identifier remains an immutable owner until the
+/// requester's scheduler installs the complete `{Tag, Id, Result}` tuple in
+/// that requester's process heap. The recipe carries no resident word and can
+/// be restored intact while holder inventory or root scratch is unavailable.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a system-task reply recipe must prepare, stage, or retire"]
+pub struct ResidentSystemTaskReplyRecipe {
+    request_id: OwnedTerm,
+    tag: erly_symbols::Atom,
+    result: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for ResidentSystemTaskReplyRecipe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResidentSystemTaskReplyRecipe")
+            .field("tag", &self.tag)
+            .field("result", &self.result)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failure to prebuild one selected system-task reply recipe.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentSystemTaskReplyRecipeFailure {
+    request_id: OwnedTerm,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentSystemTaskReplyPlanPreparationFailure {
+    Retry(ResidentSystemTaskReplyRecipe),
+    Fatal(ResidentSystemTaskReplyRecipe),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentSystemTaskReplyPublicationPreparationFailure {
+    Retry(ResidentSystemTaskReplyRecipe),
+    Fatal(ResidentSystemTaskReplyRecipe),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSystemTaskReplyRecipeFailure {
+    /// Recover the exact unconsumed request identifier.
+    #[doc(hidden)]
+    pub fn into_request_id(self) -> OwnedTerm {
+        self.request_id
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSystemTaskReplyRecipe {
+    /// Prepare the exact `{Tag, RequestId, Result}` destination build.
+    #[doc(hidden)]
+    pub fn try_new(
+        request_id: OwnedTerm,
+        kind: &SystemTaskKind,
+        result: bool,
+    ) -> Result<Self, ResidentSystemTaskReplyRecipeFailure> {
+        let tag = match kind {
+            SystemTaskKind::GarbageCollect { .. } => erly_symbols::Atom::known("garbage_collect"),
+            SystemTaskKind::CheckProcessCode { .. } => {
+                erly_symbols::Atom::known("check_process_code")
+            }
+        };
+        Ok(Self {
+            request_id,
+            tag,
+            result,
+        })
+    }
+
+    fn into_request_id(self) -> OwnedTerm {
+        self.request_id
+    }
+
+    fn into_prepared_parts(
+        self,
+    ) -> Result<
+        (
+            Vec<OwnedTerm>,
+            PreparedTermBuildPlan,
+            erly_symbols::Atom,
+            bool,
+        ),
+        ResidentSystemTaskReplyPlanPreparationFailure,
+    > {
+        let result_atom = erly_symbols::Atom::known(if self.result { "true" } else { "false" });
+        let tag = self.tag.clone();
+        let plan = match PreparedTermBuildPlan::build(1, move |builder, roots| {
+            let tag = builder.atom(tag)?;
+            let request_id = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let result = builder.atom(result_atom)?;
+            let reply = builder.tuple(&[tag, request_id, result])?;
+            builder.select_result(reply)
+        }) {
+            Ok(plan) => plan,
+            Err(RegionSetTermBuildRejection::Allocation) => {
+                return Err(ResidentSystemTaskReplyPlanPreparationFailure::Retry(self));
+            }
+            Err(_) => {
+                return Err(ResidentSystemTaskReplyPlanPreparationFailure::Fatal(self));
+            }
+        };
+        let mut request_ids = Vec::new();
+        if request_ids.try_reserve_exact(1).is_err() {
+            return Err(ResidentSystemTaskReplyPlanPreparationFailure::Retry(self));
+        }
+        request_ids.push(self.request_id);
+        Ok((request_ids, plan, self.tag, self.result))
+    }
+
+    fn from_prepared_parts(
+        request_id: Vec<OwnedTerm>,
+        tag: erly_symbols::Atom,
+        result: bool,
+    ) -> Self {
+        let mut request_ids = request_id.into_iter();
+        let request_id = request_ids
+            .next()
+            .expect("one reply preparation retains one request identifier");
+        debug_assert!(request_ids.next().is_none());
+        Self {
+            request_id,
+            tag,
+            result,
+        }
+    }
 }
 
 /// Owned roles retained by one staged resident signal.
@@ -1154,11 +1294,20 @@ impl ResidentSignalPublicationRecipe {
     }
 
     /// Prepare one system-task request identifier.
-    pub(crate) fn system_task(
+    #[doc(hidden)]
+    pub fn system_task(
         roots: OwnedTermCohort,
         requester: dreamvm_term::Pid,
-        kind: StagedSystemTaskKind,
+        kind: SystemTaskKind,
     ) -> Result<Self, ResidentSignalRecipeRejection> {
+        let kind = match kind {
+            SystemTaskKind::GarbageCollect { mode } => {
+                StagedSystemTaskKind::GarbageCollect { mode }
+            }
+            SystemTaskKind::CheckProcessCode { module } => {
+                StagedSystemTaskKind::CheckProcessCode { module }
+            }
+        };
         Self::exact(
             Some(roots),
             1,
@@ -1825,6 +1974,31 @@ pub struct PrevalidatedResidentSignalPublication {
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// Credit-validated destination build for one system-task reply message.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prevalidated system-task reply must install or retire"]
+pub struct PrevalidatedResidentSystemTaskReplyPublication {
+    reservation: InboxMessageInsertionReservation,
+    request_id: Option<Vec<OwnedTerm>>,
+    plan: Option<PreparedTermBuildPlan>,
+    tag: erly_symbols::Atom,
+    result: bool,
+    output: ExecutionWord,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for PrevalidatedResidentSystemTaskReplyPublication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PrevalidatedResidentSystemTaskReplyPublication")
+            .field("tag", &self.tag)
+            .field("result", &self.result)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 struct ResidentSignalPublicationCredit {
@@ -2036,12 +2210,21 @@ pub enum PrevalidatedResidentStagedPublication {
     Signal(PrevalidatedResidentSignalPublication),
     /// Rootless identity-only signal.
     Identity(PrevalidatedResidentSignalPublication),
+    /// Destination-built system-task reply message.
+    SystemTaskReply(PrevalidatedResidentSystemTaskReplyPublication),
+    /// Destination-prevalidated request retaining its exact false reply.
+    SystemTaskRequest {
+        publication: PrevalidatedResidentSignalPublication,
+        failure: Option<Box<crate::PreparedResidentSignalDelivery>>,
+    },
 }
 
 /// Failure before one selected staged front enters source transit.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum ResidentStagedPublicationPreparationFailure {
+    /// Temporary recipe storage rejection retained the exact entry.
+    Retry(StagedEntry),
     /// A permanent brand, counter, or source invariant rejected the entry.
     Fatal(StagedEntry),
 }
@@ -2075,10 +2258,19 @@ pub enum ResidentInboxPublicationInstallFailure<InventoryError> {
         /// Original staged recipe with its reservation cancelled.
         recipe: ResidentSignalPublicationRecipe,
     },
+    /// No source entered transit; restore this exact reply at producer front.
+    RetrySystemTaskReply {
+        /// Exact temporary blocker.
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        /// Original destination-build recipe.
+        recipe: ResidentSystemTaskReplyRecipe,
+    },
     /// The message source or term domain was permanently invalid.
     MessagePreparation,
     /// The signal source, arity, atom, or term domain was permanently invalid.
     SignalPreparation,
+    /// The system-task reply source or term build was permanently invalid.
+    SystemTaskReplyPreparation,
     /// The prepared source rejected after entering its one-way transit.
     Install(RegionSetFragmentInstallFailure),
 }
@@ -2162,6 +2354,28 @@ fn restore_identity_signal(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn restore_prevalidated_system_task_reply(
+    publication: PrevalidatedResidentSystemTaskReplyPublication,
+) -> ResidentSystemTaskReplyRecipe {
+    let PrevalidatedResidentSystemTaskReplyPublication {
+        reservation,
+        request_id,
+        plan,
+        tag,
+        result,
+        output: _,
+        _thread_bound: _,
+    } = publication;
+    drop(reservation);
+    drop(plan.expect("an uninstalled reply retains its semantic plan"));
+    ResidentSystemTaskReplyRecipe::from_prepared_parts(
+        request_id.expect("an uninstalled reply retains its request identifier"),
+        tag,
+        result,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 impl PrevalidatedResidentStagedPublication {
     /// Recover the exact uninstalled producer entry.
     #[doc(hidden)]
@@ -2202,6 +2416,40 @@ impl PrevalidatedResidentStagedPublication {
                     restore_identity_signal(credit, roots, target),
                 )))
             }
+            Self::SystemTaskReply(publication) => StagedEntry::ResidentSystemTaskReply(
+                restore_prevalidated_system_task_reply(publication),
+            ),
+            Self::SystemTaskRequest {
+                publication,
+                failure,
+            } => {
+                let PrevalidatedResidentSignalPublication {
+                    credit,
+                    roots,
+                    target,
+                    _thread_bound: _,
+                } = publication;
+                StagedEntry::ResidentSystemTaskRequest {
+                    signal: Box::new(StagedSignal::from_resident_recipe(
+                        restore_prevalidated_signal(credit, roots, target),
+                    )),
+                    failure,
+                }
+            }
+        }
+    }
+
+    /// Separate a system-task fallback from the destination installer.
+    #[doc(hidden)]
+    pub fn into_selected_system_task_install_parts(
+        self,
+    ) -> (Self, Option<crate::PreparedResidentSignalDelivery>) {
+        match self {
+            Self::SystemTaskRequest {
+                publication,
+                failure,
+            } => (Self::Signal(publication), failure.map(|failure| *failure)),
+            publication => (publication, None),
         }
     }
 }
@@ -2264,6 +2512,102 @@ impl PrevalidatedResidentInboxPublication {
                 priority,
             },
             retirement_incident: commit.retirement_incident,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrevalidatedResidentSystemTaskReplyPublication {
+    /// Build and install one reply under the requester's complete inventory.
+    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
+        self,
+        heap: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        atoms: &dreamvm_atom_table::AtomTable,
+        admit: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        SchedulerResidentInboxPostcommitPublication,
+        ResidentInboxPublicationInstallFailure<InventoryError>,
+    > {
+        let Self {
+            reservation,
+            mut request_id,
+            mut plan,
+            tag,
+            result,
+            mut output,
+            _thread_bound: _,
+        } = self;
+        let installer = match heap.prepare_guarded_owned_term_term_build(
+            lease,
+            &mut request_id,
+            &mut plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            admit,
+        ) {
+            Ok(installer) => installer,
+            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
+                drop(reservation);
+                return Err(
+                    ResidentInboxPublicationInstallFailure::RetrySystemTaskReply {
+                        failure: ResidentInboxPublicationRetry::Inventory(failure),
+                        recipe: ResidentSystemTaskReplyRecipe::from_prepared_parts(
+                            request_id.expect("inventory rejection retains the request identifier"),
+                            tag,
+                            result,
+                        ),
+                    },
+                );
+            }
+            Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
+            ) => {
+                drop(reservation);
+                return Err(
+                    ResidentInboxPublicationInstallFailure::RetrySystemTaskReply {
+                        failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                        recipe: ResidentSystemTaskReplyRecipe::from_prepared_parts(
+                            request_id.expect("scratch rejection retains the request identifier"),
+                            tag,
+                            result,
+                        ),
+                    },
+                );
+            }
+            Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(_)
+                | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
+            ) => {
+                return Err(ResidentInboxPublicationInstallFailure::SystemTaskReplyPreparation);
+            }
+        };
+        let commit = installer
+            .install()
+            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+        built.publish_into(&mut output);
+        let InboxMessageInsertionReservation {
+            mut credit,
+            token,
+            priority,
+            root_count,
+        } = reservation;
+        debug_assert_eq!(root_count, 1);
+        debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
+        credit.reservation.arm_postcommit();
+        Ok(SchedulerResidentInboxPostcommitPublication {
+            kind: SchedulerResidentInboxPostcommitKind::Message {
+                credit,
+                entry: InboxEntry::Message {
+                    term: output,
+                    token: ResidentInboxMsgToken::Undefined,
+                },
+                priority,
+            },
+            retirement_incident,
             _thread_bound: std::marker::PhantomData,
         })
     }
@@ -2721,8 +3065,45 @@ pub enum StagedEntry {
     /// metadata, and priority intent have one move-only owner.
     #[cfg(feature = "term-heap-kernel-migration")]
     ResidentMessage(ResidentStagedMessage),
+    /// One destination-built system-task reply message.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResidentSystemTaskReply(ResidentSystemTaskReplyRecipe),
+    /// One selected request and its allocation-complete false reply.
+    ///
+    /// The fallback remains paired with the admitted stable entry until the
+    /// request enters the resident inbox. Queued and pending process state is
+    /// authoritative after that handoff.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResidentSystemTaskRequest {
+        /// Destination-built request signal.
+        signal: Box<StagedSignal>,
+        /// Local requester completion, absent for a foreign or dead requester.
+        failure: Option<Box<crate::PreparedResidentSignalDelivery>>,
+    },
     /// A staged control signal (folds verbatim, arrival-ordered).
     Signal(Box<StagedSignal>),
+}
+
+/// One selected request retired before resident-inbox installation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct RetiredSelectedSystemTaskRequest {
+    failure: Option<crate::PreparedResidentSignalDelivery>,
+    source_drop: std::thread::Result<()>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl RetiredSelectedSystemTaskRequest {
+    /// Consume the false-reply authority and contained source-drop result.
+    #[doc(hidden)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Option<crate::PreparedResidentSignalDelivery>,
+        std::thread::Result<()>,
+    ) {
+        (self.failure, self.source_drop)
+    }
 }
 
 /// Allocation-complete buffers for the accepted relationship and system-task
@@ -2790,6 +3171,34 @@ impl SelectedQueuedExitRelationship {
     }
 }
 
+/// One queued selected system task visible to owner-exit preflight.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectedQueuedExitSystemTask {
+    pub(crate) request_id: ExecutionWord,
+    pub(crate) requester: dreamvm_term::Pid,
+    pub(crate) kind: SystemTaskKind,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedQueuedExitSystemTask {
+    fn from_signal(signal: &Signal) -> Option<Self> {
+        let Signal::SystemTask {
+            request_id,
+            requester,
+            kind,
+        } = signal
+        else {
+            return None;
+        };
+        Some(Self {
+            request_id: request_id.word(),
+            requester: requester.clone(),
+            kind: kind.clone(),
+        })
+    }
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 impl PreparedExitSignals {
     /// Fill the preallocated buffers from the now-sealed inner signal queue.
@@ -2825,6 +3234,43 @@ impl PreparedExitSignals {
 }
 
 impl StagedEntry {
+    /// Rejoin a retryable request recipe with its durable false reply.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_selected_system_task_request(
+        entry: StagedEntry,
+        failure: crate::PreparedResidentSignalDelivery,
+    ) -> StagedEntry {
+        let StagedEntry::Signal(signal) = entry else {
+            unreachable!("a retryable system-task request remains one signal recipe")
+        };
+        StagedEntry::ResidentSystemTaskRequest {
+            signal,
+            failure: Some(Box::new(failure)),
+        }
+    }
+
+    /// Retire an admitted request and recover its false-reply authority.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retire_selected_system_task_request(
+        self,
+    ) -> Result<RetiredSelectedSystemTaskRequest, Self> {
+        match self {
+            StagedEntry::ResidentSystemTaskRequest { signal, failure } => {
+                let failure = failure.map(|failure| *failure);
+                let source_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(signal);
+                }));
+                Ok(RetiredSelectedSystemTaskRequest {
+                    failure,
+                    source_drop,
+                })
+            }
+            entry => Err(entry),
+        }
+    }
+
     fn assert_detached_root_contract(&self) {
         match self {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -2840,6 +3286,15 @@ impl StagedEntry {
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::ResidentMessage(message) => {
                 let _: &ResidentStagedMessage = message;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ResidentSystemTaskReply(recipe) => {
+                let _: &ResidentSystemTaskReplyRecipe = recipe;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ResidentSystemTaskRequest { signal, failure } => {
+                let _: *const Box<StagedSignal> = signal;
+                let _: &Option<Box<crate::PreparedResidentSignalDelivery>> = failure;
             }
             Self::Signal(signal) => {
                 let _: *const Box<StagedSignal> = signal;
@@ -3613,6 +4068,49 @@ pub struct PreparedResidentSignalBatch {
     batch: PreparedOwnedBatch<StagedEntry>,
 }
 
+/// One allocation-complete system-task reply entry awaiting its producer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentSystemTaskReplyBatch {
+    entry: Option<StagedEntry>,
+    batch: PreparedOwnedBatch<StagedEntry>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSystemTaskReplyBatch {
+    /// Prepare one destination-built reply without touching its requester.
+    #[doc(hidden)]
+    pub fn try_new(
+        request_id: OwnedTerm,
+        kind: &SystemTaskKind,
+        result: bool,
+    ) -> Result<Self, ResidentSystemTaskReplyRecipeFailure> {
+        let recipe = ResidentSystemTaskReplyRecipe::try_new(request_id, kind, result)?;
+        let batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => {
+                let request_id = recipe.into_request_id();
+                return Err(ResidentSystemTaskReplyRecipeFailure { request_id });
+            }
+        };
+        Ok(Self {
+            entry: Some(StagedEntry::ResidentSystemTaskReply(recipe)),
+            batch,
+        })
+    }
+
+    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+        let Some(entry) = self.entry.take() else {
+            return Err(self);
+        };
+        if let Err(entry) = self.batch.try_push_prepared(entry) {
+            self.entry = Some(entry);
+            return Err(self);
+        }
+        Ok(self.batch)
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSignalBatch {
     /// Prepare one resident signal recipe without touching its destination.
@@ -3620,6 +4118,22 @@ impl PreparedResidentSignalBatch {
         recipe: ResidentSignalPublicationRecipe,
     ) -> Result<Self, std::collections::TryReserveError> {
         let entry = StagedEntry::Signal(Box::new(StagedSignal::from_resident_recipe(recipe)));
+        let batch = PreparedOwnedBatch::try_with_capacity(1)?;
+        Ok(Self {
+            entry: Some(entry),
+            batch,
+        })
+    }
+
+    /// Prepare one request which keeps its false reply until inbox install.
+    pub(crate) fn try_system_task_request(
+        recipe: ResidentSignalPublicationRecipe,
+        failure: Option<crate::PreparedResidentSignalDelivery>,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        let entry = StagedEntry::ResidentSystemTaskRequest {
+            signal: Box::new(StagedSignal::from_resident_recipe(recipe)),
+            failure: failure.map(Box::new),
+        };
         let batch = PreparedOwnedBatch::try_with_capacity(1)?;
         Ok(Self {
             entry: Some(entry),
@@ -3667,6 +4181,31 @@ impl PreparedResidentSignalBatch {
         }
         Ok(self.batch)
     }
+
+    /// Retire a rejected request and recover its already prepared false reply.
+    pub(crate) fn retire_system_task_request(
+        mut self,
+    ) -> Result<RetiredSelectedSystemTaskRequest, Self> {
+        let Some(entry) = self.entry.take() else {
+            return Err(self);
+        };
+        match entry {
+            StagedEntry::ResidentSystemTaskRequest { signal, failure } => {
+                let failure = failure.map(|failure| *failure);
+                let source_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(signal);
+                }));
+                Ok(RetiredSelectedSystemTaskRequest {
+                    failure,
+                    source_drop,
+                })
+            }
+            entry => {
+                self.entry = Some(entry);
+                Err(self)
+            }
+        }
+    }
 }
 
 /// One producer admission held while its paired wake becomes durable.
@@ -3700,6 +4239,40 @@ impl PreparedResidentSignalCommit<'_> {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for PreparedResidentSignalCommit<'_> {
+    fn drop(&mut self) {
+        drop(self.staged.take());
+        drop(self.batch.take());
+    }
+}
+
+/// One producer admission held while a prepared reply wake becomes durable.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PreparedResidentSystemTaskReplyCommit<'producer> {
+    producer: &'producer InboxProducer,
+    staged: Option<std::sync::MutexGuard<'producer, OwnedBatchQueue<StagedEntry>>>,
+    batch: Option<PreparedOwnedBatch<StagedEntry>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSystemTaskReplyCommit<'_> {
+    pub(crate) fn commit(mut self) {
+        let Some(batch) = self.batch.take() else {
+            return;
+        };
+        let Some(staged) = self.staged.as_mut() else {
+            drop(batch);
+            return;
+        };
+        staged.commit_prepared(batch);
+        self.producer
+            .staged_messages
+            .fetch_add(1, Ordering::Release);
+        self.producer.staged_len.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PreparedResidentSystemTaskReplyCommit<'_> {
     fn drop(&mut self) {
         drop(self.staged.take());
         drop(self.batch.take());
@@ -3775,6 +4348,7 @@ pub struct GuardedResidentStagedPublication<'drain, 'producer> {
 #[doc(hidden)]
 pub enum ResidentStagedFrontPreparation<'drain, 'producer> {
     Prepared(GuardedResidentStagedPublication<'drain, 'producer>),
+    Retry(GuardedResidentStagedFront<'drain, 'producer>),
     Fatal(GuardedResidentStagedFront<'drain, 'producer>),
 }
 
@@ -3785,6 +4359,37 @@ impl GuardedResidentStagedFront<'_, '_> {
             self.entry.as_ref(),
             Some(StagedEntry::Signal(signal)) if !signal.is_resident_recipe()
         )
+    }
+
+    /// Retire a selected request which cannot run under a native holder.
+    ///
+    /// The request never entered the resident inbox, so its paired false reply
+    /// remains the sole completion authority.
+    #[doc(hidden)]
+    pub fn retire_selected_system_task_request(
+        mut self,
+    ) -> Result<RetiredSelectedSystemTaskRequest, Self> {
+        let entry = self
+            .entry
+            .take()
+            .expect("an active staged-front claim retains one entry");
+        match entry {
+            StagedEntry::ResidentSystemTaskRequest { signal, failure } => {
+                let failure = failure.map(|failure| *failure);
+                self.commit();
+                let source_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(signal);
+                }));
+                Ok(RetiredSelectedSystemTaskRequest {
+                    failure,
+                    source_drop,
+                })
+            }
+            entry => {
+                self.entry = Some(entry);
+                Err(self)
+            }
+        }
     }
 
     fn take_rootless_identity_after_prevalidation(&mut self) -> Signal {
@@ -4017,7 +4622,10 @@ impl<'producer> GuardedResidentStagedDrain<'producer> {
         &'drain mut self,
     ) -> Option<GuardedResidentStagedFront<'drain, 'producer>> {
         let entry = self.drain.as_mut()?.next()?;
-        let is_message = matches!(entry, StagedEntry::ResidentMessage(_));
+        let is_message = matches!(
+            entry,
+            StagedEntry::ResidentMessage(_) | StagedEntry::ResidentSystemTaskReply(_)
+        );
         Some(GuardedResidentStagedFront {
             drain: self,
             entry: Some(entry),
@@ -4276,7 +4884,35 @@ impl InboxProducer {
     pub(crate) fn begin_prepared_resident_signal_commit(
         &self,
         prepared: PreparedResidentSignalBatch,
-    ) -> Option<PreparedResidentSignalCommit<'_>> {
+    ) -> Result<PreparedResidentSignalCommit<'_>, PreparedResidentSignalBatch> {
+        let guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Relaxed) {
+            drop(guard);
+            return Err(prepared);
+        }
+        let batch = match prepared.try_into_batch() {
+            Ok(batch) => batch,
+            Err(prepared) => {
+                drop(guard);
+                return Err(prepared);
+            }
+        };
+        Ok(PreparedResidentSignalCommit {
+            producer: self,
+            staged: Some(guard),
+            batch: Some(batch),
+        })
+    }
+
+    /// Admit one allocation-complete system-task reply with its paired wake.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn begin_prepared_system_task_reply_commit(
+        &self,
+        prepared: PreparedResidentSystemTaskReplyBatch,
+    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
         let batch = match prepared.try_into_batch() {
             Ok(batch) => batch,
             Err(prepared) => {
@@ -4293,7 +4929,7 @@ impl InboxProducer {
             drop(batch);
             return None;
         }
-        Some(PreparedResidentSignalCommit {
+        Some(PreparedResidentSystemTaskReplyCommit {
             producer: self,
             staged: Some(guard),
             batch: Some(batch),
@@ -4974,6 +5610,67 @@ impl Inbox {
         })
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_resident_system_task_reply_publication(
+        &mut self,
+        placeholder: ExecutionWord,
+        recipe: ResidentSystemTaskReplyRecipe,
+    ) -> Result<
+        PrevalidatedResidentSystemTaskReplyPublication,
+        ResidentSystemTaskReplyPublicationPreparationFailure,
+    > {
+        let output = placeholder;
+        let reservation =
+            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
+                Ok(reservation) => reservation,
+                Err(
+                    InboxMessageInsertionReservationRejection::Allocation(_)
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::Busy,
+                    ),
+                ) => {
+                    return Err(ResidentSystemTaskReplyPublicationPreparationFailure::Retry(
+                        recipe,
+                    ));
+                }
+                Err(
+                    InboxMessageInsertionReservationRejection::RootArity
+                    | InboxMessageInsertionReservationRejection::CounterOverflow
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::EpochExhausted,
+                    ),
+                ) => {
+                    return Err(ResidentSystemTaskReplyPublicationPreparationFailure::Fatal(
+                        recipe,
+                    ));
+                }
+            };
+        let (request_id, plan, tag, result) = match recipe.into_prepared_parts() {
+            Ok(parts) => parts,
+            Err(ResidentSystemTaskReplyPlanPreparationFailure::Retry(recipe)) => {
+                drop(reservation);
+                return Err(ResidentSystemTaskReplyPublicationPreparationFailure::Retry(
+                    recipe,
+                ));
+            }
+            Err(ResidentSystemTaskReplyPlanPreparationFailure::Fatal(recipe)) => {
+                drop(reservation);
+                return Err(ResidentSystemTaskReplyPublicationPreparationFailure::Fatal(
+                    recipe,
+                ));
+            }
+        };
+        Ok(PrevalidatedResidentSystemTaskReplyPublication {
+            reservation,
+            request_id: Some(request_id),
+            plan: Some(plan),
+            tag,
+            result,
+            output,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+
     /// Reserve the exact signal-lane slot and counter transition for one
     /// resident signal, including a zero-root scalar signal.
     ///
@@ -5126,6 +5823,59 @@ impl Inbox {
                     self.prevalidate_resident_message_publication(prepared)
                         .expect("the unchanged prepared message remains validated"),
                 ))
+            }
+            StagedEntry::ResidentSystemTaskReply(recipe) => self
+                .prepare_resident_system_task_reply_publication(placeholder, recipe)
+                .map(PrevalidatedResidentStagedPublication::SystemTaskReply)
+                .map_err(|failure| match failure {
+                    ResidentSystemTaskReplyPublicationPreparationFailure::Retry(recipe) => {
+                        ResidentStagedPublicationPreparationFailure::Retry(
+                            StagedEntry::ResidentSystemTaskReply(recipe),
+                        )
+                    }
+                    ResidentSystemTaskReplyPublicationPreparationFailure::Fatal(recipe) => {
+                        ResidentStagedPublicationPreparationFailure::Fatal(
+                            StagedEntry::ResidentSystemTaskReply(recipe),
+                        )
+                    }
+                }),
+            StagedEntry::ResidentSystemTaskRequest { signal, failure } => {
+                let ResidentStagedSignal::Recipe(recipe) = signal.into_resident_signal() else {
+                    unreachable!("a selected system-task request retains one rooted recipe")
+                };
+                let prepared = match self.prepare_resident_signal_publication(placeholder, recipe) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        return Err(ResidentStagedPublicationPreparationFailure::Fatal(
+                            StagedEntry::ResidentSystemTaskRequest {
+                                signal: Box::new(StagedSignal::from_resident_recipe(
+                                    error.into_recipe(),
+                                )),
+                                failure,
+                            },
+                        ));
+                    }
+                };
+                if self
+                    .validate_resident_signal_publication(&prepared)
+                    .is_err()
+                {
+                    return Err(ResidentStagedPublicationPreparationFailure::Fatal(
+                        StagedEntry::ResidentSystemTaskRequest {
+                            signal: Box::new(StagedSignal::from_resident_recipe(
+                                restore_prepared_signal(prepared),
+                            )),
+                            failure,
+                        },
+                    ));
+                }
+                let publication = self
+                    .prevalidate_resident_signal_publication(prepared)
+                    .expect("the unchanged system-task request remains validated");
+                Ok(PrevalidatedResidentStagedPublication::SystemTaskRequest {
+                    publication,
+                    failure,
+                })
             }
             StagedEntry::Signal(signal) => {
                 let (prepared, identity) = match signal.into_resident_signal() {
@@ -5410,6 +6160,24 @@ impl Inbox {
         Ok(prepared)
     }
 
+    /// Preallocate and copy queued system-task metadata visible to exit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_exit_system_tasks(
+        &self,
+    ) -> Result<Vec<SelectedQueuedExitSystemTask>, std::collections::TryReserveError> {
+        let count = self
+            .signal_iter()
+            .filter(|signal| SelectedQueuedExitSystemTask::from_signal(signal).is_some())
+            .count();
+        let mut prepared = Vec::new();
+        prepared.try_reserve_exact(count)?;
+        prepared.extend(
+            self.signal_iter()
+                .filter_map(SelectedQueuedExitSystemTask::from_signal),
+        );
+        Ok(prepared)
+    }
+
     /// Remove the exact preflighted relationship suffix without allocating.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn commit_selected_exit_relationships(
@@ -5446,6 +6214,50 @@ impl Inbox {
             observed,
             expected.len(),
             "selected exit removes every preflighted relationship exactly once"
+        );
+        self.signal_floor = self
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, InboxEntry::Signal(_)))
+            .unwrap_or(self.entries.len());
+    }
+
+    /// Remove the exact preflighted queued system tasks without allocating.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_selected_exit_system_tasks(
+        &mut self,
+        expected: &[SelectedQueuedExitSystemTask],
+    ) {
+        let mut observed = 0usize;
+        let mut index = 0usize;
+        while index < self.entries.len() {
+            let task = match &self.entries[index] {
+                InboxEntry::Signal(signal) => SelectedQueuedExitSystemTask::from_signal(signal),
+                InboxEntry::Message { .. } => None,
+            };
+            let Some(task) = task else {
+                index += 1;
+                continue;
+            };
+            assert_eq!(
+                expected.get(observed),
+                Some(&task),
+                "selected exit commits the exact queued system-task order"
+            );
+            let InboxEntry::Signal(_) = self.entries.remove(index).expect("index remains valid")
+            else {
+                unreachable!("system-task preflight selected one signal")
+            };
+            self.signal_count -= 1;
+            if index < self.save_ptr {
+                self.save_ptr -= 1;
+            }
+            observed += 1;
+        }
+        assert_eq!(
+            observed,
+            expected.len(),
+            "selected exit removes every queued system task exactly once"
         );
         self.signal_floor = self
             .entries
@@ -6484,6 +7296,21 @@ impl Inbox {
             self.signal_count -= 1;
         }
         sig
+    }
+
+    /// Whether a direct-kill lane entry must preempt ordinary owner service.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_high_priority_signal(&self) -> bool {
+        !self.high_prio.is_empty()
+    }
+
+    /// Whether the arrival-ordered signal lane retains selected system work.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_system_task_signal(&self) -> bool {
+        self.signal_iter()
+            .any(|signal| matches!(signal, Signal::SystemTask { .. }))
     }
 
     /// Take the first arrival-ordered signal entry out of the deque for
@@ -8324,6 +9151,13 @@ impl Inbox {
                 );
                 ResidentStagedFrontPreparation::Fatal(front)
             }
+            Err(ResidentStagedPublicationPreparationFailure::Retry(entry)) => {
+                assert!(
+                    front.entry.replace(entry).is_none(),
+                    "one rooted preparation retry restores exactly one source"
+                );
+                ResidentStagedFrontPreparation::Retry(front)
+            }
         }
     }
 
@@ -8441,6 +9275,242 @@ mod migration_tests {
             domain.mint_port(1).expect("fixture port"),
         )
         .expect("a normal port exit has no resident roots")
+    }
+
+    fn system_task_reply_batch(
+        id: &'static str,
+        kind: &SystemTaskKind,
+        result: bool,
+    ) -> PreparedResidentSystemTaskReplyBatch {
+        PreparedResidentSystemTaskReplyBatch::try_new(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known(id)),
+            kind,
+            result,
+        )
+        .unwrap_or_else(|_| panic!("the fixed reply carrier preallocates"))
+    }
+
+    fn system_task_reply_parts(entry: StagedEntry) -> (String, String, bool) {
+        let StagedEntry::ResidentSystemTaskReply(recipe) = entry else {
+            panic!("the fixture stages only system-task replies")
+        };
+        let (mut request_ids, _plan, tag, result) = match recipe.into_prepared_parts() {
+            Ok(parts) => parts,
+            Err(_) => panic!("the fixed reply plan prepares"),
+        };
+        let request_id = request_ids
+            .pop()
+            .expect("one reply retains one request identifier");
+        let request_id = request_id
+            .as_portable_atom()
+            .expect("the fixture identifier is portable")
+            .as_str()
+            .to_owned();
+        (tag.as_str().to_owned(), request_id, result)
+    }
+
+    #[test]
+    fn prepared_system_task_replies_preserve_exact_shape_and_fifo() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let gc = SystemTaskKind::GarbageCollect {
+            mode: crate::GcRequest::Major,
+        };
+        let code = SystemTaskKind::CheckProcessCode {
+            module: dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("reply_fixture"), 0, 0),
+        };
+        producer
+            .begin_prepared_system_task_reply_commit(system_task_reply_batch(
+                "first_request",
+                &gc,
+                false,
+            ))
+            .expect("the open producer admits the first reply")
+            .commit();
+        producer
+            .begin_prepared_system_task_reply_commit(system_task_reply_batch(
+                "second_request",
+                &code,
+                true,
+            ))
+            .expect("the open producer admits the second reply")
+            .commit();
+
+        let observed: Vec<_> = inbox
+            .take_staged()
+            .into_iter()
+            .map(system_task_reply_parts)
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                (
+                    "garbage_collect".to_owned(),
+                    "first_request".to_owned(),
+                    false,
+                ),
+                (
+                    "check_process_code".to_owned(),
+                    "second_request".to_owned(),
+                    true,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn system_task_reply_busy_retry_restores_the_exact_fifo_front() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let gc = SystemTaskKind::GarbageCollect {
+            mode: crate::GcRequest::Major,
+        };
+        producer
+            .begin_prepared_system_task_reply_commit(system_task_reply_batch(
+                "retry_request",
+                &gc,
+                false,
+            ))
+            .expect("the open producer admits the reply")
+            .commit();
+        producer
+            .begin_prepared_system_task_reply_commit(system_task_reply_batch(
+                "later_request",
+                &gc,
+                false,
+            ))
+            .expect("the open producer admits the suffix")
+            .commit();
+        let held = inbox
+            .publication_identity
+            .reserve()
+            .expect("hold the sole destination epoch");
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one reply is staged");
+        let ResidentStagedFrontPreparation::Retry(front) =
+            inbox.prepare_selected_guarded_staged_publication(nil_word(), front)
+        else {
+            panic!("a busy destination is retryable")
+        };
+        drop(front);
+        drop(drain);
+        drop(held);
+
+        let observed: Vec<_> = inbox
+            .take_staged()
+            .into_iter()
+            .map(system_task_reply_parts)
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                (
+                    "garbage_collect".to_owned(),
+                    "retry_request".to_owned(),
+                    false,
+                ),
+                (
+                    "garbage_collect".to_owned(),
+                    "later_request".to_owned(),
+                    false,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn system_task_reply_epoch_exhaustion_is_permanent_and_restores_source() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let gc = SystemTaskKind::GarbageCollect {
+            mode: crate::GcRequest::Major,
+        };
+        producer
+            .begin_prepared_system_task_reply_commit(system_task_reply_batch(
+                "fatal_request",
+                &gc,
+                false,
+            ))
+            .expect("the open producer admits the reply")
+            .commit();
+        inbox
+            .publication_identity
+            .brand
+            .issued_epoch
+            .store(u64::MAX, Ordering::Release);
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one reply is staged");
+        let ResidentStagedFrontPreparation::Fatal(front) =
+            inbox.prepare_selected_guarded_staged_publication(nil_word(), front)
+        else {
+            panic!("an exhausted publication epoch is permanent")
+        };
+        drop(front);
+        drop(drain);
+
+        let [restored] = inbox
+            .take_staged()
+            .try_into()
+            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one source is restored"));
+        assert_eq!(
+            system_task_reply_parts(restored),
+            (
+                "garbage_collect".to_owned(),
+                "fatal_request".to_owned(),
+                false,
+            )
+        );
+    }
+
+    #[test]
+    fn selected_exit_system_task_census_and_commit_preserve_exact_fifo() {
+        let mut inbox = Inbox::new();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let requester = domain.mint_pid(43, 0).expect("requester fixture pid");
+        let linked = domain.mint_pid(44, 0).expect("relationship fixture pid");
+        let proof = dreamvm_term::execution_word_proof();
+        let first = proof.small(71).expect("first request identifier");
+        let second = proof.small(72).expect("second request identifier");
+        inbox.push_signal(Signal::SystemTask {
+            request_id: crate::signal_queue::ResidentSignalRoot::unpublished(first),
+            requester: requester.clone(),
+            kind: SystemTaskKind::GarbageCollect {
+                mode: crate::GcRequest::Major,
+            },
+        });
+        inbox.push_signal(Signal::Link {
+            from: linked.clone(),
+        });
+        inbox.push_signal(Signal::SystemTask {
+            request_id: crate::signal_queue::ResidentSignalRoot::unpublished(second),
+            requester: requester.clone(),
+            kind: SystemTaskKind::CheckProcessCode {
+                module: dreamvm_term::AtomIndex::pack(
+                    erly_symbols::Atom::known("exit_fixture"),
+                    0,
+                    0,
+                ),
+            },
+        });
+
+        let prepared = inbox
+            .prepare_selected_exit_system_tasks()
+            .expect("the exact queued census preallocates");
+        assert_eq!(
+            prepared
+                .iter()
+                .map(|task| task.request_id)
+                .collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        assert!(prepared.iter().all(|task| task.requester == requester));
+        inbox.commit_selected_exit_system_tasks(&prepared);
+
+        let Some(Signal::Link { from }) = inbox.next_signal() else {
+            panic!("system-task cleanup preserves unrelated signal order")
+        };
+        assert_eq!(from, linked);
+        assert!(inbox.next_signal().is_none());
     }
 
     #[test]
@@ -8587,6 +9657,9 @@ mod migration_tests {
             front,
         ) {
             ResidentStagedFrontPreparation::Prepared(prepared) => drop(prepared),
+            ResidentStagedFrontPreparation::Retry(_) => {
+                panic!("the scalar fixture must not retry preparation")
+            }
             ResidentStagedFrontPreparation::Fatal(_) => {
                 panic!("one valid identity front prevalidates")
             }

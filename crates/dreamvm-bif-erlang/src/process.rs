@@ -64,7 +64,7 @@ use dreamvm_process::{ProcessTable, Signal};
 use dreamvm_term::{
     Arena, AtomIndex, LocalTextRefKind, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
 use erly_symbols::NodeName;
 #[cfg(test)]
@@ -9052,6 +9052,7 @@ pub const REQUEST_SYSTEM_TASK_COST: u32 = 2;
 
 /// Parse a `Request` tuple into a `SystemTaskKind` and extract the `RequestId`.
 ///
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_system_task_request(
     request: &Term,
 ) -> Result<(dreamvm_process::SystemTaskKind, Term), Exception> {
@@ -9094,6 +9095,7 @@ fn parse_system_task_request(
     Ok((kind, request_id))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn validate_system_task_priority(priority: &Term) -> Result<(), Exception> {
     match priority.view() {
         ReprView::Atom(priority)
@@ -9108,6 +9110,7 @@ fn validate_system_task_priority(priority: &Term) -> Result<(), Exception> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn system_task_reply(
     kind: &dreamvm_process::SystemTaskKind,
     request_id: Term,
@@ -9124,6 +9127,7 @@ fn system_task_reply(
 
 /// Queue a system task on a live local target, including sibling schedulers.
 /// Returns `false` only when the target is no longer live.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn queue_system_task(
     target: &Pid,
     requester: Pid,
@@ -9137,6 +9141,7 @@ fn queue_system_task(
     table.queue_system_task(target, requester, request_id, kind)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn notify_failed_system_task(
     sender: &Pid,
     requester: &Pid,
@@ -9150,12 +9155,85 @@ fn notify_failed_system_task(
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_system_task_kind(
+    args: BifArgs<'_>,
+    request_argument: usize,
+) -> Result<dreamvm_process::SystemTaskKind, ()> {
+    args.with_term_ref(request_argument, |request| {
+        if request.tuple_arity().map_err(|_| ())? != Some(3) {
+            return Err(());
+        }
+        let tag = request
+            .with_tuple_element(0, |tag| tag.as_atom())
+            .map_err(|_| ())?
+            .ok_or(())?
+            .map_err(|_| ())?
+            .ok_or(())?;
+        match tag.as_str() {
+            "garbage_collect" => {
+                let mode = request
+                    .with_tuple_element(2, |mode| mode.as_atom())
+                    .map_err(|_| ())?
+                    .ok_or(())?
+                    .map_err(|_| ())?
+                    .ok_or(())?;
+                let mode = match mode.as_str() {
+                    "minor" => dreamvm_process::GcRequest::Minor,
+                    "major" => dreamvm_process::GcRequest::Major,
+                    _ => return Err(()),
+                };
+                Ok(dreamvm_process::SystemTaskKind::GarbageCollect { mode })
+            }
+            "check_process_code" => {
+                let module = request
+                    .with_tuple_element(2, |module| module.as_atom())
+                    .map_err(|_| ())?
+                    .ok_or(())?
+                    .map_err(|_| ())?
+                    .ok_or(())?;
+                Ok(dreamvm_process::SystemTaskKind::CheckProcessCode {
+                    module: AtomIndex::pack(module, 0, 0),
+                })
+            }
+            _ => Err(()),
+        }
+    })
+    .map_err(|_| ())?
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_system_task_priority(args: BifArgs<'_>, index: usize) -> Result<(), ()> {
+    let priority = args
+        .with_term_ref(index, |priority| priority.as_atom())
+        .map_err(|_| ())?
+        .map_err(|_| ())?
+        .ok_or(())?;
+    if matches!(
+        priority.as_str(),
+        "max" | "high" | "normal" | "low" | "inherit"
+    ) {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_system_task_pid(args: BifArgs<'_>, index: usize) -> Result<Pid, ()> {
+    args.with_term_ref(index, |pid| pid.with_pid(Clone::clone))
+        .map_err(|_| ())?
+        .map_err(|_| ())?
+        .ok_or(())
+}
+
 /// `erts_internal:request_system_task(Pid, Prio, Request)` -> `ok`.
 ///
 /// 3-argument form: the caller itself is the requester (receives the reply).
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl` line 285-306.
 /// `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "request_system_task",
@@ -9194,12 +9272,68 @@ fn bif_erts_internal_request_system_task_3(
     ))
 }
 
+/// Selected lexical `erts_internal:request_system_task/3` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erts_internal",
+    name = "request_system_task",
+    arity = 3,
+    cost = REQUEST_SYSTEM_TASK_COST,
+    wants_process = true
+)]
+fn bif_erts_internal_request_system_task_3_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let target = match selected_system_task_pid(args, 0) {
+        Ok(target) => target,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a rejected target leaves the exception terminal available");
+        }
+    };
+    if !process.is_local_pid(&target) {
+        return call
+            .raise(ExceptionSpec::Badarg)
+            .expect("a remote target leaves the exception terminal available");
+    }
+    if selected_system_task_priority(args, 1).is_err() {
+        return call
+            .raise(ExceptionSpec::Badarg)
+            .expect("a rejected priority leaves the exception terminal available");
+    }
+    let kind = match selected_system_task_kind(args, 2) {
+        Ok(kind) => kind,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a rejected request leaves the exception terminal available");
+        }
+    };
+    let outcome = call
+        .return_atom(args, Atom::known("ok"))
+        .unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected ok terminal leaves the exception terminal available")
+        });
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_system_task(target, caller.clone(), kind, 2)
+            .expect("one selected process BIF installs at most one effect");
+    }
+    outcome
+}
+
 /// `erts_internal:request_system_task(RequesterPid, Pid, Prio, Request)` -> `ok`.
 ///
 /// 4-argument form: allows specifying a separate requester pid for the tagged
 /// result tuple.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl` line 308-319.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "request_system_task",
@@ -9243,6 +9377,69 @@ fn bif_erts_internal_request_system_task_4(
     Ok(Term::atom(
         erly_symbols::Atom::from_utf8(b"ok").expect("ok atom"),
     ))
+}
+
+/// Selected lexical `erts_internal:request_system_task/4` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erts_internal",
+    name = "request_system_task",
+    arity = 4,
+    cost = REQUEST_SYSTEM_TASK_COST,
+    wants_process = true
+)]
+fn bif_erts_internal_request_system_task_4_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let requester = match selected_system_task_pid(args, 0) {
+        Ok(requester) => requester,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a rejected requester leaves the exception terminal available");
+        }
+    };
+    let target = match selected_system_task_pid(args, 1) {
+        Ok(target) => target,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a rejected target leaves the exception terminal available");
+        }
+    };
+    if !process.is_local_pid(&target) {
+        return call
+            .raise(ExceptionSpec::Badarg)
+            .expect("a remote target leaves the exception terminal available");
+    }
+    if selected_system_task_priority(args, 2).is_err() {
+        return call
+            .raise(ExceptionSpec::Badarg)
+            .expect("a rejected priority leaves the exception terminal available");
+    }
+    let kind = match selected_system_task_kind(args, 3) {
+        Ok(kind) => kind,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a rejected request leaves the exception terminal available");
+        }
+    };
+    let outcome = call
+        .return_atom(args, Atom::known("ok"))
+        .unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected ok terminal leaves the exception terminal available")
+        });
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_system_task(target, requester, kind, 3)
+            .expect("one selected process BIF installs at most one effect");
+    }
+    outcome
 }
 
 // ---------------------------------------------------------------------------

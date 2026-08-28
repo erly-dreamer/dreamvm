@@ -130,6 +130,8 @@ define_root_categories! {
     InboxSignalSeqTraceLabel => (MutableSlots, "inbox_signal_seq_trace_label"),
     InboxSignalDownReason => (MutableSlots, "inbox_signal_down_reason"),
     InboxSignalSystemTaskRequestId => (MutableSlots, "inbox_signal_system_task_request_id"),
+    PendingSystemGcRequestId => (MutableSlots, "pending_system_gc_request_id"),
+    PendingSystemCodeCheckRequestId => (MutableSlots, "pending_system_code_check_request_id"),
     InboxSignalAliasMessage => (MutableSlots, "inbox_signal_alias_message"),
     InboxSignalAliasSeqTraceLabel => (MutableSlots, "inbox_signal_alias_seq_trace_label"),
     DeferredMessage => (MutableSlots, "deferred_message"),
@@ -1470,6 +1472,14 @@ impl RootCountPlan {
                     RootCategory::InboxSignalSystemTaskRequestId,
                 ),
                 (
+                    ProcessExecutionRootKind::PendingSystemGcRequestId,
+                    RootCategory::PendingSystemGcRequestId,
+                ),
+                (
+                    ProcessExecutionRootKind::PendingSystemCodeCheckRequestId,
+                    RootCategory::PendingSystemCodeCheckRequestId,
+                ),
+                (
                     ProcessExecutionRootKind::InboxSignalAliasMessage,
                     RootCategory::InboxSignalAliasMessage,
                 ),
@@ -2220,6 +2230,12 @@ fn visit_process<'roots>(
             ProcessExecutionRootKind::InboxSignalDownReason => RootCategory::InboxSignalDownReason,
             ProcessExecutionRootKind::InboxSignalSystemTaskRequestId => {
                 RootCategory::InboxSignalSystemTaskRequestId
+            }
+            ProcessExecutionRootKind::PendingSystemGcRequestId => {
+                RootCategory::PendingSystemGcRequestId
+            }
+            ProcessExecutionRootKind::PendingSystemCodeCheckRequestId => {
+                RootCategory::PendingSystemCodeCheckRequestId
             }
             ProcessExecutionRootKind::InboxSignalAliasMessage => {
                 RootCategory::InboxSignalAliasMessage

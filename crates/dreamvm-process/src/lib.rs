@@ -208,7 +208,8 @@ pub use inbox::{
     ResidentInboxPublicationInstallFailure, ResidentInboxPublicationPreparationError,
     ResidentInboxPublicationReservationRejection, ResidentSignalPublicationPreparationError,
     ResidentSignalPublicationRecipe, ResidentSignalRecipeRejection, ResidentStagedMessage,
-    ResidentStagedSignal, SchedulerResidentInboxPostcommitPublication,
+    ResidentStagedSignal, ResidentSystemTaskReplyRecipe, ResidentSystemTaskReplyRecipeFailure,
+    SchedulerResidentInboxPostcommitPublication,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use inbox::{PrepareExitError, PreparedExitSignals};
@@ -251,6 +252,9 @@ pub use process::PreparedSpawnParent;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use process::ResidentIoReply;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use process::SelectedPendingSystemTask;
 pub use process::{
     AliasMonitorMode, CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver,
     FiberPark, GcInfoSnapshot, GcRequest, MonitorNodesOpts, NodeTypeOpt, OutgoingMonitorTarget,
@@ -282,8 +286,8 @@ pub use process::{
 pub use process::{ProcessHeapObservation, ProcessRareState};
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use process_bif::{
-    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedProcessBifFn,
-    SelectedProcessBifRegistration,
+    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedProcessBifEffect,
+    SelectedProcessBifFn, SelectedProcessBifRegistration,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 
@@ -303,6 +307,9 @@ macro_rules! __dreamvm_selected_process_bif {
     ($($item:tt)*) => {};
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use inbox::RetiredSelectedSystemTaskRequest;
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use process_services::ProcessServices;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -324,6 +331,9 @@ pub use resident_ops::{
 };
 #[doc(hidden)]
 pub use resident_owner::ResidentOwner;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use signal_queue::ResidentSignalRoot;
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use signals::{ExitDelivery, ExitEnvelope};
@@ -376,9 +386,11 @@ pub use table::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use table::{
-    PreparedSelectedOwnerExit, SelectedOwnerExitFanoutRequest, SelectedOwnerExitPrepareError,
+    PreparedResidentDeliveryRoute, PreparedResidentSignalDelivery,
+    PreparedResidentSystemTaskReplyFailure, PreparedSelectedOwnerExit,
+    SelectedOwnerExitDetachRequest, SelectedOwnerExitDetachedTerms, SelectedOwnerExitPrepareError,
     SelectedOwnerExitReasonReplacementFailure, SelectedOwnerExitSupplementalRoles,
     SelectedRustHostAttachmentReason, SelectedRustHostCallbackReason, SelectedStartupCloseReason,
-    commit_prepared_selected_owner_exit_lifecycle, commit_selected_owner_exit,
-    prepare_selected_owner_exit,
+    commit_prepared_resident_signal_delivery, commit_prepared_selected_owner_exit_lifecycle,
+    commit_selected_owner_exit, prepare_selected_owner_exit,
 };

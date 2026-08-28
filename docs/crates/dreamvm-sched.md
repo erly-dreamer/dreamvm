@@ -1266,6 +1266,33 @@ is:
   parked process. Like the existing taskless off-slot collection, a parked
   serve records GC accounting but emits no `gc_minor_start`/`gc_major_start`
   trace pair; only the in-slot boundary collection emits those events.
+  Under the selected heap, queued and pending request identifiers stay in the
+  process root census until the exact running or parked inventory detaches
+  them. The requester then receives a destination-built
+  `{garbage_collect|check_process_code, Id, Result}` message. If the target
+  exits first, the same prepared close publishes `false` replies before
+  relationship retirement, including the containment tail.
+- A retryable stable-ingress or reply preparation failure installs one
+  coalesced `Service` nomination beside the resident. Admission reserves the
+  service index to the live-resident bound, so accepting work never depends on
+  a later index allocation. The scheduler observes this marker without
+  withdrawing it, then renews or completes the exact address, pid, attempt,
+  and deadline token. Fresh nominations preserve the highest attempt and
+  earliest deadline. Owner exit removes the weaker service purpose.
+- The retained marker is the sole retry authority. An unrelated local or
+  routed wake may fold newly admitted ingress and fatal signals, but it cannot
+  consume accepted system-task roots before the Service deadline. A running
+  BEAM resident with that marker parks before user code. The due driver grants
+  one completion attempt and removes the marker only after the reply batch is
+  durable. A selected owner-exit or deferred close suppresses stale wakes
+  entirely and keeps its stronger retry deadline authoritative.
+- Due service runs after every inbound producer and the second stable-wake
+  drain, but before Store dequeue. A direct kill already inbound for the slot
+  therefore reaches the resident before an accepted task can reply `true`.
+  A blocked or pending-spawn stable front is only re-armed with bounded
+  backoff. Once ingress drains, the ordinary holder and status policy decides
+  whether to service a taskless or parked owner immediately, retain suspension
+  or trap state, or publish an ordinary runnable token.
 - `accept_system_task` arms the resident-local self-system-task one-shot so an
   in-slot target yields to its serve boundary. The parked serve consumes that
   one-shot itself; leaking it would force a spurious yield on the next
@@ -1796,6 +1823,9 @@ parked until that holder gains a complete selected root inventory.
 
 Selected owner-exit preparation now retains one exact terminal in a
 generation-stamped pending index when owned fanout storage is unavailable.
+Resident admission reserves both the owner-exit and Service indices to the
+live-resident bound. Fatal stable-prefix retirement can therefore install its
+terminal purpose without a post-retirement allocation.
 The scheduler retries one bounded FIFO cohort at its monotonic deadline, and
 idle parking and virtual-clock compression take the minimum of process timers
 and owner-exit deadlines. External cleanup begins only after fanout succeeds;
@@ -1854,7 +1884,10 @@ process stays unchanged. Physical relationship removal follows successful
 fanout and response-carrier preparation. The connection remains the sole
 selected owner of remote `DOP_UNLINK_ID_ACK`; exit cleanup does not emit a
 duplicate. Queued system-task suffix cleanup and independent selected reason
-roles for startup cleanup and live Rust-host terminal deferral remain open.
+roles for startup cleanup and live Rust-host terminal deferral use the same
+prepared close. Queued and accepted system tasks publish their exact `false`
+reply batches before relationship retirement in both ordinary and contained
+close tails.
 
 The selected inbox maintains O(1) counts for resident message payloads and
 live sequence-trace labels. Its single process-owned visitor yields those

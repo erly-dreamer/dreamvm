@@ -112,6 +112,15 @@ PID through the same destination build transaction. Cost, body, synchronous
 terminal, and panic contracts match the selected stateless table without
 merging the process capability pole into the stateless registry.
 
+Selected `erts_internal:request_system_task/{3,4}` parses its request through
+lexical `BifArgs`, installs `ok`, and records only a purpose-bound post-call
+effect. The scheduler then projects and detaches the request ID under the
+caller's complete running inventory before publishing the resident request.
+A genuinely foreign target raises `badarg`; a stale local target returns `ok`
+and receives the ordinary `false` fallback. OTP accepts a foreign requester
+but performs no distributed reply, so that destination is intentionally
+reply-silent.
+
 Selected async routes whose worker already returns one complete `OwnedTerm`
 use `dreamvm-error`'s consuming owned-return adapter. The shared
 `owned_trap_reply` seam is the first consumer. Destination-specific geometry,

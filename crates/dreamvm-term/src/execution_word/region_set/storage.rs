@@ -3121,6 +3121,57 @@ impl RegionSetTermRef<'_> {
         }
     }
 
+    /// Lend one canonical PID identity inside this exact owner borrow.
+    ///
+    /// Ports, references (including aliases), and every non-PID family return
+    /// `Ok(None)` without invoking `read`. The identity cannot escape the
+    /// higher-ranked callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection before invoking `read` when the external
+    /// descriptor or its owner-joined storage is malformed.
+    pub fn with_pid<R>(
+        &self,
+        read: impl for<'identity> FnOnce(&'identity Pid) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let DecodedExecutionWord::External(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        let source = LiveB5Source::open(self.owner)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        source
+            .validate_external(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let one_based_slot = NonZeroU32::new(reference.owner_slot())
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let qualified = self
+            .owner
+            .descriptor_reference(one_based_slot)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        match self
+            .owner
+            .project_descriptor(qualified)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            ResidentDescriptorView::Pid(descriptor) => Ok(Some(read(&descriptor.identity))),
+            ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::MagicRef(_)
+            | ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_)
+            | ResidentDescriptorView::NativeRecord(_) => Ok(None),
+        }
+    }
+
     fn external_descriptor(
         &self,
     ) -> Result<Option<ResidentDescriptorView<'_>>, RegionSetTermProjectionRejection> {
@@ -37249,6 +37300,9 @@ mod tests {
             erly_symbols::Pid::new(Atom::known(node.as_str()), 73, 79, creation),
             ExternalNodeLease::acquire(node, creation),
         );
+        let port = domain.vm.mint_port(83).unwrap();
+        let reference = domain.vm.mint_ref_words(&[89, 97, 101]).unwrap();
+        let alias = domain.vm.mint_pid_ref([17, 1 << 16, 0, 0x43, 0]).unwrap();
         let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
         let stale = owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
@@ -37258,7 +37312,10 @@ mod tests {
             let existing = builder.existing(roots.get(0).unwrap())?;
             let local = builder.pid(local.clone())?;
             let external = builder.pid(external.clone())?;
-            let result = builder.tuple(&[existing, local, external])?;
+            let port = builder.port(port.clone())?;
+            let reference = builder.reference(reference.clone())?;
+            let alias = builder.reference(alias.clone())?;
+            let result = builder.tuple(&[existing, local, external, port, reference, alias])?;
             builder.select_result(result)
         })
         .unwrap()
@@ -37275,11 +37332,11 @@ mod tests {
                 plan,
             )
             .unwrap();
-        assert_eq!(commit.constructed_objects, 3);
-        assert_eq!(commit.constructed_words, 4);
+        assert_eq!(commit.constructed_objects, 6);
+        assert_eq!(commit.constructed_words, 7);
         assert_eq!(
             owner_projection_state(&owner).descriptor.cold_len,
-            before.descriptor.cold_len + 2
+            before.descriptor.cold_len + 5
         );
         let rewritten = commit.rewritten_existing_roots.as_ref().unwrap()[0];
         let identity = owner.root_scan_identity(&domain.lease).unwrap();
@@ -37302,6 +37359,61 @@ mod tests {
         );
         assert_resident_pid(&owner, local_root, &local);
         assert_resident_pid(&owner, external_root, &external);
+
+        let callbacks = Cell::new(0_usize);
+        for (root, expected) in [(local_root, &local), (external_root, &external)] {
+            owner
+                .with_term_ref(&domain.lease, root, |value| {
+                    assert_eq!(
+                        value
+                            .with_pid(|pid| {
+                                callbacks.set(callbacks.get() + 1);
+                                pid.clone()
+                            })
+                            .unwrap(),
+                        Some(expected.clone())
+                    );
+                })
+                .unwrap();
+        }
+        for index in [3, 4, 5] {
+            let mut root = ExecutionWord::nil();
+            assert!(
+                owner
+                    .project_owner_tuple_element_into(commit.exported_root, index, &mut root)
+                    .unwrap()
+            );
+            let before = callbacks.get();
+            owner
+                .with_term_ref(&domain.lease, root, |value| {
+                    assert_eq!(
+                        value
+                            .with_pid(|_| callbacks.set(callbacks.get() + 1))
+                            .unwrap(),
+                        None
+                    );
+                })
+                .unwrap();
+            assert_eq!(callbacks.get(), before);
+        }
+        let before = callbacks.get();
+        assert!(
+            owner
+                .with_term_ref(&domain.lease, stale, |_| callbacks.set(callbacks.get() + 1))
+                .is_err()
+        );
+        assert_eq!(callbacks.get(), before);
+
+        let foreign = Domain::new();
+        let foreign_owner = RegionSetOwner::build_empty(&foreign.lease).unwrap();
+        assert!(
+            foreign_owner
+                .with_term_ref(&foreign.lease, local_root, |_| callbacks
+                    .set(callbacks.get() + 1))
+                .is_err()
+        );
+        assert_eq!(callbacks.get(), before);
+        foreign_owner.close();
         owner.close();
     }
 

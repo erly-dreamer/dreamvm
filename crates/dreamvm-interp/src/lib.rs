@@ -13882,6 +13882,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
+    /// Detach one tuple child from an exact lexical BIF argument.
+    ///
+    /// This purpose-bound projection is used by post-call effects whose
+    /// request identifier must leave the caller heap only after native outcome
+    /// validation. No raw word or general pin escapes the interpreter holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn detach_resident_stateless_bif_tuple_element(
+        &self,
+        target: PreparedResidentStatelessBifTarget,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        argument: usize,
+        element: usize,
+    ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let tuple = holder
+            .arguments
+            .get(argument)
+            .copied()
+            .filter(|_| holder.generation == target.generation && holder.terminal.is_none())
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        scope
+            .detach_owned_tuple_element(lease, tuple, element)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+
     /// Publish a synchronous argument return without exposing its word.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -15540,6 +15570,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn charge_resident_yielding_reductions(&mut self, reductions: u32) {
+        self.charge_raw_reductions(reductions);
+    }
+
+    /// Charge selected system-task work against this running slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn charge_resident_system_task_reductions(&mut self, reductions: u32) {
         self.charge_raw_reductions(reductions);
     }
 
@@ -20169,6 +20206,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// dead code, so the hot loop is identical to the plain interpreter's.
     fn run_slot<const JIT: bool>(&mut self) -> Result<ProcessWord, InterpError> {
         let pending_introspect = self.has_pending_introspect();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let pending_system_code_checks = self.has_pending_system_code_checks();
         let pending_purge_scan = self.has_pending_purge_scan();
         let pending_hard_purge = self.has_pending_hard_purge();
@@ -20205,6 +20243,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if pending_introspect {
             self.serve_pending_introspect();
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if pending_system_code_checks {
             self.serve_pending_system_code_checks();
         }
@@ -30378,6 +30417,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Serve `request_system_task` code checks against this target's live
     /// execution state. This uses the same old-generation resolver and frame
     /// scanner as `erlang:check_process_code/{2,3}` and code purge.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn serve_pending_system_code_checks(&mut self) {
         let self_erl = self.process.pid.clone();
         let code_server = self
@@ -41291,9 +41331,14 @@ fn drain_signals_inner(
                 requester,
                 kind,
             } => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let detached_id = dreamvm_term::OffHeapTerm::detach(&request_id);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 ctx.resident_ops
                     .accept_system_task(caller_erl_pid, requester, detached_id, kind);
+                #[cfg(feature = "term-heap-kernel-migration")]
+                ctx.resident_ops
+                    .accept_system_task(caller_erl_pid, requester, request_id, kind);
                 // If the drain occurred inside an instruction rather than at an
                 // existing yield boundary, stop after that instruction. GC then
                 // runs in the scheduler with the complete root set; code checks

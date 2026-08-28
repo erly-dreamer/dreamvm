@@ -364,6 +364,19 @@ pub enum ProcessOwnedTermDetachFailure {
     },
 }
 
+/// Why one tuple child could not become an immutable owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ProcessOwnedTupleElementDetachFailure {
+    /// The source tuple or requested child could not be projected.
+    Projection(RegionSetTermProjectionRejection),
+    /// The source was not a tuple with the requested child.
+    NotTuple,
+    /// The projected child could not become an immutable owner.
+    Detach(ProcessOwnedTermDetachFailure),
+}
+
 /// Why one exact process-owned root cohort could not become immutable.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
@@ -689,6 +702,20 @@ pub struct ProcessTermScope<'scope> {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessTermScope<'_> {
+    /// Collect this process through one complete scheduler-admitted root set.
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.heap
+            .collect_with_region_root_inventory(lease, kind, build)
+    }
+
     /// Construct the nil immediate in this process scope.
     #[must_use]
     pub const fn nil(&self) -> ExecutionWord {
@@ -980,6 +1007,34 @@ impl ProcessTermScope<'_> {
                     .ok_or(ProcessOwnedTermDetachFailure::RootCardinality { observed })
             }
         }
+    }
+
+    /// Detach one tuple child without exposing its execution word.
+    ///
+    /// Projection and immutable detachment remain inside this exact process
+    /// scope. The caller receives only the move-only child owner; neither the
+    /// intermediate word nor a pin can cross the authority boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed projection, tuple-shape, or immutable-detach failure.
+    /// Every failure leaves the tuple and its child rooted in the source
+    /// process.
+    pub fn detach_owned_tuple_element(
+        &mut self,
+        lease: &SchedulerTermLease,
+        tuple: ExecutionWord,
+        index: usize,
+    ) -> Result<OwnedTerm, ProcessOwnedTupleElementDetachFailure> {
+        let mut child = self.nil();
+        if !self
+            .project_tuple_element_into(tuple, index, &mut child)
+            .map_err(ProcessOwnedTupleElementDetachFailure::Projection)?
+        {
+            return Err(ProcessOwnedTupleElementDetachFailure::NotTuple);
+        }
+        self.detach_owned_term(lease, child)
+            .map_err(ProcessOwnedTupleElementDetachFailure::Detach)
     }
 
     /// Detach one ordered process-owned cohort into immutable ownership.
@@ -1551,6 +1606,89 @@ impl ProcessTermScope<'_> {
                 ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
             );
         }
+        Ok(ProcessRegionOwnedTermTermBuildInstaller {
+            heap: self.heap,
+            lease,
+            roots,
+            root_words: root_words.into_boxed_slice(),
+            prepared,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Prepare one guarded staged-message build over owned source roles.
+    ///
+    /// Holder admission and exact root scratch complete while both the owned
+    /// roles and semantic plan remain in caller-owned options. A temporary
+    /// holder or scratch rejection can therefore restore the exact stable
+    /// producer front. Source qualification consumes both inputs only after
+    /// those retryable gates, so a later build rejection is a permanent
+    /// source failure.
+    #[doc(hidden)]
+    pub fn prepare_guarded_owned_term_term_build<
+        'heap,
+        'roots,
+        InventoryError,
+        Resolve,
+        ResolveError,
+    >(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        owned: &mut Option<Vec<OwnedTerm>>,
+        plan: &mut Option<PreparedTermBuildPlan>,
+        resolve_atom: Resolve,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionOwnedTermTermBuildInstaller<'heap, 'roots>,
+        ProcessRegionOwnedTermTermBuildPreparationFailure<InventoryError, ResolveError>,
+    >
+    where
+        Resolve: TermBuildAtomResolver<Error = ResolveError>
+            + OwnedTermCohortAtomResolver<Error = ResolveError>,
+    {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots = build(&mut admission)
+            .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory)?;
+        drop(admission);
+
+        #[cfg(test)]
+        if FAIL_NEXT_GUARDED_ROOT_SCRATCH.with(|fail| fail.replace(false)) {
+            return Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+
+        let prepared = plan
+            .take()
+            .expect("a guarded message source retains its semantic plan until admission")
+            .prepare_same_vm_owned_term_term_build(
+                owned
+                    .take()
+                    .expect("a guarded message source remains owned until admission"),
+                resolve_atom,
+            )
+            .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::Build)?;
         Ok(ProcessRegionOwnedTermTermBuildInstaller {
             heap: self.heap,
             lease,

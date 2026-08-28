@@ -5370,6 +5370,43 @@ impl<'a> ResidentOps<'a> {
         }
     }
 
+    /// Accept one resident-rooted scheduler system task.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn accept_system_task(
+        &mut self,
+        pid: &Pid,
+        requester: Pid,
+        request_id: crate::signal_queue::ResidentSignalRoot,
+        kind: crate::SystemTaskKind,
+    ) {
+        let accepted = self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            match kind {
+                crate::SystemTaskKind::GarbageCollect { mode } => {
+                    process.request_gc(mode);
+                    process.push_pending_system_gc(crate::PendingSystemGc {
+                        requester,
+                        request_id,
+                    });
+                }
+                crate::SystemTaskKind::CheckProcessCode { module } => {
+                    process.push_pending_system_code_check(crate::PendingSystemCodeCheck {
+                        requester,
+                        request_id,
+                        module,
+                    });
+                }
+            }
+            true
+        });
+        if accepted {
+            self.backend.arm_pending_self_system_task();
+        }
+    }
+
     /// Resume one bounded deferred-message build slice.
     pub fn resume_deferred_message_builder(
         &mut self,

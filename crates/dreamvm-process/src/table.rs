@@ -2920,20 +2920,48 @@ impl SelectedOwnerExitReasonKind {
     }
 }
 
-/// Exact selected source roles for one owner-exit fanout detach.
+/// Exact selected source roles for one owner-exit detach transaction.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub struct SelectedOwnerExitFanoutRequest {
+pub struct SelectedOwnerExitDetachRequest {
     roots: Vec<ExecutionWord>,
     destination_arities: Vec<NonZeroUsize>,
+    system_task_roots: Vec<ExecutionWord>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl SelectedOwnerExitFanoutRequest {
-    /// Split the preallocated source roles from their destination schema.
+impl SelectedOwnerExitDetachRequest {
+    /// Split reason roles and ordered system-task identifiers.
     #[doc(hidden)]
-    pub fn into_parts(self) -> (Vec<ExecutionWord>, Vec<NonZeroUsize>) {
-        (self.roots, self.destination_arities)
+    pub fn into_parts(self) -> (Vec<ExecutionWord>, Vec<NonZeroUsize>, Vec<ExecutionWord>) {
+        (self.roots, self.destination_arities, self.system_task_roots)
+    }
+}
+
+/// Immutable results of one selected owner-exit detach transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedOwnerExitDetachedTerms {
+    reason_fanout: Option<OwnedTermFanout>,
+    system_task_ids: Option<OwnedTermCohort>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedOwnerExitDetachedTerms {
+    /// Join independently detached reason and system-task cohorts.
+    #[doc(hidden)]
+    pub fn new(
+        reason_fanout: Option<OwnedTermFanout>,
+        system_task_ids: Option<OwnedTermCohort>,
+    ) -> Self {
+        Self {
+            reason_fanout,
+            system_task_ids,
+        }
+    }
+
+    fn into_parts(self) -> (Option<OwnedTermFanout>, Option<OwnedTermCohort>) {
+        (self.reason_fanout, self.system_task_ids)
     }
 }
 
@@ -3029,6 +3057,91 @@ struct SelectedOwnerExitPublicationRoute {
     wake: SelectedOwnerExitWake,
 }
 
+/// Allocation-complete stable destination and wake for one selected delivery.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentDeliveryRoute(SelectedOwnerExitPublicationRoute);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum PreparedResidentDeliveryBatch {
+    Signal(crate::inbox::PreparedResidentSignalBatch),
+    SystemTaskReply(crate::inbox::PreparedResidentSystemTaskReplyBatch),
+}
+
+/// One stable-producer publication paired with its allocation-complete wake.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared resident delivery must commit or retire"]
+pub struct PreparedResidentSignalDelivery {
+    route: SelectedOwnerExitPublicationRoute,
+    batch: PreparedResidentDeliveryBatch,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for PreparedResidentSignalDelivery {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedResidentSignalDelivery")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failure to seal one destination-neutral system-task reply batch.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentSystemTaskReplyFailure(
+    crate::inbox::ResidentSystemTaskReplyRecipeFailure,
+);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSystemTaskReplyFailure {
+    /// Recover the exact request identifier.
+    #[doc(hidden)]
+    pub fn into_request_id(self) -> OwnedTerm {
+        self.0.into_request_id()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentDeliveryRoute {
+    /// Bind one resident system-task signal to this stable route.
+    #[doc(hidden)]
+    pub fn prepare_system_task(
+        self,
+        roots: OwnedTermCohort,
+        requester: Pid,
+        kind: crate::SystemTaskKind,
+        failure: Option<PreparedResidentSignalDelivery>,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let recipe = crate::ResidentSignalPublicationRecipe::system_task(roots, requester, kind)
+            .map_err(|_| ())?;
+        let batch =
+            crate::inbox::PreparedResidentSignalBatch::try_system_task_request(recipe, failure)
+                .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
+    /// Bind one destination-built system-task reply to this stable route.
+    #[doc(hidden)]
+    pub fn prepare_system_task_reply(
+        self,
+        request_id: OwnedTerm,
+        kind: &crate::SystemTaskKind,
+        result: bool,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentSystemTaskReplyFailure> {
+        let batch =
+            crate::inbox::PreparedResidentSystemTaskReplyBatch::try_new(request_id, kind, result)
+                .map_err(PreparedResidentSystemTaskReplyFailure)?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::SystemTaskReply(batch),
+        })
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnerExitSuspendRelease {
     Local {
@@ -3069,6 +3182,17 @@ struct SelectedOwnerExitSnapshot {
     fiber_apply_runner: Option<Pid>,
     trace: Option<PreparedResidentSeqTraceExit>,
     queued_relationships: Vec<crate::inbox::SelectedQueuedExitRelationship>,
+    system_tasks: Vec<SelectedOwnerExitSystemTask>,
+    queued_system_tasks: Vec<crate::inbox::SelectedQueuedExitSystemTask>,
+    pending_system_gc_count: usize,
+    pending_system_code_check_count: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedOwnerExitSystemTask {
+    request_id: ExecutionWord,
+    requester: Pid,
+    kind: crate::SystemTaskKind,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3083,6 +3207,7 @@ struct SelectedOwnerExitDetached {
     dist_relationship_noprocs: PreparedOwnedBatch<PendingDistRelationshipNoproc>,
     dist_link_exit_batch: PreparedOwnedBatch<PendingDistLinkExit>,
     dist_demonitors: PreparedOwnedBatch<PendingDistDemonitor>,
+    system_task_failures: Vec<PreparedResidentSignalDelivery>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3280,6 +3405,7 @@ pub struct PreparedSelectedOwnerExit {
     suspend_releases: Vec<SelectedOwnerExitSuspendRelease>,
     dist_busy_ports: Vec<DreamPort>,
     fiber_apply_cancel: PreparedOwnedBatch<Pid>,
+    system_task_failures: Vec<PreparedResidentSignalDelivery>,
     lifecycle: Option<PreparedSelectedOwnerExitLifecycle>,
 }
 
@@ -3288,6 +3414,9 @@ struct PreparedSelectedOwnerExitLifecycle {
     status_reason: ExitStatusReason,
     trace: Option<PreparedResidentSeqTraceExit>,
     queued_relationships: Vec<crate::inbox::SelectedQueuedExitRelationship>,
+    queued_system_tasks: Vec<crate::inbox::SelectedQueuedExitSystemTask>,
+    pending_system_gc_count: usize,
+    pending_system_code_check_count: usize,
 }
 
 /// Recoverable failure before a deferred terminal adopts a new reason.
@@ -3571,8 +3700,8 @@ pub fn prepare_selected_owner_exit<DetachError>(
     preselection_status: Option<ExitStatusReason>,
     detach: impl FnOnce(
         &SchedulerTermLease,
-        SelectedOwnerExitFanoutRequest,
-    ) -> Result<OwnedTermFanout, DetachError>,
+        SelectedOwnerExitDetachRequest,
+    ) -> Result<SelectedOwnerExitDetachedTerms, DetachError>,
     handoff: impl FnOnce(PreparedSelectedOwnerExit),
 ) -> Result<bool, SelectedOwnerExitPrepareError<DetachError>> {
     let exact_pid = match owner.resident_pid(pid) {
@@ -3592,6 +3721,44 @@ pub fn prepare_selected_owner_exit<DetachError>(
     let snapshot = owner
         .with_resident(&exact_pid, |process| {
             let queued_relationships = process.prepare_selected_exit_relationships()?;
+            let queued_system_tasks = process.prepare_selected_exit_system_tasks()?;
+            let pending_system_gc_count = process
+                .rare_opt()
+                .map_or(0, |rare| rare.pending_system_gc.len());
+            let pending_system_code_check_count = process
+                .rare_opt()
+                .map_or(0, |rare| rare.pending_system_code_checks.len());
+            let mut system_tasks = Vec::new();
+            system_tasks.try_reserve_exact(queued_system_tasks.len())?;
+            system_tasks.extend(queued_system_tasks.iter().map(|task| {
+                SelectedOwnerExitSystemTask {
+                    request_id: task.request_id,
+                    requester: task.requester.clone(),
+                    kind: task.kind.clone(),
+                }
+            }));
+            if let Some(rare) = process.rare_opt() {
+                system_tasks.try_reserve_exact(pending_system_gc_count)?;
+                system_tasks.extend(rare.pending_system_gc.iter().map(|task| {
+                    SelectedOwnerExitSystemTask {
+                        request_id: task.request_id.word(),
+                        requester: task.requester.clone(),
+                        kind: crate::SystemTaskKind::GarbageCollect {
+                            mode: crate::GcRequest::Major,
+                        },
+                    }
+                }));
+                system_tasks.try_reserve_exact(pending_system_code_check_count)?;
+                system_tasks.extend(rare.pending_system_code_checks.iter().map(|task| {
+                    SelectedOwnerExitSystemTask {
+                        request_id: task.request_id.word(),
+                        requester: task.requester.clone(),
+                        kind: crate::SystemTaskKind::CheckProcessCode {
+                            module: task.module.clone(),
+                        },
+                    }
+                }));
+            }
             let mut links = process
                 .rare_opt()
                 .map_or_else(Vec::new, |rare| rare.links.sorted_values());
@@ -3662,6 +3829,10 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 fiber_apply_runner,
                 trace: process.prepare_resident_seq_trace_for_exit(),
                 queued_relationships,
+                system_tasks,
+                queued_system_tasks,
+                pending_system_gc_count,
+                pending_system_code_check_count,
             })
         })
         .expect("the exact selected resident remains present during preflight");
@@ -3720,6 +3891,20 @@ pub fn prepare_selected_owner_exit<DetachError>(
         );
     }
     let mut publication_routes = publication_routes.into_iter();
+    let mut system_task_routes = Vec::new();
+    system_task_routes
+        .try_reserve_exact(snapshot.system_tasks.len())
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
+    for task in &snapshot.system_tasks {
+        system_task_routes.push(
+            owner
+                .state()
+                .prepare_selected_owner_exit_publication_route(&task.requester)
+                .map_err(|_| SelectedOwnerExitPrepareError::Storage)?
+                .map(PreparedResidentDeliveryRoute),
+        );
+    }
+    let mut system_task_routes = system_task_routes.into_iter();
     let suspend_release_count = snapshot
         .suspending
         .len()
@@ -3997,23 +4182,60 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 arities.push(NonZeroUsize::new(arity).expect("owner-exit arities are nonzero"));
             }
 
-            let fanout = if destinations.is_empty() {
-                None
-            } else {
-                Some(
+            let mut system_task_roots = Vec::new();
+            system_task_roots
+                .try_reserve_exact(snapshot.system_tasks.len())
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            system_task_roots.extend(snapshot.system_tasks.iter().map(|task| task.request_id));
+            let (fanout, system_task_ids) =
+                if destinations.is_empty() && system_task_roots.is_empty() {
+                    (None, None)
+                } else {
                     detach
                         .take()
-                        .expect("one owner-exit preparation calls fanout at most once")(
+                        .expect("one owner-exit preparation detaches its sources once")(
                         term_domain_lease,
-                        SelectedOwnerExitFanoutRequest {
+                        SelectedOwnerExitDetachRequest {
                             roots,
                             destination_arities: arities,
+                            system_task_roots,
                         },
                     )
-                    .map_err(SelectedOwnerExitPrepareCause::Detach)?,
-                )
-            };
+                    .map_err(SelectedOwnerExitPrepareCause::Detach)?
+                    .into_parts()
+                };
             let mut cohorts = fanout.map(OwnedTermFanout::into_cohorts);
+            let mut system_task_ids = system_task_ids.map(OwnedTermCohort::into_terms);
+            let mut system_task_failures = Vec::new();
+            system_task_failures
+                .try_reserve_exact(snapshot.system_tasks.len())
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            for task in &snapshot.system_tasks {
+                let request_id = system_task_ids
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .expect("each selected system task detaches one request identifier");
+                if let Some(route) = system_task_routes
+                    .next()
+                    .expect("each selected system task retains one prepared route")
+                {
+                    system_task_failures.push(
+                        route
+                            .prepare_system_task_reply(request_id, &task.kind, false)
+                            .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
+                    );
+                }
+            }
+            assert!(
+                system_task_ids
+                    .as_mut()
+                    .is_none_or(|request_ids| request_ids.next().is_none()),
+                "the system-task detach has no surplus request identifier"
+            );
+            assert!(
+                system_task_routes.next().is_none(),
+                "every system task consumes one prepared route"
+            );
             let trace_metadata = trace_parts.as_ref().map(|(_, metadata)| metadata.clone());
             let mut external_reason = kind.portable();
             let mut startup_close_reason = if supplemental.startup_close {
@@ -4192,6 +4414,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 dist_relationship_noprocs,
                 dist_link_exit_batch,
                 dist_demonitors,
+                system_task_failures,
             };
             if let Some(replacement) = preselection_replacement.take() {
                 if let Err(failure) = replace_selected_owner_exit_reason_owners(
@@ -4249,10 +4472,14 @@ pub fn prepare_selected_owner_exit<DetachError>(
         suspend_releases,
         dist_busy_ports: snapshot.dist_busy_ports,
         fiber_apply_cancel,
+        system_task_failures: detached.system_task_failures,
         lifecycle: Some(PreparedSelectedOwnerExitLifecycle {
             status_reason,
             trace: snapshot.trace,
             queued_relationships: snapshot.queued_relationships,
+            queued_system_tasks: snapshot.queued_system_tasks,
+            pending_system_gc_count: snapshot.pending_system_gc_count,
+            pending_system_code_check_count: snapshot.pending_system_code_check_count,
         }),
     });
     Ok(true)
@@ -4276,6 +4503,26 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
         .expect("one prepared owner exit commits lifecycle once");
     owner
         .with_resident_mut(&prepared.pid, |process| {
+            process.commit_selected_exit_system_tasks(&lifecycle.queued_system_tasks);
+            let observed_pending_gc = process
+                .rare_opt()
+                .map_or(0, |rare| rare.pending_system_gc.len());
+            let observed_pending_code = process
+                .rare_opt()
+                .map_or(0, |rare| rare.pending_system_code_checks.len());
+            assert_eq!(
+                observed_pending_gc, lifecycle.pending_system_gc_count,
+                "selected exit commits the exact pending system-GC census"
+            );
+            assert_eq!(
+                observed_pending_code, lifecycle.pending_system_code_check_count,
+                "selected exit commits the exact pending code-check census"
+            );
+            if observed_pending_gc != 0 || observed_pending_code != 0 {
+                let rare = process.rare_mut();
+                rare.pending_system_gc.clear();
+                rare.pending_system_code_checks.clear();
+            }
             for queued in &lifecycle.queued_relationships {
                 if let crate::inbox::SelectedQueuedExitRelationship::Unlink { from, .. } = queued {
                     let unlinking_back = process
@@ -4337,6 +4584,7 @@ pub fn commit_selected_owner_exit(
         suspend_releases,
         dist_busy_ports,
         fiber_apply_cancel,
+        system_task_failures,
         lifecycle: _,
     } = prepared;
 
@@ -4356,6 +4604,13 @@ pub fn commit_selected_owner_exit(
         Ok(Ok(())) => None,
         Ok(Err(incident)) | Err(incident) => Some(incident),
     };
+
+    for failure in system_task_failures {
+        let published = commit_prepared_resident_signal_delivery(owner, failure);
+        if incident.is_none() {
+            incident = published.err();
+        }
+    }
 
     for publication in publications {
         let published = match publication {
@@ -4523,13 +4778,29 @@ pub fn contain_prepared_selected_owner_exit(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessState {
+    /// Resolve one live selected destination and prebuild its exact wake.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_delivery_route(
+        &self,
+        target: &Pid,
+    ) -> Result<Option<PreparedResidentDeliveryRoute>, ()> {
+        self.prepare_selected_owner_exit_publication_route(target)
+            .map(|route| route.map(PreparedResidentDeliveryRoute))
+            .map_err(|_| ())
+    }
+
     fn prepare_selected_owner_exit_publication_route(
         &self,
         target: &Pid,
     ) -> Result<Option<SelectedOwnerExitPublicationRoute>, SelectedOwnerExitRoutePrepareError> {
         let route = match self.pid_directory.resolve_route(target) {
             Ok(route) => route,
-            Err(crate::PidMigrationError::NotLive | crate::PidMigrationError::StaleGeneration) => {
+            Err(
+                crate::PidMigrationError::ForeignPid
+                | crate::PidMigrationError::NotLive
+                | crate::PidMigrationError::StaleGeneration,
+            ) => {
                 return Ok(None);
             }
             Err(_) => return Err(SelectedOwnerExitRoutePrepareError::Unavailable),
@@ -4613,6 +4884,24 @@ impl ProcessState {
     }
 }
 
+/// Commit one stable selected delivery and its wake as one admission unit.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn commit_prepared_resident_signal_delivery(
+    owner: &mut impl ResidentOwner,
+    delivery: PreparedResidentSignalDelivery,
+) -> std::thread::Result<bool> {
+    let PreparedResidentSignalDelivery { route, batch } = delivery;
+    match batch {
+        PreparedResidentDeliveryBatch::Signal(signal) => {
+            commit_selected_owner_exit_publication(owner, Some(route), signal)
+        }
+        PreparedResidentDeliveryBatch::SystemTaskReply(reply) => {
+            commit_selected_system_task_reply(owner, route, reply)
+        }
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_owner_exit_publication(
     owner: &mut impl ResidentOwner,
@@ -4623,9 +4912,31 @@ fn commit_selected_owner_exit_publication(
         drop(signal);
         return Ok(false);
     };
-    let Some(signal_commit) = producer.begin_prepared_resident_signal_commit(signal) else {
-        drop(wake);
-        return Ok(false);
+    let signal_commit = match producer.begin_prepared_resident_signal_commit(signal) {
+        Ok(commit) => commit,
+        Err(signal) => {
+            drop(wake);
+            let retired = match signal.retire_system_task_request() {
+                Ok(retired) => retired,
+                Err(signal) => {
+                    drop(signal);
+                    return Ok(false);
+                }
+            };
+            let (failure, source_drop) = retired.into_parts();
+            let mut first = source_drop.err();
+            if let Some(failure) = failure {
+                if let Err(incident) = commit_prepared_resident_signal_delivery(owner, failure) {
+                    if first.is_none() {
+                        first = Some(incident);
+                    }
+                }
+            }
+            return match first {
+                Some(first) => Err(first),
+                None => Ok(false),
+            };
+        }
     };
     match wake {
         SelectedOwnerExitWake::Local(batch) => {
@@ -4648,6 +4959,45 @@ fn commit_selected_owner_exit_publication(
                 }
             };
             signal_commit.commit();
+            wake_commit.commit();
+            outbox.finish_prepared_routed_wake(home)?;
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn commit_selected_system_task_reply(
+    owner: &mut impl ResidentOwner,
+    route: SelectedOwnerExitPublicationRoute,
+    reply: crate::inbox::PreparedResidentSystemTaskReplyBatch,
+) -> std::thread::Result<bool> {
+    let SelectedOwnerExitPublicationRoute { producer, wake } = route;
+    let Some(reply_commit) = producer.begin_prepared_system_task_reply_commit(reply) else {
+        drop(wake);
+        return Ok(false);
+    };
+    match wake {
+        SelectedOwnerExitWake::Local(batch) => {
+            owner.commit_prepared_local_wakeup(batch);
+            reply_commit.commit();
+            Ok(true)
+        }
+        SelectedOwnerExitWake::Routed { home, batch } => {
+            let Some(outbox) = owner.state().cross_sched.as_ref() else {
+                drop(reply_commit);
+                drop(batch);
+                return Ok(false);
+            };
+            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
+                Ok(wake_commit) => wake_commit,
+                Err(batch) => {
+                    drop(reply_commit);
+                    drop(batch);
+                    return Ok(false);
+                }
+            };
+            reply_commit.commit();
             wake_commit.commit();
             outbox.finish_prepared_routed_wake(home)?;
             Ok(true)

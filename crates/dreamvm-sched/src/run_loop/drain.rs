@@ -446,11 +446,21 @@ impl Scheduler {
         let mut pending = self.kernel.take_pending_wakeups();
         for pid in pending.drain(..) {
             #[cfg(feature = "term-heap-kernel-migration")]
+            if self.kernel.resident_has_pending_owner_exit(&pid) {
+                continue;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             match self.kernel.drain_selected_resident_staging(&pid) {
-                crate::process_kernel::ResidentStagedDrainOutcome::Missing
-                | crate::process_kernel::ResidentStagedDrainOutcome::Retired
-                | crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
-                | crate::process_kernel::ResidentStagedDrainOutcome::Parked => continue,
+                crate::process_kernel::ResidentStagedDrainOutcome::Missing => continue,
+                crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
+                | crate::process_kernel::ResidentStagedDrainOutcome::Parked => {
+                    self.nominate_selected_resident_service(&pid, 0);
+                    continue;
+                }
+                crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
+                    self.kernel.finish_resident_staged_fatal(&pid, fatal);
+                    continue;
+                }
                 crate::process_kernel::ResidentStagedDrainOutcome::Drained {
                     retirement_incident,
                 } => {
@@ -462,114 +472,174 @@ impl Scheduler {
                     }
                 }
             }
-            let Some((status, wake_eligible)) = self.kernel.with_resident(&pid, |process| {
-                (process.status.clone(), process.wake_eligible())
-            }) else {
-                continue;
-            };
-            let execution_kind = self.kernel.resident_execution_kind(&pid);
-            if matches!(
-                execution_kind,
-                Some(crate::resident_store::ResidentExecutionKind::PendingSpawn)
-            ) {
-                continue;
+            if !self.finish_drained_resident_signal_wakeup(&pid, false) {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.nominate_selected_resident_service(&pid, 0);
             }
+        }
+        // `pending` is now empty but retains its capacity; give it back so the
+        // next slot's wakeups reuse the allocation. If the loop body enqueued
+        // fresh wakeups into the field, those are kept and this buffer dropped.
+        self.kernel.restore_wakeups_buffer(pending);
+    }
 
-            if !matches!(
-                execution_kind,
-                Some(crate::resident_store::ResidentExecutionKind::Beam)
-            ) {
-                self.drain_taskless_process_work(&pid);
-                let _ = self.route_fiber_trap_wake(&pid);
-                continue;
-            }
+    /// Apply the full holder and status wake policy after stable ingress is
+    /// drained. `false` retains selected system-task roots which need a
+    /// purpose-bound service retry rather than an allocating ordinary wake.
+    fn finish_drained_resident_signal_wakeup(
+        &mut self,
+        pid: &DreamPid,
+        service_authority: bool,
+    ) -> bool {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let _ = service_authority;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let service_already_pending = self.kernel.resident_has_pending_service(pid);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let may_service_selected_tasks = service_authority || !service_already_pending;
+        let Some((status, wake_eligible)) = self.kernel.with_resident(&pid, |process| {
+            (process.status.clone(), process.wake_eligible())
+        }) else {
+            return true;
+        };
+        let execution_kind = self.kernel.resident_execution_kind(&pid);
+        if matches!(
+            execution_kind,
+            Some(crate::resident_store::ResidentExecutionKind::PendingSpawn)
+        ) {
+            return false;
+        }
 
-            // A fiber remains trap-parked while it waits. Message, DOWN, and
-            // timer producers use the ordinary wakeup queue, but waking a
-            // fiber means publishing its trap for one readiness check, not
-            // putting its synthetic bytecode entry back on the run queue.
-            // Some delivery paths pre-flip a wake-eligible process to
-            // `Runnable`; restore the fiber's authoritative `TrapWaiting`
-            // state before publishing it.
-            if self.route_fiber_trap_wake(&pid) {
-                continue;
+        if !matches!(
+            execution_kind,
+            Some(crate::resident_store::ResidentExecutionKind::Beam)
+        ) {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            self.drain_taskless_process_work(&pid);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.drain_taskless_process_work_with_service(
+                &pid,
+                may_service_selected_tasks,
+            );
+            let _ = self.route_fiber_trap_wake(&pid);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            return !may_service_selected_tasks
+                || !self
+                .kernel
+                .with_resident(
+                    pid,
+                    dreamvm_process::Process::has_pending_selected_system_tasks,
+                )
+                .unwrap_or(false);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            return true;
+        }
+
+        // A fiber remains trap-parked while it waits. Message, DOWN, and
+        // timer producers use the ordinary wakeup queue, but waking a
+        // fiber means publishing its trap for one readiness check, not
+        // putting its synthetic bytecode entry back on the run queue.
+        // Some delivery paths pre-flip a wake-eligible process to
+        // `Runnable`; restore the fiber's authoritative `TrapWaiting`
+        // state before publishing it.
+        if self.route_fiber_trap_wake(&pid) {
+            return true;
+        }
+        match status {
+            // Wake-eligible: a plain `Waiting` (Category B producer) OR a
+            // mailbox-aware trap (`TrapWaiting` + `trap_wants_mailbox`). The
+            // guard catches the latter before the `TrapWaiting` arm below so a
+            // mailbox-aware trap wakes on message/DOWN like `Waiting` rather
+            // than being confined to the EXIT-only trap arm.
+            _ if wake_eligible => {
+                // Status not pre-flipped. Flip here so Store queuing sees
+                // Runnable and can link the resident.
+                self.kernel.with_rescheduled_resident_mut(&pid, |proc| {
+                    proc.status = ProcessStatus::Runnable;
+                });
+                // Fault-injection seam (test-only, compiled OUT in the default
+                // build via the `fault-inject` feature): stall between the
+                // Waiting -> Runnable flip and Store lane linking, so a
+                // concurrent thread can observe the Runnable status while the pid
+                // is still absent from the run queue (the wedge TOCTOU), or
+                // re-home the target in the gap.
+                #[cfg(feature = "fault-inject")]
+                dreamvm_resources::fault_inject::point(
+                    dreamvm_resources::fault_inject::Point::AfterStatusFlipBeforeWake,
+                );
+                // If this wakeup came from a `receive ... after` timer
+                // firing, advance the IP to the `after` clause before
+                // re-enqueueing (timer expiry records the resume IP on
+                // the process before pushing to pending_wakeups).
+                self.resume_after_timeout(&pid);
             }
-            match status {
-                // Wake-eligible: a plain `Waiting` (Category B producer) OR a
-                // mailbox-aware trap (`TrapWaiting` + `trap_wants_mailbox`). The
-                // guard catches the latter before the `TrapWaiting` arm below so a
-                // mailbox-aware trap wakes on message/DOWN like `Waiting` rather
-                // than being confined to the EXIT-only trap arm.
-                _ if wake_eligible => {
-                    // Status not pre-flipped. Flip here so Store queuing sees
-                    // Runnable and can link the resident.
-                    self.kernel.with_rescheduled_resident_mut(&pid, |proc| {
-                        proc.status = ProcessStatus::Runnable;
-                    });
-                    // Fault-injection seam (test-only, compiled OUT in the default
-                    // build via the `fault-inject` feature): stall between the
-                    // Waiting -> Runnable flip and Store lane linking, so a
-                    // concurrent thread can observe the Runnable status while the pid
-                    // is still absent from the run queue (the wedge TOCTOU), or
-                    // re-home the target in the gap.
-                    #[cfg(feature = "fault-inject")]
-                    dreamvm_resources::fault_inject::point(
-                        dreamvm_resources::fault_inject::Point::AfterStatusFlipBeforeWake,
-                    );
-                    // If this wakeup came from a `receive ... after` timer
-                    // firing, advance the IP to the `after` clause before
-                    // re-enqueueing (timer expiry records the resume IP on
-                    // the process before pushing to pending_wakeups).
-                    self.resume_after_timeout(&pid);
+            ProcessStatus::Runnable => {
+                // Category A producer already flipped status. Just enqueue.
+                // resume_after_timeout is still needed: the ReceiveTimeout
+                // arm of expire_timers sets receive_timed_out before pushing.
+                self.resume_after_timeout(&pid);
+                self.kernel.ensure_beam_queued(&pid, false);
+            }
+            ProcessStatus::Exiting(_) => {
+                // Exit cascade: the process is dying and needs the scheduler
+                // to drive its exit_process sweep.
+                self.kernel.ensure_beam_queued(&pid, false);
+            }
+            ProcessStatus::Suspended => {
+                // OTP keeps a suspended process off the ordinary run queue,
+                // but its owning scheduler still handles process signals and
+                // system tasks. This path never dispatches the saved BEAM
+                // task or scans ordinary mailbox messages.
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                self.service_suspended_process_signals(&pid);
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if !self.service_suspended_process_signals_with_service(
+                    &pid,
+                    may_service_selected_tasks,
+                ) {
+                    return false;
                 }
-                ProcessStatus::Runnable => {
-                    // Category A producer already flipped status. Just enqueue.
-                    // resume_after_timeout is still needed: the ReceiveTimeout
-                    // arm of expire_timers sets receive_timed_out before pushing.
-                    self.resume_after_timeout(&pid);
-                    self.kernel.ensure_beam_queued(&pid, false);
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if self
+                    .kernel
+                    .with_resident(
+                        pid,
+                        dreamvm_process::Process::has_pending_selected_system_tasks,
+                    )
+                    .unwrap_or(false)
+                {
+                    return !may_service_selected_tasks;
                 }
-                ProcessStatus::Exiting(_) => {
-                    // Exit cascade: the process is dying and needs the scheduler
-                    // to drive its exit_process sweep.
-                    self.kernel.ensure_beam_queued(&pid, false);
-                }
-                ProcessStatus::Suspended => {
-                    // OTP keeps a suspended process off the ordinary run queue,
-                    // but its owning scheduler still handles process signals and
-                    // system tasks. This path never dispatches the saved BEAM
-                    // task or scans ordinary mailbox messages.
-                    self.service_suspended_process_signals(&pid);
-                }
-                ProcessStatus::TrapWaiting => {
-                    // A trap-parked process must not wake on an ordinary
-                    // message or DOWN signal. It resumes only when its trap
-                    // future resolves (`resume_completed_traps`). Fatal exits
-                    // interrupt immediately. DREAM also interrupts a direct
-                    // `exit/2` so a supervised accept loop can shut down
-                    // promptly. A trapped linked exit stays queued until the I/O
-                    // completes, matching OTP ordering. For example, this lets
-                    // an HTTP callback finish sending its final body chunk
-                    // before observing its linked parent's exit.
-                    let interrupt = self
+            }
+            ProcessStatus::TrapWaiting => {
+                // A trap-parked process must not wake on an ordinary
+                // message or DOWN signal. It resumes only when its trap
+                // future resolves (`resume_completed_traps`). Fatal exits
+                // interrupt immediately. DREAM also interrupts a direct
+                // `exit/2` so a supervised accept loop can shut down
+                // promptly. A trapped linked exit stays queued until the I/O
+                // completes, matching OTP ordering. For example, this lets
+                // an HTTP callback finish sending its final body chunk
+                // before observing its linked parent's exit.
+                let interrupt = self
+                    .kernel
+                    .with_resident(&pid, |p| p.has_pending_trap_interrupt_exit())
+                    .unwrap_or(false);
+                if interrupt {
+                    self.interrupt_trap_with_exit_signal(&pid);
+                } else {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    if self
                         .kernel
-                        .with_resident(&pid, |p| p.has_pending_trap_interrupt_exit())
-                        .unwrap_or(false);
-                    if interrupt {
-                        self.interrupt_trap_with_exit_signal(&pid);
-                    } else if self
-                        .kernel
-                        .with_resident(&pid, |process| {
-                            process.has_pending_process_liveness_barrier()
-                        })
+                        .with_resident(pid, |process| process.has_pending_system_task_signal())
                         .unwrap_or(false)
                     {
-                        self.service_parked_process_liveness(&pid);
+                        match self.fold_parked_signals(pid) {
+                            ParkedFoldOutcome::Drained => {}
+                            ParkedFoldOutcome::Yielded => return false,
+                            ParkedFoldOutcome::Terminated => return true,
+                        }
                     }
-                    // With no interrupting exit, ordinary signals
-                    // and trapped linked exits are observed after I/O resumes.
-                }
-                ProcessStatus::Hibernated => {
                     if self
                         .kernel
                         .with_resident(&pid, |process| {
@@ -580,17 +650,182 @@ impl Scheduler {
                         self.service_parked_process_liveness(&pid);
                     }
                 }
-                // Running: already in a slot -- signal will be drained at its
-                //   next LoopRec boundary; no re-enqueue needed.
-                // Created: spawn-intent drain handles this.
-                // Exited: already removed from the Store, so wake is a no-op.
-                _ => {}
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if self
+                    .kernel
+                    .with_resident(
+                        pid,
+                        dreamvm_process::Process::has_pending_selected_system_tasks,
+                    )
+                    .unwrap_or(false)
+                {
+                    return !may_service_selected_tasks
+                        || self.service_selected_parked_system_tasks(pid);
+                }
+                // With no interrupting exit, ordinary signals
+                // and trapped linked exits are observed after I/O resumes.
+            }
+            ProcessStatus::Hibernated => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if self
+                    .kernel
+                    .with_resident(pid, |process| {
+                        process.has_high_priority_signal()
+                            || process.has_pending_system_task_signal()
+                    })
+                    .unwrap_or(false)
+                {
+                    match self.fold_parked_signals(pid) {
+                        ParkedFoldOutcome::Drained => {}
+                        ParkedFoldOutcome::Yielded => return false,
+                        ParkedFoldOutcome::Terminated => return true,
+                    }
+                }
+                if self
+                    .kernel
+                    .with_resident(&pid, |process| {
+                        process.has_pending_process_liveness_barrier()
+                    })
+                    .unwrap_or(false)
+                {
+                    self.service_parked_process_liveness(&pid);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if self
+                    .kernel
+                    .with_resident(
+                        pid,
+                        dreamvm_process::Process::has_pending_selected_system_tasks,
+                    )
+                    .unwrap_or(false)
+                {
+                    return !may_service_selected_tasks
+                        || self.service_selected_parked_system_tasks(pid);
+                }
+            }
+            // Running: already in a slot -- signal will be drained at its
+            //   next LoopRec boundary; no re-enqueue needed.
+            // Created: spawn-intent drain handles this.
+            // Exited: already removed from the Store, so wake is a no-op.
+            _ => {}
+        }
+        true
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn nominate_selected_resident_service(&mut self, pid: &DreamPid, attempt: u8) {
+        let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt);
+        let deadline = dreamvm_timer::now_ms().saturating_add(delay);
+        match self
+            .kernel
+            .nominate_pending_resident_service(pid, attempt, deadline)
+        {
+            Ok(()) | Err(crate::resident_store::ResidentSeatError::StaleDirectory) => {}
+            Err(error) => {
+                panic!("a live resident service nomination was pre-reserved: {error}")
             }
         }
-        // `pending` is now empty but retains its capacity; give it back so the
-        // next slot's wakeups reuse the allocation. If the loop body enqueued
-        // fresh wakeups into the field, those are kept and this buffer dropped.
-        self.kernel.restore_wakeups_buffer(pending);
+        self.schedule_timer_wake(delay);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn service_selected_parked_system_tasks(&mut self, pid: &DreamPid) -> bool {
+        let pending_gc = self
+            .kernel
+            .with_resident(pid, dreamvm_process::Process::has_pending_system_gc)
+            .unwrap_or(false);
+        if pending_gc {
+            let requested = self
+                .kernel
+                .with_resident(pid, |process| process.flags.gc_request)
+                .flatten();
+            if let Some(mode) = requested {
+                let Ok(Some((stats, gc_reductions))) =
+                    self.kernel.collect_parked_beam_process(pid, mode)
+                else {
+                    return false;
+                };
+                self.env.vm_registries.gc_accounting.record(&stats);
+                self.charge_parked_system_reductions(pid, gc_reductions);
+            }
+            if !matches!(
+                self.kernel.complete_parked_selected_system_gc(pid),
+                Ok(true)
+            ) {
+                return false;
+            }
+        }
+
+        let pending_code = self
+            .kernel
+            .with_resident(
+                pid,
+                dreamvm_process::Process::has_pending_system_code_checks,
+            )
+            .unwrap_or(false);
+        if pending_code {
+            let Ok(Some(reductions)) = self
+                .kernel
+                .complete_parked_selected_system_code_checks(pid, &self.env.code_server)
+            else {
+                return false;
+            };
+            self.charge_parked_system_reductions(pid, reductions);
+        }
+        true
+    }
+
+    /// Drive one bounded FIFO pass over due stable-ingress and system-task
+    /// service nominations. Observations remain indexed throughout service, so
+    /// unwind or a retryable destination build cannot erase discoverability.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn drain_pending_resident_services(&mut self) {
+        let now = dreamvm_timer::now_ms();
+        let candidates = self.kernel.pending_resident_service_len();
+        for _ in 0..candidates {
+            let Some(observed) = self.kernel.pending_resident_service_due(now) else {
+                break;
+            };
+            let pid = observed.pid().clone();
+            let completed = match self.kernel.drain_selected_resident_staging(&pid) {
+                crate::process_kernel::ResidentStagedDrainOutcome::Missing => true,
+                crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
+                | crate::process_kernel::ResidentStagedDrainOutcome::Parked => false,
+                crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
+                    let _ = self.kernel.complete_pending_resident_service(&observed);
+                    self.kernel.finish_resident_staged_fatal(&pid, fatal);
+                    continue;
+                }
+                crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                    retirement_incident,
+                } => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::staged_delivery",
+                            "resident service committed after contained owner retirement panic"
+                        );
+                    }
+                    self.finish_drained_resident_signal_wakeup(&pid, true)
+                }
+            };
+
+            if completed {
+                let _ = self.kernel.complete_pending_resident_service(&observed);
+                continue;
+            }
+
+            let next_attempt = observed.retry.attempt.saturating_add(1);
+            let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+            let deadline = now.saturating_add(delay);
+            match self
+                .kernel
+                .renew_pending_resident_service(&observed, next_attempt, deadline)
+            {
+                Ok(()) | Err(crate::resident_store::ResidentSeatError::StaleDirectory) => {}
+                Err(error) => panic!("a due resident service retained Store authority: {error}"),
+            }
+            self.schedule_timer_wake(delay);
+        }
     }
 
     /// Handle typed signal work for one suspended BEAM resident without
@@ -608,12 +843,33 @@ impl Scheduler {
     /// and `execute_sys_tasks`, and schedules back out without touching
     /// Erlang code.
     pub(crate) fn service_suspended_process_signals(&mut self, pid: &DreamPid) {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.kernel.resident_has_pending_owner_exit(pid) {
+            return;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let may_service = !self.kernel.resident_has_pending_service(pid);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let may_service = true;
+        if !self.service_suspended_process_signals_with_service(pid, may_service) {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.nominate_selected_resident_service(pid, 0);
+        }
+    }
+
+    fn service_suspended_process_signals_with_service(
+        &mut self,
+        pid: &DreamPid,
+        may_service_selected_tasks: bool,
+    ) -> bool {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let _ = may_service_selected_tasks;
         if !self
             .kernel
             .with_resident(pid, |process| process.status == ProcessStatus::Suspended)
             .unwrap_or(false)
         {
-            return;
+            return true;
         }
         if !matches!(
             self.kernel.resident_execution_kind(pid),
@@ -623,12 +879,25 @@ impl Scheduler {
             // lifecycle-only record) keeps its pre-existing owner-thread
             // service: the taskless drain converts and applies the same signal
             // stream without any run-queue publication.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.drain_taskless_process_work(pid);
-            return;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.drain_taskless_process_work_with_service(pid, may_service_selected_tasks);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            return !may_service_selected_tasks
+                || !self
+                    .kernel
+                    .with_resident(
+                        pid,
+                        dreamvm_process::Process::has_pending_selected_system_tasks,
+                    )
+                    .unwrap_or(false);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            return true;
         }
 
         if !matches!(self.fold_parked_signals(pid), ParkedFoldOutcome::Drained) {
-            return;
+            return false;
         }
 
         if !self
@@ -636,10 +905,18 @@ impl Scheduler {
             .with_resident(pid, |process| process.status == ProcessStatus::Suspended)
             .unwrap_or(false)
         {
-            return;
+            return true;
         }
-        self.serve_suspended_system_gc(pid);
-        self.serve_suspended_system_code_checks(pid, pid);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.serve_suspended_system_gc(pid);
+            self.serve_suspended_system_code_checks(pid, pid);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if may_service_selected_tasks && !self.service_selected_parked_system_tasks(pid) {
+            return false;
+        }
+        true
     }
 
     /// Serve an ordered liveness barrier for a process whose continuation must
@@ -759,6 +1036,7 @@ impl Scheduler {
     /// inventory. Full X and Y extents are deliberate: no bytecode resume point
     /// is consulted while the process is suspended, and over-retention is safe
     /// where a guessed live bound would not be.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn serve_suspended_system_gc(&mut self, pid: &DreamPid) {
         let requested = self
             .kernel
@@ -796,6 +1074,7 @@ impl Scheduler {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn serve_suspended_system_code_checks(&mut self, pid: &DreamPid, resident_pid: &DreamPid) {
         let requests = self
             .kernel
@@ -972,6 +1251,24 @@ impl Scheduler {
     /// Queue limits are checked on both sides of the fold because a trapped
     /// signal can become a mailbox message.
     pub(crate) fn drain_taskless_process_work(&mut self, pid: &DreamPid) {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.kernel.resident_has_pending_owner_exit(pid) {
+            return;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let may_service = !self.kernel.resident_has_pending_service(pid);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let may_service = true;
+        self.drain_taskless_process_work_with_service(pid, may_service);
+    }
+
+    fn drain_taskless_process_work_with_service(
+        &mut self,
+        pid: &DreamPid,
+        may_service_selected_tasks: bool,
+    ) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let _ = may_service_selected_tasks;
         if let Some(limit) =
             self.taskless_queue_limit_reached(pid, dreamvm_process::PendingWorkKind::PendingSignals)
         {
@@ -982,7 +1279,30 @@ impl Scheduler {
             self.terminate_process_immediately(pid, ExitReason::Abnormal(reason));
             return;
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.drain_native_process_signals(pid);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if may_service_selected_tasks {
+            self.kernel
+                .drain_native_process_signals_with_service_authority(pid);
+        } else {
+            self.kernel
+                .drain_native_process_signals_without_service(pid);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self
+            .kernel
+            .with_resident(
+                pid,
+                dreamvm_process::Process::has_pending_selected_system_tasks,
+            )
+            .unwrap_or(false)
+        {
+            if may_service_selected_tasks {
+                self.nominate_selected_resident_service(pid, 0);
+            }
+            return;
+        }
         if let Some(limit) = self
             .taskless_queue_limit_reached(pid, dreamvm_process::PendingWorkKind::PendingMessages)
         {
@@ -1566,11 +1886,20 @@ impl Scheduler {
     fn apply_staged_delivery_wake(&mut self, target: DreamPid) {
         #[cfg(feature = "term-heap-kernel-migration")]
         {
+            if self.kernel.resident_has_pending_owner_exit(&target) {
+                return;
+            }
             match self.kernel.drain_selected_resident_staging(&target) {
-                crate::process_kernel::ResidentStagedDrainOutcome::Missing
-                | crate::process_kernel::ResidentStagedDrainOutcome::Retired
-                | crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
-                | crate::process_kernel::ResidentStagedDrainOutcome::Parked => return,
+                crate::process_kernel::ResidentStagedDrainOutcome::Missing => return,
+                crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
+                | crate::process_kernel::ResidentStagedDrainOutcome::Parked => {
+                    self.nominate_selected_resident_service(&target, 0);
+                    return;
+                }
+                crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
+                    self.kernel.finish_resident_staged_fatal(&target, fatal);
+                    return;
+                }
                 crate::process_kernel::ResidentStagedDrainOutcome::Drained {
                     retirement_incident,
                 } => {
