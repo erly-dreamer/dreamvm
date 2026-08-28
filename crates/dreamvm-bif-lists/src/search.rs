@@ -14,17 +14,27 @@
 //! `Term::cmp_equiv_eq`. Verified against OTP 28.3:
 //! `lists:keyfind(1, 1, [{1.0, a}]) -> {1.0, a}`.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, TermNumber};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::NativeOutcome;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::extra_reductions::charge_extra_reductions;
-use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
+use dreamvm_error::{Exception, YieldingBifContinuation, YieldingBifStep};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     YieldingBifSeed, YieldingBifStart, YieldingEquality, YieldingListCell, YieldingResumeContext,
     YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::RegionSetTermProjectionRejection;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::ReprOwned;
 use dreamvm_term::{ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use num_bigint::Sign;
+#[cfg(feature = "term-heap-kernel-migration")]
+use num_traits::ToPrimitive;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::construction::{false_term, true_term, value_atom_term};
@@ -48,6 +58,7 @@ use crate::construction::{false_term, true_term, value_atom_term};
 /// process-owned continuation. A hit short-circuits with only the work
 /// actually completed charged, and a miss cannot scan more than one
 /// 4,000-reduction slice in a scheduler turn.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "member",
@@ -57,6 +68,22 @@ use crate::construction::{false_term, true_term, value_atom_term};
 )]
 pub fn bif_member_2(elem: Term, list: Term) -> Result<NativeOutcome, Exception> {
     Ok(start_member(elem, list))
+}
+
+/// Selected lexical `lists:member/2` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "member",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_member_2_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_member())
 }
 
 const MEMBER_CELLS_PER_REDUCTION: usize = 16;
@@ -155,8 +182,8 @@ impl YieldingBifContinuation for MemberContinuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_member(_elem: Term, _list: Term) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(MemberSeed))
+fn start_member() -> YieldingBifStart {
+    YieldingBifStart::new(MemberSeed)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -293,6 +320,7 @@ impl YieldingBifContinuation for MemberContinuation {
 /// tail. DREAM mirrors that 40,000-cell bound with a process-owned
 /// continuation; only the key and remaining list are term roots, and the
 /// validated position is scalar state.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "keyfind",
@@ -303,6 +331,22 @@ impl YieldingBifContinuation for MemberContinuation {
 pub fn bif_keyfind_3(key: Term, n: Term, list: Term) -> Result<NativeOutcome, Exception> {
     let n_int = extract_key_pos(&n)?;
     Ok(start_keyfind(key, n_int, list))
+}
+
+/// Selected lexical `lists:keyfind/3` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "keyfind",
+    arity = 3,
+    cost = 3,
+    charge_owner = "continuation"
+)]
+pub fn bif_keyfind_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_key_admission(call, args, KeyOutcome::Tuple)
 }
 
 const KEYFIND_REDUCTIONS_PER_SLICE: u32 = 4_000;
@@ -396,11 +440,8 @@ impl YieldingBifContinuation for KeyfindContinuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_keyfind(_key: Term, pos: usize, _list: Term) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(KeySeed {
-        pos,
-        outcome: KeyOutcome::Tuple,
-    }))
+fn start_key(pos: usize, outcome: KeyOutcome) -> YieldingBifStart {
+    YieldingBifStart::new(KeySeed { pos, outcome })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -562,6 +603,7 @@ impl YieldingBifContinuation for KeyContinuation {
 /// tail. DREAM mirrors that 40,000-cell bound with a process-owned
 /// continuation; the `{value, Tuple}` wrapper is allocated only after the
 /// first match.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "keysearch",
@@ -572,6 +614,22 @@ impl YieldingBifContinuation for KeyContinuation {
 pub fn bif_keysearch_3(key: Term, n: Term, list: Term) -> Result<NativeOutcome, Exception> {
     let n_int = extract_key_pos(&n)?;
     Ok(start_keysearch(key, n_int, list))
+}
+
+/// Selected lexical `lists:keysearch/3` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "keysearch",
+    arity = 3,
+    cost = 3,
+    charge_owner = "continuation"
+)]
+pub fn bif_keysearch_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_key_admission(call, args, KeyOutcome::Search)
 }
 
 const KEYSEARCH_REDUCTIONS_PER_SLICE: u32 = 4_000;
@@ -664,14 +722,6 @@ impl YieldingBifContinuation for KeysearchContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
-fn start_keysearch(_key: Term, pos: usize, _list: Term) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(KeySeed {
-        pos,
-        outcome: KeyOutcome::Search,
-    }))
-}
-
 // ---------------------------------------------------------------------------
 // lists:keymember/3 -- OTP BIF (C implementation)
 // ---------------------------------------------------------------------------
@@ -691,6 +741,7 @@ fn start_keysearch(_key: Term, pos: usize, _list: Term) -> NativeOutcome {
 /// tail. DREAM mirrors that 40,000-cell bound with a process-owned
 /// continuation; a first match returns `true`, and a proper-list miss returns
 /// `false` without allocating an intermediate collection.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "keymember",
@@ -701,6 +752,22 @@ fn start_keysearch(_key: Term, pos: usize, _list: Term) -> NativeOutcome {
 pub fn bif_keymember_3(key: Term, n: Term, list: Term) -> Result<NativeOutcome, Exception> {
     let n_int = extract_key_pos(&n)?;
     Ok(start_keymember(key, n_int, list))
+}
+
+/// Selected lexical `lists:keymember/3` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "keymember",
+    arity = 3,
+    cost = 3,
+    charge_owner = "continuation"
+)]
+pub fn bif_keymember_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_key_admission(call, args, KeyOutcome::Boolean)
 }
 
 const KEYMEMBER_REDUCTIONS_PER_SLICE: u32 = 4_000;
@@ -794,11 +861,32 @@ impl YieldingBifContinuation for KeymemberContinuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_keymember(_key: Term, pos: usize, _list: Term) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(KeySeed {
-        pos,
-        outcome: KeyOutcome::Boolean,
-    }))
+fn selected_key_admission<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    outcome: KeyOutcome,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let position = match args.with_term_ref(1, |position| position.as_number()) {
+        Ok(Ok(Some(TermNumber::Integer(position)))) if position.sign() == Sign::Plus => {
+            position.to_usize().unwrap_or(usize::MAX)
+        }
+        Ok(Ok(_)) => return selected_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_raise(call, ExceptionSpec::RustPanic),
+    };
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_key(position, outcome))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("selected key admission has not installed another terminal")
 }
 
 // ---------------------------------------------------------------------------

@@ -1,13 +1,20 @@
 //! Sequence BIFs: `seq/2`, `seq/3`.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, TermNumber};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::extra_reductions::charge_extra_reductions;
-use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_error::{YieldingBifContinuation, YieldingBifStep};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     YieldingBifSeed, YieldingBifStart, YieldingResumeContext, YieldingResumeFailure,
     YieldingRootId, YieldingRootSeed,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::RegionSetTermProjectionRejection;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 use num_bigint::BigInt as NumBigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -26,12 +33,46 @@ const SEQ_LOOP_CALLS_PER_SLICE: u32 = 4_000;
 /// The small/big boundary is likewise non-observable, so an `i64` outside
 /// DREAM's immediate small-int range arrives as [`ReprView::BigInt`] and must
 /// be accepted the same way.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn seq_int_arg(t: &Term) -> Option<NumBigInt> {
     match t.view() {
         ReprView::Int(v) => Some(NumBigInt::from(v)),
         ReprView::BigInt(b) => Some(b.clone()),
         _ => None,
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedSequenceFailure {
+    Invalid,
+    Allocation,
+    Invariant,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_integer_arg(
+    args: BifArgs<'_>,
+    index: usize,
+) -> Result<NumBigInt, SelectedSequenceFailure> {
+    match args.with_term_ref(index, |value| value.as_number()) {
+        Ok(Ok(Some(TermNumber::Integer(value)))) => Ok(value),
+        Ok(Ok(_)) => Err(SelectedSequenceFailure::Invalid),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(SelectedSequenceFailure::Allocation)
+        }
+        Ok(Err(_)) | Err(_) => Err(SelectedSequenceFailure::Invariant),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("selected sequence admission has not installed another terminal")
 }
 
 // ---------------------------------------------------------------------------
@@ -49,6 +90,7 @@ fn seq_int_arg(t: &Term) -> Option<NumBigInt> {
 /// Contrast `seq/3`, which OTP terminates with an explicit
 /// `seq(First, Last, Inc) -> error(badarg, ...)` clause, so its shape failures
 /// stay `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "seq",
@@ -84,6 +126,63 @@ pub fn bif_seq_2(first: Term, last: Term) -> Result<NativeOutcome, Exception> {
     Ok(start_sequence_of(count, l, NumBigInt::one(), f))
 }
 
+/// Selected lexical `lists:seq/2` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "seq",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_seq_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let f = match selected_integer_arg(args, 0) {
+        Ok(value) => value,
+        Err(SelectedSequenceFailure::Invalid) => {
+            return selected_raise(call, ExceptionSpec::FunctionClause);
+        }
+        Err(SelectedSequenceFailure::Allocation) => {
+            return selected_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(SelectedSequenceFailure::Invariant) => {
+            return selected_raise(call, ExceptionSpec::RustPanic);
+        }
+    };
+    let l = match selected_integer_arg(args, 1) {
+        Ok(value) => value,
+        Err(SelectedSequenceFailure::Invalid) => {
+            return selected_raise(call, ExceptionSpec::FunctionClause);
+        }
+        Err(SelectedSequenceFailure::Allocation) => {
+            return selected_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(SelectedSequenceFailure::Invariant) => {
+            return selected_raise(call, ExceptionSpec::RustPanic);
+        }
+    };
+    if &f - 1u32 > l {
+        return selected_raise(call, ExceptionSpec::FunctionClause);
+    }
+    let count = if f > l {
+        0
+    } else {
+        let count = &l - &f + 1u32;
+        let Some(count) = count.to_u64() else {
+            return selected_raise(call, ExceptionSpec::SystemLimit);
+        };
+        count
+    };
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_sequence_of_selected(
+        count,
+        l,
+        NumBigInt::one(),
+        f,
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // lists:seq/3 -- OTP stdlib
 // ---------------------------------------------------------------------------
@@ -98,6 +197,7 @@ pub fn bif_seq_2(first: Term, last: Term) -> Result<NativeOutcome, Exception> {
 ///
 /// Raises `badarg` on a non-integer argument, an invalid range for the sign of
 /// `Inc`, or `Inc = 0` with `First != Last`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "seq",
@@ -158,6 +258,76 @@ pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<NativeOutcome, Ex
     Ok(start_sequence_of(n, final_value, i, f))
 }
 
+/// Selected lexical `lists:seq/3` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "seq",
+    arity = 3,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_seq_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    macro_rules! integer_argument {
+        ($index:expr) => {
+            match selected_integer_arg(args, $index) {
+                Ok(value) => value,
+                Err(SelectedSequenceFailure::Invalid) => {
+                    return selected_raise(call, ExceptionSpec::Badarg);
+                }
+                Err(SelectedSequenceFailure::Allocation) => {
+                    return selected_raise(call, ExceptionSpec::SystemLimit);
+                }
+                Err(SelectedSequenceFailure::Invariant) => {
+                    return selected_raise(call, ExceptionSpec::RustPanic);
+                }
+            }
+        };
+    }
+    let f = integer_argument!(0);
+    let l = integer_argument!(1);
+    let i = integer_argument!(2);
+    if i.is_zero() {
+        if f != l {
+            return selected_raise(call, ExceptionSpec::Badarg);
+        }
+        return dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_sequence_of_selected(
+            1,
+            l,
+            NumBigInt::zero(),
+            f,
+        ));
+    }
+    let bound = &f - &i;
+    let valid = if i.is_positive() {
+        bound <= l
+    } else {
+        bound >= l
+    };
+    if !valid {
+        return selected_raise(call, ExceptionSpec::Badarg);
+    }
+    let n = (&l - &f + &i) / &i;
+    let n = if n.is_negative() {
+        NumBigInt::zero()
+    } else {
+        n
+    };
+    let Some(n) = n.to_u64() else {
+        return selected_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let final_value = if n == 0 { f.clone() } else { &i * (n - 1) + &f };
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_sequence_of_selected(
+        n,
+        final_value,
+        i,
+        f,
+    ))
+}
+
 /// Start a sequence walk, choosing the `i64` fast path when the whole walk
 /// stays inside `i64`.
 ///
@@ -165,12 +335,26 @@ pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<NativeOutcome, Ex
 /// intermediate value lies between the two endpoints: if both fit `i64`, the
 /// entire walk does. Only a sequence that genuinely leaves the `i64` range
 /// pays for arbitrary-precision state.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_sequence_of(
     remaining: u64,
     last: NumBigInt,
     increment: NumBigInt,
     first: NumBigInt,
 ) -> NativeOutcome {
+    match (last.to_i64(), increment.to_i64(), first.to_i64()) {
+        (Some(next), Some(step), Some(_)) => start_sequence(remaining, next, step),
+        _ => start_big_sequence(remaining, last, increment),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_sequence_of_selected(
+    remaining: u64,
+    last: NumBigInt,
+    increment: NumBigInt,
+    first: NumBigInt,
+) -> YieldingBifStart {
     match (last.to_i64(), increment.to_i64(), first.to_i64()) {
         (Some(next), Some(step), Some(_)) => start_sequence(remaining, next, step),
         _ => start_big_sequence(remaining, last, increment),
@@ -258,11 +442,11 @@ impl YieldingBifContinuation for SequenceContinuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_sequence(remaining: u64, next: i64, increment: i64) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(SequenceSeed {
+fn start_sequence(remaining: u64, next: i64, increment: i64) -> YieldingBifStart {
+    YieldingBifStart::new(SequenceSeed {
         remaining,
         next: SequenceNext::Small { next, increment },
-    }))
+    })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -455,9 +639,9 @@ impl YieldingBifContinuation for BigSequenceContinuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_big_sequence(remaining: u64, next: NumBigInt, increment: NumBigInt) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(SequenceSeed {
+fn start_big_sequence(remaining: u64, next: NumBigInt, increment: NumBigInt) -> YieldingBifStart {
+    YieldingBifStart::new(SequenceSeed {
         remaining,
         next: SequenceNext::Big { next, increment },
-    }))
+    })
 }

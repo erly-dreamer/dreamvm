@@ -30,6 +30,29 @@ fn selected_struct<'a>(source: &'a str, name: &str) -> &'a str {
     panic!("unterminated selected continuation {name}")
 }
 
+fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let marker = format!("pub fn {name}");
+    let start = source
+        .find(&marker)
+        .unwrap_or_else(|| panic!("missing function {name}"));
+    let body = &source[start..];
+    let open = body.find('{').expect("function has a body");
+    let mut depth = 0usize;
+    for (offset, byte) in body[open..].bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &body[..open + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated function {name}")
+}
+
 #[test]
 fn selected_list_continuations_retain_only_opaque_root_ids() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -116,4 +139,74 @@ fn selected_feature_forwards_only_to_term_and_error_owners() {
     assert!(feature.contains("dreamvm-term/term-heap-kernel-migration"));
     assert!(!feature.contains("dreamvm-process"));
     assert!(!feature.contains("dreamvm-sched"));
+}
+
+#[test]
+fn selected_yielding_mfas_use_only_canonical_stateless_admission() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let construction = read(manifest.join("src/construction.rs"));
+    let search = read(manifest.join("src/search.rs"));
+    let sequence = read(manifest.join("src/sequence.rs"));
+
+    for (source, legacy, selected) in [
+        (
+            &construction,
+            "pub fn bif_reverse_1(",
+            "bif_reverse_1_selected",
+        ),
+        (
+            &construction,
+            "pub fn bif_reverse_2(",
+            "bif_reverse_2_selected",
+        ),
+        (
+            &construction,
+            "pub fn bif_suffix_2(",
+            "bif_suffix_2_selected",
+        ),
+        (
+            &construction,
+            "pub fn bif_subtract_2(",
+            "bif_subtract_2_selected",
+        ),
+        (&search, "pub fn bif_member_2(", "bif_member_2_selected"),
+        (&search, "pub fn bif_keyfind_3(", "bif_keyfind_3_selected"),
+        (
+            &search,
+            "pub fn bif_keysearch_3(",
+            "bif_keysearch_3_selected",
+        ),
+        (
+            &search,
+            "pub fn bif_keymember_3(",
+            "bif_keymember_3_selected",
+        ),
+        (&sequence, "pub fn bif_seq_2(", "bif_seq_2_selected"),
+        (&sequence, "pub fn bif_seq_3(", "bif_seq_3_selected"),
+    ] {
+        let prefix = source
+            .split(legacy)
+            .next()
+            .expect("legacy yielding entry exists");
+        let legacy_attributes = prefix
+            .rsplit_once("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n")
+            .map(|(_, attributes)| attributes)
+            .expect("legacy yielding entry is feature-qualified");
+        assert!(
+            legacy_attributes.starts_with("#[dreamvm_bif_macro::bif(")
+                && legacy_attributes.ends_with(")]\n"),
+            "legacy yielding entry remains selected-compiled: {legacy}"
+        );
+
+        let body = function_body(source, selected);
+        assert!(body.contains("NativeCall<'call>"));
+        assert!(body.contains("BifArgs<'call>"));
+        assert!(body.contains("NativeOutcome<'call>"));
+        assert!(!body.contains(": Term"));
+    }
+
+    let library = read(manifest.join("src/lib.rs"));
+    assert!(library.contains("fn selected_yielding_entries_are_registered()"));
+    assert!(library.contains("fn selected_root_only_entries_start_without_term_projection()"));
+    assert!(library.contains("entry.native_impl == \"dreamvm-bif-lists\""));
 }

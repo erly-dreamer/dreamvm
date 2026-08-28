@@ -10,14 +10,22 @@ use std::{
     hash::{Hash, Hasher},
 };
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, TermRefListVisit,
+};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::NativeOutcome;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::extra_reductions::charge_extra_reductions;
-use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
+use dreamvm_error::{Exception, YieldingBifContinuation, YieldingBifStep};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     YieldingBifSeed, YieldingBifStart, YieldingEquality, YieldingListCell, YieldingResumeContext,
     YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::RegionSetTermProjectionRejection;
 use dreamvm_term::{
     ReprOwned, ReprView, Term, bigint_to_f64 as otp_bigint_to_f64, format_float_scientific,
 };
@@ -208,6 +216,15 @@ pub(crate) const LISTS_LINEAR_COST: u32 = 3;
 /// Flat reduction charge for O(n log n) sort BIFs. See the module note above.
 pub(crate) const LISTS_SORT_COST: u32 = 5;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("selected lists admission has not installed another terminal")
+}
+
 // ---------------------------------------------------------------------------
 // lists:reverse/2 -- OTP BIF (C implementation)
 // ---------------------------------------------------------------------------
@@ -225,6 +242,7 @@ pub(crate) const LISTS_SORT_COST: u32 = 5;
 /// reduction and traps with the remaining input plus accumulated output.
 /// DREAM retains those terms in a process-owned continuation and bounds each
 /// activation to one 4,000-reduction slice (160,000 cells).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "reverse",
@@ -234,6 +252,25 @@ pub(crate) const LISTS_SORT_COST: u32 = 5;
 )]
 pub fn bif_reverse_2(list: Term, tail: Term) -> Result<NativeOutcome, Exception> {
     Ok(start_reverse(list, tail))
+}
+
+/// Selected lexical `lists:reverse/2` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "reverse",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_reverse_2_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_reverse(
+        YieldingRootSeed::Argument(0),
+        YieldingRootSeed::Argument(1),
+    ))
 }
 
 const REVERSE_CELLS_PER_REDUCTION: usize = 40;
@@ -326,12 +363,15 @@ impl YieldingBifContinuation for ReverseContinuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_reverse(_list: Term, _acc: Term) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(ReverseSeed))
+fn start_reverse(list: YieldingRootSeed, acc: YieldingRootSeed) -> YieldingBifStart {
+    YieldingBifStart::new(ReverseSeed { list, acc })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct ReverseSeed;
+struct ReverseSeed {
+    list: YieldingRootSeed,
+    acc: YieldingRootSeed,
+}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for ReverseSeed {
@@ -339,9 +379,7 @@ impl YieldingBifSeed for ReverseSeed {
         2
     }
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
-        [YieldingRootSeed::Argument(0), YieldingRootSeed::Argument(1)]
-            .get(index)
-            .copied()
+        [self.list, self.acc].get(index).copied()
     }
     fn bind(
         self: Box<Self>,
@@ -487,6 +525,7 @@ impl YieldingBifContinuation for ReverseContinuation {
 ///
 /// Inputs of two or more cells delegate to the same bounded state machine as
 /// `reverse/2`, after preserving these clause-specific edge cases.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "reverse",
@@ -515,6 +554,51 @@ pub fn bif_reverse_1(list: Term) -> Result<NativeOutcome, Exception> {
     // reverse(L, [B, A]). reverse/2 raises `badarg` on an improper `L`.
     let acc = Term::cons(second, Term::cons(first, Term::nil()));
     Ok(start_reverse(tail, acc))
+}
+
+/// Selected lexical `lists:reverse/1` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "reverse",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_reverse_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let visit = args.with_term_ref(0, |list| list.visit_list(2, |_| true));
+    match visit {
+        Ok(Ok(TermRefListVisit::Proper { elements: 0 | 1 })) => call
+            .return_argument(args, 0)
+            .unwrap_or_else(|_| selected_raise(call, ExceptionSpec::RustPanic)),
+        Ok(Ok(TermRefListVisit::Limit { elements: 2 }))
+        | Ok(Ok(TermRefListVisit::Proper { elements: 2 }))
+        | Ok(Ok(TermRefListVisit::Improper { elements: 2 })) => {
+            dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_reverse(
+                YieldingRootSeed::Argument(0),
+                YieldingRootSeed::Nil,
+            ))
+        }
+        Ok(Ok(TermRefListVisit::Improper { elements: 0 | 1 })) => {
+            selected_raise(call, ExceptionSpec::FunctionClause)
+        }
+        Ok(Ok(TermRefListVisit::Stopped { .. } | TermRefListVisit::Cycle { .. })) => {
+            selected_raise(call, ExceptionSpec::RustPanic)
+        }
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_raise(call, ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => selected_raise(call, ExceptionSpec::RustPanic),
+        Ok(Ok(
+            TermRefListVisit::Proper { .. }
+            | TermRefListVisit::Improper { .. }
+            | TermRefListVisit::Limit { .. },
+        )) => selected_raise(call, ExceptionSpec::RustPanic),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -984,6 +1068,7 @@ pub fn bif_prefix_2(prefix: Term, list: Term) -> Result<Term, Exception> {
 /// # Errors
 ///
 /// Raises `badarg` on non-list arguments.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "suffix",
@@ -993,6 +1078,22 @@ pub fn bif_prefix_2(prefix: Term, list: Term) -> Result<Term, Exception> {
 )]
 pub fn bif_suffix_2(suffix: Term, list: Term) -> Result<NativeOutcome, Exception> {
     Ok(start_suffix(suffix, list))
+}
+
+/// Selected lexical `lists:suffix/2` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "suffix",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_suffix_2_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_suffix())
 }
 
 const SUFFIX_CELLS_PER_REDUCTION: usize = 16;
@@ -1143,8 +1244,8 @@ impl YieldingBifContinuation for SuffixContinuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_suffix(_suffix: Term, _list: Term) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(SuffixSeed))
+fn start_suffix() -> YieldingBifStart {
+    YieldingBifStart::new(SuffixSeed)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1325,6 +1426,7 @@ impl YieldingBifContinuation for SuffixContinuation {
 /// those divisors in a process-owned continuation. Both input spines are fully
 /// validated before a result is exposed, and every retained term remains
 /// visible to process GC between scheduler turns.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "subtract",
@@ -1339,6 +1441,22 @@ pub fn bif_subtract_2(list1: Term, list2: Term) -> Result<NativeOutcome, Excepti
         return Err(Exception::badarg_no_interner());
     }
     Ok(start_subtract(list1, list2))
+}
+
+/// Selected lexical `lists:subtract/2` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "subtract",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_subtract_2_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_subtract())
 }
 
 const SUBTRACT_REDUCTIONS_PER_SLICE: usize = 4_000;
@@ -1710,8 +1828,8 @@ impl YieldingBifContinuation for SubtractContinuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_subtract(_lhs: Term, _rhs: Term) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(SubtractSeed))
+fn start_subtract() -> YieldingBifStart {
+    YieldingBifStart::new(SubtractSeed)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]

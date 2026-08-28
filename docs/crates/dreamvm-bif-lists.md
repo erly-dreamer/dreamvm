@@ -108,11 +108,15 @@ continuation dispatch. This crate must not depend back on the interpreter.
 ### Selected yielding boundary
 
 The selected `member`, key-search, reverse, sequence, suffix, and subtraction
-paths return `NativeOutcome::Yielding(YieldingBifStart)`. Each start value owns
-only scalar or host state and a `YieldingBifSeed`. The seed declares the exact
-argument or nil roots it needs, then binds the interpreter-minted
-`YieldingRootId` values. It never receives a raw execution word, heap owner, or
-root slice.
+MFAs register through the canonical `NativeCall` and `BifArgs` stateless
+inventory. Their admission returns `NativeOutcome::YieldingBifStart`. Key and
+sequence admission projects only the scalar integer arguments needed to seed
+the continuation. `reverse/1` inspects at most its first two spine cells to
+preserve the stdlib clause boundary before it starts the shared reverse walk.
+Each start value owns only scalar or host state and a `YieldingBifSeed`. The
+seed declares the exact argument or nil roots it needs, then binds the
+interpreter-minted `YieldingRootId` values. It never receives a raw execution
+word, heap owner, or root slice.
 
 The interpreter owns the process-resident generational slab behind those IDs.
 Only occupied slab slots enter `RootInventory`; a yielded continuation retains
@@ -180,9 +184,15 @@ The verification layers answer different questions:
   root; the real-bytecode suite covers multi-stage fairness, tail return, and a
   late improper-RHS `badarg`.
 - `dreamvm-bif-lists/tests/yielding_resident_source_guard.rs` pins the selected
-  boundary: continuations retain only `YieldingRootId` roles and call the
-  named `YieldingResumeContext` operations. The interpreter owns ID minting,
-  slab access, and root enumeration.
+  boundary: selected yielding MFAs have canonical stateless admissions, their
+  legacy Term-shaped rows are feature-excluded, continuations retain only
+  `YieldingRootId` roles, and they call the named `YieldingResumeContext`
+  operations. The interpreter owns ID minting, slab access, and root
+  enumeration.
+- The selected library registration tests enumerate the exact yielding MFA
+  inventory and invoke the root-only admissions with a term facade that
+  rejects every projection. This proves those entries reach
+  `YieldingBifStart` without opening a resident term read.
 - `cargo xtask gen-lists-oracle` regenerates the pure-BIF oracle after an OTP
   bump. Higher-order rows in that file are executed by the test-harness replay
   because adding the interpreter as this crate's dev dependency would create a

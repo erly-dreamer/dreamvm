@@ -86,3 +86,128 @@ pub use higher_order::{
     resume_lists_filtermap, resume_lists_merge, resume_lists_sort, resume_lists_zipwith,
     resume_lists_zipwith3, start_resumable_sort,
 };
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_registration_tests {
+    use std::collections::BTreeSet;
+
+    use dreamvm_bif_traits::{
+        BifArgAccessRejection, NativeCall, NativeCallBackend, NativeCallBrand,
+        RegionTermRefPairVisitor, RegionTermRefVisitor, TermScope, TermScopeBackend,
+    };
+
+    struct RootOnlyArgs(usize);
+
+    impl TermScopeBackend for RootOnlyArgs {
+        fn argument_count(&self) -> usize {
+            self.0
+        }
+
+        fn with_argument(
+            &self,
+            _index: usize,
+            _visitor: &mut dyn RegionTermRefVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            Err(BifArgAccessRejection::BackendInvariant)
+        }
+
+        fn with_argument_pair(
+            &self,
+            _left: usize,
+            _right: usize,
+            _visitor: &mut dyn RegionTermRefPairVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            Err(BifArgAccessRejection::BackendInvariant)
+        }
+
+        fn argument_structural_len(&self, _index: usize) -> Result<u32, BifArgAccessRejection> {
+            Err(BifArgAccessRejection::BackendInvariant)
+        }
+    }
+
+    struct NoTerminal;
+
+    impl NativeCallBackend for NoTerminal {
+        fn retain_pin(&mut self, _value: dreamvm_term::RegionSetPinnedTerm) -> Option<usize> {
+            None
+        }
+
+        fn install_return_argument(&mut self, _index: usize) -> bool {
+            false
+        }
+
+        fn install_return_term(&mut self, _value: dreamvm_term::RegionSetPinnedTerm) -> bool {
+            false
+        }
+
+        fn install_return_build(
+            &mut self,
+            _arguments: &[usize],
+            _pins: &[usize],
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> bool {
+            false
+        }
+
+        fn install_exception(
+            &mut self,
+            _exception: dreamvm_bif_traits::ExceptionSpec,
+            _value: Option<dreamvm_term::RegionSetPinnedTerm>,
+        ) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn selected_yielding_entries_are_registered() {
+        let registered = inventory::iter::<dreamvm_bif_traits::BifRegistration>()
+            .filter(|entry| entry.native_impl == "dreamvm-bif-lists")
+            .map(|entry| (entry.module, entry.function, entry.arity))
+            .collect::<BTreeSet<_>>();
+        let expected = [
+            ("lists", "keyfind", 3),
+            ("lists", "keymember", 3),
+            ("lists", "keysearch", 3),
+            ("lists", "member", 2),
+            ("lists", "reverse", 1),
+            ("lists", "reverse", 2),
+            ("lists", "seq", 2),
+            ("lists", "seq", 3),
+            ("lists", "subtract", 2),
+            ("lists", "suffix", 2),
+        ]
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+        assert_eq!(registered, expected);
+    }
+
+    #[test]
+    fn selected_root_only_entries_start_without_term_projection() {
+        for (function, arity) in [
+            ("member", 2),
+            ("reverse", 2),
+            ("subtract", 2),
+            ("suffix", 2),
+        ] {
+            let registration = inventory::iter::<dreamvm_bif_traits::BifRegistration>()
+                .find(|entry| {
+                    entry.native_impl == "dreamvm-bif-lists"
+                        && entry.module == "lists"
+                        && entry.function == function
+                        && entry.arity == arity
+                })
+                .unwrap_or_else(|| panic!("missing lists:{function}/{arity}"));
+            let brand = NativeCallBrand::new();
+            let arguments = RootOnlyArgs(arity as usize);
+            let args = dreamvm_bif_traits::BifArgs::from_scope(TermScope::from_backend(
+                &brand, &arguments,
+            ));
+            let mut terminal = NoTerminal;
+            let mut call = NativeCall::from_backend(&brand, &mut terminal);
+            assert!(matches!(
+                (registration.func)(&mut call, args),
+                dreamvm_bif_traits::NativeOutcome::YieldingBifStart(_)
+            ));
+        }
+    }
+}
