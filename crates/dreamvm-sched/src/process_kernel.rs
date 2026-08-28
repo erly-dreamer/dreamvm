@@ -4232,31 +4232,6 @@ pub(crate) enum RunningOwnedTermBuildFailure {
     Detach(dreamvm_gc::ProcessOwnedTermDetachFailure),
 }
 
-/// Sequential-trace action selected before one running message detaches.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RunningMessageTokenAction {
-    /// Internal delivery retains the receiver's active token unchanged.
-    Preserve,
-    /// User send resets a tokenless receiver or installs the sender snapshot.
-    UserSend,
-}
-
-/// Heap-independent message cohort detached at one instruction boundary.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[derive(Debug)]
-pub(crate) struct RunningDetachedMessage {
-    pub(crate) roots: dreamvm_gc::ProcessDetachedMessageRootBatch,
-    pub(crate) token: dreamvm_process::InboxMessageTokenPurpose,
-}
-
-/// Why one running message cohort could not become heap-independent.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[derive(Debug)]
-pub(crate) enum RunningMessageDetachFailure {
-    Detach(dreamvm_term::RegionSetFragmentDetachRejection),
-}
-
 /// Why a selected destination-owned message could not become visible.
 ///
 /// Every failure occurs before the inbox publication terminal. A reservation
@@ -7755,70 +7730,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             },
         )
         .map_err(|_| RunningOwnedTermDetachFailure::RootInventory)?
-    }
-
-    /// Detach one running payload and its optional live trace label together.
-    ///
-    /// Detachment is read-only. A user-send trace clock advances only after
-    /// the complete payload and label cohort is heap-independent, so a failed
-    /// detach cannot double-charge the same-IP retry. The returned token
-    /// purpose carries scalar metadata only; the detached cohort retains the
-    /// exact label role and any payload-label aliasing.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn detach_running_message(
-        &mut self,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        payload: dreamvm_term::ExecutionWord,
-        io_reply_tag: &AtomIndex,
-        action: RunningMessageTokenAction,
-    ) -> Result<RunningDetachedMessage, RunningMessageDetachFailure> {
-        let live_label = match action {
-            RunningMessageTokenAction::Preserve => None,
-            RunningMessageTokenAction::UserSend => self
-                .process()
-                .flags
-                .seq_trace_token
-                .as_ref()
-                .map(|token| token.label),
-        };
-        let roots = heap_scope
-            .detach_message_root_batch(
-                self.context.state.term_domain_lease(),
-                payload,
-                live_label,
-                io_reply_tag,
-            )
-            .map_err(RunningMessageDetachFailure::Detach)?;
-        let token = match action {
-            RunningMessageTokenAction::Preserve => {
-                dreamvm_process::InboxMessageTokenPurpose::Preserve
-            }
-            RunningMessageTokenAction::UserSend => {
-                match self.process_mut().advance_seq_trace_for_send() {
-                    Some(token) => {
-                        debug_assert_eq!(Some(token.label), live_label);
-                        dreamvm_process::InboxMessageTokenPurpose::Install(
-                            dreamvm_process::InboxSeqTraceTokenMetadata::new(
-                                token.serial_prev,
-                                token.serial_curr,
-                                token.send,
-                                token.recv,
-                                token.print,
-                                token.timestamp,
-                                token.monotonic_timestamp,
-                                token.strict_monotonic_timestamp,
-                                token.sender,
-                            ),
-                        )
-                    }
-                    None => {
-                        debug_assert!(live_label.is_none());
-                        dreamvm_process::InboxMessageTokenPurpose::Reset
-                    }
-                }
-            }
-        };
-        Ok(RunningDetachedMessage { roots, token })
     }
 
     /// Build one scalar-only scheduler terminal and detach it before any
