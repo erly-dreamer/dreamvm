@@ -1119,6 +1119,17 @@ static PROCESS_INFO_SELF_LIST_DICT_BEAM: &[u8] =
 static PROCESS_INFO_BLOCKED_STATES_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_blocked_states.beam");
 
+/// Real-BEAM endpoints for the selected cross-scheduler `process_info/2`
+/// transport oracle. The Rust harness fixes target and requester placement,
+/// while this module supplies a receive-parked target, an acknowledged
+/// ordinary marker, a real process-info caller, and caller-mailbox preservation
+/// across the request/reply trap. Real `exit(Target, kill)` callers prove
+/// single-request and same-sender request/terminal ordering. Hibernated,
+/// suspended, and sensitive targets cover off-slot service and OTP's diagnostic
+/// scrubbing rules. See `sources/process_info_selected_transport.erl`.
+static PROCESS_INFO_SELECTED_TRANSPORT_BEAM: &[u8] =
+    include_bytes!("../fixtures/process_info_selected_transport.beam");
+
 /// `soft_purge` / `check_process_code` live-frame correctness oracle
 /// (ADR 0016): a worker parked with a live frame in the old
 /// instance of a module across a hot reload must keep `code:soft_purge/1` from
@@ -2253,6 +2264,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "process_info_taskless" => PROCESS_INFO_TASKLESS_BEAM,
         "process_info_self_list_dict" => PROCESS_INFO_SELF_LIST_DICT_BEAM,
         "process_info_blocked_states" => PROCESS_INFO_BLOCKED_STATES_BEAM,
+        "process_info_selected_transport" => PROCESS_INFO_SELECTED_TRANSPORT_BEAM,
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "raise_reraise_test" => RAISE_RERAISE_TEST_BEAM,
         "try_after_reraise_class" => TRY_AFTER_RERAISE_CLASS_BEAM,
@@ -2886,6 +2898,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "process_info_cross_o4b",
         "process_info_cross_o4c",
         "process_info_cross_stacktrace",
+        "process_info_selected_transport",
         "process_info_self_list_dict",
         "purge_live_frame",
         "put_record_test",

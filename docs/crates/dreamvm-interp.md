@@ -478,13 +478,19 @@ instruction-pointer probe it reaches, then one reduction per 32 logical stack
 words when it proceeds to the continuation stack. A self-query charges the
 caller; a cross-process query or purge scan charges the target process that
 walks its frames. Purge candidates come from the VM-wide live-pid set; local
-and sibling-owned targets use the same owner-routed request and reply protocol.
+and sibling-owned targets use the same canonical internal system-task CPC.
+Each target retains a rootless prepared Boolean reply, and completion reaches
+the purger through stable caller ingress. The purger traps once, waits for every
+exact result, then resumes at the post-call IP without dispatching the BIF body
+again. A missing target contributes `false`; a ready wait without its verdict
+is an invariant failure rather than permission to delete code.
 Hard purge keeps at most ten kills in flight and remains
 trapped until their lifecycle records have been reaped. Like OTP's code purger,
 this completion wait has no timeout; an untrappable kill must reach a terminal
-process state before the operation returns. An exit aimed at the purging caller
-stays queued until the barrier completes, then takes effect before the caller's
-next BEAM instruction; it cannot abandon the remaining victim batches.
+process state before the operation returns. A trappable exit aimed at a soft or
+hard purging caller stays queued until the barrier completes, then takes effect
+before the caller's next BEAM instruction. A fatal caller exit may retire the
+caller-owned scan through ordinary owner exit.
 
 Direct code-index metadata BIFs remain baseline-only. OTP 29's
 `erlang:module_loaded/1`, `loaded/0`, `get_module_info/{1,2}`, and
@@ -794,6 +800,16 @@ signal law. Draining the target request marks and publishes a prepared reply;
 it does not complete the querying future directly. Draining that reply from
 the caller's own ingress completes the future and publishes only the pending
 trap nomination, so unrelated wakes cannot resume the call.
+
+Selected process introspection follows the same caller-ingress completion law
+with a move-only detached result. The lexical BIF validates the complete key or
+proper key list and records only argument ordinals in its effect. Scheduler
+settlement installs the caller trap before detaching those roles and publishing
+the target request. When that request reaches the target signal fold, the fold
+moves it into pre-reserved pending state and returns a typed service boundary;
+no later instruction or ordinary signal runs first. The target execution
+holder retains the imported request word as an explicit root until a direct
+detached result build commits or exit selects the prepared `undefined` reply.
 
 `NativeOutcome::AwaitMailbox` follows the same rule. The watched references,
 deadline, current module, and resume offset travel together until a matching

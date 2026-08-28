@@ -1,7 +1,7 @@
 //! Selected destination-completion recipe adapters.
 
 use crate::{OwnedException, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
-use dreamvm_term::{BuiltTerm, OwnedTerm, RegionSetTermBuildRejection, TermBuilder};
+use dreamvm_term::{BuiltTerm, DetachedTerm, OwnedTerm, RegionSetTermBuildRejection, TermBuilder};
 
 struct DestinationBuildRecipe<Build>(Build);
 
@@ -24,6 +24,7 @@ where
 }
 
 enum OwnedCompletionRecipe {
+    ReturnDetached(DetachedTerm),
     Return(OwnedTerm),
     Raise(OwnedException),
 }
@@ -34,10 +35,17 @@ impl ResumeRecipe for OwnedCompletionRecipe {
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
         match *self {
+            Self::ReturnDetached(value) => context.return_detached_term(value),
             Self::Return(value) => context.return_owned_term(value),
             Self::Raise(exception) => context.raise_owned_exception(exception),
         }
     }
+}
+
+/// Consume one move-only same-VM detached result at the selected destination.
+#[must_use]
+pub fn return_detached(value: DetachedTerm) -> Box<dyn ResumeRecipe + Send> {
+    Box::new(OwnedCompletionRecipe::ReturnDetached(value))
 }
 
 /// Consume one process-independent term at the selected resume destination.

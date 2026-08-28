@@ -1278,7 +1278,21 @@ is:
   them. The requester then receives a destination-built
   `{garbage_collect|check_process_code, Id, Result}` message. If the target
   exits first, the same prepared close publishes `false` replies before
-  relationship retirement, including the containment tail.
+  relationship retirement, including the containment tail. Purge scans use a
+  rootless internal `CheckProcessCode` request and a stable Boolean wait, not
+  the legacy introspection reply cell. Running, parked, and taskless service
+  interleave internal and public code checks by their accepted target-stream
+  order, charge every scan to the target, and attempt every prepared reply
+  before a publication incident selects fail-closed owner exit. Accepting an
+  internal check stops signal folding immediately; a later public GC remains
+  in the untouched suffix, while an earlier accepted GC completes before the
+  internal check.
+- Successful selected process introspection removes its request only after one
+  detached result and prepared caller reply are complete. The target lease and
+  producer lock are restored before the common terminal retires the request
+  source and attempts that reply. It retains the chronological first hostile
+  destructor or publication incident, still attempts the later operation, and
+  feeds the exact payload into fail-closed owner exit.
 - A retryable stable-ingress or reply preparation failure installs one
   coalesced `Service` nomination beside the resident. Admission reserves the
   service index to the live-resident bound, so accepting work never depends on
@@ -1291,8 +1305,11 @@ is:
   consume accepted system-task roots before the Service deadline. A running
   BEAM resident with that marker parks before user code. The due driver grants
   one completion attempt and removes the marker only after the reply batch is
-  durable. A selected owner-exit or deferred close suppresses stale wakes
-  entirely and keeps its stronger retry deadline authoritative.
+  durable. Native drains also leave a front internal code check installed when
+  the pass lacks Service authority; only the due pass can consume it or publish
+  the execution-kind-known `false` result. A selected owner-exit or deferred
+  close suppresses stale wakes entirely and keeps its stronger retry deadline
+  authoritative.
 - Due service runs after every inbound producer and the second stable-wake
   drain, but before Store dequeue. A direct kill already inbound for the slot
   therefore reaches the resident before an accepted task can reply `true`.
@@ -1300,6 +1317,18 @@ is:
   backoff. Once ingress drains, the ordinary holder and status policy decides
   whether to service a taskless or parked owner immediately, retain suspension
   or trap state, or publish an ordinary runnable token.
+- Process introspection adds a stricter request-position boundary. Stable
+  ingress commits only the prefix through the request and restores the
+  untouched suffix at the producer front. The target fold pre-reserves both
+  pending destinations before consuming the boxed request, then stops ordinary
+  work and services the snapshot. A kill already pending ahead of the request
+  wins and exit publishes `undefined`; a later kill stays in the suffix and
+  cannot overtake the reply. Retry retains the request before that suffix.
+  Waiting, trap-waiting, hibernated, and suspended targets are serviced under
+  owner-local system authority without dispatching BEAM code, and the saved
+  pre-service status supplies OTP's request-for-other status correction. A
+  lexical self request carries a rootless `running` override through the same
+  request and caller-ingress completion path.
 - `accept_system_task` arms the resident-local self-system-task one-shot so an
   in-slot target yields to its serve boundary. The parked serve consumes that
   one-shot itself; leaking it would force a spurious yield on the next
@@ -1903,7 +1932,11 @@ duplicate. Queued system-task suffix cleanup and independent selected reason
 roles for startup cleanup and live Rust-host terminal deferral use the same
 prepared close. Queued and accepted system tasks publish their exact `false`
 reply batches before relationship retirement in both ordinary and contained
-close tails.
+close tails. Public tagged replies and rootless internal purge replies retain
+their common accepted target-stream order across live completion and owner
+exit. Each destination is attempted even after the first caught incident;
+that chronological payload joins the contained close and never unwinds the
+scheduler after any reply becomes durable.
 
 The selected inbox maintains O(1) counts for resident message payloads and
 live sequence-trace labels. Its single process-owned visitor yields those

@@ -243,6 +243,10 @@ referenced allocation and lease.
   callback. The owned whole-binary and caller-buffer window operations now
   reuse this scoped projection, so a rejected copy still changes no caller
   storage;
+- `with_owner_pinned_term_ref_pair` joins one retained build pin and one
+  sibling word to the same exact RegionSet publication stamp before lending
+  either view through a higher-ranked callback. The pin remains available for
+  its later atomic build, and neither execution word can escape;
 - `RegionSetTermRef::visit_list` walks one spine iteratively under the same
   owner borrow. A higher-ranked callback receives each head and at most one
   improper tail, so neither a child handle nor its storage identity can
@@ -311,6 +315,11 @@ plan preserves aliases. The import-batch path groups independently backed
 owns a portable immediate or one selected unique Fragment root and is consumed
 by transfer, installation, sharing, or retirement. None of these types exposes
 an execution word, Fragment coordinate, manifest entry, or RegionSet owner.
+`RegionSetOwner::detach_term` is the sole exact-one source terminal: it
+classifies immediates under the owner borrow and uses the one-root inverse
+copier for compound values, then selects the unique detached root without
+promoting it to shared ownership. Cardinality, source, projection, and
+Fragment failures remain typed and publish no detached result.
 Pairing an independently backed replacement reason with a retained trace label
 uses the same atomic multi-backing import batch. The one-backing cohort law
 remains unchanged; the GC layer delays consuming the separate owners until its

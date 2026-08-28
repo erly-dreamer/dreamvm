@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-21T02:44:12Z"
-git_commit       = "0303d76a96f3b30a309b35d658a31f985e390bfe"
+generated_at     = "2026-08-28T07:52:02Z"
+git_commit       = "7e1344c09bc8baf56df5cdfbe0b0e71b505f104c"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -276,9 +276,10 @@ process_info_cross_list = "c170c352892ccb96364ec520120dae4729b4b2a8c99905efe8563
 process_info_cross_o4b = "006cdd8892ac5c62dc1ab87a4213a97f099f3bcdf3a93f8c9eb75812a3f9e183"
 process_info_cross_o4c = "0a4c024d53fe98f1c1a151292f477c09b80f897ceef7d71783a978aafad16d6e"
 process_info_cross_stacktrace = "7c40002b98142f68ac0e279939641fb5553204dbfcf907fbade5168ea20fdf71"
+process_info_selected_transport = "b5c3b0678cc9bbc1dcf6541b019b4ced62c3261b72de3b849356e2845f61c316"
 process_info_self_list_dict = "b434e539bb1424e4b8312a7cbcf5720b9a566fce519d09450be3bba10ace7da5"
 process_info_taskless = "9765e1114cb048fbe55f15b25f2ed40da09e49876247ba6b59036822ce3a0595"
-purge_live_frame = "d910fc75b424a855c6e48400be72fd4dfdd9c85b7b6a53061081b431221c1044"
+purge_live_frame = "9c3c9fba187e99f4acab13189165334988ff957891245f036a12e91891d292d8"
 put_record_test = "1d2b21fc431805fe07bef1b809de5a90c3074ecd84bab65438a37813e2ac88b1"
 r2_sys_chain_driver = "bfe131b059a124898f97ba765e09b8cd617f1ab70924d1afaea635c69e6a1be6"
 r2_sys_gen_server = "a011b474bcf0717d4db9d13324dfa3115e71ebd9ead27ac1d12288d187a1ca67"

@@ -392,6 +392,18 @@ pub enum Signal {
         kind: SystemTaskKind,
     },
 
+    /// VM-private canonical code check used by selected purge orchestration.
+    ///
+    /// The request carries no process term. Its allocation-complete reply
+    /// route returns the boolean only through the purge caller's stable ingress.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    InternalSystemTask {
+        /// Canonical target-owned system task.
+        kind: SystemTaskKind,
+        /// Default-false caller reply retained until target service or exit.
+        reply: crate::PreparedResidentSignalDelivery,
+    },
+
     /// Ordered liveness request for selected `erlang:is_process_alive/1`.
     ///
     /// Draining this rootless request after every older signal proves that the
@@ -412,6 +424,29 @@ pub enum Signal {
     ProcessLivenessReply {
         /// Unique reply terminal carrying the selected Boolean result.
         fence: dreamvm_resources::ProcessLivenessReplyFence,
+    },
+
+    /// Ordered selected `process_info(OtherPid, Key)` request.
+    ///
+    /// Request values are immutable [`dreamvm_term::OwnedTerm`] roles inside
+    /// `items`. The target retains the prebuilt caller reply until it serves the
+    /// snapshot or exits, so either terminal reaches the same stable caller
+    /// ingress in signal order.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    IntrospectRequest {
+        /// Snapshot keys and process-independent request values.
+        items: dreamvm_resources::IntrospectItems,
+        /// Default-`undefined` reply prepared against the caller's producer.
+        reply: crate::PreparedResidentSignalDelivery,
+        /// Rootless lexical self-call status correction.
+        observe_self_as_running: bool,
+    },
+
+    /// Caller-owned completion of one selected process-introspection request.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    IntrospectReply {
+        /// Unique terminal carrying either `undefined` or one detached result.
+        fence: dreamvm_resources::ResidentIntrospectReplyFence,
     },
 
     /// An alias-tagged message signal (`AliasRef ! Msg`, the OTP 24+
@@ -571,12 +606,33 @@ impl Signal {
                 let _: &SystemTaskKind = kind;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
+            Self::InternalSystemTask { kind, reply } => {
+                let _: &SystemTaskKind = kind;
+                let _: &crate::PreparedResidentSignalDelivery = reply;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             Self::IsProcessAlive { reply } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::ProcessLivenessReply { fence } => {
                 let _: &dreamvm_resources::ProcessLivenessReplyFence = fence;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::IntrospectRequest {
+                items,
+                reply,
+                observe_self_as_running,
+            } => {
+                let _: &dreamvm_resources::IntrospectItems = items;
+                let _: &crate::PreparedResidentSignalDelivery = reply;
+                let _: &bool = observe_self_as_running;
+                let _: fn(&dreamvm_resources::IntrospectItems) =
+                    dreamvm_resources::IntrospectItems::assert_detached_root_contract;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::IntrospectReply { fence } => {
+                let _: &dreamvm_resources::ResidentIntrospectReplyFence = fence;
             }
             Self::AliasMsg {
                 alias,
@@ -643,8 +699,11 @@ impl Signal {
             | Self::Unlink { .. }
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
+            | Self::InternalSystemTask { .. }
             | Self::IsProcessAlive { .. }
             | Self::ProcessLivenessReply { .. }
+            | Self::IntrospectRequest { .. }
+            | Self::IntrospectReply { .. }
             | Self::DeferredMessage { .. } => {}
         }
     }
@@ -699,8 +758,11 @@ impl Signal {
             | Self::Unlink { .. }
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
+            | Self::InternalSystemTask { .. }
             | Self::IsProcessAlive { .. }
             | Self::ProcessLivenessReply { .. }
+            | Self::IntrospectRequest { .. }
+            | Self::IntrospectReply { .. }
             | Self::DeferredMessage { .. } => {}
         }
     }

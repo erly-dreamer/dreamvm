@@ -1,0 +1,266 @@
+#![cfg(feature = "term-heap-kernel-migration")]
+
+//! Real-BEAM selected `check_process_code` system-task convergence oracle.
+//!
+//! A holder on scheduler 1 parks with live continuations into the old module
+//! generation. A caller on scheduler 0 executes the fixture's real
+//! `erlang:check_process_code/2` BIF. The selected runtime must route that work
+//! as `SystemTaskKind::CheckProcessCode`, answer `true`, and clear the target's
+//! pending code-check roots. An ordinary BEAM send then releases the holder;
+//! the same request against the dead pid must converge to `false`.
+//!
+//! OTP 29.0.5 authorities are `erts_internal:request_system_task/3` and
+//! `erl_process.c::execute_sys_tasks`, whose CPC arm invokes
+//! `erts_check_process_code`. CPC is deliberately not process introspection.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, lower};
+use dreamvm_process::{ProcessExecutionRootKind, ProcessStatus, RegName, SpawnOpts};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
+use dreamvm_term::{AtomIndex, OwnedTerm, Pid as DreamPid, Term, VmIdentityDomain};
+
+const CALLER_HOME: usize = 0;
+const HOLDER_HOME: usize = 1;
+const DRIVE_BUDGET: usize = 5_000;
+
+type LocalPidKey = (u32, u32);
+type Placement = Arc<Mutex<HashMap<LocalPidKey, usize>>>;
+
+fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the CPC placement table contains only local pids")
+}
+
+fn lower_fixture(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("purge_live_frame"))
+        .expect("parse purge_live_frame.beam");
+    lower(&repr, bifs).expect("lower purge live-frame fixture")
+}
+
+struct Scenario {
+    schedulers: Vec<Scheduler>,
+    placement: Placement,
+    module_v2: DreamModule,
+    module_name: AtomIndex,
+    holder: DreamPid,
+}
+
+impl Scenario {
+    fn new() -> Self {
+        let atoms = AtomTable::default();
+        let bifs = BifTable::new();
+        let module_v1 = lower_fixture(&atoms, &bifs);
+        let module_name = module_v1.name.clone();
+        let arc_v1 = Arc::new(module_v1.clone());
+
+        let mut primary = Scheduler::new(atoms, bifs);
+        primary.register_module(Arc::clone(&arc_v1));
+
+        let placement: Placement = Arc::new(Mutex::new(HashMap::new()));
+        let resolver_placement = Arc::clone(&placement);
+        let identity_domain = primary.vm_identity_domain().clone();
+        let set = SchedulerSet::build_with_home_of(
+            primary,
+            2,
+            Arc::new(move |pid| {
+                *resolver_placement
+                    .lock()
+                    .expect("placement table poisoned")
+                    .get(&local_pid_key(pid, &identity_domain))
+                    // The BEAM-spawned holder is born while its bootstrap is
+                    // executing on scheduler 1. Record its exact pid below.
+                    .unwrap_or(&HOLDER_HOME)
+            }),
+        );
+        let mut schedulers = set.into_schedulers();
+
+        {
+            let mut homes = placement.lock().expect("placement table poisoned");
+            for (home, scheduler) in schedulers.iter().enumerate() {
+                for pid in scheduler.test_resident_pids() {
+                    homes.insert(local_pid_key(&pid, scheduler.vm_identity_domain()), home);
+                }
+            }
+        }
+
+        let bootstrap_function = schedulers[HOLDER_HOME]
+            .atom_table()
+            .intern("bootstrap")
+            .expect("intern bootstrap");
+        let bootstrap = schedulers[HOLDER_HOME].spawn(
+            module_v1,
+            EntryPoint {
+                function: bootstrap_function,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        placement.lock().expect("placement table poisoned").insert(
+            local_pid_key(&bootstrap, schedulers[HOLDER_HOME].vm_identity_domain()),
+            HOLDER_HOME,
+        );
+
+        let worker_name = schedulers[HOLDER_HOME]
+            .atom_table()
+            .intern("purge_live_frame_worker")
+            .expect("intern worker name");
+        let holder = (0..DRIVE_BUDGET)
+            .find_map(|_| {
+                let found = match schedulers[HOLDER_HOME]
+                    .test_with_resident_ops(|residents| residents.whereis_name(&worker_name))
+                {
+                    Some(RegName::Pid(pid)) => schedulers[HOLDER_HOME]
+                        .test_with_resident(&pid, |process| process.status.clone())
+                        .filter(|status| status == &ProcessStatus::Waiting)
+                        .map(|_| pid),
+                    _ => None,
+                };
+                if found.is_none() {
+                    match schedulers[HOLDER_HOME].run_one() {
+                        RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                            panic!("node terminated before old-frame holder parked")
+                        }
+                        _ => {}
+                    }
+                }
+                found
+            })
+            .expect("old-frame holder did not park");
+        placement.lock().expect("placement table poisoned").insert(
+            local_pid_key(&holder, schedulers[HOLDER_HOME].vm_identity_domain()),
+            HOLDER_HOME,
+        );
+
+        // A distinct real lowering is the new generation. Exact Arc identity,
+        // not source equality, defines the old frame held by the worker.
+        let module_v2 = lower_fixture(schedulers[CALLER_HOME].atom_table(), &BifTable::new());
+        let arc_v2 = Arc::new(module_v2.clone());
+        schedulers[CALLER_HOME]
+            .try_register_module(Arc::clone(&arc_v2))
+            .expect("register fixture v2 and demote v1");
+        let code_entry = schedulers[CALLER_HOME]
+            .code_server()
+            .entry(module_name.atom())
+            .expect("fixture code entry");
+        assert!(Arc::ptr_eq(
+            code_entry.curr.as_ref().expect("current generation"),
+            &arc_v2
+        ));
+        assert!(Arc::ptr_eq(
+            code_entry.old.as_ref().expect("old generation"),
+            &arc_v1
+        ));
+
+        Self {
+            schedulers,
+            placement,
+            module_v2,
+            module_name,
+            holder,
+        }
+    }
+
+    fn run_driver(&mut self, function: &str, args: Vec<Term>) -> OwnedTerm {
+        let function = self.schedulers[CALLER_HOME]
+            .atom_table()
+            .intern(function)
+            .expect("intern fixture driver");
+        let driver = self.schedulers[CALLER_HOME].spawn(
+            self.module_v2.clone(),
+            EntryPoint { function, args },
+            SpawnOpts::default(),
+        );
+        self.placement
+            .lock()
+            .expect("placement table poisoned")
+            .insert(
+                local_pid_key(&driver, self.schedulers[CALLER_HOME].vm_identity_domain()),
+                CALLER_HOME,
+            );
+
+        for _ in 0..DRIVE_BUDGET {
+            for scheduler in &mut self.schedulers {
+                match scheduler.run_one() {
+                    RunResult::Exited(pid, reason, value) if pid == driver => {
+                        assert!(
+                            matches!(&reason, SchedulerExitReason::Normal),
+                            "CPC fixture driver exited abnormally: {reason:?}"
+                        );
+                        return value;
+                    }
+                    RunResult::Exception(pid, error) if pid == driver => {
+                        panic!("CPC fixture driver raised: {error:?}")
+                    }
+                    RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                        panic!("node terminated while driving CPC fixture")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panic!("CPC fixture driver did not complete");
+    }
+
+    fn drive_holder_until_absent(&mut self) {
+        for _ in 0..DRIVE_BUDGET {
+            if !self.schedulers[HOLDER_HOME].test_contains_resident(&self.holder) {
+                return;
+            }
+            match self.schedulers[HOLDER_HOME].run_one() {
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                    panic!("node terminated while releasing old-frame holder")
+                }
+                _ => {}
+            }
+        }
+        panic!("old-frame holder did not retire");
+    }
+}
+
+fn assert_portable_atom(value: &OwnedTerm, expected: &str) {
+    assert_eq!(
+        value.as_portable_atom().map(|atom| atom.as_str()),
+        Some(expected)
+    );
+}
+
+#[test]
+fn sibling_cpc_true_converges_to_dead_target_false_without_introspection_roots() {
+    let mut scenario = Scenario::new();
+    let holder_term = Term::pid(scenario.holder.clone());
+    let module_term = Term::atom_indexed(scenario.module_name.clone());
+
+    let live = scenario.run_driver("check_cpc", vec![holder_term.clone(), module_term.clone()]);
+    assert_portable_atom(&live, "true");
+    let target_state = scenario.schedulers[HOLDER_HOME]
+        .test_with_resident(&scenario.holder, |process| {
+            (
+                process.status.clone(),
+                process.has_pending_system_code_checks(),
+                process
+                    .execution_root_counts()
+                    .get(ProcessExecutionRootKind::PendingSystemCodeCheckRequestId),
+                process.pending_introspect_is_empty(),
+                process
+                    .execution_root_counts()
+                    .get(ProcessExecutionRootKind::ResidentIntrospectSource),
+            )
+        })
+        .expect("CPC is observational and leaves its target alive");
+    assert_eq!(
+        target_state,
+        (ProcessStatus::Waiting, false, 0, true, 0),
+        "the selected CPC system task commits its roots without entering introspection"
+    );
+
+    let stopped = scenario.run_driver("stop", vec![holder_term.clone()]);
+    assert_portable_atom(&stopped, "stop");
+    scenario.drive_holder_until_absent();
+
+    let dead = scenario.run_driver("check_cpc", vec![holder_term, module_term]);
+    assert_portable_atom(&dead, "false");
+}

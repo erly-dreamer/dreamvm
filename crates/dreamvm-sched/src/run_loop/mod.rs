@@ -2033,6 +2033,7 @@ impl Scheduler {
                 // Serve purge live-frame scans for tasks parked in a trapping BIF before
                 // polling trap completions. Ordinary cross-process introspection still
                 // runs in the target's interpreter slot.
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 self.serve_parked_check_process_code_requests();
 
                 // Resume any process whose blocking-I/O BIF trap has completed: its
@@ -2199,6 +2200,10 @@ impl Scheduler {
             let (kernel, mut slot) = self.split_beam_slot_driver();
             #[cfg(feature = "term-heap-kernel-migration")]
             let selected_system_task_retry = std::cell::RefCell::new(None);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let selected_system_task_containment = std::cell::RefCell::new(None);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let selected_introspect_retirement = std::cell::RefCell::new(None);
             let driven = kernel.drive_next_beam(|scope| {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let (task, mut heap_scope, mut active_kernel) = scope.into_parts();
@@ -2281,7 +2286,10 @@ impl Scheduler {
                     signal_queue_len = proc.pending_signal_len();
                     sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
                 }
-                running_slot.pending_introspect = !proc.pending_introspect_is_empty();
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    running_slot.pending_introspect = !proc.pending_introspect_is_empty();
+                }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 running_slot.pending_system_code_checks = proc.has_pending_system_code_checks();
                 let pending_purge = proc
@@ -2321,27 +2329,125 @@ impl Scheduler {
                     && !service_retry_pending
                     && !active_kernel.process().has_pending_system_gc()
                     && active_kernel.process().has_pending_system_code_checks()
-                    && let Ok(reductions) = active_kernel
-                        .complete_running_selected_system_code_checks(
-                            task,
-                            &mut heap_scope,
-                            &slot.env.code_server,
-                        )
                 {
-                    task.interp
-                        .charge_resident_system_task_reductions(reductions);
-                } else if !terminal_signal_pending
-                    && !service_retry_pending
-                    && !active_kernel.process().has_pending_system_gc()
-                    && active_kernel.process().has_pending_system_code_checks()
-                {
-                    selected_system_task_retry.replace(Some(erl_pid.clone()));
+                    match active_kernel.complete_running_selected_system_code_checks(
+                        task,
+                        &mut heap_scope,
+                        &slot.env.code_server,
+                    ) {
+                        Ok(completion) => {
+                            task.interp
+                                .charge_resident_system_task_reductions(completion.reductions);
+                            if let Some(incident) = completion.publication_incident {
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_system_task_containment
+                                    .replace(Some((erl_pid.clone(), incident)));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                        }
+                        Err(()) => {
+                            active_kernel.process_mut().status = ProcessStatus::Waiting;
+                            selected_system_task_retry.replace(Some(erl_pid.clone()));
+                            finish_slot!(RunResult::Waiting(erl_pid));
+                        }
+                    }
                 }
                 if service_retry_pending
                     && !terminal_signal_pending
                     && active_kernel.process().has_pending_selected_system_tasks()
                 {
+                    if let Some(observed_status) = active_kernel
+                        .process()
+                        .pending_selected_introspect_observed_status()
+                    {
+                        let resume_target = active_kernel
+                            .process()
+                            .pending_selected_introspect_requires_resume();
+                        active_kernel.process_mut().status = if resume_target {
+                            ProcessStatus::Waiting
+                        } else {
+                            observed_status
+                        };
+                    }
                     finish_slot!(RunResult::Waiting(erl_pid));
+                }
+                if !terminal_signal_pending
+                    && !service_retry_pending
+                    && !active_kernel.process().pending_introspect_is_empty()
+                {
+                    let observed_status = active_kernel
+                        .process()
+                        .pending_selected_introspect_observed_status()
+                        .expect("accepted introspection retains its pre-service holder");
+                    let resume_target = active_kernel
+                        .process()
+                        .pending_selected_introspect_requires_resume();
+                    match active_kernel.complete_running_selected_introspect(task, &mut heap_scope)
+                    {
+                        Ok(Some(completion)) => {
+                            selected_introspect_retirement
+                                .replace(Some((erl_pid.clone(), completion)));
+                            if resume_target {
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                active_kernel.with_resident_ops(|residents| {
+                                    residents.queue_wakeup(erl_pid.clone());
+                                });
+                            } else {
+                                active_kernel.process_mut().status = observed_status;
+                            }
+                            if !active_kernel.process().pending_introspect_is_empty() {
+                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                            }
+                            finish_slot!(RunResult::Waiting(erl_pid));
+                        }
+                        Ok(None) => {}
+                        Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Retry) => {
+                            active_kernel.process_mut().status = if resume_target {
+                                ProcessStatus::Waiting
+                            } else {
+                                observed_status
+                            };
+                            selected_system_task_retry.replace(Some(erl_pid.clone()));
+                            finish_slot!(RunResult::Waiting(erl_pid));
+                        }
+                        Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Fatal) => {
+                            let result = OwnedTerm::portable_small(0)
+                                .expect("zero belongs to the portable small domain");
+                            let completion = PendingActiveBeamCompletion::new(
+                                erl_pid.clone(),
+                                result,
+                                PostBeamSlotEffect::None,
+                            );
+                            if active_kernel
+                                .exit(
+                                    task,
+                                    &mut heap_scope,
+                                    crate::process_kernel::ActiveSelectedExitReason::from_owned(
+                                        OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                                            "system_limit",
+                                        )),
+                                    ),
+                                    completion,
+                                )
+                                .is_err()
+                            {
+                                // The request and its untouched ingress suffix
+                                // remain owned. Retry only terminal preparation;
+                                // never unwind after accepting this service
+                                // boundary or let unrelated BEAM code run.
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                            }
+                            finish_slot!(RunResult::Waiting(erl_pid));
+                        }
+                        Err(
+                            crate::process_kernel::SelectedIntrospectTargetBuildFailure::Contained(
+                                _,
+                            ),
+                        ) => unreachable!(
+                            "running introspection settles incidents after the active lease"
+                        ),
+                    }
                 }
             }
             if sigq_over_cap {
@@ -3113,6 +3219,143 @@ impl Scheduler {
                             &mut heap_scope,
                         );
                         continue;
+                    }
+                    Err(InterpError::ResidentIntrospectServiceBoundary) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        let resume_target = active_kernel
+                            .process()
+                            .pending_selected_introspect_requires_resume();
+                        let observed_status = active_kernel
+                            .process()
+                            .pending_selected_introspect_observed_status()
+                            .expect("accepted introspection retains its pre-service holder");
+                        match active_kernel
+                            .complete_running_selected_introspect(task, &mut heap_scope)
+                        {
+                            Ok(Some(completion)) => {
+                                selected_introspect_retirement
+                                    .replace(Some((erl_pid.clone(), completion)));
+                                if resume_target {
+                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    active_kernel.with_resident_ops(|residents| {
+                                        residents.queue_wakeup(erl_pid.clone());
+                                    });
+                                } else {
+                                    active_kernel.process_mut().status = observed_status;
+                                }
+                                if !active_kernel.process().pending_introspect_is_empty() {
+                                    selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                }
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            Ok(None) => {
+                                active_kernel.install_running_resident_transaction_failure(
+                                    task,
+                                    &mut heap_scope,
+                                );
+                                continue;
+                            }
+                            Err(
+                                crate::process_kernel::SelectedIntrospectTargetBuildFailure::Retry,
+                            ) => {
+                                active_kernel.process_mut().status = if resume_target {
+                                    ProcessStatus::Waiting
+                                } else {
+                                    observed_status
+                                };
+                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            Err(
+                                crate::process_kernel::SelectedIntrospectTargetBuildFailure::Fatal,
+                            ) => {
+                                let result = OwnedTerm::portable_small(0)
+                                    .expect("zero belongs to the portable small domain");
+                                let completion = PendingActiveBeamCompletion::new(
+                                    erl_pid.clone(),
+                                    result,
+                                    PostBeamSlotEffect::None,
+                                );
+                                if active_kernel
+                                    .exit(
+                                        task,
+                                        &mut heap_scope,
+                                        crate::process_kernel::ActiveSelectedExitReason::from_owned(
+                                            OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                                                "system_limit",
+                                            )),
+                                        ),
+                                        completion,
+                                    )
+                                    .is_err()
+                                {
+                                    // Keep the accepted request as the service
+                                    // barrier until owner-exit preparation can
+                                    // conserve its reply and source carrier.
+                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                }
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            Err(
+                                crate::process_kernel::SelectedIntrospectTargetBuildFailure::Contained(
+                                    _,
+                                ),
+                            ) => unreachable!(
+                                "running introspection settles incidents after the active lease"
+                            ),
+                        }
+                    }
+                    Err(InterpError::ResidentIntrospectAdmissionFailed) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        // The boxed request remains at the exact Inbox front.
+                        // Park this user slice while the purpose-bound Service
+                        // nomination retries both holder reservations.
+                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        selected_system_task_retry.replace(Some(erl_pid.clone()));
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
+                    Err(InterpError::ResidentInternalSystemTaskAdmissionFailed) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        // The boxed task remains at the exact Inbox front.
+                        // Park the user slice while the purpose-bound Service
+                        // nomination retries holder reservation.
+                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        selected_system_task_retry.replace(Some(erl_pid.clone()));
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
+                    Err(InterpError::ResidentInternalSystemTaskServiceBoundary) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        // The accepted internal CPC is the exact signal-stream
+                        // cutoff. Park before user code and service it before a
+                        // later public system-task suffix can be admitted.
+                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        selected_system_task_retry.replace(Some(erl_pid.clone()));
+                        finish_slot!(RunResult::Waiting(erl_pid));
                     }
                     Err(InterpError::ResidentExceptionUnwindRequested { request }) => {
                         *slot.wakeups_scratch = iteration_wakeups;
@@ -5487,8 +5730,31 @@ impl Scheduler {
                 self.schedule_timer_wake(delay);
             }
             #[cfg(feature = "term-heap-kernel-migration")]
+            if let Some((pid, incident)) = selected_system_task_containment.borrow_mut().take() {
+                self.terminate_process_immediately_with_incident(
+                    &pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             if let Some(pid) = selected_system_task_retry.borrow_mut().take() {
                 self.nominate_selected_resident_service(&pid, 0);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if let Some((pid, completion)) = selected_introspect_retirement.borrow_mut().take() {
+                let settled = self.kernel.with_resident_owner(|owner| {
+                    crate::process_kernel::commit_selected_introspect_completion(
+                        owner, completion,
+                    )
+                });
+                if let Err(incident) = settled {
+                    self.terminate_process_immediately_with_incident(
+                        &pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                }
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             let active_completion = driven

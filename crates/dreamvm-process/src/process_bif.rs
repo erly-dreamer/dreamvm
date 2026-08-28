@@ -43,6 +43,37 @@ pub enum ProcessBifLiveness {
     Dispatch,
 }
 
+/// Closed post-call recipe for one selected `process_info/2` request.
+///
+/// Rootless snapshot keys are named directly. Request values that must cross
+/// into the target are identified only by their lexical argument role; the
+/// scheduler detaches that role under the caller's complete root inventory
+/// after the native terminal has passed validation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum SelectedIntrospectRequest {
+    DefaultList,
+    CurrentStacktrace,
+    Dictionary,
+    DictionaryKey {
+        request_argument: usize,
+        tuple_element: usize,
+    },
+    StackSize,
+    CatchLevel,
+    Label,
+    Backtrace,
+    CurrentFunction,
+    CurrentLocation,
+    GcInfo,
+    KeyList {
+        request_argument: usize,
+    },
+    OwnerLayer6 {
+        request_argument: usize,
+    },
+}
+
 /// One purpose-bound post-call effect selected by a lexical process BIF.
 ///
 /// After panic and terminal validation, the scheduler prepares every
@@ -71,6 +102,21 @@ pub enum SelectedProcessBifEffect {
         requester: Pid,
         /// One-shot reply authority retained until caller-ingress completion.
         ack: dreamvm_resources::ProcessLivenessAck,
+    },
+    /// Queue one ordered process-introspection request or deliver the
+    /// immediate `undefined` fallback.
+    Introspection {
+        /// Local process that owns the requested snapshot state.
+        target: Pid,
+        /// Current process that receives the stable reply signal.
+        requester: Pid,
+        /// The target is the lexical caller and must observe OTP `running`
+        /// status rather than the trap transport's later parked state.
+        observe_self_as_running: bool,
+        /// Closed lexical recipe detached only after terminal validation.
+        request: SelectedIntrospectRequest,
+        /// One-shot reply authority retained until caller-ingress completion.
+        ack: dreamvm_resources::ResidentIntrospectReplyAck,
     },
 }
 
@@ -206,6 +252,42 @@ impl<'resident> ProcessBifContext<'resident> {
         ProcessBifLiveness::Await(wait)
     }
 
+    /// Stage one ordered selected process-introspection request.
+    ///
+    /// `items` may retain immutable request values, but never a resident word.
+    /// The scheduler prepares both stable routes before publishing the target
+    /// request. A missing target route publishes the same default-`undefined`
+    /// caller reply instead.
+    #[doc(hidden)]
+    pub fn select_introspection(
+        &mut self,
+        target: Pid,
+        request: SelectedIntrospectRequest,
+    ) -> Result<dreamvm_resources::ResidentIntrospectReplyWait, ()> {
+        let Some(requester) = self.residents.current_pid().cloned() else {
+            return Err(());
+        };
+        if target
+            .local_parts(self.residents.identity_domain())
+            .is_none()
+        {
+            return Err(());
+        }
+        if self.effect.is_some() {
+            return Err(());
+        }
+        let (ack, wait) = dreamvm_resources::ResidentIntrospectReplyAck::channel();
+        let observe_self_as_running = target == requester;
+        self.effect = Some(SelectedProcessBifEffect::Introspection {
+            target,
+            requester,
+            observe_self_as_running,
+            request,
+            ack,
+        });
+        Ok(wait)
+    }
+
     /// Stage one validated system-task effect for post-call settlement.
     #[doc(hidden)]
     pub fn select_system_task(
@@ -243,7 +325,10 @@ impl<'resident> ProcessBifContext<'resident> {
                 SelectedNativeOutcome::Return(_),
             ) => true,
             (
-                Some(SelectedProcessBifEffect::ProcessLiveness { .. }),
+                Some(
+                    SelectedProcessBifEffect::ProcessLiveness { .. }
+                    | SelectedProcessBifEffect::Introspection { .. },
+                ),
                 SelectedNativeOutcome::TrapFuture(_),
             ) => true,
             (Some(_), _) => false,

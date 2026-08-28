@@ -16,6 +16,21 @@ use crate::spawn_child::ChildDriveGate;
 /// One contained destructor or callback panic payload from a host attachment.
 pub(crate) type HostPanic = Box<dyn std::any::Any + Send + 'static>;
 
+/// Destroy one already-caught incident without allowing its payload
+/// destructor to unwind the scheduler.
+///
+/// A hostile payload can panic while it is being dropped. Catch that second
+/// incident as well. Its replacement payload cannot be destroyed recursively
+/// without permitting an unbounded panic chain, so that final payload is the
+/// sole deliberately leaked terminal object.
+pub(crate) fn retire_panic_contained(payload: HostPanic) {
+    if let Err(replacement) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+    {
+        std::mem::forget(replacement);
+    }
+}
+
 /// VM-local packed PID coordinate used only inside one attachment store.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct ResidentKey(u64);

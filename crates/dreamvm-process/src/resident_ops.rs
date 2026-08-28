@@ -96,6 +96,41 @@ pub type TraceCodeBarrierCallback<C> = fn(&C) -> Option<TraceCodeBarrier>;
 pub type NativeSpawnerCallback<C> =
     for<'context> fn(&'context C) -> Option<&'context Arc<dyn dreamvm_bif_traits::NativeSpawner>>;
 
+/// Result of preparing and committing the next selected introspection signal.
+///
+/// The backend performs both pending-holder reservations while the boxed
+/// signal remains installed. `Accepted` therefore means the later take and
+/// pending push were allocation-free and the interpreter must stop at the
+/// request's exact service boundary.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum SelectedIntrospectSignalAdmission {
+    /// The next drainable signal has another semantic purpose.
+    NotFront,
+    /// The request moved exactly once into its published pending holder.
+    Accepted,
+    /// A fallible reservation rejected before the boxed source moved.
+    Retry,
+    /// Lifecycle exit already dominates and retains the request for cleanup.
+    Exiting,
+}
+
+/// Result of admitting one selected purge CPC while its signal remains boxed.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum SelectedInternalSystemTaskAdmission {
+    /// The next drainable signal has another purpose.
+    NotFront,
+    /// The request moved allocation-free into its target-owned holder.
+    Accepted,
+    /// Holder reservation rejected while the exact signal remained installed.
+    Retry,
+    /// Target exit already dominates the request.
+    Exiting,
+}
+
 macro_rules! declare_resident_semantic_callbacks {
     (
         shared { $($(#[$shared_meta:meta])* fn $shared:ident($($shared_arg:ident: $shared_ty:ty),*) -> $shared_ret:ty;)* }
@@ -309,13 +344,24 @@ declare_resident_semantic_callbacks! {
             pid: &Pid,
             decide: &mut dyn FnMut(&Term) -> SweepAction<Pid>
         ) -> (usize, usize);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn push_pending_introspect(pid: &Pid, request: crate::PendingIntrospect) -> bool;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        fn admit_next_selected_introspect(
+            pid: &Pid
+        ) -> SelectedIntrospectSignalAdmission;
         fn publish_pending_trap(pid: &Pid) -> bool;
         #[cfg(feature = "term-heap-kernel-migration")]
         fn publish_process_liveness_reply(
             reply: crate::PreparedResidentSignalDelivery,
             alive: bool
         ) -> std::thread::Result<bool>;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        fn request_internal_system_code_check(
+            requester: &Pid,
+            target: &Pid,
+            module: AtomIndex
+        ) -> Result<dreamvm_resources::ProcessLivenessWait, ()>;
         fn insert_monitor_tag(monitor_ref: DreamRef, tag: OffHeapTerm) -> ();
         fn take_monitor_tag(monitor_ref: &DreamRef) -> Option<OffHeapTerm>;
         fn take_monitor_tag_of(
@@ -1230,8 +1276,14 @@ impl ResidentSemanticBackend for ProcessTable {
         ProcessTable::sweep_self_mailbox(self, pid, decide)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn push_pending_introspect(&mut self, pid: &Pid, request: crate::PendingIntrospect) -> bool {
         ProcessTable::push_pending_introspect(self, pid, request)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn admit_next_selected_introspect(&mut self, pid: &Pid) -> SelectedIntrospectSignalAdmission {
+        ProcessTable::admit_next_selected_introspect(self, pid)
     }
 
     fn publish_pending_trap(&mut self, pid: &Pid) -> bool {
@@ -1252,6 +1304,32 @@ impl ResidentSemanticBackend for ProcessTable {
             reply.mark_process_liveness_alive();
         }
         crate::commit_prepared_resident_signal_delivery(self, reply)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_internal_system_code_check(
+        &mut self,
+        requester: &Pid,
+        target: &Pid,
+        module: AtomIndex,
+    ) -> Result<dreamvm_resources::ProcessLivenessWait, ()> {
+        let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        let reply = self
+            .prepare_resident_delivery_route(requester)?
+            .ok_or(())?
+            .prepare_process_liveness_reply(ack)?;
+        let request = match self.prepare_resident_delivery_route(target)? {
+            Some(route) => route.prepare_internal_system_task_request(
+                crate::SystemTaskKind::CheckProcessCode { module },
+                reply,
+            )?,
+            None => {
+                crate::commit_prepared_resident_signal_delivery(self, reply).map_err(|_| ())?;
+                return Ok(wait);
+            }
+        };
+        crate::commit_prepared_resident_signal_delivery(self, request).map_err(|_| ())?;
+        Ok(wait)
     }
 
     fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
@@ -3273,12 +3351,73 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Admit one parked process-introspection request.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn push_pending_introspect(
         &mut self,
         pid: &Pid,
         request: crate::PendingIntrospect,
     ) -> bool {
         self.backend.push_pending_introspect(pid, request)
+    }
+
+    /// Prepare both pending holders before taking the boxed request signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn admit_next_selected_introspect(
+        &mut self,
+        pid: &Pid,
+    ) -> SelectedIntrospectSignalAdmission {
+        self.backend.admit_next_selected_introspect(pid)
+    }
+
+    /// Reserve and move one internal CPC only while its boxed signal is intact.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn admit_next_selected_internal_system_task(
+        &mut self,
+        pid: &Pid,
+    ) -> SelectedInternalSystemTaskAdmission {
+        use SelectedInternalSystemTaskAdmission as Admission;
+        let classification = self.read_process(pid, |process| {
+            let Some(process) = process else {
+                return Admission::Exiting;
+            };
+            if !process.next_signal_is_selected_internal_system_task() {
+                return Admission::NotFront;
+            }
+            if matches!(
+                process.status,
+                ProcessStatus::Exiting(_) | ProcessStatus::Exited
+            ) {
+                Admission::Exiting
+            } else {
+                Admission::Accepted
+            }
+        });
+        if classification != Admission::Accepted {
+            return classification;
+        }
+        let committed = self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return None;
+            };
+            if process.try_reserve_selected_internal_system_task().is_err() {
+                return Some(false);
+            }
+            assert!(
+                process.commit_next_selected_internal_system_task(),
+                "the boxed internal system task remains installed through reservation"
+            );
+            Some(true)
+        });
+        match committed {
+            Some(true) => {
+                self.backend.arm_pending_self_system_task();
+                Admission::Accepted
+            }
+            Some(false) => Admission::Retry,
+            None => Admission::Exiting,
+        }
     }
 
     /// Re-publish one resident's parked async trap for the next scheduler
@@ -3303,6 +3442,19 @@ impl<'a> ResidentOps<'a> {
         alive: bool,
     ) -> std::thread::Result<bool> {
         self.backend.publish_process_liveness_reply(reply, alive)
+    }
+
+    /// Publish one canonical internal code check and retain its caller wait.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn request_internal_system_code_check(
+        &mut self,
+        requester: &Pid,
+        target: &Pid,
+        module: AtomIndex,
+    ) -> Result<dreamvm_resources::ProcessLivenessWait, ()> {
+        self.backend
+            .request_internal_system_code_check(requester, target, module)
     }
 
     /// Deliver an introspection result to its exact requester transport.

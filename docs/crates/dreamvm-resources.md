@@ -608,17 +608,25 @@ term conversion or a process root. They never contain an execution word,
 fragment coordinate, or process-heap pointer. Recipient import is deliberately
 absent from this crate: the scheduler consumes an owner or materializes a
 recipe through one prepared destination transaction, then uses the process
-inbox's already-reserved, allocation-free publication terminal. Other
-introspection, system-task, reply,
-and native protocol carriers keep their existing shapes until their complete
-producer and consumer boundaries change. The channel and single ordered
-`InboxProducer` spine are unchanged.
+inbox's already-reserved, allocation-free publication terminal. System-task
+and remaining native protocol carriers keep their existing shapes until their
+complete producer and consumer boundaries change. The channel and single
+ordered `InboxProducer` spine are unchanged.
 
 The selected process-liveness channel separates request ownership from reply
 completion. `ProcessLivenessAck` can only become a default-false
 `ProcessLivenessReplyFence`; the target may mark that fence alive, but only the
 caller-ingress fold consumes it. Dropping either unique carrier settles false,
 which keeps target retirement and caller teardown from stranding a waiter.
+
+Selected process introspection has the corresponding typed result channel.
+`ResidentIntrospectReplyAck` becomes a stable-ingress
+`ResidentIntrospectReplyFence` whose default is `undefined`; target service may
+replace it with one `DetachedTerm`, but only caller ingress completes
+`ResidentIntrospectReplyWait`. `IntrospectItems` carries arbitrary dictionary
+keys and key lists as `OwnedTerm`, never `Term` or `OffHeapTerm`. Dropping an
+unpublished request, a dead target, requester death, or owner exit therefore
+settles the same typed fallback without retaining a process heap.
 
 Monitor transport carries semantic identity separately from residency. A
 registered-name setup carries its optional name to the target owner, and a

@@ -123,6 +123,7 @@ define_root_categories! {
     ResidentSelectVal => (MutableSlots, "resident_select_val"),
     ResidentPutRecord => (MutableSlots, "resident_put_record"),
     ResidentModuleInfo => (MutableSlots, "resident_module_info"),
+    ResidentIntrospectSource => (MutableSlots, "resident_introspect_source"),
     ActiveSeqTraceLabel => (MutableSlots, "active_seq_trace_label"),
     InboxMessage => (MutableSlots, "inbox_message"),
     InboxSeqTraceLabel => (MutableSlots, "inbox_seq_trace_label"),
@@ -1432,6 +1433,10 @@ impl RootCountPlan {
                 InterpreterExecutionRootRole::ResidentModuleInfo,
                 RootCategory::ResidentModuleInfo,
             ),
+            (
+                InterpreterExecutionRootRole::ResidentIntrospectSource,
+                RootCategory::ResidentIntrospectSource,
+            ),
         ] {
             self.counts.record_n(category, counts.get(role));
         }
@@ -1503,6 +1508,10 @@ impl RootCountPlan {
                 (
                     ProcessExecutionRootKind::PendingOwnerExitReason,
                     RootCategory::PendingOwnerExitReason,
+                ),
+                (
+                    ProcessExecutionRootKind::ResidentIntrospectSource,
+                    RootCategory::ResidentIntrospectSource,
                 ),
             ] {
                 self.counts.record_n(category, counts.get(kind));
@@ -2143,6 +2152,9 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
             InterpreterExecutionRootRole::ResidentSelectVal => RootCategory::ResidentSelectVal,
             InterpreterExecutionRootRole::ResidentPutRecord => RootCategory::ResidentPutRecord,
             InterpreterExecutionRootRole::ResidentModuleInfo => RootCategory::ResidentModuleInfo,
+            InterpreterExecutionRootRole::ResidentIntrospectSource => {
+                RootCategory::ResidentIntrospectSource
+            }
         };
         if !matches!(
             role,
@@ -2253,6 +2265,9 @@ fn visit_process<'roots>(
             ProcessExecutionRootKind::IoOption => RootCategory::IoOption,
             ProcessExecutionRootKind::PendingOwnerExitReason => {
                 RootCategory::PendingOwnerExitReason
+            }
+            ProcessExecutionRootKind::ResidentIntrospectSource => {
+                RootCategory::ResidentIntrospectSource
             }
         };
         sink.root(category, slot);

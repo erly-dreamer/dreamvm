@@ -680,7 +680,15 @@ constructor, arbitrary-inbox publish method, or panic fallback.
 Cold process holders use ownership according to their lifecycle. An I/O reply
 cell holds one move-only `ResidentIoReply`: its `DetachedTerm` body plus the
 source-resident positive-integer classification required by geometry calls.
-Introspection reply cells hold one move-only `DetachedTerm`. Fiber multicall
+Selected introspection keeps its arbitrary request role as `OwnedTerm` until
+the target imports it into the task or taskless resident holder. The pending
+request also retains the exact request-position `ProcessStatus`, including
+trap, hibernate, and suspension distinctions, while scheduler service may use
+a temporary running state. A lexical self request carries a rootless override
+through the same stable signal so `process_info(self(), status)` observes
+`running` rather than the caller's transport-induced trap state. Its reply
+fence starts with `undefined` and may be replaced by one move-only
+`DetachedTerm`; only caller-ingress folding completes the wait. Fiber multicall
 replies and server-down reasons are detached while parked. Eval results,
 raised reason and stacktrace values, bad-fun operands, and callable argument
 cohorts use `OwnedTerm` or `OwnedTermCohort` when they must survive without a
@@ -705,6 +713,16 @@ rooted messages and signal recipes through their complete root inventories;
 fiber and Rust-host holders consume the same rootless identity terminal and
 park at a rooted front. Holder activation nominates admitted producer work
 instead of posting a retry loop.
+
+An introspection request is also an exact stable-ingress cutoff. The owner
+commits the ordered prefix through that request and drops the guarded drain, so
+its untouched suffix returns to the producer front and cannot change mailbox,
+heap, or GC observations. While the boxed request remains in its Inbox slot,
+the owner reserves both the pending-work index and pending vector capacity.
+Only then does it take and infallibly commit the request. Retry preserves the
+request before the same suffix; successful service redrives that suffix after
+reply publication. A later kill therefore does not overtake a request already
+ahead of it, matching OTP's process-signal order.
 
 The routed native-child ready link is the first selected identity producer.
 The prepared owner-exit transaction can supply rooted relationship recipes
@@ -745,17 +763,25 @@ fanout. An untraced signal keeps the ordinary one-backing cohort. A traced link
 retains its already-clocked label beside the replacement reason in a private
 mixed-root recipe, and destination installation consumes that pair through the
 guarded multi-backing import. Fixed queued `noproc` replies never participate,
-and replacement does not advance the sequence clock. Selected system tasks
-retain their request IDs as resident roots while queued or pending. Completion
-detaches each ID only under the target's complete root inventory, then the
-requester's scheduler builds the exact `{Tag, Id, Result}` message in its
-destination heap. Owner exit prepares `false` replies for the queued prefix
-and both pending families before claiming close, removes those exact sources
-during lifecycle commit, and publishes their replies before relationship
-retirement in both ordinary and contained closes. A foreign requester is
-reply-silent, while a genuinely foreign target is rejected at the BIF
-boundary as OTP requires. Native rooted destination inventory and the
-remaining selected send producers remain outside this cut.
+and replacement does not advance the sequence clock. Public selected system
+tasks retain their request IDs as resident roots while queued or pending.
+Completion detaches each ID only under the target's complete root inventory,
+then the requester's scheduler builds the exact `{Tag, Id, Result}` message in
+its destination heap. Purge orchestration uses the same canonical
+`CheckProcessCode` target service through a rootless internal request and a
+stable Boolean wait completed only through caller ingress. Accepted public and
+internal code checks retain their common target signal-stream order. Internal
+admission is an immediate service cutoff, so a later public task remains in the
+untouched signal suffix. Earlier public GC completes first, and the internal
+holder records its earlier public code-check predecessors so running, parked,
+taskless, and owner-exit publication interleave the distinct tagged and
+rootless CPC carriers without inventing an origin priority. Owner exit prepares
+`false` replies for the queued prefix and both pending families before claiming
+close, removes those exact sources during lifecycle commit, and publishes
+their replies before relationship retirement in both ordinary and contained
+closes. A foreign requester is reply-silent, while a genuinely foreign target
+is rejected at the BIF boundary as OTP requires. Native rooted destination
+inventory and the remaining selected send producers remain outside this cut.
 
 Selected owner exit also snapshots one process-tracer route and timestamp
 while the tracee PCB is live. An abnormal reason fanout names the trace as a

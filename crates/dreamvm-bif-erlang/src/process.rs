@@ -37,7 +37,8 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use dreamvm_bif_macro::bif;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgs, BifCostModel as SelectedBifCostModel, ExceptionSpec, NativeCall,
+    BifArgs, BifCostModel as SelectedBifCostModel, ExceptionSpec, NativeCall, TermRef,
+    TermRefListItem, TermRefListVisit,
 };
 use dreamvm_bif_traits::{EnvBifFn, EnvBifRegistration, EnvOps};
 use dreamvm_error::{
@@ -57,8 +58,8 @@ use dreamvm_process::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
-    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedProcessBifFn,
-    SelectedProcessBifRegistration,
+    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedIntrospectRequest,
+    SelectedProcessBifFn, SelectedProcessBifRegistration,
 };
 #[cfg(test)]
 use dreamvm_process::{ProcessTable, Signal};
@@ -5144,6 +5145,7 @@ fn priority_to_term(p: ProcessPriority) -> Term {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_2` and
 /// `process_info_bif`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "process_info",
@@ -5969,6 +5971,205 @@ fn bif_process_info(
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_info_atom_request(atom: &Atom) -> Option<SelectedIntrospectRequest> {
+    Some(match atom.as_str() {
+        "current_stacktrace" => SelectedIntrospectRequest::CurrentStacktrace,
+        "dictionary" => SelectedIntrospectRequest::Dictionary,
+        "stack_size" => SelectedIntrospectRequest::StackSize,
+        "catchlevel" => SelectedIntrospectRequest::CatchLevel,
+        "label" => SelectedIntrospectRequest::Label,
+        "backtrace" => SelectedIntrospectRequest::Backtrace,
+        "current_function" => SelectedIntrospectRequest::CurrentFunction,
+        "current_location" => SelectedIntrospectRequest::CurrentLocation,
+        "garbage_collection_info" => SelectedIntrospectRequest::GcInfo,
+        "registered_name"
+        | "messages"
+        | "links"
+        | "monitors"
+        | "priority"
+        | "trap_exit"
+        | "status"
+        | "message_queue_len"
+        | "heap_size"
+        | "total_heap_size"
+        | "reductions"
+        | "memory"
+        | "garbage_collection"
+        | "error_handler"
+        | "initial_call"
+        | "monitored_by"
+        | "last_calls"
+        | "group_leader"
+        | "suspending"
+        | "trace"
+        | "binary"
+        | "sequential_trace_token"
+        | "min_heap_size"
+        | "min_bin_vheap_size"
+        | "max_heap_size"
+        | "message_queue_data"
+        | "magic_ref"
+        | "fullsweep_after"
+        | "parent"
+        | "async_dist"
+        | "priority_messages" => SelectedIntrospectRequest::OwnerLayer6 {
+            request_argument: 1,
+        },
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_info_key_is_valid(key: TermRef<'_>) -> Result<bool, ()> {
+    if let Some(atom) = key.as_atom().map_err(|_| ())? {
+        return Ok(selected_process_info_atom_request(&atom).is_some());
+    }
+    if key.tuple_arity().map_err(|_| ())? != Some(2) {
+        return Ok(false);
+    }
+    key.with_tuple_element(0, |tag| {
+        tag.as_atom()
+            .map(|tag| tag.is_some_and(|tag| tag.as_str() == "dictionary"))
+            .map_err(|_| ())
+    })
+    .map_err(|_| ())?
+    .ok_or(())?
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_info_request(args: BifArgs<'_>) -> Result<SelectedIntrospectRequest, ()> {
+    args.with_term_ref(1, |key| {
+        if let Some(atom) = key.as_atom().map_err(|_| ())? {
+            return selected_process_info_atom_request(&atom).ok_or(());
+        }
+        if key.tuple_arity().map_err(|_| ())? == Some(2) {
+            let dictionary = key
+                .with_tuple_element(0, |tag| tag.as_atom())
+                .map_err(|_| ())?
+                .ok_or(())?
+                .map_err(|_| ())?
+                .is_some_and(|tag| tag.as_str() == "dictionary");
+            return dictionary
+                .then_some(SelectedIntrospectRequest::DictionaryKey {
+                    request_argument: 1,
+                    tuple_element: 1,
+                })
+                .ok_or(());
+        }
+
+        let mut valid = true;
+        let mut projection_failed = false;
+        let visit = key
+            .visit_list(usize::MAX, |item| match item {
+                TermRefListItem::Element(item) => match selected_process_info_key_is_valid(item) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        valid = false;
+                        false
+                    }
+                    Err(()) => {
+                        projection_failed = true;
+                        false
+                    }
+                },
+                TermRefListItem::ImproperTail(_) => {
+                    valid = false;
+                    false
+                }
+            })
+            .map_err(|_| ())?;
+        if projection_failed || !valid || !matches!(visit, TermRefListVisit::Proper { .. }) {
+            return Err(());
+        }
+        Ok(SelectedIntrospectRequest::KeyList {
+            request_argument: 1,
+        })
+    })
+    .map_err(|_| ())?
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_info_trap<'call>(
+    wait: dreamvm_resources::ResidentIntrospectReplyWait,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+        match wait.await {
+            dreamvm_resources::ResidentIntrospectResult::Undefined => {
+                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(
+                    |builder| {
+                        let value = builder.atom(Atom::known("undefined"))?;
+                        builder.select_result(value)
+                    },
+                ))
+            }
+            dreamvm_resources::ResidentIntrospectResult::Term(value) => {
+                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_detached(value))
+            }
+        }
+    }))
+}
+
+/// Selected lexical `erlang:process_info/2` implementation.
+///
+/// The BIF validates the complete key or proper key list without materializing
+/// a legacy term. Root-bearing request roles are detached only after terminal
+/// validation by the scheduler-owned process effect. The target replies with
+/// one move-only detached result, installed directly at caller resume.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "process_info",
+    arity = 2,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_process_info_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let target = match args.with_term_ref(0, |target| target.with_pid(Clone::clone)) {
+        Ok(Ok(Some(target))) => target,
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a non-pid leaves the exception terminal available");
+        }
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected PID projection leaves the terminal available");
+        }
+    };
+    if !process.is_local_pid(&target) {
+        return call
+            .return_atom(args, Atom::known("undefined"))
+            .unwrap_or_else(|_| {
+                call.raise(ExceptionSpec::SystemLimit)
+                    .expect("a rejected undefined build leaves the exception terminal available")
+            });
+    }
+    let request = match selected_process_info_request(args) {
+        Ok(request) => request,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a rejected process-info key leaves the exception terminal available");
+        }
+    };
+    let wait = match process.select_introspection(target, request) {
+        Ok(wait) => wait,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected introspection effect leaves the terminal available");
+        }
+    };
+    selected_process_info_trap(wait)
+}
+
 /// Serve one `process_info/2` key through scoped resident operations.
 ///
 /// Deliberate, narrow seam for the interpreter's `process_info(self(), [...])`
@@ -5991,6 +6192,7 @@ fn bif_process_info(
 /// that BIF does -- `pid_term` is a term other than a pid, or `key` (as a
 /// bare atom or the second element of a `{dictionary, K}` tuple) is not one
 /// of the recognized `process_info` keys.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn process_info_single_key(
     caller: &Pid,
     pid_term: Term,
@@ -6022,6 +6224,7 @@ pub fn process_info_single_key(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_1` --
 ///   `process_info_bif(BIF_P, BIF_ARG_1, pi_1_keys_list, 0, 0)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "process_info",
@@ -6106,6 +6309,53 @@ fn bif_process_info_1(
         list = Term::cons(entry, list);
     }
     Ok(list)
+}
+
+/// Selected lexical `erlang:process_info/1` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "process_info",
+    arity = 1,
+    cost = 4,
+    wants_process = true
+)]
+fn bif_process_info_1_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let target = match args.with_term_ref(0, |target| target.with_pid(Clone::clone)) {
+        Ok(Ok(Some(target))) => target,
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a non-pid leaves the exception terminal available");
+        }
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected PID projection leaves the terminal available");
+        }
+    };
+    if !process.is_local_pid(&target) {
+        return call
+            .return_atom(args, Atom::known("undefined"))
+            .unwrap_or_else(|_| {
+                call.raise(ExceptionSpec::SystemLimit)
+                    .expect("a rejected undefined build leaves the exception terminal available")
+            });
+    }
+    let wait = match process.select_introspection(target, SelectedIntrospectRequest::DefaultList) {
+        Ok(wait) => wait,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected introspection effect leaves the terminal available");
+        }
+    };
+    selected_process_info_trap(wait)
 }
 
 /// Build a `Term::atom_indexed(...)` from a `&str` without a static `OnceLock`.
@@ -8619,16 +8869,12 @@ fn sibling_ack_trap(
         let Some(ack) = slot.lock().expect("sibling ack slot poisoned").take() else {
             return std::task::Poll::Pending;
         };
-        let recipe: Box<dyn dreamvm_error::ResumeRecipe + Send> = match ack.into_owned() {
-            Ok(ack) => {
-                let badarg = matches!(kind, SiblingAckKind::NativeBoolOrBadarg)
-                    && ack
-                        .as_portable_atom()
-                        .is_some_and(|atom| atom.as_str() == "badarg");
-                Box::new(OwnedSiblingAck { ack, badarg })
-            }
-            Err(_) => Box::new(crate::OwnedTrapReplyFailure),
-        };
+        let badarg = matches!(kind, SiblingAckKind::NativeBoolOrBadarg)
+            && ack
+                .as_portable_atom()
+                .is_some_and(|atom| atom.as_str() == "badarg");
+        let recipe: Box<dyn dreamvm_error::ResumeRecipe + Send> =
+            Box::new(OwnedSiblingAck { ack, badarg });
         std::task::Poll::Ready(dreamvm_error::TrapCompletion::Resume(recipe))
     }));
     NativeOutcome::Trap(fut)

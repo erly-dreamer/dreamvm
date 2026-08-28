@@ -146,6 +146,14 @@ enum ParkedFoldOutcome {
     /// Every queued signal was folded and the resident is still parked. The
     /// caller owns whatever it was going to do next.
     Drained,
+    /// One introspection request moved into its pending owner and stops fold.
+    IntrospectBoundary,
+    /// The request remains boxed because pending-holder reservation rejected.
+    IntrospectRetry,
+    /// An internal system task remains boxed because holder reservation failed.
+    InternalSystemTaskRetry,
+    /// One internal system task entered its holder and stops this signal fold.
+    InternalSystemTaskBoundary,
     /// A bounded deferred-message build slice ran and published its own
     /// continuation turn. Signals remain queued behind the placeholder.
     Yielded,
@@ -195,6 +203,14 @@ impl ResumeRecipe for InterruptedTrapClosed {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeDestination for ParkedTrapResumeDestination<'_> {
+    fn install_return_detached_term(
+        &mut self,
+        value: dreamvm_term::DetachedTerm,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel
+            .install_parked_trap_detached_return(self.pid, value)
+    }
+
     fn install_return_term(
         &mut self,
         plan: dreamvm_term::PreparedTermBuildPlan,
@@ -471,6 +487,20 @@ impl Scheduler {
                         );
                     }
                 }
+                crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
+                    retirement_incident,
+                } => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::staged_delivery",
+                            "introspection prefix committed after contained owner retirement panic"
+                        );
+                    }
+                    if !self.finish_drained_resident_signal_wakeup(&pid, true) {
+                        self.nominate_selected_resident_service(&pid, 0);
+                    }
+                    continue;
+                }
             }
             if !self.finish_drained_resident_signal_wakeup(&pid, false) {
                 #[cfg(feature = "term-heap-kernel-migration")]
@@ -541,6 +571,41 @@ impl Scheduler {
         // state before publishing it.
         if self.route_fiber_trap_wake(&pid) {
             return true;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if may_service_selected_tasks
+            && self
+                .kernel
+                .with_resident(pid, |process| {
+                    process.has_pending_selected_introspect_signal()
+                })
+                .unwrap_or(false)
+        {
+            match self.fold_parked_signals(pid) {
+                ParkedFoldOutcome::Drained
+                | ParkedFoldOutcome::IntrospectBoundary
+                | ParkedFoldOutcome::InternalSystemTaskBoundary => {}
+                ParkedFoldOutcome::Yielded
+                | ParkedFoldOutcome::IntrospectRetry
+                | ParkedFoldOutcome::InternalSystemTaskRetry => return false,
+                ParkedFoldOutcome::Terminated => return true,
+            }
+            if self
+                .kernel
+                .with_resident(pid, |process| !process.pending_introspect_is_empty())
+                .unwrap_or(false)
+            {
+                return self.service_selected_parked_system_tasks(pid);
+            }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if may_service_selected_tasks
+            && self
+                .kernel
+                .with_resident(pid, |process| !process.pending_introspect_is_empty())
+                .unwrap_or(false)
+        {
+            return self.service_selected_parked_system_tasks(pid);
         }
         match status {
             // Wake-eligible: a plain `Waiting` (Category B producer) OR a
@@ -632,8 +697,12 @@ impl Scheduler {
                         .unwrap_or(false)
                     {
                         match self.fold_parked_signals(pid) {
-                            ParkedFoldOutcome::Drained => {}
-                            ParkedFoldOutcome::Yielded => return false,
+                            ParkedFoldOutcome::Drained
+                            | ParkedFoldOutcome::IntrospectBoundary
+                            | ParkedFoldOutcome::InternalSystemTaskBoundary => {}
+                            ParkedFoldOutcome::Yielded
+                            | ParkedFoldOutcome::IntrospectRetry
+                            | ParkedFoldOutcome::InternalSystemTaskRetry => return false,
                             ParkedFoldOutcome::Terminated => return true,
                         }
                     }
@@ -673,8 +742,14 @@ impl Scheduler {
                     .unwrap_or(false)
                 {
                     match self.fold_parked_signals(pid) {
-                        ParkedFoldOutcome::Drained => {}
-                        ParkedFoldOutcome::Yielded => return false,
+                        ParkedFoldOutcome::Drained
+                        | ParkedFoldOutcome::IntrospectBoundary
+                        | ParkedFoldOutcome::InternalSystemTaskBoundary => {}
+                        ParkedFoldOutcome::Yielded
+                        | ParkedFoldOutcome::IntrospectRetry
+                        | ParkedFoldOutcome::InternalSystemTaskRetry => {
+                            return false;
+                        }
                         ParkedFoldOutcome::Terminated => return true,
                     }
                 }
@@ -761,13 +836,65 @@ impl Scheduler {
             )
             .unwrap_or(false);
         if pending_code {
-            let Ok(Some(reductions)) = self
+            let Ok(Some(completion)) = self
                 .kernel
                 .complete_parked_selected_system_code_checks(pid, &self.env.code_server)
             else {
                 return false;
             };
-            self.charge_parked_system_reductions(pid, reductions);
+            self.charge_parked_system_reductions(pid, completion.reductions);
+            if let Some(incident) = completion.publication_incident {
+                self.terminate_process_immediately_with_incident(
+                    pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                return true;
+            }
+        }
+
+        let pending_introspect = self
+            .kernel
+            .with_resident(pid, |process| !process.pending_introspect_is_empty())
+            .unwrap_or(false);
+        if pending_introspect {
+            let resume_target = self
+                .kernel
+                .with_resident(
+                    pid,
+                    dreamvm_process::Process::pending_selected_introspect_requires_resume,
+                )
+                .unwrap_or(false);
+            match self.kernel.complete_parked_selected_introspect(pid) {
+                Ok(true) => {
+                    if resume_target {
+                        self.kernel.with_rescheduled_resident_mut(pid, |process| {
+                            process.status = ProcessStatus::Waiting;
+                        });
+                    }
+                    if resume_target || self.kernel.resident_has_staged_ingress(pid) {
+                        self.kernel.queue_wakeup(pid.clone());
+                    }
+                }
+                Ok(false) => {}
+                Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Retry) => {
+                    return false;
+                }
+                Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Fatal) => {
+                    self.terminate_process_immediately(pid, ExitReason::SystemLimit);
+                    return true;
+                }
+                Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Contained(
+                    incident,
+                )) => {
+                    self.terminate_process_immediately_with_incident(
+                        pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                    return true;
+                }
+            }
         }
         true
     }
@@ -800,6 +927,17 @@ impl Scheduler {
                         tracing::error!(
                             target: "dreamvm_sched::staged_delivery",
                             "resident service committed after contained owner retirement panic"
+                        );
+                    }
+                    self.finish_drained_resident_signal_wakeup(&pid, true)
+                }
+                crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
+                    retirement_incident,
+                } => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::staged_delivery",
+                            "resident introspection prefix committed after contained owner retirement panic"
                         );
                     }
                     self.finish_drained_resident_signal_wakeup(&pid, true)
@@ -893,8 +1031,14 @@ impl Scheduler {
             return true;
         }
 
-        if !matches!(self.fold_parked_signals(pid), ParkedFoldOutcome::Drained) {
-            return false;
+        match self.fold_parked_signals(pid) {
+            ParkedFoldOutcome::Drained
+            | ParkedFoldOutcome::IntrospectBoundary
+            | ParkedFoldOutcome::InternalSystemTaskBoundary => {}
+            ParkedFoldOutcome::Yielded
+            | ParkedFoldOutcome::IntrospectRetry
+            | ParkedFoldOutcome::InternalSystemTaskRetry => return false,
+            ParkedFoldOutcome::Terminated => return true,
         }
 
         if !self
@@ -999,6 +1143,18 @@ impl Scheduler {
                 self.kernel
                     .with_resident_ops(|residents| residents.queue_wakeup(pid.clone()));
                 ParkedFoldOutcome::Yielded
+            }
+            Err(InterpError::ResidentIntrospectServiceBoundary) => {
+                ParkedFoldOutcome::IntrospectBoundary
+            }
+            Err(InterpError::ResidentIntrospectAdmissionFailed) => {
+                ParkedFoldOutcome::IntrospectRetry
+            }
+            Err(InterpError::ResidentInternalSystemTaskAdmissionFailed) => {
+                ParkedFoldOutcome::InternalSystemTaskRetry
+            }
+            Err(InterpError::ResidentInternalSystemTaskServiceBoundary) => {
+                ParkedFoldOutcome::InternalSystemTaskBoundary
             }
             Err(other) => {
                 // Framework invariant, not a reachable bytecode state: the
@@ -1213,6 +1369,7 @@ impl Scheduler {
     ///
     /// Called from `run_one` when a dequeued pid turns out to be a ghost (no
     /// task). Every parked request is served and removed; none is left inert.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(super) fn reap_taskless_introspect(&mut self, pid: &DreamPid) {
         let parked = self
             .kernel
@@ -1310,6 +1467,7 @@ impl Scheduler {
             self.terminate_process_immediately(pid, ExitReason::Abnormal(reason));
             return;
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if self.kernel.with_resident(pid, |_| ()).is_some() {
             self.reap_taskless_introspect(pid);
         }
@@ -1490,6 +1648,7 @@ impl Scheduler {
     /// `introspect_reply_waiters` slot at that scheduler's drain. If routing fails
     /// (for example because the requester just exited), the
     /// reply is harmlessly dropped: an exited requester is no longer trapped.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn route_introspect_reply_back(
         &mut self,
         requester: &dreamvm_term::Pid,
@@ -1532,6 +1691,48 @@ impl Scheduler {
         }
     }
 
+    /// Route one selected sibling-control acknowledgement without a target
+    /// process word or detached legacy term.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn route_introspect_reply_back(
+        &mut self,
+        requester: &dreamvm_term::Pid,
+        req_ref: &dreamvm_term::Ref,
+        result: dreamvm_term::OwnedTerm,
+    ) {
+        if !self.kernel.target_is_home_local(requester) {
+            let signal = CrossSchedSignal::IntrospectReply {
+                target: requester.clone(),
+                req_ref: req_ref.clone(),
+                result,
+            };
+            let _ = self.kernel.try_route_cross_sched(signal);
+            return;
+        }
+        if requester
+            .local_parts(self.kernel.state().identity_domain())
+            .is_none()
+            || req_ref
+                .local_parts(self.kernel.state().identity_domain())
+                .is_none()
+        {
+            return;
+        }
+        let slot = self
+            .kernel
+            .with_resident_mut(requester, |proc| {
+                proc.rare_opt_mut()
+                    .and_then(|r| r.introspect_reply_waiters.remove(req_ref))
+            })
+            .flatten();
+        if let Some(slot) = slot
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = Some(result);
+            self.kernel.queue_wakeup(requester.clone());
+        }
+    }
+
     /// Serve parked introspection requests from scheduler-owned task state,
     /// for requests a target's own dispatch slot will never reach.
     ///
@@ -1561,6 +1762,7 @@ impl Scheduler {
     ///
     /// [`serve_parked_introspect_from_saved_state`]:
     ///     dreamvm_interp::serve_parked_introspect_from_saved_state
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(super) fn serve_parked_check_process_code_requests(&mut self) {
         use dreamvm_resources::cross_sched::IntrospectItems;
 
@@ -1659,6 +1861,7 @@ impl Scheduler {
     /// no live task (a `Suspended` Rust-side process, say) degrades to the
     /// frame-less fallback -- the same value the layer-6 BIF returns for a
     /// non-frame-bearing process.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn serve_introspect_from_task(
         &self,
         pid: &DreamPid,
@@ -1711,6 +1914,7 @@ impl Scheduler {
             .unwrap_or_else(|| Self::frameless_introspect_reply(items))
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn check_process_code_from_task(&self, pid: &DreamPid, module: &Term) -> (Term, u32) {
         let false_atom = || {
             Term::atom(
@@ -1906,6 +2110,20 @@ impl Scheduler {
                             "staged delivery committed after contained owner retirement panic"
                         );
                     }
+                }
+                crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
+                    retirement_incident,
+                } => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::staged_delivery",
+                            "routed introspection prefix committed after contained owner retirement panic"
+                        );
+                    }
+                    if !self.finish_drained_resident_signal_wakeup(&target, true) {
+                        self.nominate_selected_resident_service(&target, 0);
+                    }
+                    return;
                 }
             }
             self.kernel.queue_wakeup(target);
@@ -2403,6 +2621,7 @@ impl Scheduler {
             // The local path parks the request directly. This arm carries the
             // same request across schedulers, and the reply returns through the
             // requester's reply slot.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             CrossSchedSignal::IntrospectRequest {
                 target,
                 requester,
@@ -2551,6 +2770,7 @@ impl Scheduler {
             // that needs the layer-7 `ProcessImpl`, served at the target's next
             // slot. The carried `module` becomes a `CheckProcessCode` introspect
             // item; the boolean verdict rides the same reply cell.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             CrossSchedSignal::CheckProcessCode {
                 target,
                 requester,
@@ -2634,8 +2854,15 @@ impl Scheduler {
                 req_ref,
                 unless_suspending,
             } => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let atom =
                     |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("ASCII atom"));
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let atom = |s: &[u8]| {
+                    dreamvm_term::OwnedTerm::portable_atom(
+                        erly_symbols::Atom::from_utf8(s).expect("ASCII atom"),
+                    )
+                };
                 let Some(key) = self.local_pid_key(&target) else {
                     return;
                 };
@@ -2673,8 +2900,15 @@ impl Scheduler {
                 requester,
                 req_ref,
             } => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let atom =
                     |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("ASCII atom"));
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let atom = |s: &[u8]| {
+                    dreamvm_term::OwnedTerm::portable_atom(
+                        erly_symbols::Atom::from_utf8(s).expect("ASCII atom"),
+                    )
+                };
                 if self.local_pid_key(&target).is_none() {
                     return;
                 }
@@ -2764,7 +2998,17 @@ impl Scheduler {
                     // Sync: reply through the shared introspect-reply leg so the
                     // trapped caller resumes. `!info -> ok`, else the remaining ms /
                     // `false` (OTP `access_sched_local_btm` with `return_res`).
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     let result = if info { remaining_term } else { atom(b"ok") };
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    let result = if !info {
+                        dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("ok"))
+                    } else if let Some(ms) = remaining {
+                        dreamvm_term::OwnedTerm::portable_small(ms as i64)
+                            .expect("an admitted timer duration fits the portable small domain")
+                    } else {
+                        dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("false"))
+                    };
                     self.route_introspect_reply_back(&requester, &req_ref, result);
                 }
             }
@@ -8893,22 +9137,25 @@ impl Scheduler {
         if self.kernel.resident_pid(pid).is_none() {
             return;
         }
-        // OTP's `erts_code_purger` owns hard-purge progress independently of
-        // the process that made the request. DREAM retains that progress on the
-        // trapped caller, so an exit must not cancel its trap and drop unsent
-        // victim batches. Leave the signal queued and keep polling the purge;
-        // the interpreter drains it immediately after the completion barrier,
-        // before any post-purge BEAM instruction can run.
-        let hard_purge_in_flight = self
+        // OTP's `erts_code_purger` owns purge progress independently of the
+        // process that made the request. DREAM retains both soft-scan waits and
+        // hard-purge victim progress on the trapped caller, so a trappable exit
+        // must not cancel either trap and strand the body-once continuation.
+        // Leave the signal queued and keep polling the purge; the interpreter
+        // drains it immediately after the completion barrier, before any
+        // post-purge BEAM instruction can run. A fatal signal takes the
+        // ordinary terminal path below and may discard the caller-owned scan.
+        let surviving_purge_in_flight = self
             .kernel
             .with_resident(pid, |process| {
                 process
                     .rare_opt()
                     .and_then(|rare| rare.pending_purge_scan.as_ref())
-                    .is_some_and(|scan| scan.is_hard)
+                    .is_some()
+                    && !process.has_pending_fatal_exit()
             })
             .unwrap_or(false);
-        if hard_purge_in_flight {
+        if surviving_purge_in_flight {
             self.kernel
                 .with_resident_ops(|residents| residents.publish_pending_trap(pid));
             return;
@@ -8980,8 +9227,12 @@ impl Scheduler {
                 // the placeholder, so re-entering this path is what advances
                 // it; resuming would run the continuation this arm exists to
                 // prevent.
-                ParkedFoldOutcome::Yielded => return,
-                ParkedFoldOutcome::Drained => {
+                ParkedFoldOutcome::Yielded
+                | ParkedFoldOutcome::IntrospectRetry
+                | ParkedFoldOutcome::InternalSystemTaskRetry => return,
+                ParkedFoldOutcome::Drained
+                | ParkedFoldOutcome::IntrospectBoundary
+                | ParkedFoldOutcome::InternalSystemTaskBoundary => {
                     #[cfg(feature = "term-heap-kernel-migration")]
                     {
                         self.resolve_ready_trap_completion(

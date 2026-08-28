@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Raw scheduler control follows the exact owner of a pending BEAM child.
 
 use std::sync::{Arc, Mutex};

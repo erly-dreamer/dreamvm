@@ -247,6 +247,9 @@ pub use pid_directory::{PidLifecycleObservation, PidMigrationObservation};
 pub use pid_gen::{PidAllocationError, PidGenerator};
 #[doc(hidden)]
 pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use process::PendingInternalSystemCodeCheck;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub use process::PreparedSpawnParent;
@@ -275,17 +278,20 @@ pub use process::{MailboxAwaitResolution, MailboxAwaitState, MsgToken, SeqTraceT
 #[doc(hidden)]
 pub use process::{
     ProcessAdmission, ProcessExecutionRootCounts, ProcessExecutionRootKind,
-    ProcessSelectedExecutionRootCensus,
+    ProcessSelectedExecutionRootCensus, SelectedProcessInfoSnapshot, SelectedProcessInfoStatus,
 };
 #[doc(hidden)]
 pub use process::{ProcessHeapObservation, ProcessRareState};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub use process::{ResidentIoReply, SelectedPendingSystemTask};
+pub use process::{
+    ResidentIoReply, SelectedPendingSystemTask, SelectedProcessInfoSeqTraceSnapshot,
+    SelectedTasklessIntrospectSourcePartition,
+};
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use process_bif::{
-    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedProcessBifEffect,
-    SelectedProcessBifFn, SelectedProcessBifRegistration,
+    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedIntrospectRequest,
+    SelectedProcessBifEffect, SelectedProcessBifFn, SelectedProcessBifRegistration,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 
@@ -308,6 +314,9 @@ macro_rules! __dreamvm_selected_process_bif {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use inbox::RetiredSelectedSystemTaskRequest;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use inbox::{RetiredSelectedIntrospectRequest, SelectedIntrospectSourceRetirement};
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use process_services::ProcessServices;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -315,6 +324,12 @@ pub use process_services::ProcessServices;
 pub use resident_ops::ProcessTermContext;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use resident_ops::ResidentInfoSnapshot;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use resident_ops::SelectedInternalSystemTaskAdmission;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use resident_ops::SelectedIntrospectSignalAdmission;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use resident_ops::{AliasReceiveSnapshot, ResidentExitSignalOutcome};
 pub use resident_ops::{

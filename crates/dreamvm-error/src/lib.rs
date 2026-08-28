@@ -121,6 +121,14 @@ pub trait ResumeRecipe: Send + 'static {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait ResumeDestination {
+    /// Atomically install one move-only same-VM detached result.
+    fn install_return_detached_term(
+        &mut self,
+        _value: dreamvm_term::DetachedTerm,
+    ) -> Result<(), ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Install, false))
+    }
+
     /// Atomically import and install one same-VM owned result.
     fn install_return_owned_term(
         &mut self,
@@ -256,6 +264,23 @@ impl<'resume> ResumeContext<'resume> {
     ) -> Result<ResumeDisposition, ResumeFailure> {
         self.begin_attempt()?;
         self.destination.install_return_owned_term(value)?;
+        self.terminal = ResumeContextTerminal::Returned;
+        Ok(ResumeDisposition::committed_return())
+    }
+
+    /// Install one same-VM detached result without publishing it through the
+    /// cloneable owned-term boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination's typed prepublication rejection. Calling a
+    /// second terminal operation rejects without consuming another owner.
+    pub fn return_detached_term(
+        &mut self,
+        value: dreamvm_term::DetachedTerm,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        self.destination.install_return_detached_term(value)?;
         self.terminal = ResumeContextTerminal::Returned;
         Ok(ResumeDisposition::committed_return())
     }

@@ -129,6 +129,19 @@ Only the caller-side reply fold completes the trap. A stale or exiting target
 uses that same route with the default `false` result, while a genuinely remote
 PID raises `badarg`.
 
+Selected `erlang:process_info/{1,2}` also enters through the lexical process
+table and records one post-call effect only after validating the PID and the
+complete proper key list. The effect retains argument ordinals until the
+scheduler installs the caller's trap, then detaches any arbitrary dictionary
+key or key-list role under the same running inventory and publishes the
+ordered target request. Dead local targets resolve to `undefined`; non-PID
+arguments and malformed or unsupported keys raise `badarg`. Target service
+constructs one detached result directly from the saved process and execution
+state. It does not build a legacy `Term` snapshot first. Self-inspection uses
+the same ordered transport but carries a rootless lexical override so
+`process_info(self(), status)` reports `running` rather than the trap state
+used while awaiting its reply.
+
 Selected process exit resolves its trace destination from the explicit
 `VmRegistries` owned by the scheduler. Route priority remains custom module,
 IP tracer port, then process tracer, and an exact self process tracer is

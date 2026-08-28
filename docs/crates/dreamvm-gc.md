@@ -91,6 +91,19 @@ detaches one value or one shared-backing cohort, and unpacks an opaque built
 tuple into a fixed unpublished output array only after validating its complete
 shape. These helpers expose no execution word beyond caller-owned slots.
 
+Selected introspection uses the same sole scope for retained-key comparison
+and result transfer. `with_pinned_term_ref_pair` validates one opaque build pin
+and one sibling word against the exact current owner, then lends both only to a
+higher-ranked callback. `detach_term` classifies and transfers one resident
+value without exposing its word or Fragment coordinate.
+`ProcessRegionTermBuilder::build_detached` fuses destination construction and
+that exact-one detachment, so no intermediate `ProcessBuiltTerm` is published.
+The inverse trap-resume terminal,
+`ProcessRegionFragmentInstaller::install_prepared_detached_term_built`, imports
+one detached value and returns only an opaque unpublished built result. All
+three terminals retain the admitted complete root inventory and report typed
+precommit or post-owner-swap failure rather than reopening heap authority.
+
 After a Rust-host terminal has deferred, its process heap is no longer the
 authority for a later terminal-producer panic. The purpose-bound
 `fanout_replacement_owner_exit_reason` boundary consumes that one sealed

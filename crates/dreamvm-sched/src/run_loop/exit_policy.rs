@@ -256,6 +256,51 @@ impl Scheduler {
         self.finish_selected_process_immediately(selected, 0);
     }
 
+    /// Terminate after a durable reply publication caught one incident.
+    ///
+    /// The exact payload joins the selected owner-exit transaction and is
+    /// absorbed only after complete scheduler cleanup and physical close. This
+    /// is distinct from an ordinary terminal panic, which still resumes after
+    /// close.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn terminate_process_immediately_with_incident(
+        &mut self,
+        pid: &DreamPid,
+        reason: ExitReason,
+        incident: crate::host_attachment::HostPanic,
+    ) {
+        if !self.kernel.contains_resident(pid) {
+            crate::host_attachment::retire_panic_contained(incident);
+            return;
+        }
+        let selected = match self.kernel.select_resident_exit(pid, reason) {
+            Ok(selected) => selected,
+            Err(error) => {
+                tracing::error!(
+                    target: "dreamvm_sched::system_task",
+                    ?error,
+                    "failed to select CPC publication containment"
+                );
+                crate::host_attachment::retire_panic_contained(incident);
+                return;
+            }
+        };
+        match selected {
+            crate::process_kernel::ResidentTerminalStart::Missing
+            | crate::process_kernel::ResidentTerminalStart::Deferred => {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            crate::process_kernel::ResidentTerminalStart::Ready(mut selected) => {
+                selected.retain_contained_publication_incident(incident);
+                self.finish_selected_process_immediately(selected, 0);
+            }
+            crate::process_kernel::ResidentTerminalStart::Prepared(mut prepared) => {
+                prepared.retain_contained_publication_incident(incident);
+                let _ = self.finish_contained_prepared_selected_process_immediately(prepared);
+            }
+        }
+    }
+
     /// Finish a host FIFO completion through its already-selected tombstone.
     pub(crate) fn complete_hosted_exit_immediately(
         &mut self,

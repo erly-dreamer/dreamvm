@@ -342,6 +342,34 @@ impl ResidentSeqTraceMetadata {
             self.serial_prev,
         )
     }
+
+    pub(crate) fn selected_introspect_parts(
+        &self,
+        owner: dreamvm_term::Pid,
+    ) -> (i64, i64, dreamvm_term::Pid, i64) {
+        Self::snapshot_parts(self, owner)
+    }
+
+    fn snapshot_parts(
+        metadata: &Self,
+        owner: dreamvm_term::Pid,
+    ) -> (i64, i64, dreamvm_term::Pid, i64) {
+        Self::snapshot_from_metadata(metadata).into_wire_parts(owner)
+    }
+
+    fn snapshot_from_metadata(metadata: &Self) -> Self {
+        Self {
+            serial_prev: metadata.serial_prev,
+            serial_curr: metadata.serial_curr,
+            send: metadata.send,
+            recv: metadata.recv,
+            print: metadata.print,
+            timestamp: metadata.timestamp,
+            monotonic_timestamp: metadata.monotonic_timestamp,
+            strict_monotonic_timestamp: metadata.strict_monotonic_timestamp,
+            sender: metadata.sender.clone(),
+        }
+    }
 }
 
 /// Move-only selected sequential-trace token awaiting wire conversion.
@@ -3419,6 +3447,74 @@ pub struct RetiredSelectedProcessLivenessRequest {
     source_drop: std::thread::Result<()>,
 }
 
+/// One selected introspection request retired before target-inbox installation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct RetiredSelectedIntrospectRequest {
+    reply: crate::PreparedResidentSignalDelivery,
+    items: dreamvm_resources::IntrospectItems,
+}
+
+/// Request payload whose lifecycle source and completion authority have split.
+///
+/// This move-only carrier may be destroyed only after the target lease and any
+/// producer lock have been restored. Its terminal contains a hostile resource
+/// destructor without retracting the already selected reply.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedIntrospectSourceRetirement {
+    items: dreamvm_resources::IntrospectItems,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedIntrospectSourceRetirement {
+    /// Attempt this source destruction once and retain any panic as data.
+    #[doc(hidden)]
+    pub fn retire(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.items)))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl RetiredSelectedIntrospectRequest {
+    /// Form one retirement after its lifecycle source has been removed.
+    ///
+    /// Keeping the request items beside the already extracted reply prevents a
+    /// user resource destructor from unwinding through the inbox or resident
+    /// lock that owned the request. The caller consumes this carrier only after
+    /// restoring that authority.
+    pub(crate) fn new(
+        reply: crate::PreparedResidentSignalDelivery,
+        items: dreamvm_resources::IntrospectItems,
+    ) -> Self {
+        Self { reply, items }
+    }
+
+    /// Consume the default reply and contain destruction of its request source.
+    #[doc(hidden)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        crate::PreparedResidentSignalDelivery,
+        std::thread::Result<()>,
+    ) {
+        let (reply, source) = self.into_reply_and_source();
+        (reply, source.retire())
+    }
+
+    /// Split the prepared completion from the source which must retire later.
+    #[doc(hidden)]
+    pub fn into_reply_and_source(
+        self,
+    ) -> (
+        crate::PreparedResidentSignalDelivery,
+        SelectedIntrospectSourceRetirement,
+    ) {
+        let Self { reply, items } = self;
+        (reply, SelectedIntrospectSourceRetirement { items })
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl RetiredSelectedProcessLivenessRequest {
     /// Consume the default-false reply and contained source-drop result.
@@ -3521,6 +3617,16 @@ pub(crate) struct SelectedQueuedExitSystemTask {
     pub(crate) kind: SystemTaskKind,
 }
 
+/// Arrival-order publication recipe for queued owner-exit request failures.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SelectedQueuedExitReplyOrder {
+    /// One rooted public `SystemTask` failure occupies this position.
+    SystemTask,
+    /// One rootless liveness or internal CPC failure occupies this position.
+    ProcessLiveness,
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedQueuedExitSystemTask {
     fn from_signal(signal: &Signal) -> Option<Self> {
@@ -3621,20 +3727,53 @@ impl StagedEntry {
         if !matches!(
             &self,
             StagedEntry::Signal(signal)
-                if matches!(&signal.0, StagedSignalKind::IsProcessAlive { .. })
+                if matches!(
+                    &signal.0,
+                    StagedSignalKind::IsProcessAlive { .. }
+                        | StagedSignalKind::InternalSystemTask { .. }
+                )
         ) {
             return Err(self);
         }
         let StagedEntry::Signal(signal) = self else {
             unreachable!("liveness retirement preclassified one signal entry")
         };
-        let StagedSignalKind::IsProcessAlive { reply } = signal.0 else {
-            unreachable!("liveness retirement preclassified its exact variant")
+        let reply = match signal.0 {
+            StagedSignalKind::IsProcessAlive { reply }
+            | StagedSignalKind::InternalSystemTask { reply, .. } => reply,
+            _ => unreachable!("boolean request retirement preclassified its exact variant"),
         };
         Ok(RetiredSelectedProcessLivenessRequest {
             reply,
             source_drop: Ok(()),
         })
+    }
+
+    /// Retire an admitted introspection request and recover its default reply.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retire_selected_introspect_request(
+        self,
+    ) -> Result<RetiredSelectedIntrospectRequest, Self> {
+        if !matches!(
+            &self,
+            StagedEntry::Signal(signal)
+                if matches!(&signal.0, StagedSignalKind::IntrospectRequest { .. })
+        ) {
+            return Err(self);
+        }
+        let StagedEntry::Signal(signal) = self else {
+            unreachable!("introspection retirement preclassified one signal entry")
+        };
+        let StagedSignalKind::IntrospectRequest {
+            items,
+            reply,
+            observe_self_as_running: _,
+        } = signal.0
+        else {
+            unreachable!("introspection retirement preclassified its exact variant")
+        };
+        Ok(RetiredSelectedIntrospectRequest::new(reply, items))
     }
 
     fn assert_detached_root_contract(&self) {
@@ -3949,6 +4088,21 @@ enum StagedSignalKind {
     ProcessLivenessReply {
         fence: dreamvm_resources::ProcessLivenessReplyFence,
     },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    InternalSystemTask {
+        kind: SystemTaskKind,
+        reply: crate::PreparedResidentSignalDelivery,
+    },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    IntrospectRequest {
+        items: dreamvm_resources::IntrospectItems,
+        reply: crate::PreparedResidentSignalDelivery,
+        observe_self_as_running: bool,
+    },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    IntrospectReply {
+        fence: dreamvm_resources::ResidentIntrospectReplyFence,
+    },
     DeferredMessage {
         id: u64,
     },
@@ -4044,6 +4198,27 @@ impl StagedSignalKind {
             Self::ProcessLivenessReply { fence } => {
                 let _: &dreamvm_resources::ProcessLivenessReplyFence = fence;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::InternalSystemTask { kind, reply } => {
+                let _: &SystemTaskKind = kind;
+                let _: &crate::PreparedResidentSignalDelivery = reply;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::IntrospectRequest {
+                items,
+                reply,
+                observe_self_as_running,
+            } => {
+                let _: &dreamvm_resources::IntrospectItems = items;
+                let _: &crate::PreparedResidentSignalDelivery = reply;
+                let _: &bool = observe_self_as_running;
+                let _: fn(&dreamvm_resources::IntrospectItems) =
+                    dreamvm_resources::IntrospectItems::assert_detached_root_contract;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::IntrospectReply { fence } => {
+                let _: &dreamvm_resources::ResidentIntrospectReplyFence = fence;
+            }
             Self::DeferredMessage { id } => {
                 let _: &u64 = id;
             }
@@ -4092,6 +4267,21 @@ impl StagedSignal {
             }
             StagedSignalKind::ProcessLivenessReply { fence } => {
                 ResidentStagedSignal::Identity(Signal::ProcessLivenessReply { fence })
+            }
+            StagedSignalKind::InternalSystemTask { kind, reply } => {
+                ResidentStagedSignal::Identity(Signal::InternalSystemTask { kind, reply })
+            }
+            StagedSignalKind::IntrospectRequest {
+                items,
+                reply,
+                observe_self_as_running,
+            } => ResidentStagedSignal::Identity(Signal::IntrospectRequest {
+                items,
+                reply,
+                observe_self_as_running,
+            }),
+            StagedSignalKind::IntrospectReply { fence } => {
+                ResidentStagedSignal::Identity(Signal::IntrospectReply { fence })
             }
             StagedSignalKind::Monitor {
                 ref_id,
@@ -4152,6 +4342,19 @@ impl StagedSignal {
             Signal::ProcessLivenessReply { fence } => {
                 StagedSignalKind::ProcessLivenessReply { fence }
             }
+            Signal::InternalSystemTask { kind, reply } => {
+                StagedSignalKind::InternalSystemTask { kind, reply }
+            }
+            Signal::IntrospectRequest {
+                items,
+                reply,
+                observe_self_as_running,
+            } => StagedSignalKind::IntrospectRequest {
+                items,
+                reply,
+                observe_self_as_running,
+            },
+            Signal::IntrospectReply { fence } => StagedSignalKind::IntrospectReply { fence },
             Signal::DeferredMessage { id } => StagedSignalKind::DeferredMessage { id },
             Signal::Exit { .. }
             | Signal::PortExit { .. }
@@ -4541,6 +4744,14 @@ impl PreparedResidentSystemTaskReplyBatch {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSignalBatch {
+    /// Recover the unpublished signal entry for an outer abort transaction.
+    ///
+    /// No destination lock has adopted this batch. Returning the entry lets
+    /// the owner settle request fallbacks before any payload is destroyed.
+    pub(crate) fn into_uncommitted_entry(mut self) -> Option<StagedEntry> {
+        self.entry.take()
+    }
+
     /// Prepare one resident signal recipe without touching its destination.
     pub(crate) fn try_recipe(
         recipe: ResidentSignalPublicationRecipe,
@@ -4588,6 +4799,18 @@ impl PreparedResidentSignalBatch {
             unreachable!("a prepared liveness reply retains its exact fence")
         };
         fence.mark_alive();
+    }
+
+    /// Replace the default-`undefined` introspection reply with the unique
+    /// detached snapshot selected by target service.
+    pub(crate) fn select_introspect_result(&mut self, result: dreamvm_term::DetachedTerm) {
+        let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
+            unreachable!("a prepared introspection reply retains one identity signal")
+        };
+        let StagedSignalKind::IntrospectReply { fence } = &mut signal.0 else {
+            unreachable!("a prepared introspection reply retains its exact fence")
+        };
+        fence.select_result(result);
     }
 
     pub(crate) fn owns_selected_owner_exit_reason(&self) -> bool {
@@ -4661,6 +4884,22 @@ impl PreparedResidentSignalBatch {
             }
         }
     }
+
+    /// Retire a rejected introspection request and recover its default reply.
+    pub(crate) fn retire_introspect_request(
+        mut self,
+    ) -> Result<RetiredSelectedIntrospectRequest, Self> {
+        let Some(entry) = self.entry.take() else {
+            return Err(self);
+        };
+        match entry.retire_selected_introspect_request() {
+            Ok(retired) => Ok(retired),
+            Err(entry) => {
+                self.entry = Some(entry);
+                Err(self)
+            }
+        }
+    }
 }
 
 /// One producer admission held while its paired wake becomes durable.
@@ -4677,6 +4916,17 @@ pub(crate) struct PreparedResidentSignalCommit<'producer> {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSignalCommit<'_> {
+    /// Abort an admitted signal before its paired wake becomes durable.
+    ///
+    /// The producer lock is released before ownership of the intact entries is
+    /// returned, so request retirement and user payload destruction happen
+    /// outside the admission critical section.
+    pub(crate) fn abort(mut self) -> Vec<StagedEntry> {
+        let batch = self.batch.take();
+        drop(self.staged.take());
+        batch.map_or_else(Vec::new, PreparedOwnedBatch::into_entries)
+    }
+
     /// Publish the signal after its paired wake has committed.
     pub(crate) fn commit(mut self) {
         let Some(batch) = self.batch.take() else {
@@ -4816,6 +5066,22 @@ impl GuardedResidentStagedFront<'_, '_> {
         )
     }
 
+    /// Whether this exact FIFO front is one selected introspection request.
+    ///
+    /// The owner samples this scalar classification before destination
+    /// publication. After the request commits, dropping the enclosing guarded
+    /// drain restores the untouched producer suffix, which gives the request
+    /// the same message-queue cutoff OTP applies at `PROCESS_INFO`.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn is_selected_introspect_request(&self) -> bool {
+        matches!(
+            self.entry.as_ref(),
+            Some(StagedEntry::Signal(signal))
+                if matches!(&signal.0, StagedSignalKind::IntrospectRequest { .. })
+        )
+    }
+
     /// Retire a selected request which cannot run under a native holder.
     ///
     /// The request never entered the resident inbox, so its paired false reply
@@ -4841,6 +5107,31 @@ impl GuardedResidentStagedFront<'_, '_> {
                 })
             }
             entry => {
+                self.entry = Some(entry);
+                Err(self)
+            }
+        }
+    }
+
+    /// Retire a selected introspection request which cannot run here.
+    ///
+    /// The prepared default reply is separated before the item source can run
+    /// user resource destructors. The caller must restore the producer lock by
+    /// dropping the enclosing drain before publishing or retiring either half.
+    #[doc(hidden)]
+    pub fn retire_selected_introspect_request(
+        mut self,
+    ) -> Result<RetiredSelectedIntrospectRequest, Self> {
+        let entry = self
+            .entry
+            .take()
+            .expect("an active staged-front claim retains one entry");
+        match entry.retire_selected_introspect_request() {
+            Ok(retired) => {
+                self.commit();
+                Ok(retired)
+            }
+            Err(entry) => {
                 self.entry = Some(entry);
                 Err(self)
             }
@@ -6724,11 +7015,53 @@ impl Inbox {
         Ok(prepared)
     }
 
+    /// Preserve the mixed queued request order across typed exit carriers.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_exit_reply_order(
+        &self,
+    ) -> Result<Vec<SelectedQueuedExitReplyOrder>, std::collections::TryReserveError> {
+        let count = self
+            .signal_iter()
+            .filter(|signal| {
+                matches!(
+                    signal,
+                    Signal::SystemTask { .. }
+                        | Signal::IsProcessAlive { .. }
+                        | Signal::InternalSystemTask { .. }
+                )
+            })
+            .count();
+        let mut order = Vec::new();
+        order.try_reserve_exact(count)?;
+        order.extend(self.signal_iter().filter_map(|signal| match signal {
+            Signal::SystemTask { .. } => Some(SelectedQueuedExitReplyOrder::SystemTask),
+            Signal::IsProcessAlive { .. } | Signal::InternalSystemTask { .. } => {
+                Some(SelectedQueuedExitReplyOrder::ProcessLiveness)
+            }
+            _ => None,
+        }));
+        Ok(order)
+    }
+
     /// Count queued ordered-liveness requests before owner exit mutates state.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn prepare_selected_exit_process_liveness_count(&self) -> usize {
         self.signal_iter()
-            .filter(|signal| matches!(signal, Signal::IsProcessAlive { .. }))
+            .filter(|signal| {
+                matches!(
+                    signal,
+                    Signal::IsProcessAlive { .. } | Signal::InternalSystemTask { .. }
+                )
+            })
+            .count()
+    }
+
+    /// Count queued ordered introspection requests before owner exit mutates
+    /// state. Each request already retains one default-`undefined` caller reply.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_exit_introspect_count(&self) -> usize {
+        self.signal_iter()
+            .filter(|signal| matches!(signal, Signal::IntrospectRequest { .. }))
             .count()
     }
 
@@ -6827,20 +7160,20 @@ impl Inbox {
         expected: usize,
         replies: &mut Vec<crate::PreparedResidentSignalDelivery>,
     ) {
-        assert_eq!(
-            replies.len(),
-            0,
-            "selected exit fills one initially empty liveness reply buffer"
-        );
+        let initial = replies.len();
         assert!(
-            replies.capacity() >= expected,
+            replies.capacity().saturating_sub(initial) >= expected,
             "selected exit preallocates the exact liveness reply capacity"
         );
         let mut index = 0usize;
         while index < self.entries.len() {
             let is_request = matches!(
                 &self.entries[index],
-                InboxEntry::Signal(signal) if matches!(&**signal, Signal::IsProcessAlive { .. })
+                InboxEntry::Signal(signal)
+                    if matches!(
+                        &**signal,
+                        Signal::IsProcessAlive { .. } | Signal::InternalSystemTask { .. }
+                    )
             );
             if !is_request {
                 index += 1;
@@ -6851,8 +7184,11 @@ impl Inbox {
             else {
                 unreachable!("liveness preflight selected one signal")
             };
-            let Signal::IsProcessAlive { reply } = *signal else {
-                unreachable!("liveness preflight selected its exact request")
+            let reply = match *signal {
+                Signal::IsProcessAlive { reply } | Signal::InternalSystemTask { reply, .. } => {
+                    reply
+                }
+                _ => unreachable!("boolean request preflight selected its exact request"),
             };
             replies.push(reply);
             self.signal_count -= 1;
@@ -6861,9 +7197,64 @@ impl Inbox {
             }
         }
         assert_eq!(
-            replies.len(),
+            replies.len() - initial,
             expected,
             "selected exit removes every preflighted liveness request exactly once"
+        );
+        self.signal_floor = self
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, InboxEntry::Signal(_)))
+            .unwrap_or(self.entries.len());
+    }
+
+    /// Remove the exact preflighted introspection requests into their
+    /// default-`undefined` stable caller replies.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_selected_exit_introspect(
+        &mut self,
+        expected: usize,
+        retired: &mut Vec<RetiredSelectedIntrospectRequest>,
+    ) {
+        let initial = retired.len();
+        assert!(
+            retired.capacity().saturating_sub(initial) >= expected,
+            "selected exit preallocates the exact introspection retirement capacity"
+        );
+        let mut index = 0usize;
+        while index < self.entries.len() {
+            let is_request = matches!(
+                &self.entries[index],
+                InboxEntry::Signal(signal)
+                    if matches!(&**signal, Signal::IntrospectRequest { .. })
+            );
+            if !is_request {
+                index += 1;
+                continue;
+            }
+            let InboxEntry::Signal(signal) =
+                self.entries.remove(index).expect("index remains valid")
+            else {
+                unreachable!("introspection preflight selected one signal")
+            };
+            let Signal::IntrospectRequest {
+                items,
+                reply,
+                observe_self_as_running: _,
+            } = *signal
+            else {
+                unreachable!("introspection preflight selected its exact request")
+            };
+            retired.push(RetiredSelectedIntrospectRequest::new(reply, items));
+            self.signal_count -= 1;
+            if index < self.save_ptr {
+                self.save_ptr -= 1;
+            }
+        }
+        assert_eq!(
+            retired.len() - initial,
+            expected,
+            "selected exit removes every preflighted introspection request exactly once"
         );
         self.signal_floor = self
             .entries
@@ -7915,8 +8306,12 @@ impl Inbox {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn has_system_task_signal(&self) -> bool {
-        self.signal_iter()
-            .any(|signal| matches!(signal, Signal::SystemTask { .. }))
+        self.signal_iter().any(|signal| {
+            matches!(
+                signal,
+                Signal::SystemTask { .. } | Signal::InternalSystemTask { .. }
+            )
+        })
     }
 
     /// Take the first arrival-ordered signal entry out of the deque for
@@ -7970,6 +8365,101 @@ impl Inbox {
             }
             InboxEntry::Message { .. } => unreachable!("position matched a Signal"),
         }
+    }
+
+    /// Whether the next drainable ordinary signal is an introspection request.
+    ///
+    /// A pending direct kill remains ahead of every ordinary signal and makes
+    /// this return false. The selected owner uses this immutable probe while
+    /// the boxed request still occupies its exact arrival slot, then reserves
+    /// every pending-holder destination before calling
+    /// [`Self::take_next_selected_introspect_request`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn next_signal_is_selected_introspect_request(&self) -> bool {
+        if !self.high_prio.is_empty() || self.signal_count == 0 {
+            return false;
+        }
+        self.entries
+            .iter()
+            .skip(self.signal_floor)
+            .find_map(|entry| match entry {
+                InboxEntry::Signal(signal) => {
+                    Some(matches!(&**signal, Signal::IntrospectRequest { .. }))
+                }
+                InboxEntry::Message { .. } => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Consume the preclassified request after every pending holder reserves.
+    ///
+    /// No allocation or user destructor occurs between removal and return.
+    /// The vacated signal slot is settled before the move-only request leaves
+    /// the inbox, preserving the receive save pointer and message cutoff.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_next_selected_introspect_request(&mut self) -> Option<crate::PendingIntrospect> {
+        if !self.next_signal_is_selected_introspect_request() {
+            return None;
+        }
+        let (index, signal) = self
+            .take_next_queued_signal()
+            .expect("the immutable request probe retains its exact signal slot");
+        let Signal::IntrospectRequest {
+            items,
+            reply,
+            observe_self_as_running,
+        } = signal
+        else {
+            unreachable!("the immutable request probe retains its exact variant")
+        };
+        self.discard_signal_slot(index);
+        Some(crate::PendingIntrospect {
+            items,
+            reply,
+            observed_status: observe_self_as_running.then_some(crate::ProcessStatus::Running),
+        })
+    }
+
+    /// Whether the next drainable signal is one internal selected system task.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn next_signal_is_selected_internal_system_task(&self) -> bool {
+        if !self.high_prio.is_empty() || self.signal_count == 0 {
+            return false;
+        }
+        self.entries
+            .iter()
+            .skip(self.signal_floor)
+            .find_map(|entry| match entry {
+                InboxEntry::Signal(signal) => {
+                    Some(matches!(&**signal, Signal::InternalSystemTask { .. }))
+                }
+                InboxEntry::Message { .. } => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Consume the preclassified internal task after holder reservation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_next_selected_internal_system_task(
+        &mut self,
+    ) -> Option<(SystemTaskKind, crate::PreparedResidentSignalDelivery)> {
+        if !self.next_signal_is_selected_internal_system_task() {
+            return None;
+        }
+        let (index, signal) = self
+            .take_next_queued_signal()
+            .expect("the internal system-task probe retains its exact signal slot");
+        let Signal::InternalSystemTask { kind, reply } = signal else {
+            unreachable!("the internal system-task probe retains its exact variant")
+        };
+        self.discard_signal_slot(index);
+        Some((kind, reply))
     }
 
     /// Take the next arrival-ordered signal only when it is a deferred-message

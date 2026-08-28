@@ -5,7 +5,7 @@
 %% This covers the live-frame rule used by rolling code reload. After a hot
 %% reload demotes the current generation to `old`, a process still parked with a
 %% live frame in the old instance must keep `code:soft_purge/1` from succeeding:
-%% OTP's contract (verified on OTP 29.0.1) is
+%% OTP's contract (verified on the pinned OTP 29.0.5) is
 %%
 %%   code:soft_purge(Mod) -> false   while any process holds a live old frame
 %%   code:soft_purge(Mod) -> true    once no process does (old generation dropped)
@@ -37,9 +37,15 @@
 %%     live continuation pointers into this module (`worker/0` + `park/0`).
 %%   - `check/1`: calls `code:soft_purge(Mod)` and exits with the boolean
 %%     verdict, exercising the real BIF dispatch and purge orchestrator.
+%%   - `check_trap_exit/1`: enables `trap_exit`, calls the same soft purge, and
+%%     proves a direct abnormal exit queued behind its barrier becomes an
+%%     `{'EXIT', ...}` mailbox message before the post-purge code runs.
 %%   - `check_cpc/2`: calls `erlang:check_process_code(Pid, Mod)` against a
 %%     target pid and exits with the boolean verdict, proving the BIF detects a
 %%     process holding a live frame in the old instance.
+%%   - `stop/1`: releases one holder through an ordinary BEAM send so the
+%%     selected CPC oracle can prove `true` converges to `false` after the exact
+%%     old-frame owner retires without publishing a synthetic test signal.
 %%   - `do_purge/1`: calls `code:purge(Mod)` and exits with the boolean verdict
 %%     (`true` iff a process holding old code was killed).
 %%   - `bootstrap_self_purger/0`: starts `self_purger/0` through the module
@@ -49,7 +55,7 @@
 -module(purge_live_frame).
 -export([bootstrap/0, bootstrap_many/0, anonymous_worker/0,
          bootstrap_self_purger/0, self_purger/0, worker/0, park/0,
-         check/1, check_cpc/2, do_purge/1]).
+         check/1, check_trap_exit/1, check_cpc/2, stop/1, do_purge/1]).
 
 %% Spawn the parked worker through the BEAM spawn path, then exit normally.
 bootstrap() ->
@@ -105,6 +111,23 @@ park() ->
 check(Mod) ->
     code:soft_purge(Mod).
 
+%% Keep the EXIT conversion observable in the return value. The zero-timeout
+%% receive runs after the purge barrier; `trapped_false` therefore proves both
+%% that the old-frame scan completed false and that the queued direct exit was
+%% converted into its ordinary trap_exit mailbox form first.
+check_trap_exit(Mod) ->
+    process_flag(trap_exit, true),
+    case code:soft_purge(Mod) of
+        false ->
+            receive
+                {'EXIT', _From, boom} -> trapped_false
+            after 0 ->
+                missing_exit
+            end;
+        true ->
+            unexpected_true
+    end.
+
 %% Run `erlang:check_process_code(Pid, Mod)` and exit with its boolean verdict.
 %% Wrapped in a local `id/1` so the BIF call is a NON-TAIL call (an argument to
 %% `id`), forcing the intercept to resume into a real caller frame rather than
@@ -112,6 +135,10 @@ check(Mod) ->
 %% call by the compiler; an argument position is not.)
 check_cpc(Pid, Mod) ->
     id(erlang:check_process_code(Pid, Mod)).
+
+%% Release a parked holder through the real send BIF.
+stop(Pid) ->
+    Pid ! stop.
 
 %% Run `code:purge/1` and exit with its boolean verdict (`true` iff a process
 %% holding old code was killed). Non-tail for the same reason as `check_cpc/2`.

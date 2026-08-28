@@ -209,6 +209,9 @@ fn valid_later_epoch_transition(
 
 fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
     match signal {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        CrossSchedSignal::IntrospectRequest { target, .. }
+        | CrossSchedSignal::CheckProcessCode { target, .. } => Some(target),
         CrossSchedSignal::Send { target, .. }
         | CrossSchedSignal::Link { target, .. }
         | CrossSchedSignal::Unlink { target, .. }
@@ -220,9 +223,7 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
         | CrossSchedSignal::GroupLeader { target, .. }
         | CrossSchedSignal::SystemTask { target, .. }
         | CrossSchedSignal::Wake { target }
-        | CrossSchedSignal::IntrospectRequest { target, .. }
         | CrossSchedSignal::IntrospectReply { target, .. }
-        | CrossSchedSignal::CheckProcessCode { target, .. }
         | CrossSchedSignal::SuspendProcess { target, .. }
         | CrossSchedSignal::ResumeProcess { target, .. }
         | CrossSchedSignal::ReleaseSuspend { target, .. }

@@ -1,0 +1,409 @@
+#![cfg(feature = "term-heap-kernel-migration")]
+
+//! N=2 selected soft-purge transport, accounting, and trap-lifecycle oracle.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, lower};
+use dreamvm_process::{ProcessExecutionRootKind, ProcessStatus, RegName, SpawnOpts};
+use dreamvm_sched::{
+    CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerExitReason, SchedulerSet,
+};
+use dreamvm_term::{AtomIndex, OwnedTerm, Pid as DreamPid, Term, VmIdentityDomain};
+
+const CALLER_HOME: usize = 0;
+const HOLDER_HOME: usize = 1;
+const DRIVE_BUDGET: usize = 5_000;
+
+type LocalPidKey = (u32, u32);
+type Placement = Arc<Mutex<HashMap<LocalPidKey, usize>>>;
+
+fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the purge placement table contains only local pids")
+}
+
+fn lower_fixture(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("purge_live_frame"))
+        .expect("parse purge_live_frame.beam");
+    lower(&repr, bifs).expect("lower purge live-frame fixture")
+}
+
+struct Scenario {
+    schedulers: Vec<Scheduler>,
+    placement: Placement,
+    module_v2: DreamModule,
+    module_name: AtomIndex,
+    holder: DreamPid,
+}
+
+impl Scenario {
+    fn new() -> Self {
+        let atoms = AtomTable::default();
+        let bifs = BifTable::new();
+        let module_v1 = lower_fixture(&atoms, &bifs);
+        let module_name = module_v1.name.clone();
+        let arc_v1 = Arc::new(module_v1.clone());
+
+        let mut primary = Scheduler::new(atoms, bifs);
+        primary.register_module(Arc::clone(&arc_v1));
+
+        let placement: Placement = Arc::new(Mutex::new(HashMap::new()));
+        let resolver_placement = Arc::clone(&placement);
+        let identity_domain = primary.vm_identity_domain().clone();
+        let set = SchedulerSet::build_with_home_of(
+            primary,
+            2,
+            Arc::new(move |pid| {
+                *resolver_placement
+                    .lock()
+                    .expect("placement table poisoned")
+                    .get(&local_pid_key(pid, &identity_domain))
+                    .unwrap_or(&HOLDER_HOME)
+            }),
+        );
+        let mut schedulers = set.into_schedulers();
+
+        {
+            let mut homes = placement.lock().expect("placement table poisoned");
+            for (home, scheduler) in schedulers.iter().enumerate() {
+                for pid in scheduler.test_resident_pids() {
+                    homes.insert(local_pid_key(&pid, scheduler.vm_identity_domain()), home);
+                }
+            }
+        }
+
+        let bootstrap_function = schedulers[HOLDER_HOME]
+            .atom_table()
+            .intern("bootstrap")
+            .expect("intern bootstrap");
+        let bootstrap = schedulers[HOLDER_HOME].spawn(
+            module_v1,
+            EntryPoint {
+                function: bootstrap_function,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        placement.lock().expect("placement table poisoned").insert(
+            local_pid_key(&bootstrap, schedulers[HOLDER_HOME].vm_identity_domain()),
+            HOLDER_HOME,
+        );
+
+        let worker_name = schedulers[HOLDER_HOME]
+            .atom_table()
+            .intern("purge_live_frame_worker")
+            .expect("intern worker name");
+        let holder = (0..DRIVE_BUDGET)
+            .find_map(|_| {
+                let found = match schedulers[HOLDER_HOME]
+                    .test_with_resident_ops(|residents| residents.whereis_name(&worker_name))
+                {
+                    Some(RegName::Pid(pid)) => schedulers[HOLDER_HOME]
+                        .test_with_resident(&pid, |process| process.status.clone())
+                        .filter(|status| status == &ProcessStatus::Waiting)
+                        .map(|_| pid),
+                    _ => None,
+                };
+                if found.is_none() {
+                    match schedulers[HOLDER_HOME].run_one() {
+                        RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                            panic!("node terminated before old-frame holder parked")
+                        }
+                        _ => {}
+                    }
+                }
+                found
+            })
+            .expect("old-frame holder did not park");
+        placement.lock().expect("placement table poisoned").insert(
+            local_pid_key(&holder, schedulers[HOLDER_HOME].vm_identity_domain()),
+            HOLDER_HOME,
+        );
+
+        let module_v2 = lower_fixture(schedulers[CALLER_HOME].atom_table(), &BifTable::new());
+        let arc_v2 = Arc::new(module_v2.clone());
+        schedulers[CALLER_HOME]
+            .try_register_module(Arc::clone(&arc_v2))
+            .expect("register fixture v2 and demote v1");
+        let code_entry = schedulers[CALLER_HOME]
+            .code_server()
+            .entry(module_name.atom())
+            .expect("fixture code entry");
+        assert!(Arc::ptr_eq(
+            code_entry.curr.as_ref().expect("current generation"),
+            &arc_v2
+        ));
+        assert!(Arc::ptr_eq(
+            code_entry.old.as_ref().expect("old generation"),
+            &arc_v1
+        ));
+
+        Self {
+            schedulers,
+            placement,
+            module_v2,
+            module_name,
+            holder,
+        }
+    }
+
+    fn start_driver(&mut self, function: &str, args: Vec<Term>) -> DreamPid {
+        let function = self.schedulers[CALLER_HOME]
+            .atom_table()
+            .intern(function)
+            .expect("intern fixture driver");
+        let driver = self.schedulers[CALLER_HOME].spawn(
+            self.module_v2.clone(),
+            EntryPoint { function, args },
+            SpawnOpts::default(),
+        );
+        self.placement
+            .lock()
+            .expect("placement table poisoned")
+            .insert(
+                local_pid_key(&driver, self.schedulers[CALLER_HOME].vm_identity_domain()),
+                CALLER_HOME,
+            );
+        driver
+    }
+
+    fn drive_until_terminal(&mut self, driver: &DreamPid) -> (SchedulerExitReason, OwnedTerm) {
+        for _ in 0..DRIVE_BUDGET {
+            for scheduler in &mut self.schedulers {
+                match scheduler.run_one() {
+                    RunResult::Exited(pid, reason, value) if &pid == driver => {
+                        return (reason, value);
+                    }
+                    RunResult::Exception(pid, error) if &pid == driver => {
+                        panic!("soft-purge fixture driver raised: {error:?}")
+                    }
+                    RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                        panic!("node terminated while driving soft purge")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panic!("soft-purge fixture driver did not complete");
+    }
+
+    fn run_driver(&mut self, function: &str, args: Vec<Term>) -> OwnedTerm {
+        let driver = self.start_driver(function, args);
+        let (reason, value) = self.drive_until_terminal(&driver);
+        assert!(
+            matches!(reason, SchedulerExitReason::Normal),
+            "soft-purge fixture driver exited abnormally: {reason:?}"
+        );
+        value
+    }
+
+    fn drive_caller_until_scan_parked(&mut self, driver: &DreamPid) {
+        for _ in 0..DRIVE_BUDGET {
+            let parked = self.schedulers[CALLER_HOME]
+                .test_with_resident(driver, |process| {
+                    (
+                        process.status.clone(),
+                        process
+                            .rare_opt()
+                            .is_some_and(|rare| rare.pending_purge_scan.is_some()),
+                    )
+                })
+                .is_some_and(|(status, pending)| status == ProcessStatus::TrapWaiting && pending);
+            if parked {
+                return;
+            }
+            match self.schedulers[CALLER_HOME].run_one() {
+                RunResult::Exited(pid, reason, _) if &pid == driver => {
+                    panic!("soft purge exited before its CPC barrier: {reason:?}")
+                }
+                RunResult::Exception(pid, error) if &pid == driver => {
+                    panic!("soft purge raised before its CPC barrier: {error:?}")
+                }
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                    panic!("node terminated before soft purge trapped")
+                }
+                _ => {}
+            }
+        }
+        panic!("soft purge did not park on its CPC barrier");
+    }
+
+    fn drive_holder_until_internal_cpc_served(&mut self, before_reductions: u64) {
+        for _ in 0..DRIVE_BUDGET {
+            let served = self.schedulers[HOLDER_HOME]
+                .test_with_resident(&self.holder, |process| {
+                    !process.has_pending_internal_system_code_checks()
+                        && process.reductions > before_reductions
+                })
+                .unwrap_or(false);
+            if served {
+                return;
+            }
+            match self.schedulers[HOLDER_HOME].run_one() {
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                    panic!("node terminated while serving internal CPC")
+                }
+                _ => {}
+            }
+        }
+        panic!("old-frame holder did not serve internal CPC");
+    }
+
+    fn drive_holder_until_absent(&mut self) {
+        for _ in 0..DRIVE_BUDGET {
+            if !self.schedulers[HOLDER_HOME].test_contains_resident(&self.holder) {
+                return;
+            }
+            let _ = self.schedulers[HOLDER_HOME].run_one();
+        }
+        panic!("old-frame holder did not retire");
+    }
+
+    fn old_generation_is_present(&self) -> bool {
+        self.schedulers[CALLER_HOME]
+            .code_server()
+            .entry(self.module_name.atom())
+            .is_some_and(|entry| entry.old.is_some())
+    }
+}
+
+fn assert_portable_atom(value: &OwnedTerm, expected: &str) {
+    assert_eq!(
+        value.as_portable_atom().map(|atom| atom.as_str()),
+        Some(expected)
+    );
+}
+
+#[test]
+fn sibling_soft_purge_refuses_once_then_succeeds_with_exact_cpc_accounting() {
+    let mut scenario = Scenario::new();
+    let module_term = Term::atom_indexed(scenario.module_name.clone());
+    let holder_term = Term::pid(scenario.holder.clone());
+    let before = scenario.schedulers[HOLDER_HOME]
+        .test_with_resident(&scenario.holder, |process| process.reductions)
+        .expect("holder remains resident");
+
+    let first = scenario.start_driver("check", vec![module_term.clone()]);
+    scenario.drive_caller_until_scan_parked(&first);
+    let pre_service = scenario.schedulers[HOLDER_HOME]
+        .test_with_resident(&scenario.holder, |process| {
+            (
+                process.has_pending_internal_system_code_checks(),
+                process.has_pending_system_code_checks(),
+                process
+                    .execution_root_counts()
+                    .get(ProcessExecutionRootKind::PendingSystemCodeCheckRequestId),
+                process.pending_introspect_is_empty(),
+                process
+                    .execution_root_counts()
+                    .get(ProcessExecutionRootKind::ResidentIntrospectSource),
+                process.reductions,
+            )
+        })
+        .expect("holder remains parked before its owner drains staging");
+    assert_eq!(pre_service, (false, false, 0, true, 0, before));
+
+    scenario.drive_holder_until_internal_cpc_served(before);
+    let post_service = scenario.schedulers[HOLDER_HOME]
+        .test_with_resident(&scenario.holder, |process| {
+            (
+                process.status.clone(),
+                process.has_pending_internal_system_code_checks(),
+                process.has_pending_system_code_checks(),
+                process
+                    .execution_root_counts()
+                    .get(ProcessExecutionRootKind::PendingSystemCodeCheckRequestId),
+                process.pending_introspect_is_empty(),
+                process
+                    .execution_root_counts()
+                    .get(ProcessExecutionRootKind::ResidentIntrospectSource),
+                process.reductions - before,
+            )
+        })
+        .expect("CPC is observational and leaves its target alive");
+    assert_eq!(
+        post_service,
+        (ProcessStatus::Waiting, false, false, 0, true, 0, 2),
+        "the internal CPC is rootless, runs once, and charges the exact current-PC scan"
+    );
+
+    let (reason, first_value) = scenario.drive_until_terminal(&first);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
+    assert_portable_atom(&first_value, "false");
+    assert!(scenario.old_generation_is_present());
+
+    let stopped = scenario.run_driver("stop", vec![holder_term]);
+    assert_portable_atom(&stopped, "stop");
+    scenario.drive_holder_until_absent();
+
+    let second = scenario.run_driver("check", vec![module_term]);
+    assert_portable_atom(&second, "true");
+    assert!(
+        !scenario.old_generation_is_present(),
+        "the second body removes the old generation exactly once"
+    );
+}
+
+#[test]
+fn trapped_exit_waits_for_soft_purge_barrier_then_converts_before_resume() {
+    let mut scenario = Scenario::new();
+    let module_term = Term::atom_indexed(scenario.module_name.clone());
+    let driver = scenario.start_driver("check_trap_exit", vec![module_term.clone()]);
+    scenario.drive_caller_until_scan_parked(&driver);
+
+    let routed =
+        scenario.schedulers[HOLDER_HOME].test_try_route_cross_sched(CrossSchedSignal::Exit {
+            target: driver.clone(),
+            from: scenario.holder.clone(),
+            reason: OwnedTerm::portable_atom(erly_symbols::Atom::known("boom")),
+            link_exit: false,
+            priority: false,
+        });
+    assert!(routed, "the exit reaches the trapped caller's exact home");
+    let _ = scenario.schedulers[CALLER_HOME].run_one();
+    let preserved = scenario.schedulers[CALLER_HOME]
+        .test_with_resident(&driver, |process| {
+            (
+                process.status.clone(),
+                process.flags.trap_exit,
+                process.has_pending_observable_exit(),
+                process.has_pending_fatal_exit(),
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.pending_purge_scan.is_some()),
+            )
+        })
+        .expect("the trapped exit cannot cancel the live purge barrier");
+    assert_eq!(
+        preserved,
+        (ProcessStatus::TrapWaiting, true, true, false, true),
+        "the real BEAM caller traps exits and keeps the nonfatal signal queued behind its scan"
+    );
+
+    let before = scenario.schedulers[HOLDER_HOME]
+        .test_with_resident(&scenario.holder, |process| process.reductions)
+        .expect("holder remains resident");
+    scenario.drive_holder_until_internal_cpc_served(before);
+    assert_eq!(
+        scenario.schedulers[HOLDER_HOME]
+            .test_with_resident(&scenario.holder, |process| process.reductions - before)
+            .expect("holder survives the observational CPC"),
+        2,
+        "the preserved exit must not replay the purge body or its current-PC scan"
+    );
+    let (reason, value) = scenario.drive_until_terminal(&driver);
+    assert!(
+        matches!(reason, SchedulerExitReason::Normal),
+        "the trap_exit caller survives its converted EXIT: {reason:?}"
+    );
+    assert_portable_atom(&value, "trapped_false");
+    assert!(!scenario.schedulers[CALLER_HOME].test_contains_resident(&driver));
+    assert!(scenario.old_generation_is_present());
+
+    let retry = scenario.run_driver("check", vec![module_term]);
+    assert_portable_atom(&retry, "false");
+}

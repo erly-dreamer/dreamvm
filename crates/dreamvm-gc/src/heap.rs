@@ -299,8 +299,9 @@ use dreamvm_term::{
     PreparedOwnedTermImportBatch, PreparedOwnedTermTermBuild, PreparedTermBuild,
     PreparedTermBuildPlan, RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
     RegionSetCollectionKind, RegionSetCollectionRejection, RegionSetDetachedMailboxCohort,
-    RegionSetDetachedMessageCommit, RegionSetFragmentDetachRejection,
-    RegionSetFragmentDetachReport, RegionSetFragmentInstallFailure, RegionSetFragmentInstallReport,
+    RegionSetDetachedMessageCommit, RegionSetDetachedTermDetachRejection,
+    RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
+    RegionSetFragmentInstallFailure, RegionSetFragmentInstallReport,
     RegionSetFragmentInstallVHeapBase, RegionSetModuleLiteralTermBuildCommit,
     RegionSetOwnedTermTermBuildCommit, RegionSetOwner, RegionSetOwnerBuildRejection,
     RegionSetPersistentMapPairFailure, RegionSetPersistentMapSnapshotCheckpoint,
@@ -362,6 +363,31 @@ pub enum ProcessOwnedTermDetachFailure {
         /// Number of immutable roots published by the consumed Fragment.
         observed: usize,
     },
+}
+
+/// Why one process-owned value could not become a move-only detached value.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ProcessDetachedTermDetachFailure {
+    /// RegionSet classification or inverse copy rejected before publication.
+    Detach(RegionSetDetachedTermDetachRejection),
+}
+
+/// Why one prepared resident build could not publish a detached result.
+///
+/// `Build` is a prepublication rejection: every admitted source root remains
+/// available for retry. `Detach` follows the resident owner swap but still
+/// precedes reply publication; callers must contain it as a fatal target-side
+/// settlement rather than retrying an unrooted constructed result.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ProcessDetachedTermBuildFailure {
+    /// Direct construction rejected before replacing the resident owner.
+    Build(RegionSetTermBuildRejection),
+    /// The committed resident result could not enter detached ownership.
+    Detach(RegionSetDetachedTermDetachRejection),
 }
 
 /// Why one tuple child could not become an immutable owner.
@@ -799,6 +825,22 @@ impl ProcessTermScope<'_> {
             .with_owner_term_ref_pair(left, right, read)
     }
 
+    /// Lend one retained build pin beside one current-process word.
+    ///
+    /// The pin stays opaque and remains available for the eventual atomic
+    /// build. This purpose-specific read is the process-info dictionary lookup
+    /// seam for list-form and direct keys.
+    pub fn with_pinned_term_ref_pair<R>(
+        &mut self,
+        pinned: &RegionSetPinnedTerm,
+        sibling: ExecutionWord,
+        read: impl for<'view> FnOnce(RegionSetTermRef<'view>, RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, RegionSetTermRefRejection> {
+        self.heap
+            .region_set
+            .with_owner_pinned_term_ref_pair(pinned, sibling, read)
+    }
+
     /// Capture one lexical resident value for this call's terminal build.
     ///
     /// The returned pin is opaque, move-only, and accepted only by
@@ -1007,6 +1049,22 @@ impl ProcessTermScope<'_> {
                     .ok_or(ProcessOwnedTermDetachFailure::RootCardinality { observed })
             }
         }
+    }
+
+    /// Detach one exact process-owned value into a move-only result.
+    ///
+    /// Classification, immediate minting, unique Fragment construction, and
+    /// exact-one root selection remain below this process scope. No raw word,
+    /// storage coordinate, or shared owner crosses the boundary.
+    pub fn detach_term(
+        &mut self,
+        lease: &SchedulerTermLease,
+        root: ExecutionWord,
+    ) -> Result<DetachedTerm, ProcessDetachedTermDetachFailure> {
+        self.heap
+            .region_set
+            .detach_term(lease, root)
+            .map_err(ProcessDetachedTermDetachFailure::Detach)
     }
 
     /// Detach one tuple child without exposing its execution word.
@@ -3103,6 +3161,67 @@ impl ProcessRegionTermBuilder<'_, '_> {
             retirement_incident: commit.retirement_incident,
         })
     }
+
+    /// Construct one result and immediately transfer it to detached ownership.
+    ///
+    /// The built word never crosses this lower transaction as a raw word or an
+    /// intermediate [`ProcessBuiltTerm`]. Complete-root rewrites and heap
+    /// policy publication happen exactly once under the admitted inventory and
+    /// scheduler lease. Reply publication remains the caller's later terminal.
+    ///
+    /// # Errors
+    ///
+    /// A `Build` rejection is source-conserving and retryable. A `Detach`
+    /// rejection happens after the resident owner swap and therefore requires
+    /// fatal containment by the scheduler; no detached result was published.
+    pub fn build_detached(
+        self,
+    ) -> Result<(DetachedTerm, usize, usize, bool), ProcessDetachedTermBuildFailure> {
+        let Self {
+            heap,
+            lease,
+            mut roots,
+            root_words,
+            prepared,
+            _thread_bound: _,
+        } = self;
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: heap.bin_vheap,
+            old_binary_words: heap.bin_old_vheap,
+        };
+        let prior_bin_vheap_size = heap.bin_vheap_sz;
+        let prior_bin_old_vheap_size = heap.bin_old_vheap_sz;
+        let prior_min_bin_vheap_size = heap.min_bin_vheap_size;
+        let commit = heap
+            .region_set
+            .install_prepared_term_build(lease, root_words, base, prepared)
+            .map_err(ProcessDetachedTermBuildFailure::Build)?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            let complete_root_count = roots.len();
+            debug_assert!(rewritten.len() >= complete_root_count);
+            for (slot, word) in roots
+                .slots_mut()
+                .zip(rewritten.iter().take(complete_root_count).copied())
+            {
+                **slot = word;
+            }
+        }
+        heap.bin_vheap = commit.replacement_young_binary_words;
+        heap.bin_vheap_sz = prior_bin_vheap_size;
+        heap.bin_old_vheap = commit.replacement_old_binary_words;
+        heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
+        heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        let detached = heap
+            .region_set
+            .detach_term(lease, commit.exported_root)
+            .map_err(ProcessDetachedTermBuildFailure::Detach)?;
+        Ok((
+            detached,
+            commit.constructed_objects,
+            commit.constructed_words,
+            commit.retirement_incident,
+        ))
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3561,6 +3680,47 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
             report: commit.report,
             retirement_incident: commit.retirement_incident,
         })
+    }
+
+    /// Install one detached value and return its opaque unpublished result.
+    ///
+    /// This purpose-specific trap-resume terminal keeps the installed execution
+    /// word below the process heap boundary. The scheduler may consume the
+    /// returned [`ProcessBuiltTerm`] only through its private result partition.
+    pub fn install_prepared_detached_term_built(
+        mut self,
+        detached: DetachedTerm,
+    ) -> Result<
+        (ProcessBuiltTerm, ProcessRegionFragmentInstallCommit),
+        RegionSetFragmentInstallFailure,
+    > {
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: self.heap.bin_vheap,
+            old_binary_words: self.heap.bin_old_vheap,
+        };
+        let commit = self.heap.region_set.install_detached_term(
+            self.lease,
+            self.root_words,
+            detached,
+            base,
+        )?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            for (slot, word) in self.roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+        }
+        self.heap.bin_vheap = commit.report.replacement_young_binary_words;
+        self.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        Ok((
+            ProcessBuiltTerm {
+                word: commit.exported_root,
+                _thread_bound: core::marker::PhantomData,
+            },
+            ProcessRegionFragmentInstallCommit {
+                report: commit.report,
+                retirement_incident: commit.retirement_incident,
+            },
+        ))
     }
 
     /// Consume one unique Fragment and atomically install all declared roots.

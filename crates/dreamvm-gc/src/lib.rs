@@ -133,7 +133,8 @@ pub use heap::{
 pub use heap::{
     OwnedTermFanout, OwnedTermFanoutIntoIter, ProcessBuiltTerm, ProcessBuiltTermCohort,
     ProcessBuiltTermCohortIter, ProcessBuiltTupleProjectionRejection, ProcessDetachedIoReplyShape,
-    ProcessDetachedMessageRootBatch, ProcessOwnedTermCohortDetachFailure,
+    ProcessDetachedMessageRootBatch, ProcessDetachedTermBuildFailure,
+    ProcessDetachedTermDetachFailure, ProcessOwnedTermCohortDetachFailure,
     ProcessOwnedTermDetachFailure, ProcessOwnedTermFanoutDetachFailure,
     ProcessOwnedTupleElementDetachFailure, ProcessRegionCollectionFailure,
     ProcessRegionFragmentInstallCommit, ProcessRegionFragmentInstallPreparationFailure,

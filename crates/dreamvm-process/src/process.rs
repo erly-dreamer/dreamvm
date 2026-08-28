@@ -694,37 +694,30 @@ impl PendingApplyFun {
     }
 }
 
-/// A parked cross-process introspection request.
+/// One admitted introspection request at its target serve point.
 ///
-/// `process_info(OtherPid, Key)` for a snapshot key (`current_stacktrace`, ...)
-/// cannot be answered where it is requested: the value lives in the *target's*
-/// execution state (`call_stack` / `pdict` / `ip`), reachable only while
-/// the interpreter runs the target's slot. So the requester parks one of these
-/// onto the target `Process` (this field's vec) and traps; the interpreter
-/// drains it at the target's next slot, snapshots the target's own execution
-/// state via the SAME `process_info_self_exec_state` builder the self-case
-/// uses, and delivers the result through [`Self::reply`].
+/// The target retains this request until its owning scheduler can observe the
+/// exact running, parked, or taskless holder. Under the selected heap, lexical
+/// BIF completion publishes one stable resident signal whose prepared reply
+/// defaults to `undefined`; admission saves the target's request-position
+/// status, while lexical self-inspection instead preserves OTP's `running`
+/// observation across the trap transport. Caller ingress alone completes the
+/// typed wait. The default heap retains its existing local or raw
+/// cross-scheduler request and reply-cell transport.
 ///
-/// This is the cross-process sibling of [`PendingApplyFun`] /
-/// `pending_pdict_writes`: a layer-6 `Process` field the layer-7 interpreter
-/// drains at a yield-safe slot point.
-///
-/// # N=1 vs N>1
-///
-/// At N=1 the requester's `process_info` BIF (running on the same scheduler)
-/// parks this directly onto the local target -- the cross-scheduler inbox hop
-/// is elided (the routing function returns `SchedulerId::FIRST` for every pid).
-/// At N>1 the drain of `CrossSchedSignal::IntrospectRequest` creates the parked
-/// entry on the target's scheduler, and the reply routes back via a mailbox
-/// internal reply signal; the `reply` cell is the same-scheduler transport.
+/// In both configurations this layer-6 holder keeps the request discoverable
+/// until the layer-7 target service either prepares the complete result or
+/// owner exit selects the dead-target fallback.
 #[derive(Debug)]
 pub struct PendingIntrospect {
     /// The process that gets the reply (the trapped requester). Carried for the
     /// N>1 reply-routing (mailbox `{req_ref, Result}` via `table.send`); unused
     /// on the N=1 fast path, where `reply` is the transport.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub requester: Pid,
     /// Correlates the reply to the requester's trapped `process_info` BIF (the
     /// N>1 mailbox `{req_ref, Result}` tag; the N=1 path resolves via `reply`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub req_ref: dreamvm_term::Ref,
     /// Which snapshot keys to compute.
     pub items: dreamvm_resources::cross_sched::IntrospectItems,
@@ -732,28 +725,91 @@ pub struct PendingIntrospect {
     /// clone and polls it; the serve point fills it via `reply.deliver(result)`.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub reply: dreamvm_resources::cross_sched::IntrospectReply,
-    /// Move-only selected reply cell retained by the target request.
+    /// Allocation-complete selected caller reply retained by the target.
+    ///
+    /// The fence defaults to OTP's `undefined` dead-target result. Successful
+    /// service replaces it with one move-only `DetachedTerm` immediately
+    /// before publishing through the requester's stable producer.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub reply: IntrospectReplyCell,
+    pub reply: crate::PreparedResidentSignalDelivery,
+    /// Target lifecycle class selected for the request snapshot.
+    ///
+    /// Scheduler service may temporarily run a waiting target under system
+    /// authority. Retaining this scalar prevents that implementation state
+    /// from changing OTP's request-for-other `status` result. A lexical self
+    /// request instead installs `Running` before target ingress can observe
+    /// the caller's transport-induced trap state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub observed_status: Option<ProcessStatus>,
 }
 
 impl PendingIntrospect {
+    /// Select the successful result and split its completion from the retained
+    /// request source.
+    ///
+    /// The caller must restore every resident lease and producer lock before
+    /// retiring `source` and attempting `reply`. This ordering makes a hostile
+    /// resource destructor a contained postcommit incident, while the common
+    /// terminal still attempts the already selected reply exactly once.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn select_result(
+        self,
+        result: dreamvm_term::DetachedTerm,
+    ) -> (
+        crate::PreparedResidentSignalDelivery,
+        crate::SelectedIntrospectSourceRetirement,
+    ) {
+        let Self {
+            items,
+            mut reply,
+            observed_status: _,
+        } = self;
+        reply.select_introspect_result(result);
+        crate::inbox::RetiredSelectedIntrospectRequest::new(reply, items).into_reply_and_source()
+    }
+
+    /// Split an unserved request's prepared default reply from its source.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retire_default(
+        self,
+    ) -> (
+        crate::PreparedResidentSignalDelivery,
+        crate::SelectedIntrospectSourceRetirement,
+    ) {
+        let Self {
+            items,
+            reply,
+            observed_status: _,
+        } = self;
+        crate::inbox::RetiredSelectedIntrospectRequest::new(reply, items).into_reply_and_source()
+    }
+
     /// Compile-time ownership contract for a parked introspection request.
     /// The reply cell's payload is detached by its owning transport type.
     fn assert_gc_field_contract(&self) {
         let Self {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             requester,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             req_ref,
             items,
             reply,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            observed_status,
         } = self;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Pid = requester;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &DreamRef = req_ref;
         let _: &dreamvm_resources::cross_sched::IntrospectItems = items;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &dreamvm_resources::cross_sched::IntrospectReply = reply;
         #[cfg(feature = "term-heap-kernel-migration")]
-        let _: &IntrospectReplyCell = reply;
+        let _: &crate::PreparedResidentSignalDelivery = reply;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<ProcessStatus> = observed_status;
         let _: fn(&dreamvm_resources::cross_sched::IntrospectItems) =
             dreamvm_resources::cross_sched::IntrospectItems::assert_detached_root_contract;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -837,6 +893,40 @@ pub struct PendingSystemCodeCheck {
     pub module: AtomIndex,
 }
 
+/// Rootless internal code check used by the selected purge coordinator.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct PendingInternalSystemCodeCheck {
+    /// Canonical system-task semantics executed by the target owner.
+    pub kind: SystemTaskKind,
+    /// Allocation-complete caller-ingress completion retained through service.
+    pub reply: crate::PreparedResidentSignalDelivery,
+    /// Public CPC requests accepted before this request in the same FIFO.
+    pub(crate) public_predecessors: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingInternalSystemCodeCheck {
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            kind,
+            reply,
+            public_predecessors,
+        } = self;
+        let _: &SystemTaskKind = kind;
+        let _: &crate::PreparedResidentSignalDelivery = reply;
+        let _: &usize = public_predecessors;
+    }
+
+    /// Number of public CPC requests that precede this internal request.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn public_predecessors(&self) -> usize {
+        self.public_predecessors
+    }
+}
+
 impl PendingSystemCodeCheck {
     /// Compile-time ownership contract for deferred code-check metadata.
     fn assert_gc_field_contract(&self) {
@@ -880,18 +970,19 @@ pub struct SelectedPendingSystemTask {
 /// its own layer-7 `ProcessImpl`, reachable only when that process runs its own
 /// slot. So the purge BIF parks a `CheckProcessCode` request onto every
 /// candidate (the per-process `is_CP` frame scan), traps, and lets each target
-/// self-serve at its next slot. This struct -- parked on the orchestrator's
-/// `Process` -- holds the per-candidate reply cells so the trapped BIF can read
+/// self-serve at its next slot. This struct is parked on the orchestrator's
+/// `Process` and holds the per-candidate reply cells so the trapped BIF can read
 /// the collected boolean verdicts when it resumes, then act (refuse / remove /
 /// kill) with the scheduler context back in hand.
 ///
 /// The DREAM analogue of OTP's purge fan-out: OTP's `erts_code_purger` schedules
 /// an `ERTS_PSTT_CPC` system task on every process and collects the per-process
-/// verdicts before deciding (`erts_code_purger.erl::check_proc_code/4`). Because
-/// DREAM retains this state on the caller, the scheduler defers exits aimed at
-/// a hard-purge caller until completion and applies them before its next BEAM
-/// instruction. That gives the state the same effective lifetime as OTP's
-/// independent purger process.
+/// verdicts before deciding (`erts_code_purger.erl::check_proc_code/4`). DREAM
+/// retains this state on the caller. Under the selected transport, the
+/// scheduler defers trappable exits aimed at either a soft-scan waiter or a
+/// hard-purge victim batch until its current barrier completes, then applies
+/// them before the caller's next BEAM instruction. That gives the state the
+/// same effective lifetime as OTP's independent purger process.
 #[derive(Debug)]
 pub struct PendingPurgeScan {
     /// The module being purged. Re-read on resume to drive the code-server
@@ -917,9 +1008,12 @@ pub struct PendingPurgeScan {
     /// verdicts in its exact destination heap.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub replies: Vec<(Pid, dreamvm_resources::cross_sched::IntrospectReply)>,
-    /// Move-only selected reply cells for the exact candidate cohort.
+    /// Shared rootless selected wait handles for the exact candidate cohort.
+    ///
+    /// Clones observe one stable caller-ingress completion. The target request
+    /// retains the sole prepared producer and publishes one Boolean verdict.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub replies: Vec<(Pid, IntrospectReplyCell)>,
+    pub replies: Vec<(Pid, dreamvm_resources::ProcessLivenessWait)>,
     /// Hard-purge victim lifecycle state after the frame scan has completed.
     ///
     /// `None` while CPC replies are still being collected and for soft purge.
@@ -948,7 +1042,7 @@ impl PendingPurgeScan {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<(Pid, dreamvm_resources::cross_sched::IntrospectReply)> = replies;
         #[cfg(feature = "term-heap-kernel-migration")]
-        let _: &Vec<(Pid, IntrospectReplyCell)> = replies;
+        let _: &Vec<(Pid, dreamvm_resources::ProcessLivenessWait)> = replies;
         let _: &Option<PendingPurgeCompletion> = completion;
         let _: fn(&PendingPurgePurpose) = PendingPurgePurpose::assert_gc_field_contract;
         let _: fn(&PendingPurgeCompletion) = PendingPurgeCompletion::assert_gc_field_contract;
@@ -1139,6 +1233,100 @@ pub struct ProcessHeapObservation {
     pub minor_gcs: u16,
     pub fullsweep_after: u16,
     pub gc_info: GcInfoSnapshot,
+}
+
+/// Scalar and identity-only process-control snapshot for selected process_info.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct SelectedProcessInfoSnapshot {
+    pub pid: Pid,
+    pub sensitive: bool,
+    pub links: Vec<Pid>,
+    pub monitors: Vec<OutgoingMonitorTarget>,
+    pub port_monitors: Vec<PortMonitorOut>,
+    pub priority: ProcessPriority,
+    pub trap_exit: bool,
+    pub status: SelectedProcessInfoStatus,
+    pub message_queue_len: usize,
+    pub heap_size: usize,
+    pub total_heap_size: usize,
+    pub reductions: u64,
+    pub memory_bytes: usize,
+    pub minor_gcs: u16,
+    pub fullsweep_after: u16,
+    pub min_heap_size: usize,
+    pub min_bin_vheap_size: usize,
+    pub max_heap_size: Option<usize>,
+    pub max_heap_size_kill: bool,
+    pub max_heap_size_error_logger: bool,
+    pub max_heap_size_include_shared_binaries: bool,
+    pub error_handler: Option<AtomIndex>,
+    pub initial_call: Option<(AtomIndex, AtomIndex, u32)>,
+    pub monitored_by: Vec<Pid>,
+    pub save_calls_enabled: bool,
+    pub last_calls: Vec<(AtomIndex, AtomIndex, u32)>,
+    pub group_leader: Option<Pid>,
+    pub trace_flags: u32,
+    pub min_bin_vheap_current: usize,
+    pub message_queue_data_off_heap: bool,
+    pub parent: Option<Pid>,
+    pub async_dist: bool,
+    pub gc_info: GcInfoSnapshot,
+}
+
+/// Target-local selected sequential-trace snapshot with one pinned label.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct SelectedProcessInfoSeqTraceSnapshot {
+    pub label_pin: usize,
+    pub flags: i64,
+    pub serial: i64,
+    pub sender: Pid,
+    pub last_count: i64,
+}
+
+/// One-shot publication partition for a taskless introspection source.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedTasklessIntrospectSourcePartition<'slot> {
+    slot: &'slot mut ExecutionWord,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedTasklessIntrospectSourcePartition<'_> {
+    /// Publish one opaque imported value into the pre-counted holder.
+    pub fn publish(self, built: dreamvm_gc::ProcessBuiltTerm) {
+        built.publish_into(self.slot);
+    }
+}
+
+/// Stable OTP-visible lifecycle class captured without cloning exit reasons.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedProcessInfoStatus {
+    Runnable,
+    Running,
+    Waiting,
+    Suspended,
+    Exiting,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedProcessInfoStatus {
+    fn from_process_status(status: &ProcessStatus) -> Self {
+        match status {
+            ProcessStatus::Created | ProcessStatus::Runnable => Self::Runnable,
+            ProcessStatus::Running => Self::Running,
+            ProcessStatus::Waiting | ProcessStatus::TrapWaiting | ProcessStatus::Hibernated => {
+                Self::Waiting
+            }
+            ProcessStatus::Suspended => Self::Suspended,
+            ProcessStatus::Exiting(_) | ProcessStatus::Exited => Self::Exiting,
+        }
+    }
 }
 
 impl ProcessHeapObservation {
@@ -2215,13 +2403,15 @@ pub type IoReplyCell = Arc<Mutex<Option<ResidentIoReply>>>;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub type IntrospectReplyCell = Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>;
 
-/// One cross-scheduler introspection reply rendezvous cell.
+/// One selected sibling-control reply rendezvous cell.
 ///
-/// The shared transport may be cloned, but the ready value has one move-only
-/// detached owner until the requester installs it in its exact heap.
+/// Selected process introspection uses its purpose-specific caller-ingress
+/// fence. This older registry remains only for sibling suspend, resume, and
+/// timer acknowledgements. Its ready value owns one immutable result recipe
+/// until the requester installs it in its exact heap.
 #[doc(hidden)]
 #[cfg(feature = "term-heap-kernel-migration")]
-pub type IntrospectReplyCell = Arc<Mutex<Option<DetachedTerm>>>;
+pub type IntrospectReplyCell = Arc<Mutex<Option<OwnedTerm>>>;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 impl MsgToken {
@@ -4147,11 +4337,32 @@ pub struct ProcessRareState {
     /// Kept cold so ordinary processes do not carry an empty `Vec`.
     pub pending_introspect: Vec<PendingIntrospect>,
 
+    /// Exact lifecycle holder recorded before selected introspection admission.
+    ///
+    /// This rootless scalar remains armed while a fallible pending-holder
+    /// reservation retries with the boxed request still in the Inbox. It lives
+    /// beside that rare request queue so ordinary processes pay no hot-record
+    /// footprint for introspection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_introspect_admission_status: Option<ProcessStatus>,
+
+    /// Taskless selected process-info request role imported into this process.
+    ///
+    /// A task-backed target uses the interpreter holder of the same purpose.
+    /// This cold process holder lets a Rust-side or ghost resident parse and
+    /// build arbitrary key/list roles under its exact taskless inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) resident_introspect_source: Option<ExecutionWord>,
+
     /// System-GC replies waiting for the scheduler to finish the collection.
     pub pending_system_gc: Vec<PendingSystemGc>,
 
     /// System-task code checks waiting for this process's interpreter slot.
     pub pending_system_code_checks: Vec<PendingSystemCodeCheck>,
+
+    /// Rootless selected purge checks waiting for this process's owner slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub pending_internal_system_code_checks: Vec<PendingInternalSystemCodeCheck>,
 
     /// The park state a suspended FIBER is waiting on across trap
     /// polls, or `None`. `Some` only on a fiber process (`flags.is_fiber`),
@@ -4206,8 +4417,14 @@ impl ProcessRareState {
             rand_state,
             pending_pdict_writes,
             pending_introspect,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_introspect_admission_status,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_introspect_source,
             pending_system_gc,
             pending_system_code_checks,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_internal_system_code_checks,
             fiber_park,
             fiber_wake_timer,
         } = self;
@@ -4251,8 +4468,14 @@ impl ProcessRareState {
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Vec<(ExecutionWord, ExecutionWord)> = pending_pdict_writes;
         let _: &Vec<PendingIntrospect> = pending_introspect;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<ProcessStatus> = selected_introspect_admission_status;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<ExecutionWord> = resident_introspect_source;
         let _: &Vec<PendingSystemGc> = pending_system_gc;
         let _: &Vec<PendingSystemCodeCheck> = pending_system_code_checks;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Vec<PendingInternalSystemCodeCheck> = pending_internal_system_code_checks;
         let _: &Option<FiberPark> = fiber_park;
         let _: &Option<DreamRef> = fiber_wake_timer;
 
@@ -4284,6 +4507,9 @@ impl ProcessRareState {
         let _: fn(&PendingIntrospect) = PendingIntrospect::assert_gc_field_contract;
         let _: fn(&PendingSystemGc) = PendingSystemGc::assert_gc_field_contract;
         let _: fn(&PendingSystemCodeCheck) = PendingSystemCodeCheck::assert_gc_field_contract;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: fn(&PendingInternalSystemCodeCheck) =
+            PendingInternalSystemCodeCheck::assert_gc_field_contract;
         let _: fn(&FiberPark) = FiberPark::assert_gc_field_contract;
     }
 
@@ -4318,8 +4544,14 @@ impl ProcessRareState {
             rand_state: None,
             pending_pdict_writes: Vec::new(),
             pending_introspect: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_introspect_admission_status: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_introspect_source: None,
             pending_system_gc: Vec::new(),
             pending_system_code_checks: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_internal_system_code_checks: Vec::new(),
             fiber_park: None,
             fiber_wake_timer: None,
         }
@@ -4726,11 +4958,13 @@ pub enum ProcessExecutionRootKind {
     IoOption,
     /// Arbitrary reason parked for one scheduler owner-exit retry.
     PendingOwnerExitReason,
+    /// Imported source for one taskless selected introspection request.
+    ResidentIntrospectSource,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessExecutionRootKind {
-    const COUNT: usize = 16;
+    const COUNT: usize = 17;
 
     const fn ordinal(self) -> usize {
         match self {
@@ -4750,6 +4984,7 @@ impl ProcessExecutionRootKind {
             Self::PendingProcessDictionaryValue => 13,
             Self::IoOption => 14,
             Self::PendingOwnerExitReason => 15,
+            Self::ResidentIntrospectSource => 16,
         }
     }
 }
@@ -5053,6 +5288,217 @@ impl PreparedResidentSeqTraceExit {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl Process {
+    /// Capture the process-control half of one selected process-info answer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_process_info_snapshot(
+        &self,
+        heap: dreamvm_gc::ProcessHeapObservation,
+    ) -> SelectedProcessInfoSnapshot {
+        self.selected_process_info_snapshot_at(heap, &self.status)
+    }
+
+    /// Capture process-control state using the request-position lifecycle.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_process_info_snapshot_at(
+        &self,
+        heap: dreamvm_gc::ProcessHeapObservation,
+        observed_status: &ProcessStatus,
+    ) -> SelectedProcessInfoSnapshot {
+        let rare = self.rare_opt();
+        let status = SelectedProcessInfoStatus::from_process_status(observed_status);
+        SelectedProcessInfoSnapshot {
+            pid: self.pid.clone(),
+            sensitive: self.flags.sensitive,
+            links: rare
+                .map(|rare| rare.links.sorted_values())
+                .unwrap_or_default(),
+            monitors: rare
+                .map(|rare| rare.monitors_out.values().cloned().collect())
+                .unwrap_or_default(),
+            port_monitors: rare
+                .map(|rare| rare.port_monitors_out.values().cloned().collect())
+                .unwrap_or_default(),
+            priority: self.flags.priority,
+            trap_exit: self.flags.trap_exit,
+            status,
+            message_queue_len: self.inbox.message_len(),
+            heap_size: heap.young_limit,
+            total_heap_size: heap.young_limit.saturating_add(heap.old_limit),
+            reductions: self.reductions,
+            memory_bytes: heap
+                .young_limit
+                .saturating_add(heap.old_limit)
+                .saturating_mul(core::mem::size_of::<usize>())
+                .saturating_add(self.inbox.message_len().saturating_mul(8)),
+            minor_gcs: heap.minor_gcs,
+            fullsweep_after: heap.max_minor_gcs,
+            min_heap_size: self.flags.min_heap_size,
+            min_bin_vheap_size: self.flags.min_bin_vheap_size,
+            max_heap_size: self.flags.max_heap_size,
+            max_heap_size_kill: self.flags.max_heap_size_kill,
+            max_heap_size_error_logger: self.flags.max_heap_size_error_logger,
+            // DREAM does not yet charge shared binaries to this bound, matching
+            // the false flag returned by the default process-info authority.
+            max_heap_size_include_shared_binaries: false,
+            error_handler: self.flags.error_handler.clone(),
+            initial_call: self.initial_call.clone(),
+            monitored_by: rare
+                .map(|rare| rare.monitors_in.values().cloned().collect())
+                .unwrap_or_default(),
+            save_calls_enabled: self.flags.save_calls_depth.is_some(),
+            last_calls: rare
+                .map(|rare| rare.last_calls.iter().cloned().collect())
+                .unwrap_or_default(),
+            group_leader: self.group_leader.clone(),
+            trace_flags: self.flags.trace_flags,
+            min_bin_vheap_current: heap.bin_vheap_size,
+            message_queue_data_off_heap: self.flags.message_queue_data_off_heap,
+            parent: self.parent.clone(),
+            async_dist: self.flags.async_dist,
+            gc_info: GcInfoSnapshot::from_gc(heap),
+        }
+    }
+
+    /// Pin the exact mailbox payloads and active sequential-trace label needed
+    /// by one selected process-info result plan.
+    ///
+    /// The caller supplies the ordinal base already occupied by request and
+    /// interpreter pins. Traversal follows the process's authoritative holder
+    /// visitor, so signal payloads and per-message trace labels cannot leak
+    /// into the OTP `messages` result.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_process_info_pins(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        ordinal_base: usize,
+        include_messages: bool,
+        include_seq_trace: bool,
+    ) -> Result<
+        (
+            Vec<dreamvm_term::RegionSetPinnedTerm>,
+            Vec<usize>,
+            Option<SelectedProcessInfoSeqTraceSnapshot>,
+        ),
+        (),
+    > {
+        let message_count = if include_messages {
+            self.inbox.resident_root_counts().0
+        } else {
+            0
+        };
+        let mut pins = Vec::new();
+        pins.try_reserve_exact(message_count + usize::from(include_seq_trace))
+            .map_err(|_| ())?;
+        let mut message_pins = Vec::new();
+        message_pins
+            .try_reserve_exact(message_count)
+            .map_err(|_| ())?;
+        if include_messages {
+            self.inbox.visit_roots_mut(|kind, slot| {
+                if kind == crate::InboxRootKind::Message {
+                    let ordinal = ordinal_base + pins.len();
+                    let pin = scope
+                        .with_term_ref(*slot, |value| {
+                            dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+                        })
+                        .expect("a complete process holder visitor yields an owner-valid word")
+                        .expect("a validated process holder remains pinnable");
+                    pins.push(pin);
+                    message_pins.push(ordinal);
+                }
+            });
+        }
+        let seq_trace = if include_seq_trace {
+            self.flags.seq_trace_token.as_ref().map(|token| {
+                let label_pin = ordinal_base + pins.len();
+                let pin = scope
+                    .with_term_ref(token.label, |value| {
+                        dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+                    })
+                    .expect("the active sequential-trace label is owner-valid")
+                    .expect("a validated sequential-trace label remains pinnable");
+                pins.push(pin);
+                let (flags, serial, sender, last_count) =
+                    token.metadata.selected_introspect_parts(self.pid.clone());
+                SelectedProcessInfoSeqTraceSnapshot {
+                    label_pin,
+                    flags,
+                    serial,
+                    sender,
+                    last_count,
+                }
+            })
+        } else {
+            None
+        };
+        Ok((pins, message_pins, seq_trace))
+    }
+
+    /// Install the pre-counted nil placeholder for one taskless request role.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn begin_selected_taskless_introspect_source(
+        &mut self,
+        nil: ExecutionWord,
+    ) -> Result<(), ()> {
+        let source = &mut self.rare_mut().resident_introspect_source;
+        if source.is_some() {
+            return Err(());
+        }
+        *source = Some(nil);
+        Ok(())
+    }
+
+    /// Whether the taskless request-role holder is already populated.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn has_selected_taskless_introspect_source(&self) -> bool {
+        self.rare_opt()
+            .is_some_and(|rare| rare.resident_introspect_source.is_some())
+    }
+
+    /// Mint the sole postcommit partition for the taskless source holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_taskless_introspect_source_partition(
+        &mut self,
+    ) -> Result<SelectedTasklessIntrospectSourcePartition<'_>, ()> {
+        let slot = self
+            .rare_mut()
+            .resident_introspect_source
+            .as_mut()
+            .ok_or(())?;
+        Ok(SelectedTasklessIntrospectSourcePartition { slot })
+    }
+
+    /// Lend the imported taskless request role for one lexical read.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_selected_taskless_introspect_source<R>(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        read: impl for<'view> FnOnce(dreamvm_term::RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, dreamvm_term::RegionSetTermRefRejection> {
+        let source = self
+            .rare_opt()
+            .and_then(|rare| rare.resident_introspect_source)
+            .ok_or(dreamvm_term::RegionSetTermRefRejection::NonValue)?;
+        scope.with_term_ref(source, read)
+    }
+
+    /// Retire the taskless imported source after reply preparation or exit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn clear_selected_taskless_introspect_source(&mut self) {
+        if let Some(rare) = self.rare_opt_mut() {
+            rare.resident_introspect_source = None;
+        }
+    }
+
     /// Reserve and validate one rootless native stable-producer front.
     #[doc(hidden)]
     pub fn prepare_running_rootless_resident_inbox<'drain, 'producer>(
@@ -5104,10 +5550,29 @@ impl Process {
         self.inbox.prepare_selected_exit_system_tasks()
     }
 
+    /// Preflight mixed queued request publication in target arrival order.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_exit_reply_order(
+        &self,
+    ) -> Result<Vec<crate::inbox::SelectedQueuedExitReplyOrder>, std::collections::TryReserveError>
+    {
+        self.inbox.prepare_selected_exit_reply_order()
+    }
+
     /// Preflight the exact queued ordered-liveness request count.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn prepare_selected_exit_process_liveness_count(&self) -> usize {
         self.inbox.prepare_selected_exit_process_liveness_count()
+    }
+
+    /// Preflight queued and already-folded selected introspection requests.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_exit_introspect_counts(&self) -> (usize, usize) {
+        let queued = self.inbox.prepare_selected_exit_introspect_count();
+        let pending = self
+            .rare_opt()
+            .map_or(0, |rare| rare.pending_introspect.len());
+        (queued, pending)
     }
 
     /// Commit the exact preflighted queued relationship suffix.
@@ -5133,11 +5598,56 @@ impl Process {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn commit_selected_exit_process_liveness(
         &mut self,
-        expected: usize,
+        queued: usize,
+        pending_internal: usize,
         replies: &mut Vec<crate::PreparedResidentSignalDelivery>,
+        internal_system_tasks: &mut Vec<PendingInternalSystemCodeCheck>,
     ) {
+        let initial_internal = internal_system_tasks.len();
+        let observed = self
+            .rare_opt()
+            .map_or(0, |rare| rare.pending_internal_system_code_checks.len());
+        assert_eq!(
+            observed, pending_internal,
+            "selected exit commits the exact pending internal code-check census"
+        );
+        if pending_internal != 0 {
+            let rare = self.rare_mut();
+            internal_system_tasks.extend(std::mem::take(
+                &mut rare.pending_internal_system_code_checks,
+            ));
+        }
+        assert_eq!(
+            internal_system_tasks.len() - initial_internal,
+            pending_internal,
+            "selected exit removes every pending internal code check exactly once"
+        );
         self.inbox
-            .commit_selected_exit_process_liveness(expected, replies);
+            .commit_selected_exit_process_liveness(queued, replies);
+    }
+
+    /// Move queued and already-folded selected introspection requests into
+    /// their default-`undefined` stable caller replies.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_selected_exit_introspect(
+        &mut self,
+        queued: usize,
+        pending: usize,
+        retired: &mut Vec<crate::inbox::RetiredSelectedIntrospectRequest>,
+    ) {
+        self.inbox.commit_selected_exit_introspect(queued, retired);
+        let initial_pending = retired.len();
+        if pending != 0 {
+            let rare = self.rare_mut();
+            retired.extend(rare.pending_introspect.drain(..).map(|request| {
+                crate::inbox::RetiredSelectedIntrospectRequest::new(request.reply, request.items)
+            }));
+        }
+        assert_eq!(
+            retired.len() - initial_pending,
+            pending,
+            "selected exit removes every folded introspection request exactly once"
+        );
     }
 
     /// Reserve and validate one selected stable-producer front.
@@ -5407,6 +5917,10 @@ impl Process {
                 ProcessExecutionRootKind::PendingSystemCodeCheckRequestId,
                 rare.pending_system_code_checks.len(),
             );
+            counts.set(
+                ProcessExecutionRootKind::ResidentIntrospectSource,
+                usize::from(rare.resident_introspect_source.is_some()),
+            );
         }
         counts.set(
             ProcessExecutionRootKind::PendingOwnerExitReason,
@@ -5534,6 +6048,10 @@ impl Process {
             for value in rare.io_opts.values_mut() {
                 visit(ProcessExecutionRootKind::IoOption, value);
                 visited.increment(ProcessExecutionRootKind::IoOption);
+            }
+            if let Some(source) = rare.resident_introspect_source.as_mut() {
+                visit(ProcessExecutionRootKind::ResidentIntrospectSource, source);
+                visited.increment(ProcessExecutionRootKind::ResidentIntrospectSource);
             }
             for request in &mut rare.pending_system_gc {
                 visit(
@@ -6314,6 +6832,110 @@ impl Process {
             .is_none_or(|r| r.pending_introspect.is_empty())
     }
 
+    /// Whether the oldest request interrupted executable target work.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn pending_selected_introspect_requires_resume(&self) -> bool {
+        self.rare_opt()
+            .and_then(|rare| rare.pending_introspect.first())
+            .and_then(|request| request.observed_status.as_ref())
+            .is_some_and(|status| {
+                matches!(
+                    status,
+                    ProcessStatus::Created | ProcessStatus::Runnable | ProcessStatus::Running
+                )
+            })
+    }
+
+    /// Exact lifecycle holder observed when the oldest request was admitted.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn pending_selected_introspect_observed_status(&self) -> Option<ProcessStatus> {
+        self.rare_opt()
+            .and_then(|rare| rare.pending_introspect.first())
+            .and_then(|request| request.observed_status.clone())
+    }
+
+    /// Whether the next drainable ordinary signal is process introspection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn next_signal_is_selected_introspect_request(&self) -> bool {
+        self.inbox.next_signal_is_selected_introspect_request()
+    }
+
+    /// Whether the next drainable signal is an internal canonical system task.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn next_signal_is_selected_internal_system_task(&self) -> bool {
+        self.inbox.next_signal_is_selected_internal_system_task()
+    }
+
+    /// Reserve one internal CPC holder while its boxed signal remains installed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_internal_system_task(
+        &mut self,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.rare_mut()
+            .pending_internal_system_code_checks
+            .try_reserve(1)
+    }
+
+    /// Move the preclassified internal CPC into its pre-reserved holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_next_selected_internal_system_task(&mut self) -> bool {
+        let Some((kind, reply)) = self.inbox.take_next_selected_internal_system_task() else {
+            return false;
+        };
+        self.push_pending_internal_system_code_check(PendingInternalSystemCodeCheck {
+            kind,
+            reply,
+            public_predecessors: usize::MAX,
+        });
+        true
+    }
+
+    /// Arm the rootless request-position status before fallible admission.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_introspect_admission_status(&mut self) {
+        let status = self.status.clone();
+        let rare = self.rare_mut();
+        if rare.selected_introspect_admission_status.is_none() {
+            rare.selected_introspect_admission_status = Some(status);
+        }
+    }
+
+    /// Reserve one pending introspection slot while its boxed signal remains.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_pending_introspect(
+        &mut self,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.pending_introspect_mut().try_reserve(1)
+    }
+
+    /// Move the preclassified request into its pre-reserved pending slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_next_selected_introspect_request(&mut self) -> bool {
+        let observed_status = self
+            .rare_opt_mut()
+            .and_then(|rare| rare.selected_introspect_admission_status.take())
+            .unwrap_or_else(|| self.status.clone());
+        let Some(mut request) = self.inbox.take_next_selected_introspect_request() else {
+            return false;
+        };
+        request.observed_status.get_or_insert(observed_status);
+        self.pending_introspect_mut().push(request);
+        true
+    }
+
     /// Drain parked introspection requests without materialising the cold
     /// cluster when none were ever queued.
     pub fn drain_pending_introspect(&mut self) -> Vec<PendingIntrospect> {
@@ -6384,7 +7006,23 @@ impl Process {
     #[doc(hidden)]
     pub fn has_pending_selected_system_tasks(&self) -> bool {
         self.rare_opt().is_some_and(|rare| {
-            !rare.pending_system_gc.is_empty() || !rare.pending_system_code_checks.is_empty()
+            !rare.pending_system_gc.is_empty()
+                || !rare.pending_system_code_checks.is_empty()
+                || !rare.pending_internal_system_code_checks.is_empty()
+                || !rare.pending_introspect.is_empty()
+        })
+    }
+
+    /// Whether selected introspection ingress awaits off-slot owner folding.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn has_pending_selected_introspect_signal(&self) -> bool {
+        self.inbox.signal_iter().any(|signal| {
+            matches!(
+                signal,
+                Signal::IntrospectRequest { .. } | Signal::IntrospectReply { .. }
+            )
         })
     }
 
@@ -6441,8 +7079,17 @@ impl Process {
 
     /// Whether the process has code checks waiting for its interpreter slot.
     pub fn has_pending_system_code_checks(&self) -> bool {
-        self.rare_opt()
-            .is_some_and(|r| !r.pending_system_code_checks.is_empty())
+        self.rare_opt().is_some_and(|r| {
+            let public = !r.pending_system_code_checks.is_empty();
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                public || !r.pending_internal_system_code_checks.is_empty()
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                public
+            }
+        })
     }
 
     /// Drain code checks at the target-owned interpreter serve point.
@@ -6450,6 +7097,61 @@ impl Process {
         self.rare_opt_mut().map_or_else(Vec::new, |r| {
             r.pending_system_code_checks.drain(..).collect()
         })
+    }
+
+    /// Queue one rootless internal code check for owner-local service.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn push_pending_internal_system_code_check(
+        &mut self,
+        mut request: PendingInternalSystemCodeCheck,
+    ) {
+        request.public_predecessors = self
+            .rare_opt()
+            .map_or(0, |rare| rare.pending_system_code_checks.len());
+        self.rare_mut()
+            .pending_internal_system_code_checks
+            .push(request);
+    }
+
+    /// Whether the selected purge coordinator has one unfinished code check.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn has_pending_internal_system_code_checks(&self) -> bool {
+        self.rare_opt()
+            .is_some_and(|rare| !rare.pending_internal_system_code_checks.is_empty())
+    }
+
+    /// Drain rootless internal code checks at the exact target serve point.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn drain_pending_internal_system_code_checks(
+        &mut self,
+    ) -> Vec<PendingInternalSystemCodeCheck> {
+        self.rare_opt_mut().map_or_else(Vec::new, |rare| {
+            std::mem::take(&mut rare.pending_internal_system_code_checks)
+        })
+    }
+
+    /// Snapshot canonical internal code-check modules before consuming replies.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_internal_system_code_check_modules(
+        &self,
+    ) -> Result<Vec<(AtomIndex, usize)>, std::collections::TryReserveError> {
+        let pending = self.rare_opt().map_or(&[][..], |rare| {
+            rare.pending_internal_system_code_checks.as_slice()
+        });
+        let mut modules = Vec::new();
+        modules.try_reserve_exact(pending.len())?;
+        for request in pending {
+            let SystemTaskKind::CheckProcessCode { module } = &request.kind else {
+                unreachable!("purge fanout admits only canonical code checks")
+            };
+            modules.push((module.clone(), request.public_predecessors));
+        }
+        Ok(modules)
     }
 
     /// Snapshot accepted selected code-check replies without removing roots.
@@ -7213,6 +7915,58 @@ mod migration_tests {
             result,
             Err(RegionSetOwnerBuildRejection::VmDomainMismatch)
         ));
+    }
+
+    #[test]
+    fn selected_introspect_status_maps_saved_parked_holders_to_otp_values() {
+        for status in [
+            ProcessStatus::Waiting,
+            ProcessStatus::TrapWaiting,
+            ProcessStatus::Hibernated,
+        ] {
+            assert!(matches!(
+                SelectedProcessInfoStatus::from_process_status(&status),
+                SelectedProcessInfoStatus::Waiting
+            ));
+        }
+        assert!(matches!(
+            SelectedProcessInfoStatus::from_process_status(&ProcessStatus::Suspended),
+            SelectedProcessInfoStatus::Suspended
+        ));
+        assert!(matches!(
+            SelectedProcessInfoStatus::from_process_status(&ProcessStatus::Running),
+            SelectedProcessInfoStatus::Running
+        ));
+    }
+
+    #[test]
+    fn selected_introspect_admission_keeps_the_first_request_position_status() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        assert!(process.rare_opt().is_none());
+        process.status = ProcessStatus::TrapWaiting;
+        process.prepare_selected_introspect_admission_status();
+        assert_eq!(
+            process
+                .rare_opt()
+                .and_then(|rare| rare.selected_introspect_admission_status.clone()),
+            Some(ProcessStatus::TrapWaiting)
+        );
+
+        process.status = ProcessStatus::Waiting;
+        process.prepare_selected_introspect_admission_status();
+        assert_eq!(
+            process
+                .rare_opt()
+                .and_then(|rare| rare.selected_introspect_admission_status.clone()),
+            Some(ProcessStatus::TrapWaiting),
+            "a retry must not replace the exact request-position holder"
+        );
+        assert_eq!(
+            process.execution_root_counts().total(),
+            0,
+            "the armed status is a classified rootless scalar"
+        );
     }
 
     #[test]

@@ -183,18 +183,22 @@ TrapCompletion::Resume(Box<dyn ResumeRecipe + Send>)
 ```
 
 `ResumeRecipe` owns typed `Send + 'static` plain data and may own exact detached
-resources, `OwnedTerm`, or `OwnedException`. Owned return and exception values
-remain inside that consuming recipe; they are not additional
+resources, `DetachedTerm`, `OwnedTerm`, or `OwnedException`. Return and
+exception values remain inside that consuming recipe; they are not additional
 `TrapCompletion` variants. The recipe consumes itself under
 `ResumeContext<'_>`. That context supplies one exact scheduler destination and
-can atomically return an owned value or prepared build, or raise one
-`OwnedException`. It cannot return or retain an `ExecutionWord`, `TermRef`,
-process heap, or root handle.
+can atomically return a detached value, an owned value, or a prepared build, or
+raise one `OwnedException`. It cannot return or retain an `ExecutionWord`,
+`TermRef`, process heap, or root handle.
 
-The selected-only `resume::return_owned` and `resume::raise_owned` adapters
-cover the common case where a worker already owns the complete return or
-exception cohort. Both use one private consuming recipe and delegate only to
-the matching `ResumeContext` terminal. They do not add another
+The selected-only `resume::return_detached`, `resume::return_owned`, and
+`resume::raise_owned` adapters cover the common cases where a producer already
+owns the exact move-only result, complete shared return cohort, or exception
+cohort. Each uses one private consuming recipe and delegates only to the
+matching `ResumeContext` terminal. The detached adapter reaches
+`ResumeDestination::install_return_detached_term`, whose scheduler consumer
+imports the value under the destination's complete root inventory without
+first promoting it to shared ownership. These adapters do not add another
 `TrapCompletion` arm.
 
 Rootless destination construction uses the sibling `resume::return_build`,

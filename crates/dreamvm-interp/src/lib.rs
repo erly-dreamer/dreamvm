@@ -1040,6 +1040,7 @@ impl InitArgs {
 pub struct RunningSlotContext {
     /// Whether this process had parked cross-process introspection work at
     /// schedule-in.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub pending_introspect: bool,
     /// Whether this process had system-task code checks waiting for its
     /// interpreter-owned execution state at schedule-in.
@@ -1057,7 +1058,11 @@ impl RunningSlotContext {
     /// Whether any scheduler-entry rare work is pending for this slot.
     #[inline]
     pub fn has_rare_entry_work(self) -> bool {
-        self.pending_introspect || self.pending_system_code_checks || self.pending_purge_scan
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let pending_introspect = self.pending_introspect;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let pending_introspect = false;
+        pending_introspect || self.pending_system_code_checks || self.pending_purge_scan
     }
 }
 
@@ -2656,6 +2661,44 @@ pub enum InterpError {
     #[error("resident stateless BIF dispatch failed: {0}")]
     StatelessBifDispatchFailed(#[source] ResidentStatelessBifFailure),
 
+    /// A selected introspection request could not reserve its pending holder.
+    ///
+    /// The boxed signal remains installed at its exact arrival slot and the
+    /// scheduler nominates the same resident for a bounded service retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("resident introspection request admission failed")]
+    ResidentIntrospectAdmissionFailed,
+
+    /// One selected internal system task could not reserve its pending holder.
+    ///
+    /// The boxed task remains installed at its exact arrival slot and the
+    /// scheduler nominates the same resident for a bounded service retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("resident internal system-task admission failed")]
+    ResidentInternalSystemTaskAdmissionFailed,
+
+    /// One selected internal system task moved into its pending holder.
+    ///
+    /// Signal folding stops at this exact FIFO position so target-owned service
+    /// completes the accepted task before a later public system task can enter
+    /// a different pending family and overtake it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("resident internal system task reached its service boundary")]
+    ResidentInternalSystemTaskServiceBoundary,
+
+    /// One selected introspection request moved into its pending holder.
+    ///
+    /// Stable ingress stopped at the request's exact FIFO position. The
+    /// scheduler services the target before dispatching another instruction or
+    /// redriving the untouched producer suffix.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("resident introspection request reached its service boundary")]
+    ResidentIntrospectServiceBoundary,
+
     /// Internal owner-resident mailbox construction yielded after one bounded
     /// slice. [`Dispatcher::run`] charges the work, preserves the current
     /// module, and translates this to [`Self::Yielded`] before returning to the
@@ -3580,6 +3623,8 @@ pub enum InterpreterExecutionRootRole {
     ResidentPutRecord,
     /// One value awaiting or completing module-info materialization.
     ResidentModuleInfo,
+    /// Imported request key or key list retained across introspection retry.
+    ResidentIntrospectSource,
     /// Ordered arguments and terminal value for one selected stateless BIF.
     ResidentStatelessBif,
 }
@@ -4712,6 +4757,55 @@ pub struct PreparedResidentModuleInfoTarget {
 pub struct ResidentModuleInfoResultPartition<'slot> {
     holder: &'slot mut ResidentModuleInfoCohort,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// One-shot publication partition for an imported introspection request role.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a committed introspection source must publish before service"]
+pub struct ResidentIntrospectSourcePartition<'slot> {
+    slot: &'slot mut ProcessWord,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// One validated selected process-info key retained without a legacy term.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum SelectedIntrospectParsedKey {
+    Atom(erly_symbols::Atom),
+    DictionaryLookup { key_pin: usize },
+}
+
+/// Target-local parsed process-info request and its exact transient pins.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedIntrospectParsedRequest {
+    pub keys: Vec<SelectedIntrospectParsedKey>,
+    pub pins: Vec<dreamvm_term::RegionSetPinnedTerm>,
+    pub list_form: bool,
+    pub omit_absent_registered_name: bool,
+}
+
+/// Scalar and pinned execution state needed by one selected introspection build.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedIntrospectExecutionSnapshot {
+    pub current: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+    pub frames: Vec<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+    pub backtrace: Vec<u8>,
+    pub stack_size: usize,
+    pub catch_level: usize,
+    pub dictionary: Vec<(usize, usize)>,
+    pub label_pin: Option<usize>,
+    pub lookup_value_pins: Vec<Option<usize>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentIntrospectSourcePartition<'_> {
+    /// Publish one completely imported request role without allocation.
+    pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
+        result.publish_into(self.slot);
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -6489,6 +6583,11 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Allocation-complete root holder for one retried module-info call.
     #[cfg(feature = "term-heap-kernel-migration")]
     resident_module_info: Option<ResidentModuleInfoCohort>,
+
+    /// Imported selected `process_info` key or key list retained until one
+    /// detached reply has been prepared.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    resident_introspect_source: Option<ProcessWord>,
 
     /// Next nonwrapping identity for a module-info materialization request.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -12355,6 +12454,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
                 resident_module_info: _resident_module_info,
             #[cfg(feature = "term-heap-kernel-migration")]
+                resident_introspect_source: _resident_introspect_source,
+            #[cfg(feature = "term-heap-kernel-migration")]
                 next_resident_module_info_generation: _next_resident_module_info_generation,
             #[cfg(feature = "term-heap-kernel-migration")]
                 resident_stateless_bif: _resident_stateless_bif,
@@ -12597,6 +12698,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_resident_put_record_generation: Some(core::num::NonZeroU64::MIN),
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_module_info: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_introspect_source: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             next_resident_module_info_generation: Some(core::num::NonZeroU64::MIN),
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -14242,6 +14345,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
+    /// Detach one whole argument from the direct call's existing X prefix.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn detach_direct_process_bif_argument(
+        &self,
+        call: &ResidentProcessBifCall,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        argument: usize,
+    ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
+        let word = self.direct_process_bif_argument_word(call, argument)?;
+        scope
+            .detach_owned_term(lease, word)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn advance_direct_process_bif_call(
         &mut self,
@@ -15204,6 +15323,394 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder,
             _thread_bound: core::marker::PhantomData,
         }
+    }
+
+    /// Reserve the sole resident request-source holder for introspection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn begin_resident_introspect_source(
+        &mut self,
+        nil: ProcessWord,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        if self.resident_introspect_source.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        self.resident_introspect_source = Some(nil);
+        Ok(())
+    }
+
+    /// Whether an imported introspection request role is retained for retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_resident_introspect_source(&self) -> bool {
+        self.resident_introspect_source.is_some()
+    }
+
+    /// Mint the infallible publication partition after request import commits.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_introspect_source_partition(
+        &mut self,
+    ) -> Result<ResidentIntrospectSourcePartition<'_>, ResidentStatelessBifFailure> {
+        let slot = self
+            .resident_introspect_source
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        Ok(ResidentIntrospectSourcePartition {
+            slot,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Lend the imported request role through the resident term facade.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_resident_introspect_source<R>(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        read: impl for<'view> FnOnce(dreamvm_term::RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, ResidentStatelessBifFailure> {
+        let source = self
+            .resident_introspect_source
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        scope
+            .with_term_ref(source, read)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+
+    /// Retire an imported request role after reply preparation or failed import.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn clear_resident_introspect_source(&mut self) {
+        self.resident_introspect_source = None;
+    }
+
+    /// Parse one selected process-info request against its imported source.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn parse_selected_introspect_request(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        items: &dreamvm_resources::IntrospectItems,
+    ) -> Result<SelectedIntrospectParsedRequest, ResidentStatelessBifFailure> {
+        use dreamvm_resources::IntrospectItems;
+        use dreamvm_term::{RegionSetListItem, RegionSetListVisit};
+
+        let atom = |name: &'static str| erly_symbols::Atom::known(name);
+        let mut keys = Vec::new();
+        let mut pins = Vec::new();
+        let mut push_static = |name| {
+            keys.push(SelectedIntrospectParsedKey::Atom(atom(name)));
+        };
+        let omit_absent_registered_name = matches!(items, IntrospectItems::DefaultList);
+        let list_form = match items {
+            IntrospectItems::DefaultList => {
+                for name in [
+                    "registered_name",
+                    "current_function",
+                    "initial_call",
+                    "status",
+                    "message_queue_len",
+                    "links",
+                    "dictionary",
+                    "trap_exit",
+                    "error_handler",
+                    "priority",
+                    "group_leader",
+                    "total_heap_size",
+                    "heap_size",
+                    "stack_size",
+                    "reductions",
+                    "garbage_collection",
+                    "suspending",
+                ] {
+                    push_static(name);
+                }
+                true
+            }
+            IntrospectItems::CurrentStacktrace => {
+                push_static("current_stacktrace");
+                false
+            }
+            IntrospectItems::Dictionary => {
+                push_static("dictionary");
+                false
+            }
+            IntrospectItems::StackSize => {
+                push_static("stack_size");
+                false
+            }
+            IntrospectItems::CatchLevel => {
+                push_static("catchlevel");
+                false
+            }
+            IntrospectItems::Label => {
+                push_static("label");
+                false
+            }
+            IntrospectItems::Backtrace => {
+                push_static("backtrace");
+                false
+            }
+            IntrospectItems::CurrentFunction => {
+                push_static("current_function");
+                false
+            }
+            IntrospectItems::CurrentLocation => {
+                push_static("current_location");
+                false
+            }
+            IntrospectItems::GcInfo => {
+                push_static("garbage_collection_info");
+                false
+            }
+            IntrospectItems::DictionaryKey(_) => {
+                let pin = self.with_resident_introspect_source(scope, |source| source.pin())??;
+                pins.push(pin);
+                keys.push(SelectedIntrospectParsedKey::DictionaryLookup { key_pin: 0 });
+                false
+            }
+            IntrospectItems::OwnerLayer6(_) => {
+                let name =
+                    self.with_resident_introspect_source(scope, |source| source.as_atom())??;
+                let name = name.ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+                keys.push(SelectedIntrospectParsedKey::Atom(name));
+                false
+            }
+            IntrospectItems::KeyList(_) => {
+                let mut rejected = false;
+                let visit = self.with_resident_introspect_source(scope, |source| {
+                    source.visit_list(usize::MAX, |item| {
+                        let RegionSetListItem::Element(item) = item else {
+                            rejected = true;
+                            return false;
+                        };
+                        match item.as_atom() {
+                            Ok(Some(name)) => {
+                                keys.push(SelectedIntrospectParsedKey::Atom(name));
+                                true
+                            }
+                            Ok(None) => {
+                                let dictionary = item.tuple_arity().ok().flatten() == Some(2)
+                                    && item
+                                        .with_tuple_element(0, |tag| tag.as_atom())
+                                        .ok()
+                                        .flatten()
+                                        .and_then(Result::ok)
+                                        .flatten()
+                                        .is_some_and(|tag| tag.as_str() == "dictionary");
+                                if !dictionary {
+                                    rejected = true;
+                                    return false;
+                                }
+                                let pin = item
+                                    .with_tuple_element(1, |key| key.pin())
+                                    .ok()
+                                    .flatten()
+                                    .and_then(Result::ok);
+                                let Some(pin) = pin else {
+                                    rejected = true;
+                                    return false;
+                                };
+                                let key_pin = pins.len();
+                                pins.push(pin);
+                                keys.push(SelectedIntrospectParsedKey::DictionaryLookup {
+                                    key_pin,
+                                });
+                                true
+                            }
+                            Err(_) => {
+                                rejected = true;
+                                false
+                            }
+                        }
+                    })
+                })??;
+                if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                }
+                true
+            }
+        };
+        Ok(SelectedIntrospectParsedRequest {
+            keys,
+            pins,
+            list_form,
+            omit_absent_registered_name,
+        })
+    }
+
+    /// Capture the execution-state half of one selected process-info answer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_introspect_execution_snapshot(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        parsed: &SelectedIntrospectParsedRequest,
+        pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
+        sensitive: bool,
+    ) -> Result<SelectedIntrospectExecutionSnapshot, ResidentStatelessBifFailure> {
+        let current_module = self.cur_module.owner().dispatch_borrow();
+        let current = if self.hibernating {
+            Some((
+                erly_symbols::Atom::known("erlang"),
+                erly_symbols::Atom::known("hibernate"),
+                3,
+            ))
+        } else {
+            current_module.function_at_ip(self.ip).map(|function| {
+                (
+                    current_module.atom(current_module.name).atom().clone(),
+                    current_module.atom(function.name).atom().clone(),
+                    function.arity,
+                )
+            })
+        };
+        let cap = dreamvm_error::DEFAULT_BACKTRACE_SIZE;
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(cap)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        if !self.hibernating
+            && let Some(frame) = current.clone()
+        {
+            frames.push(frame);
+        }
+        let mut active_module = None;
+        for frame in
+            self.call_stack
+                .iter()
+                .rev()
+                .take(if self.hibernating { 0 } else { usize::MAX })
+        {
+            if frames.len() == cap {
+                break;
+            }
+            let module = match &frame.return_module {
+                Some(owner) => {
+                    active_module = Some(owner.dispatch_borrow());
+                    active_module
+                        .as_ref()
+                        .expect("a return owner was installed")
+                }
+                None => active_module.as_ref().unwrap_or(&current_module),
+            };
+            if let Some(function) = module.function_at_ip(frame.return_ip) {
+                frames.push((
+                    module.atom(module.name).atom().clone(),
+                    module.atom(function.name).atom().clone(),
+                    function.arity,
+                ));
+            }
+        }
+        let mut backtrace = Vec::new();
+        for (module, function, arity) in &frames {
+            use std::io::Write;
+            write!(
+                &mut backtrace,
+                "{}:{}/{}\n",
+                module.as_str(),
+                function.as_str(),
+                arity
+            )
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        }
+
+        let wants_dictionary = parsed.keys.iter().any(|key| {
+            matches!(key, SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "dictionary")
+        });
+        let wants_label = parsed.keys.iter().any(|key| {
+            matches!(key, SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "label")
+        });
+        let mut dictionary = Vec::new();
+        let mut label_pin = None;
+        if (!sensitive && wants_dictionary) || wants_label {
+            if !sensitive && wants_dictionary {
+                dictionary
+                    .try_reserve_exact(self.pdict.len())
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            }
+            for (key, value) in &self.pdict {
+                let is_label = wants_label
+                    && scope
+                        .with_term_ref(*key, |key| key.as_atom())
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??
+                        .is_some_and(|key| key.as_str() == "$process_label");
+                let mut dictionary_value_ordinal = None;
+                if !sensitive && wants_dictionary {
+                    let key_pin = scope
+                        .with_term_ref(*key, dreamvm_gc::ProcessTermScope::pin_term_ref)
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+                    let value_pin = scope
+                        .with_term_ref(*value, dreamvm_gc::ProcessTermScope::pin_term_ref)
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+                    let key_ordinal = pins.len();
+                    pins.push(key_pin);
+                    let value_ordinal = pins.len();
+                    pins.push(value_pin);
+                    dictionary.push((key_ordinal, value_ordinal));
+                    dictionary_value_ordinal = Some(value_ordinal);
+                }
+                if is_label {
+                    let value_ordinal = match dictionary_value_ordinal {
+                        Some(ordinal) => ordinal,
+                        None => {
+                            let value_pin = scope
+                                .with_term_ref(*value, dreamvm_gc::ProcessTermScope::pin_term_ref)
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+                            let ordinal = pins.len();
+                            pins.push(value_pin);
+                            ordinal
+                        }
+                    };
+                    label_pin = Some(value_ordinal);
+                }
+            }
+        }
+
+        let mut lookup_value_pins = Vec::new();
+        lookup_value_pins
+            .try_reserve_exact(parsed.keys.len())
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        for key in &parsed.keys {
+            let SelectedIntrospectParsedKey::DictionaryLookup { key_pin, .. } = key else {
+                lookup_value_pins.push(None);
+                continue;
+            };
+            let mut selected = None;
+            if !sensitive {
+                let lookup = pins
+                    .get(*key_pin)
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                for (candidate, value) in &self.pdict {
+                    let equal = scope
+                        .with_pinned_term_ref_pair(lookup, *candidate, |lookup, candidate| {
+                            lookup.equivalent_equal(&candidate)
+                        })
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+                    if equal {
+                        let pin = scope
+                            .with_term_ref(*value, dreamvm_gc::ProcessTermScope::pin_term_ref)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+                        selected = Some(pins.len());
+                        pins.push(pin);
+                        break;
+                    }
+                }
+            }
+            lookup_value_pins.push(selected);
+        }
+        Ok(SelectedIntrospectExecutionSnapshot {
+            current,
+            frames,
+            backtrace,
+            stack_size: self.y_top,
+            catch_level: self.catch_stack.len(),
+            dictionary,
+            label_pin,
+            lookup_value_pins,
+        })
     }
 
     /// Validate one request and retain its allocation-free destination.
@@ -16308,6 +16815,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             visit(InterpreterExecutionRootRole::ProcessDictionaryKey, key);
             visit(InterpreterExecutionRootRole::ProcessDictionaryValue, value);
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(source) = self.resident_introspect_source.as_mut() {
+            visit(
+                InterpreterExecutionRootRole::ResidentIntrospectSource,
+                source,
+            );
+        }
         visit(
             InterpreterExecutionRootRole::CaughtStacktrace,
             &mut self.caught_stacktrace,
@@ -16516,6 +17030,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             count_registers(&self.y_stack[..y_extent]);
         counts[InterpreterExecutionRootRole::ProcessDictionaryKey as usize] = self.pdict.len();
         counts[InterpreterExecutionRootRole::ProcessDictionaryValue as usize] = self.pdict.len();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            counts[InterpreterExecutionRootRole::ResidentIntrospectSource as usize] =
+                usize::from(self.resident_introspect_source.is_some());
+        }
         counts[InterpreterExecutionRootRole::CaughtStacktrace as usize] = 1;
         #[cfg(feature = "term-heap-kernel-migration")]
         {
@@ -16687,6 +17206,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.pending_resident_exception_materialization = None;
         self.pending_resident_exception_unwind = None;
         self.resident_module_info = None;
+        self.resident_introspect_source = None;
         self.resident_stateless_bif = None;
         self.exception = Some(exception);
     }
@@ -20764,10 +21284,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `JIT = false` (or without `unsafe-jit`) every `if JIT` hook block folds to
     /// dead code, so the hot loop is identical to the plain interpreter's.
     fn run_slot<const JIT: bool>(&mut self) -> Result<ProcessWord, InterpError> {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let pending_introspect = self.has_pending_introspect();
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let pending_system_code_checks = self.has_pending_system_code_checks();
         let pending_purge_scan = self.has_pending_purge_scan();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let pending_hard_purge = self.has_pending_hard_purge();
         let drain_load_binary_hard_signals = self
             .process
@@ -20785,7 +21307,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         #[cfg(feature = "unsafe-jit")]
         if self.process.native_recursion.is_some()
-            && (self.process.exception.is_some() || pending_introspect)
+            && (self.process.exception.is_some() || {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    pending_introspect
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    false
+                }
+            })
             && let Some(cont) = self.process.native_recursion.take()
         {
             self.materialize_native_recursion(cont);
@@ -20799,6 +21330,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // signal at the next reduction with a consistent stack". The reply is
         // delivered to the requester's trap cell; the requester resumes at its
         // next slot.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if pending_introspect {
             self.serve_pending_introspect();
         }
@@ -20860,11 +21392,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 drain_signals(ctx, &caller)?;
             }
         }
-        if pending_hard_purge {
-            // A hard-purge caller may have received an exit while its barrier
-            // was parked. The scheduler deliberately left that signal queued
-            // so killing the caller could not discard the only copy of the
-            // remaining victim batches. Now that the barrier is complete,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let drain_completed_purge_signals = pending_purge_scan;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let drain_completed_purge_signals = pending_hard_purge;
+        if drain_completed_purge_signals {
+            // A selected purge caller may have received an exit while its
+            // barrier was parked. The scheduler deliberately leaves that
+            // signal queued so neither soft-scan waits nor hard-purge victim
+            // batches can be discarded. Now that the barrier is complete,
             // apply the signal before the post-purge continuation can execute.
             let caller = self.process.pid.clone();
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
@@ -25152,6 +25688,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.reconstruct_unwind_frames(frames, entry);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn has_pending_introspect(&self) -> bool {
         let Some(ctx) = self.proc_ctx.as_deref() else {
             return false;
@@ -26155,29 +26692,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// `is_hard` selects hard `purge` (kill processes with live old frames) vs
     /// soft `soft_purge` (refuse if any live old frame exists). Returns:
-    /// - `None` -- not orchestratable here (non-atom arg, or no code server);
+    /// - `None`: not orchestratable here (non-atom arg, or no code server);
     ///   the caller falls through to the legacy synchronous path.
-    /// - `Some(Ok(DispatchStep))` -- consumed: either a synchronous answer
+    /// - `Some(Ok(DispatchStep))`: consumed, with either a synchronous answer
     ///   (no old generation -> nothing to scan) or a TRAP that fans the scan
     ///   out and resumes to collect.
     ///
     /// # Phases
     ///
-    /// **Pass 1 (fan-out)** -- `pending_purge_scan` is `None`. Resolve the old
+    /// **Pass 1 (fan-out)**: `pending_purge_scan` is `None`. Resolve the old
     /// generation; if absent, answer synchronously (`soft_purge` -> `true`,
-    /// `purge` -> `false`, matching OTP "nothing to purge"). Otherwise park a
-    /// `CheckProcessCode` request onto every OTHER live process (self is scanned
-    /// in-hand), record the `(pid, reply)` cells in `pending_purge_scan`, wake
-    /// the candidates, and TRAP on a future that resolves once every cell is
-    /// filled. The trap re-dispatches the SAME `code:soft_purge` call
-    /// instruction (`resume_ip = ip`), so pass 2 re-enters here.
+    /// `purge` -> `false`, matching OTP "nothing to purge"). Otherwise selected
+    /// execution publishes a canonical internal `CheckProcessCode` system task
+    /// to every other live process, retains stable caller-ingress Boolean waits
+    /// in `pending_purge_scan`, and traps once on their shared barrier. Trap
+    /// completion installs a private `ok` resume recipe at the already advanced
+    /// post-call IP. The slot-entry finisher below consumes the scan exactly
+    /// once; neither the call instruction nor this body is dispatched again.
+    /// The default path retains its legacy reply-cell transport.
     ///
-    /// **Collect + act** -- `pending_purge_scan` is `Some` (all cells filled).
+    /// **Collect + act**: `pending_purge_scan` is `Some` (all waits ready).
     /// Aggregate the verdicts (self + every candidate). `soft_purge` refuses
     /// (`false`) iff any process holds a live old frame, else removes the old
     /// generation (`true`). Hard purge enters the completion phase below.
     ///
-    /// **Hard-purge completion** -- route untrappable kills in batches of at
+    /// **Hard-purge completion**: route untrappable kills in batches of at
     /// most ten and re-trap until every pid in the current batch has left the
     /// VM live set. Remove old code only after the last non-self victim is
     /// reaped; if the caller itself holds old code, queue its kill last. This
@@ -26327,6 +26866,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.install_callable_purge_scan(module_term, module, token, is_hard, purpose)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn install_callable_purge_scan(
         &mut self,
         module_term: Term,
@@ -26394,18 +26934,96 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(PurgeStart::Trapped(future))
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn install_callable_purge_scan(
+        &mut self,
+        module_term: Term,
+        module: AtomIndex,
+        token: CallablePurgeToken,
+        is_hard: bool,
+        purpose: dreamvm_process::PendingPurgePurpose,
+    ) -> Option<PurgeStart> {
+        let _ = module_term;
+        let ctx = self.proc_ctx.as_deref_mut()?;
+        self.process.callable_purge_token = Some(token);
+        let self_erl = self.process.pid.clone();
+        let requester = self.process.pid.clone();
+        let mut candidate_pids = ctx.resident_ops.vm_live_pids();
+        candidate_pids.retain(|pid| pid != &requester);
+        let mut replies = Vec::new();
+        if replies.try_reserve_exact(candidate_pids.len()).is_err() {
+            self.process.callable_purge_token.take();
+            return Some(PurgeStart::Busy);
+        }
+        let mut poll_cells = Vec::new();
+        if poll_cells.try_reserve_exact(candidate_pids.len()).is_err() {
+            self.process.callable_purge_token.take();
+            return Some(PurgeStart::Busy);
+        }
+        for pid in candidate_pids {
+            let wait = match ctx.resident_ops.request_internal_system_code_check(
+                &requester,
+                &pid,
+                module.clone(),
+            ) {
+                Ok(wait) => wait,
+                Err(()) => {
+                    self.process.callable_purge_token.take();
+                    return Some(PurgeStart::Busy);
+                }
+            };
+            poll_cells.push(wait.clone());
+            replies.push((pid, wait));
+        }
+
+        let installed = ctx.resident_ops.install_pending_purge_scan(
+            &self_erl,
+            dreamvm_process::PendingPurgeScan {
+                module,
+                is_hard,
+                purpose,
+                had_old: true,
+                replies,
+                completion: None,
+            },
+        );
+        if !installed {
+            self.process.callable_purge_token.take();
+            return Some(PurgeStart::Busy);
+        }
+        let future: dreamvm_process::TrapFuture = Box::pin(async move {
+            std::future::poll_fn(move |context| {
+                use std::future::Future;
+                if poll_cells
+                    .iter_mut()
+                    .all(|wait| Future::poll(std::pin::Pin::new(wait), context).is_ready())
+                {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(|builder| {
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                builder.select_result(ok)
+            }))
+        });
+        Some(PurgeStart::Trapped(future))
+    }
+
     /// Collect the per-process verdicts and advance the purge lifecycle.
     /// See [`Self::try_purge_orchestrate`].
     ///
-    /// Called from the slot-entry finisher [`Self::finish_pending_purge_scan`] once
-    /// the trap future has gated the resume on every cross-process reply cell
-    /// being delivered, so the verdicts are in hand. Returns the `code:purge` /
-    /// `soft_purge` return value (the shaped boolean / `{WasOld, DidKill}` tuple)
-    /// or another trap future while hard-purge victims remain. The finisher
-    /// writes a completed value into `X[0]` at the post-call IP the trap
-    /// convention left the process at -- no `finish_intercept_value` / IP
-    /// advance here (the `bif_trap_step` trap already positioned the IP past the
-    /// call).
+    /// Called from the slot-entry finisher [`Self::finish_pending_purge_scan`]
+    /// once the trap future has gated resume on every exact cross-process CPC
+    /// completion. Selected execution uses canonical internal system tasks and
+    /// stable caller-ingress Boolean waits; the default path retains its legacy
+    /// reply cells. Returns the `code:purge` / `soft_purge` return value (the
+    /// shaped Boolean / `{WasOld, DidKill}` tuple) or another trap future while
+    /// hard-purge victims remain. The finisher writes a completed value into
+    /// `X[0]` at the post-call IP left by the trap convention. It does not
+    /// advance the IP or dispatch the BIF body again.
     fn apply_purge_scan_verdict(&mut self) -> Result<Term, dreamvm_process::TrapFuture> {
         let atom = |s: &str| {
             Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom is valid"))
@@ -26482,15 +27100,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             false
         };
 
-        // Aggregate the candidate verdicts.
-        let true_atom_str = "true";
+        // Aggregate the candidate verdicts. Selected hard purge retains every
+        // positive pid for its later kill batches, so reserve that complete
+        // destination before consuming any exact wait result. A capacity
+        // failure aborts the token while `scan` still owns every source.
         let mut pids_in_old: Vec<dreamvm_term::Pid> = Vec::new();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if pids_in_old.try_reserve_exact(scan.replies.len()).is_err() {
+            self.abort_callable_purge_token(server_arc.as_ref());
+            return self.failed_purge_scan_result(&scan);
+        }
         for (pid, reply) in &scan.replies {
-            let verdict = reply.take();
-            let is_true = matches!(
-                verdict.as_ref().map(Term::view),
-                Some(ReprView::Atom(a)) if a.atom().as_str() == true_atom_str
-            );
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let is_true = {
+                let verdict = reply.take();
+                matches!(
+                    verdict.as_ref().map(Term::view),
+                    Some(ReprView::Atom(a)) if a.atom().as_str() == "true"
+                )
+            };
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let is_true = reply
+                .result()
+                .expect("a completed purge wait retains its exact CPC verdict");
             if is_true {
                 pids_in_old.push(pid.clone());
             }
@@ -26692,6 +27324,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .expect("pending purge completion must retain its process context");
             assert!(ctx.resident_ops.install_pending_purge_scan(&self_erl, scan));
 
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let future: dreamvm_process::TrapFuture = Box::pin(async move {
                 std::future::poll_fn(move |_cx| {
                     if exit_watch.all_absent(&victims) {
@@ -26703,6 +27336,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 })
                 .await
+            });
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let future: dreamvm_process::TrapFuture = Box::pin(async move {
+                std::future::poll_fn(move |_cx| {
+                    if exit_watch.all_absent(&victims) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(
+                    |builder| {
+                        let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                        builder.select_result(ok)
+                    },
+                ))
             });
             return Err(future);
         }
@@ -30640,6 +31290,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// current_location -- live call-stack reads only the interp has). Other
     /// keys + cross-process targets return `None` and fall through to the
     /// generic process-BIF dispatch. A.9.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_process_info_self_intercept(
         &mut self,
         module_name: &str,
@@ -30689,6 +31340,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Factored out of [`Self::try_process_info_self_intercept`] so the
     /// list-of-keys form ([`Self::process_info_self_list`]) can serve each
     /// element against the same live snapshot.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn process_info_self_single(&self, key: &Term) -> Option<Term> {
         let self_erl = self.process.pid.clone();
         // `garbage_collection_info` needs the layer-6 heap counters; gather them
@@ -30738,6 +31390,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `[]`. The cross-crate fallback uses `proc_ctx.resident_ops`; without a
     /// proc-ctx (constructed-unit dispatch) the non-live keys degrade to the
     /// live builder's answer or `[]`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn process_info_self_list(&mut self, keys: &Term) -> Option<Term> {
         use dreamvm_bif_erlang::process_info_single_key;
         let self_pid_term = Term::pid(self.process.pid.clone());
@@ -30815,6 +31468,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Common case (no parked requests): a single `Vec::is_empty` check on the
     /// `Process`, no allocation, no work -- so this is byte-identical for every
     /// process that is not being introspected.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn serve_pending_introspect(&mut self) {
         // Owned copy: the `self` destructure below moves out `self.process`,
         // which would conflict with an immutable `self.process.pid` borrow.
@@ -31006,6 +31660,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `process` / `cur_module` are passed explicitly (not read off `self`) so
     /// the serve loop can hold them as disjoint local borrows alongside the
     /// `ctx.resident_ops` mutable reborrow the `KeyList` layer-6 dispatch needs.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn serve_check_process_code(
         process: &ProcessImpl<P>,
         cur_module: &ActiveExecutionModule,
@@ -31065,6 +31720,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `CrossSchedSignal::IntrospectRequest` inbox hop is elided (the routing
     /// function returns `SchedulerId::FIRST` for every pid). The drain arm that
     /// would carry it cross-scheduler lies dormant at N=1.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_process_info_cross_intercept(
         &mut self,
         module_name: &str,
@@ -31301,6 +31957,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `process_info(OtherPid, _)` inside a helper called from a deeper frame has
     /// a REAL caller frame to resume into (the `proc_lib:translate_initial_call/1`
     /// crash this avoids).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn park_on_introspect_reply_cell(
         &mut self,
         reply: dreamvm_resources::cross_sched::IntrospectReply,
@@ -31325,6 +31982,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// discipline as [`Self::park_on_introspect_reply_cell`]; only the reply
     /// transport differs (an `Arc<Mutex<Option<OffHeapTerm>>>` slot vs. the in-process
     /// poll-cell) -- exactly mirroring the `io_reply_waiters` round-trip.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn park_on_introspect_slot(
         &mut self,
         slot: std::sync::Arc<std::sync::Mutex<Option<dreamvm_term::OffHeapTerm>>>,
@@ -31377,6 +32035,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// DREAM (single scheduler, synchronous), so the synchronous boolean is
     /// returned directly -- the `release_handler` path uses exactly this
     /// synchronous form.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_intercept_check_process_code(
         &mut self,
         module_name: &str,
@@ -32523,10 +33182,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.x_regs[0] = reply;
             return Some(Handled(self.advance_after_intercept(is_tail)));
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let Some(reply) = self.try_process_info_self_intercept(module_name, func_name, arity) {
             self.process.x_regs[0] = reply;
             return Some(Handled(self.advance_after_intercept(is_tail)));
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let Some(res) =
             self.try_process_info_cross_intercept(module_name, func_name, arity, is_tail)
         {
@@ -32545,6 +33206,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 "the native-entry intercept authority selects a claiming body",
             )));
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let Some(res) =
             self.try_intercept_check_process_code(module_name, func_name, arity, is_tail)
         {
@@ -41535,6 +42197,36 @@ fn drain_signals_inner(
     // load (see `InboxProducer::take_staged`) -- byte-identical to the pre-split
     // path.
     loop {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        match ctx
+            .resident_ops
+            .admit_next_selected_introspect(caller_erl_pid)
+        {
+            dreamvm_process::SelectedIntrospectSignalAdmission::NotFront => {}
+            dreamvm_process::SelectedIntrospectSignalAdmission::Accepted => {
+                return Err(InterpError::ResidentIntrospectServiceBoundary);
+            }
+            dreamvm_process::SelectedIntrospectSignalAdmission::Retry => {
+                return Err(InterpError::ResidentIntrospectAdmissionFailed);
+            }
+            dreamvm_process::SelectedIntrospectSignalAdmission::Exiting => return Ok(()),
+        }
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        match ctx
+            .resident_ops
+            .admit_next_selected_internal_system_task(caller_erl_pid)
+        {
+            dreamvm_process::SelectedInternalSystemTaskAdmission::NotFront => {}
+            dreamvm_process::SelectedInternalSystemTaskAdmission::Accepted => {
+                return Err(InterpError::ResidentInternalSystemTaskServiceBoundary);
+            }
+            dreamvm_process::SelectedInternalSystemTaskAdmission::Retry => {
+                return Err(InterpError::ResidentInternalSystemTaskAdmissionFailed);
+            }
+            dreamvm_process::SelectedInternalSystemTaskAdmission::Exiting => return Ok(()),
+        }
+
         // Acquire the next signal to drain: a high-priority kill first (it
         // preempts and is NOT part of the arrival-ordered deque, so it carries
         // no slot `index`), else the first arrival-ordered signal entry with its
@@ -41946,6 +42638,16 @@ fn drain_signals_inner(
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             Signal::ProcessLivenessReply { fence } => {
+                fence.complete();
+                let _ = ctx.resident_ops.publish_pending_trap(caller_erl_pid);
+                DrainOutcome::Discard
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::IntrospectRequest { .. } => unreachable!(
+                "selected introspection admission consumes the preclassified boxed signal"
+            ),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::IntrospectReply { fence } => {
                 fence.complete();
                 let _ = ctx.resident_ops.publish_pending_trap(caller_erl_pid);
                 DrainOutcome::Discard
@@ -43547,6 +44249,7 @@ pub const fn process_code_lookup_reductions() -> u32 {
 /// Every supported execution-state key is mapped here alongside
 /// `IntrospectItems` and `process_info_self_exec_state`, keeping one builder for
 /// the self and cross-process entry points.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn serve_introspect_items(
     items: &dreamvm_resources::cross_sched::IntrospectItems,
     state: &ExecStateSnapshot<'_>,
@@ -43649,6 +44352,7 @@ fn serve_introspect_items(
 /// can poll one representation for both paths. Local admission is retried after
 /// a failed route to close the narrow race where migration makes the target
 /// resident between the first lookup and routing decision.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn queue_check_process_code_request(
     ctx: &mut ProcessBifCtx<'_>,
     requester: &Pid,
@@ -43715,6 +44419,7 @@ fn queue_check_process_code_request(
     false
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn key_term_to_snapshot_item(
     key: &Term,
 ) -> Option<dreamvm_resources::cross_sched::IntrospectItems> {
@@ -43769,6 +44474,7 @@ fn key_term_to_snapshot_item(
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_bif` -- the
 /// list arm runs the SAME per-item dispatch as the single form, then assembles
 /// the result by descending `item_ix` (request order).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn serve_introspect_key_list(
     items: &[dreamvm_resources::cross_sched::KeyListItem],
     state: &ExecStateSnapshot<'_>,
@@ -43831,6 +44537,7 @@ fn serve_introspect_key_list(
 /// `cur_module` is resolved NON-destructively (`dispatch_module` then `module`
 /// then the task module); the saved state is read, never mutated, so the target
 /// resumes cleanly when its trap completes or its message arrives.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn serve_parked_introspect_from_saved_state<P: SchedulingPolicy>(
     interp: &ProcessImpl<P>,
     task_module: &Arc<ActivatedExecutionModule>,
@@ -43887,6 +44594,7 @@ pub fn serve_parked_introspect_from_saved_state<P: SchedulingPolicy>(
 /// `{erlang, hibernate, 3}` / `[]`); every other key reads from the collapsed
 /// snapshot, which already matches OTP (`stack_size` / `catchlevel` are `0`,
 /// the dictionary is preserved across hibernation).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn serve_introspect_items_hibernate_aware(
     items: &dreamvm_resources::cross_sched::IntrospectItems,
     state: &ExecStateSnapshot<'_>,
@@ -43931,6 +44639,7 @@ fn serve_introspect_items_hibernate_aware(
 /// OTP contract (verified live against OTP 29.0.5): a truly-hibernated process
 /// reports `current_function = {erlang, hibernate, 3}`, `current_location =
 /// {erlang, hibernate, 3, []}`, and `current_stacktrace = []`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn hibernated_introspect_override(
     items: &dreamvm_resources::cross_sched::IntrospectItems,
 ) -> Option<Term> {

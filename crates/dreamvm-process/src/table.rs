@@ -166,7 +166,9 @@ use crate::process::{
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::process::{FiberCallTarget, MsgToken, PreparedSpawnParent, SeqTraceToken};
 #[cfg(feature = "term-heap-kernel-migration")]
-use crate::process::{PreparedResidentSeqTraceExit, ProcessAdmission};
+use crate::process::{
+    PendingInternalSystemCodeCheck, PreparedResidentSeqTraceExit, ProcessAdmission,
+};
 use crate::process_services::{self, ProcessServices};
 use crate::resident_owner::ResidentOwner;
 use crate::signal_queue::Signal;
@@ -2392,6 +2394,27 @@ impl PendingPidIndex {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_publish(&mut self, pid: &Pid) -> Result<bool, std::collections::TryReserveError> {
+        let key = LocalPidMap::key(pid.id(), pid.serial());
+        if self.seen.contains(&key) {
+            return Ok(false);
+        }
+        self.seen.try_reserve(1)?;
+        self.order.try_reserve(1)?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_prepared(&mut self, pid: &Pid, insert: bool) {
+        if !insert {
+            return;
+        }
+        let inserted = self.seen.insert(LocalPidMap::key(pid.id(), pid.serial()));
+        assert!(inserted, "one prepared pending PID publishes exactly once");
+        self.order.push(pid.clone());
+    }
+
     fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
@@ -3111,6 +3134,15 @@ impl PreparedResidentSignalDelivery {
         batch.mark_process_liveness_alive();
     }
 
+    /// Select one served introspection result immediately before publication.
+    #[doc(hidden)]
+    pub fn select_introspect_result(&mut self, result: dreamvm_term::DetachedTerm) {
+        let PreparedResidentDeliveryBatch::Signal(batch) = &mut self.batch else {
+            unreachable!("a prepared introspection reply retains one identity signal")
+        };
+        batch.select_introspect_result(result);
+    }
+
     fn owns_selected_exit_trace_reason(&self) -> bool {
         matches!(
             &self.batch,
@@ -3194,6 +3226,63 @@ impl PreparedResidentDeliveryRoute {
     ) -> Result<PreparedResidentSignalDelivery, ()> {
         let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
             crate::Signal::IsProcessAlive { reply },
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
+    /// Bind one VM-private canonical system task to this stable target route.
+    #[doc(hidden)]
+    pub fn prepare_internal_system_task_request(
+        self,
+        kind: crate::SystemTaskKind,
+        reply: PreparedResidentSignalDelivery,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::InternalSystemTask { kind, reply },
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
+    /// Bind one default-`undefined` introspection reply to this caller route.
+    #[doc(hidden)]
+    pub fn prepare_introspect_reply(
+        self,
+        ack: dreamvm_resources::ResidentIntrospectReplyAck,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::IntrospectReply {
+                fence: ack.into_reply_fence(),
+            },
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
+    /// Bind one ordered introspection request to this stable target route.
+    #[doc(hidden)]
+    pub fn prepare_introspect_request(
+        self,
+        items: dreamvm_resources::IntrospectItems,
+        reply: PreparedResidentSignalDelivery,
+        observe_self_as_running: bool,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::IntrospectRequest {
+                items,
+                reply,
+                observe_self_as_running,
+            },
         )
         .map_err(|_| ())?;
         Ok(PreparedResidentSignalDelivery {
@@ -3299,9 +3388,14 @@ struct SelectedOwnerExitSnapshot {
     queued_relationships: Vec<crate::inbox::SelectedQueuedExitRelationship>,
     system_tasks: Vec<SelectedOwnerExitSystemTask>,
     queued_system_tasks: Vec<crate::inbox::SelectedQueuedExitSystemTask>,
+    queued_reply_order: Vec<crate::inbox::SelectedQueuedExitReplyOrder>,
     queued_process_liveness_count: usize,
+    queued_introspect_count: usize,
+    pending_introspect_count: usize,
     pending_system_gc_count: usize,
     pending_system_code_check_count: usize,
+    pending_internal_system_code_check_count: usize,
+    pending_system_code_check_offset: usize,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3323,8 +3417,12 @@ struct SelectedOwnerExitDetached {
     dist_relationship_noprocs: PreparedOwnedBatch<PendingDistRelationshipNoproc>,
     dist_link_exit_batch: PreparedOwnedBatch<PendingDistLinkExit>,
     dist_demonitors: PreparedOwnedBatch<PendingDistDemonitor>,
+    queued_system_task_failures: Vec<Option<PreparedResidentSignalDelivery>>,
     system_task_failures: Vec<PreparedResidentSignalDelivery>,
+    pending_system_code_check_failures: Vec<Option<PreparedResidentSignalDelivery>>,
     process_liveness_failures: Vec<PreparedResidentSignalDelivery>,
+    pending_internal_system_code_check_failures: Vec<PendingInternalSystemCodeCheck>,
+    introspect_failures: Vec<PreparedResidentSignalDelivery>,
     exit_trace: Option<PreparedResidentSignalDelivery>,
 }
 
@@ -3533,8 +3631,14 @@ pub struct PreparedSelectedOwnerExit {
     suspend_releases: Vec<SelectedOwnerExitSuspendRelease>,
     dist_busy_ports: Vec<DreamPort>,
     fiber_apply_cancel: PreparedOwnedBatch<Pid>,
+    queued_reply_order: Vec<crate::inbox::SelectedQueuedExitReplyOrder>,
+    queued_system_task_failures: Vec<Option<PreparedResidentSignalDelivery>>,
     system_task_failures: Vec<PreparedResidentSignalDelivery>,
+    pending_system_code_check_failures: Vec<Option<PreparedResidentSignalDelivery>>,
     process_liveness_failures: Vec<PreparedResidentSignalDelivery>,
+    pending_internal_system_code_check_failures: Vec<PendingInternalSystemCodeCheck>,
+    introspect_failures: Vec<PreparedResidentSignalDelivery>,
+    introspect_retirements: Vec<crate::inbox::RetiredSelectedIntrospectRequest>,
     exit_trace: Option<PreparedResidentSignalDelivery>,
     lifecycle: Option<PreparedSelectedOwnerExitLifecycle>,
 }
@@ -3546,6 +3650,9 @@ struct PreparedSelectedOwnerExitLifecycle {
     queued_relationships: Vec<crate::inbox::SelectedQueuedExitRelationship>,
     queued_system_tasks: Vec<crate::inbox::SelectedQueuedExitSystemTask>,
     queued_process_liveness_count: usize,
+    pending_internal_system_code_check_count: usize,
+    queued_introspect_count: usize,
+    pending_introspect_count: usize,
     pending_system_gc_count: usize,
     pending_system_code_check_count: usize,
 }
@@ -3771,9 +3878,7 @@ impl ResidentStateClose {
             let notified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 caller.server_down_owned(reason);
             }));
-            if first.is_none() {
-                first = notified.err();
-            }
+            retain_first_selected_incident(notified, &mut first);
         }
         first.map_or(Ok(()), Err)
     }
@@ -3861,14 +3966,24 @@ pub fn prepare_selected_owner_exit<DetachError>(
         .with_resident(&exact_pid, |process| {
             let queued_relationships = process.prepare_selected_exit_relationships()?;
             let queued_system_tasks = process.prepare_selected_exit_system_tasks()?;
+            let queued_reply_order = process.prepare_selected_exit_reply_order()?;
             let queued_process_liveness_count =
                 process.prepare_selected_exit_process_liveness_count();
+            let (queued_introspect_count, pending_introspect_count) =
+                process.prepare_selected_exit_introspect_counts();
             let pending_system_gc_count = process
                 .rare_opt()
                 .map_or(0, |rare| rare.pending_system_gc.len());
             let pending_system_code_check_count = process
                 .rare_opt()
                 .map_or(0, |rare| rare.pending_system_code_checks.len());
+            let pending_internal_system_code_check_count = process
+                .rare_opt()
+                .map_or(0, |rare| rare.pending_internal_system_code_checks.len());
+            let pending_system_code_check_offset = queued_system_tasks
+                .len()
+                .checked_add(pending_system_gc_count)
+                .expect("live system-task vectors fit in one address space");
             let mut system_tasks = Vec::new();
             system_tasks.try_reserve_exact(queued_system_tasks.len())?;
             system_tasks.extend(queued_system_tasks.iter().map(|task| {
@@ -3972,9 +4087,14 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 queued_relationships,
                 system_tasks,
                 queued_system_tasks,
+                queued_reply_order,
                 queued_process_liveness_count,
+                queued_introspect_count,
+                pending_introspect_count,
                 pending_system_gc_count,
                 pending_system_code_check_count,
+                pending_internal_system_code_check_count,
+                pending_system_code_check_offset,
             })
         })
         .expect("the exact selected resident remains present during preflight");
@@ -3982,6 +4102,14 @@ pub fn prepare_selected_owner_exit<DetachError>(
         Ok(snapshot) => snapshot,
         Err(_) => return Err(SelectedOwnerExitPrepareError::Storage),
     };
+    let introspect_retirement_count = snapshot
+        .queued_introspect_count
+        .checked_add(snapshot.pending_introspect_count)
+        .ok_or(SelectedOwnerExitPrepareError::Storage)?;
+    let mut introspect_retirements = Vec::new();
+    introspect_retirements
+        .try_reserve_exact(introspect_retirement_count)
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
     let local_relationship_publications =
         snapshot
             .queued_relationships
@@ -4363,26 +4491,44 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 };
             let mut cohorts = fanout.map(OwnedTermFanout::into_cohorts);
             let mut system_task_ids = system_task_ids.map(OwnedTermCohort::into_terms);
+            let mut queued_system_task_failures = Vec::new();
+            queued_system_task_failures
+                .try_reserve_exact(snapshot.queued_system_tasks.len())
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
             let mut system_task_failures = Vec::new();
             system_task_failures
-                .try_reserve_exact(snapshot.system_tasks.len())
+                .try_reserve_exact(snapshot.pending_system_gc_count)
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
-            for task in &snapshot.system_tasks {
+            let mut pending_system_code_check_failures = Vec::new();
+            pending_system_code_check_failures
+                .try_reserve_exact(snapshot.pending_system_code_check_count)
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            for (index, task) in snapshot.system_tasks.iter().enumerate() {
                 let request_id = system_task_ids
                     .as_mut()
                     .and_then(Iterator::next)
                     .expect("each selected system task detaches one request identifier");
-                if let Some(route) = system_task_routes
+                let failure = system_task_routes
                     .next()
                     .expect("each selected system task retains one prepared route")
-                {
-                    system_task_failures.push(
-                        route
-                            .prepare_system_task_reply(request_id, &task.kind, false)
-                            .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
-                    );
+                    .map(|route| route.prepare_system_task_reply(request_id, &task.kind, false))
+                    .transpose()
+                    .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+                if index < snapshot.queued_system_tasks.len() {
+                    queued_system_task_failures.push(failure);
+                } else if index < snapshot.pending_system_code_check_offset {
+                    if let Some(failure) = failure {
+                        system_task_failures.push(failure);
+                    }
+                } else {
+                    pending_system_code_check_failures.push(failure);
                 }
             }
+            assert_eq!(
+                pending_system_code_check_failures.len(),
+                snapshot.pending_system_code_check_count,
+                "owner exit retains one public CPC publication slot per accepted request"
+            );
             assert!(
                 system_task_ids
                     .as_mut()
@@ -4396,6 +4542,19 @@ pub fn prepare_selected_owner_exit<DetachError>(
             let mut process_liveness_failures = Vec::new();
             process_liveness_failures
                 .try_reserve_exact(snapshot.queued_process_liveness_count)
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            let mut pending_internal_system_code_check_failures = Vec::new();
+            pending_internal_system_code_check_failures
+                .try_reserve_exact(snapshot.pending_internal_system_code_check_count)
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            let mut introspect_failures = Vec::new();
+            introspect_failures
+                .try_reserve_exact(
+                    snapshot
+                        .queued_introspect_count
+                        .checked_add(snapshot.pending_introspect_count)
+                        .ok_or(SelectedOwnerExitPrepareCause::Storage)?,
+                )
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
             let trace_metadata = trace_parts.as_ref().map(|(_, metadata)| metadata.clone());
             let mut external_reason = kind.portable();
@@ -4606,8 +4765,12 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 dist_relationship_noprocs,
                 dist_link_exit_batch,
                 dist_demonitors,
+                queued_system_task_failures,
                 system_task_failures,
+                pending_system_code_check_failures,
                 process_liveness_failures,
+                pending_internal_system_code_check_failures,
+                introspect_failures,
                 exit_trace: exit_trace_delivery,
             };
             if let Some(replacement) = preselection_replacement.take() {
@@ -4668,8 +4831,15 @@ pub fn prepare_selected_owner_exit<DetachError>(
         suspend_releases,
         dist_busy_ports: snapshot.dist_busy_ports,
         fiber_apply_cancel,
+        queued_reply_order: snapshot.queued_reply_order,
+        queued_system_task_failures: detached.queued_system_task_failures,
         system_task_failures: detached.system_task_failures,
+        pending_system_code_check_failures: detached.pending_system_code_check_failures,
         process_liveness_failures: detached.process_liveness_failures,
+        pending_internal_system_code_check_failures: detached
+            .pending_internal_system_code_check_failures,
+        introspect_failures: detached.introspect_failures,
+        introspect_retirements,
         exit_trace: detached.exit_trace,
         lifecycle: Some(PreparedSelectedOwnerExitLifecycle {
             status_reason,
@@ -4677,8 +4847,12 @@ pub fn prepare_selected_owner_exit<DetachError>(
             queued_relationships: snapshot.queued_relationships,
             queued_system_tasks: snapshot.queued_system_tasks,
             queued_process_liveness_count: snapshot.queued_process_liveness_count,
+            queued_introspect_count: snapshot.queued_introspect_count,
+            pending_introspect_count: snapshot.pending_introspect_count,
             pending_system_gc_count: snapshot.pending_system_gc_count,
             pending_system_code_check_count: snapshot.pending_system_code_check_count,
+            pending_internal_system_code_check_count: snapshot
+                .pending_internal_system_code_check_count,
         }),
     });
     Ok(true)
@@ -4695,10 +4869,13 @@ pub fn prepare_selected_owner_exit<DetachError>(
 pub fn commit_prepared_selected_owner_exit_lifecycle(
     owner: &mut impl ResidentOwner,
     prepared: &mut PreparedSelectedOwnerExit,
-) {
+) -> std::thread::Result<()> {
     let PreparedSelectedOwnerExit {
         pid,
         process_liveness_failures,
+        pending_internal_system_code_check_failures,
+        introspect_failures,
+        introspect_retirements,
         lifecycle: lifecycle_slot,
         ..
     } = prepared;
@@ -4709,7 +4886,14 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
         .with_resident_mut(pid, |process| {
             process.commit_selected_exit_process_liveness(
                 lifecycle.queued_process_liveness_count,
+                lifecycle.pending_internal_system_code_check_count,
                 process_liveness_failures,
+                pending_internal_system_code_check_failures,
+            );
+            process.commit_selected_exit_introspect(
+                lifecycle.queued_introspect_count,
+                lifecycle.pending_introspect_count,
+                introspect_retirements,
             );
             process.commit_selected_exit_system_tasks(&lifecycle.queued_system_tasks);
             let observed_pending_gc = process
@@ -4750,7 +4934,14 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
             process.transition_to_exiting(lifecycle.status_reason.clone());
         })
         .expect("the selected resident remains seated until lifecycle commit");
+    let mut first = None;
+    for retired in introspect_retirements.drain(..) {
+        let (reply, source_drop) = retired.into_parts();
+        introspect_failures.push(reply);
+        retain_first_selected_incident(source_drop, &mut first);
+    }
     *lifecycle_slot = None;
+    first.map_or(Ok(()), Err)
 }
 
 /// Publish one fully prepared selected owner-exit relationship transaction.
@@ -4759,6 +4950,30 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
 /// borrowing [`PreparedSelectedOwnerExit::external_reason`]. This terminal
 /// then retires process-owned relationship halves, stages every destination
 /// recipe on its stable producer, and consumes the exact close authority.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+fn retire_caught_incident_contained(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(replacement) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+    {
+        std::mem::forget(replacement);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retain_first_selected_incident<T>(
+    result: std::thread::Result<T>,
+    first: &mut Option<Box<dyn std::any::Any + Send>>,
+) {
+    if let Err(payload) = result {
+        if first.is_none() {
+            *first = Some(payload);
+        } else {
+            retire_caught_incident_contained(payload);
+        }
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub fn commit_selected_owner_exit(
@@ -4792,24 +5007,30 @@ pub fn commit_selected_owner_exit(
         suspend_releases,
         dist_busy_ports,
         fiber_apply_cancel,
+        queued_reply_order,
+        queued_system_task_failures,
         system_task_failures,
+        pending_system_code_check_failures,
         process_liveness_failures,
+        pending_internal_system_code_check_failures,
+        introspect_failures,
+        introspect_retirements,
         exit_trace,
         lifecycle: _,
     } = prepared;
+    assert!(
+        introspect_retirements.is_empty(),
+        "committed owner exit retires every introspection source before publication"
+    );
 
     let mut incident = None;
-    for failure in process_liveness_failures {
+    for failure in introspect_failures {
         let published = commit_prepared_resident_signal_delivery(owner, failure);
-        if incident.is_none() {
-            incident = published.err();
-        }
+        retain_first_selected_incident(published, &mut incident);
     }
     if let Some(trace) = exit_trace {
         let published = commit_prepared_resident_signal_delivery(owner, trace);
-        if incident.is_none() {
-            incident = published.err();
-        }
+        retain_first_selected_incident(published, &mut incident);
     }
     let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cleanup_prepared_selected_owner_exit_metadata(
@@ -4823,20 +5044,70 @@ pub fn commit_selected_owner_exit(
             &mut dist_demonitors,
         )
     }));
-    if incident.is_none() {
-        incident = match cleanup {
-            Ok(Ok(())) => None,
-            Ok(Err(incident)) | Err(incident) => Some(incident),
-        };
-    }
+    let cleanup = match cleanup {
+        Ok(cleanup) => cleanup,
+        Err(incident) => Err(incident),
+    };
+    retain_first_selected_incident(cleanup, &mut incident);
 
-    for failure in system_task_failures {
-        let published = commit_prepared_resident_signal_delivery(owner, failure);
-        if incident.is_none() {
-            incident = published.err();
+    let mut queued_system_tasks = queued_system_task_failures.into_iter();
+    let mut queued_boolean = process_liveness_failures.into_iter();
+    for position in queued_reply_order {
+        let published = match position {
+            crate::inbox::SelectedQueuedExitReplyOrder::SystemTask => queued_system_tasks
+                .next()
+                .expect("owner-exit order retains each queued public system task")
+                .map(|failure| commit_prepared_resident_signal_delivery(owner, failure)),
+            crate::inbox::SelectedQueuedExitReplyOrder::ProcessLiveness => {
+                Some(commit_prepared_resident_signal_delivery(
+                    owner,
+                    queued_boolean
+                        .next()
+                        .expect("owner-exit order retains each queued Boolean reply"),
+                ))
+            }
+        };
+        if let Some(published) = published {
+            retain_first_selected_incident(published, &mut incident);
         }
     }
-
+    assert!(
+        queued_system_tasks.next().is_none(),
+        "owner-exit order consumes every queued public system task"
+    );
+    assert!(
+        queued_boolean.next().is_none(),
+        "owner-exit order consumes every queued Boolean reply"
+    );
+    for failure in system_task_failures {
+        let published = commit_prepared_resident_signal_delivery(owner, failure);
+        retain_first_selected_incident(published, &mut incident);
+    }
+    let public_code_count = pending_system_code_check_failures.len();
+    let mut internal_code = pending_internal_system_code_check_failures
+        .into_iter()
+        .peekable();
+    for (public_index, failure) in pending_system_code_check_failures.into_iter().enumerate() {
+        while internal_code
+            .peek()
+            .is_some_and(|request| request.public_predecessors() == public_index)
+        {
+            let request = internal_code
+                .next()
+                .expect("peeked owner-exit internal CPC");
+            let published = commit_prepared_resident_signal_delivery(owner, request.reply);
+            retain_first_selected_incident(published, &mut incident);
+        }
+        if let Some(failure) = failure {
+            let published = commit_prepared_resident_signal_delivery(owner, failure);
+            retain_first_selected_incident(published, &mut incident);
+        }
+    }
+    for request in internal_code {
+        debug_assert_eq!(request.public_predecessors(), public_code_count);
+        let published = commit_prepared_resident_signal_delivery(owner, request.reply);
+        retain_first_selected_incident(published, &mut incident);
+    }
     for publication in publications {
         let published = match publication {
             SelectedOwnerExitPublication::FixedRecipe(route, signal)
@@ -4845,9 +5116,7 @@ pub fn commit_selected_owner_exit(
                 commit_selected_owner_exit_publication(owner, route, signal)
             }
         };
-        if incident.is_none() {
-            incident = published.err();
-        }
+        retain_first_selected_incident(published, &mut incident);
     }
     let same_dist_incarnation = dist_wire_identity.as_ref().is_some_and(|prepared| {
         owner
@@ -4879,9 +5148,7 @@ pub fn commit_selected_owner_exit(
         drop(dist_demonitors);
     }
     let notification = close.notify_off_vm_callers_owned(off_vm_reasons);
-    if incident.is_none() {
-        incident = notification.err();
-    }
+    retain_first_selected_incident(notification, &mut incident);
     (
         ResidentRetirement {
             pid,
@@ -4952,12 +5219,8 @@ fn cleanup_prepared_selected_owner_exit_metadata(
 
     let mut incident = None;
     for release in suspend_releases {
-        if let Err(release_incident) =
-            commit_selected_owner_exit_suspend_release(owner, pid, release)
-            && incident.is_none()
-        {
-            incident = Some(release_incident);
-        }
+        let released = commit_selected_owner_exit_suspend_release(owner, pid, release);
+        retain_first_selected_incident(released, &mut incident);
     }
     let state = owner.state_mut();
     for port in dist_busy_ports {
@@ -5137,49 +5400,21 @@ fn commit_selected_owner_exit_publication(
     signal: crate::inbox::PreparedResidentSignalBatch,
 ) -> std::thread::Result<bool> {
     let Some(SelectedOwnerExitPublicationRoute { producer, wake }) = route else {
-        drop(signal);
-        return Ok(false);
+        let mut first = None;
+        if let Some(entry) = signal.into_uncommitted_entry() {
+            retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+        }
+        return first.map_or(Ok(false), Err);
     };
     let signal_commit = match producer.begin_prepared_resident_signal_commit(signal) {
         Ok(commit) => commit,
         Err(signal) => {
             drop(wake);
-            let signal = match signal.retire_process_liveness_request() {
-                Ok(retired) => {
-                    let (reply, source_drop) = retired.into_parts();
-                    let mut first = source_drop.err();
-                    if let Err(incident) = commit_prepared_resident_signal_delivery(owner, reply)
-                        && first.is_none()
-                    {
-                        first = Some(incident);
-                    }
-                    return match first {
-                        Some(first) => Err(first),
-                        None => Ok(false),
-                    };
-                }
-                Err(signal) => signal,
-            };
-            let retired = match signal.retire_system_task_request() {
-                Ok(retired) => retired,
-                Err(signal) => {
-                    drop(signal);
-                    return Ok(false);
-                }
-            };
-            let (failure, source_drop) = retired.into_parts();
-            let mut first = source_drop.err();
-            if let Some(failure) = failure {
-                if let Err(incident) = commit_prepared_resident_signal_delivery(owner, failure) {
-                    if first.is_none() {
-                        first = Some(incident);
-                    }
-                }
+            let mut first = None;
+            if let Some(entry) = signal.into_uncommitted_entry() {
+                retire_unpublished_selected_signal_entry(owner, entry, &mut first);
             }
-            return match first {
-                Some(first) => Err(first),
-                None => Ok(false),
-            };
+            return first.map_or(Ok(false), Err);
         }
     };
     match wake {
@@ -5189,23 +5424,81 @@ fn commit_selected_owner_exit_publication(
             Ok(true)
         }
         SelectedOwnerExitWake::Routed { home, batch } => {
-            let Some(outbox) = owner.state().cross_sched.as_ref() else {
-                drop(signal_commit);
-                drop(batch);
-                return Ok(false);
-            };
-            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
-                Ok(wake_commit) => wake_commit,
-                Err(batch) => {
-                    drop(signal_commit);
+            let routed = match owner.state().cross_sched.as_ref() {
+                Some(outbox) => match outbox.begin_prepared_routed_wake_commit(home, batch) {
+                    Ok(wake_commit) => {
+                        signal_commit.commit();
+                        wake_commit.commit();
+                        Ok(outbox.finish_prepared_routed_wake(home))
+                    }
+                    Err(batch) => {
+                        let entries = signal_commit.abort();
+                        drop(batch);
+                        Err(entries)
+                    }
+                },
+                None => {
+                    let entries = signal_commit.abort();
                     drop(batch);
-                    return Ok(false);
+                    Err(entries)
                 }
             };
-            signal_commit.commit();
-            wake_commit.commit();
-            outbox.finish_prepared_routed_wake(home)?;
-            Ok(true)
+            match routed {
+                Ok(finished) => {
+                    finished?;
+                    Ok(true)
+                }
+                Err(entries) => {
+                    let mut first = None;
+                    for entry in entries {
+                        retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+                    }
+                    first.map_or(Ok(false), Err)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_unpublished_selected_signal_entry(
+    owner: &mut impl ResidentOwner,
+    entry: crate::StagedEntry,
+    first: &mut Option<Box<dyn std::any::Any + Send>>,
+) {
+    let entry = match entry.retire_selected_process_liveness_request() {
+        Ok(retired) => {
+            let (reply, source_drop) = retired.into_parts();
+            retain_first_selected_incident(source_drop, first);
+            let publication = commit_prepared_resident_signal_delivery(owner, reply).map(|_| ());
+            retain_first_selected_incident(publication, first);
+            return;
+        }
+        Err(entry) => entry,
+    };
+    let entry = match entry.retire_selected_introspect_request() {
+        Ok(retired) => {
+            let (reply, source_drop) = retired.into_parts();
+            retain_first_selected_incident(source_drop, first);
+            let publication = commit_prepared_resident_signal_delivery(owner, reply).map(|_| ());
+            retain_first_selected_incident(publication, first);
+            return;
+        }
+        Err(entry) => entry,
+    };
+    match entry.retire_selected_system_task_request() {
+        Ok(retired) => {
+            let (failure, source_drop) = retired.into_parts();
+            retain_first_selected_incident(source_drop, first);
+            if let Some(failure) = failure {
+                let publication =
+                    commit_prepared_resident_signal_delivery(owner, failure).map(|_| ());
+                retain_first_selected_incident(publication, first);
+            }
+        }
+        Err(entry) => {
+            let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(entry)));
+            retain_first_selected_incident(dropped, first);
         }
     }
 }
@@ -13753,6 +14046,51 @@ impl ProcessTable {
         let exact_pid = proc.pid.clone();
         self.pending_work.introspect.publish(&exact_pid);
         true
+    }
+
+    /// Prepare and consume the exact next selected introspection signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn admit_next_selected_introspect(
+        &mut self,
+        pid: &Pid,
+    ) -> crate::SelectedIntrospectSignalAdmission {
+        use crate::SelectedIntrospectSignalAdmission as Admission;
+
+        let Some(process) = self.get(pid) else {
+            return Admission::Exiting;
+        };
+        if !process.next_signal_is_selected_introspect_request() {
+            return Admission::NotFront;
+        }
+        if matches!(
+            process.status,
+            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+        ) {
+            return Admission::Exiting;
+        }
+        let exact_pid = process.pid.clone();
+        self.get_mut(&exact_pid)
+            .expect("exclusive table ownership preserves the preclassified resident")
+            .prepare_selected_introspect_admission_status();
+        let insert = match self.pending_work.introspect.prepare_publish(&exact_pid) {
+            Ok(insert) => insert,
+            Err(_) => return Admission::Retry,
+        };
+        let Some(process) = self.get_mut(&exact_pid) else {
+            unreachable!("exclusive table ownership preserves the preclassified resident")
+        };
+        if process.try_reserve_selected_pending_introspect().is_err() {
+            return Admission::Retry;
+        }
+        assert!(
+            process.commit_next_selected_introspect_request(),
+            "the preclassified request remains installed through preparation"
+        );
+        self.pending_work
+            .introspect
+            .commit_prepared(&exact_pid, insert);
+        Admission::Accepted
     }
 
     /// Published candidates whose processes may carry parked introspection work.

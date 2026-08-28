@@ -156,16 +156,19 @@ pub mod vm_settings;
 
 pub use build_info::{ApplicationBuildInfo, BuildInfo, NativeCrate, build_info, set_build_info};
 pub use cancel::{CancelOnDrop, CancelToken};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use cross_sched::IntrospectReply;
 pub use cross_sched::{
     Channel, CrossSchedMonitorObject, CrossSchedSignal, CrossSchedSystemTask,
-    CrossSchedulerActivity, IntrospectItems, IntrospectReply, Receiver, Sender, StagedToken,
+    CrossSchedulerActivity, IntrospectItems, Receiver, Sender, StagedToken,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use cross_sched::{
     InetAsyncResult, OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload,
     OwnedSeqTraceToken, ProcessLivenessAck, ProcessLivenessReplyFence, ProcessLivenessWait,
-    SocketRegistryAction, SocketSelectEvent,
+    ResidentIntrospectReplyAck, ResidentIntrospectReplyFence, ResidentIntrospectReplyWait,
+    ResidentIntrospectResult, SocketRegistryAction, SocketSelectEvent,
 };
 #[doc(hidden)]
 pub use cross_sched::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch, PreparedSendCommit};

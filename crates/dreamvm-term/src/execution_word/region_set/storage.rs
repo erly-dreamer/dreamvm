@@ -5016,6 +5016,20 @@ pub enum RegionSetFragmentDetachRejection {
     OwnerStorageInvariant,
 }
 
+/// Typed rejection from detaching one exact process-owned value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetDetachedTermDetachRejection {
+    /// The source word is malformed, stale, foreign, or not a BEAM value.
+    Source(RegionSetTermRefRejection),
+    /// The source value could not be classified without exposing its word.
+    Projection(RegionSetTermProjectionRejection),
+    /// The compound graph could not be copied into one unique Fragment.
+    Fragment(RegionSetFragmentDetachRejection),
+    /// The one-root detach did not retain its exact selected root.
+    RootCardinality,
+}
+
 /// Exact planning, structural, and retained-storage observation from one
 /// successful RegionSet root-batch detach.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10134,6 +10148,35 @@ impl RegionSetOwner {
         )
     }
 
+    /// Detach one exact owner-joined value into move-only ownership.
+    ///
+    /// Immediates are classified and minted inside the RegionSet. Compound
+    /// values use the one-root inverse copier and retain that exact selected
+    /// root without publishing a shared owner or exposing its coordinate.
+    #[doc(hidden)]
+    pub fn detach_term(
+        &self,
+        lease: &SchedulerTermLease,
+        root: ExecutionWord,
+    ) -> Result<DetachedTerm, RegionSetDetachedTermDetachRejection> {
+        let role = self
+            .with_owner_term_ref(root, |term| term.detached_message_role())
+            .map_err(RegionSetDetachedTermDetachRejection::Source)?
+            .map_err(RegionSetDetachedTermDetachRejection::Projection)?;
+        match role {
+            RegionSetDetachedMessageRolePlan::Inline(value) => Ok(DetachedTerm::from_inline(value)),
+            RegionSetDetachedMessageRolePlan::Compound(root) => {
+                let detached = self
+                    .detach_fragment_root_batch(lease, &[root])
+                    .map_err(RegionSetDetachedTermDetachRejection::Fragment)?;
+                detached
+                    .fragment
+                    .into_detached_root(0)
+                    .map_err(|_| RegionSetDetachedTermDetachRejection::RootCardinality)
+            }
+        }
+    }
+
     /// Classify and detach one payload plus optional live trace label.
     ///
     /// Exact `{io_reply, ReplyAs, Reply}` payloads with the supplied canonical
@@ -11225,6 +11268,46 @@ impl RegionSetOwner {
             RegionSetTermRef {
                 owner: self,
                 word: right,
+                _thread_bound: PhantomData,
+            },
+        ))
+    }
+
+    /// Lend one transaction pin beside one sibling owner word.
+    ///
+    /// The pin remains opaque and borrowed. Its publication receipt is joined
+    /// to this exact owner before either term is exposed to the higher-ranked
+    /// callback, so callers can compare a retained build role without
+    /// extracting its execution word or consuming the later build authority.
+    #[doc(hidden)]
+    pub fn with_owner_pinned_term_ref_pair<R>(
+        &self,
+        pinned: &RegionSetPinnedTerm,
+        sibling: ExecutionWord,
+        read: impl for<'view> FnOnce(RegionSetTermRef<'view>, RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, RegionSetTermRefRejection> {
+        let marker = self.publication_marker().map_err(|_| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::OwnerStorageMalformed)
+        })?;
+        if !marker.same_domain(&pinned.stamp)
+            || marker.generation() != pinned.stamp.generation()
+            || marker.epoch() != pinned.stamp.epoch()
+        {
+            return Err(RegionSetTermRefRejection::Root(
+                RegionRootValidationRejection::OwnerStorageMalformed,
+            ));
+        }
+        self.validate_owner_term_word(pinned.word)?;
+        self.validate_owner_term_word(sibling)?;
+        Ok(read(
+            RegionSetTermRef {
+                owner: self,
+                word: pinned.word,
+                _thread_bound: PhantomData,
+            },
+            RegionSetTermRef {
+                owner: self,
+                word: sibling,
                 _thread_bound: PhantomData,
             },
         ))

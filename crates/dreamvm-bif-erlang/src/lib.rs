@@ -215,6 +215,8 @@ pub use time_calendar::os_system_time_us;
 pub use dreamvm_process::{ProcessBifFn, ProcessBifRegistration};
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use process::SELECTED_PROCESS_BIF_REGISTRY;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use process::process_info_single_key;
 pub use process::{
     CANCEL_TIMER_COST,
     DEMONITOR1_COST,
@@ -258,9 +260,6 @@ pub use process::{
     demonitor_impl,
     // Public helper for exit/2 signal dispatch (used by the signal-queue integration).
     do_exit_2,
-    // Narrow seam for the interp's `process_info(self(), [...])` list-form
-    // intercept (serves layer-6 keys the interp delegates).
-    process_info_single_key,
 };
 pub use vm_registries::{
     VmRegistries, clear_current_vm, current_vm, restore_current_vm, set_current_vm,
