@@ -1269,6 +1269,14 @@ pub trait NativeEntryLookup: Send + Sync {
 pub struct ProcessBifCtx<'a> {
     /// Call-scoped semantic resident effects for this scheduler slot.
     pub resident_ops: ResidentOps<'a>,
+    /// Sole call-scoped lender for selected process-BIF argument reads.
+    ///
+    /// This is the same current-process scope bound into `resident_ops`, not a
+    /// second heap or compatibility authority. Its dynamic borrow excludes a
+    /// lexical argument view from overlapping semantic heap mutation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub term_context: Option<&'a dreamvm_process::ProcessTermContext<'a>>,
     /// VM identity and registered-name authority for this slot.
     ///
     /// Production contexts borrow the handle rooted by the scheduler kernel,
@@ -1990,6 +1998,8 @@ impl<'a> ProcessBifCtx<'a> {
         let services = table.process_services();
         ProcessBifCtx {
             resident_ops: ResidentOps::bind(table, None),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            term_context: None,
             services: ProcessServicesCtx::Owned(services),
             current_process: None,
             running_slot: None,
@@ -2612,6 +2622,31 @@ pub enum InterpError {
     StatelessBifDispatchRequested {
         /// Move-only exact-generation request consumed by the scheduler.
         request: ResidentStatelessBifRequest,
+    },
+
+    /// One selected process BIF has completed its lexical invocation.
+    ///
+    /// The scheduler consumes the already validated terminal and optional
+    /// post-call effect under the withdrawn slot. The body is never replayed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("process BIF requires direct resident settlement")]
+    ProcessBifSettlementReady {
+        /// Purpose-neutral terminal and effect package.
+        completion: ResidentProcessBifCompletion,
+    },
+
+    /// One selected process BIF failed before any terminal or effect became
+    /// visible.
+    ///
+    /// The scheduler installs the resident transaction-failure exception and
+    /// resumes ordinary unwind. The lexical body is never replayed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("direct process BIF failed before publication: {failure}")]
+    ProcessBifPrepublicationFailed {
+        /// Exact private preparation, cost, or dispatch failure.
+        failure: ResidentStatelessBifFailure,
     },
 
     /// The selected stateless BIF holder, root transaction, or dispatch
@@ -4129,8 +4164,6 @@ pub enum ResidentStatelessBifSite {
 pub enum ResidentBifTarget {
     /// Stateless lexical inventory row.
     Stateless(BifRef),
-    /// Process-capability inventory row.
-    Process(dreamvm_process::ProcessBifIndex),
 }
 
 /// Failure to preserve one selected stateless-BIF transaction.
@@ -4206,7 +4239,7 @@ impl core::fmt::Debug for ResidentStatelessBifRequest {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentStatelessBifRequest {
-    /// Exact stateless or process target selected by the interpreter route.
+    /// Exact stateless target selected by the interpreter route.
     #[must_use]
     pub const fn target(&self) -> ResidentBifTarget {
         self.target
@@ -4349,7 +4382,93 @@ impl TermScopeBackend for ResidentStatelessBifTermBackend<'_, '_> {
     }
 }
 
-/// Synchronous terminal recipe staged by one selected stateless BIF body.
+/// Lexical argument backend over the running process's existing X prefix.
+///
+/// The backend borrows the one call-scoped [`ProcessTermContext`] installed by
+/// the scheduler. It does not allocate a shadow operand cohort or create a
+/// second heap lender.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct DirectProcessBifTermBackend<'call, 'scope> {
+    arguments: &'call [ProcessWord],
+    context: &'call dreamvm_process::ProcessTermContext<'scope>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl TermScopeBackend for DirectProcessBifTermBackend<'_, '_> {
+    fn argument_count(&self) -> usize {
+        self.arguments.len()
+    }
+
+    fn with_argument(
+        &self,
+        index: usize,
+        visitor: &mut dyn RegionTermRefVisitor,
+    ) -> Result<(), BifArgAccessRejection> {
+        let word = self
+            .arguments
+            .get(index)
+            .copied()
+            .ok_or(BifArgAccessRejection::OutOfRange {
+                index,
+                len: self.arguments.len(),
+            })?;
+        self.context
+            .with_term_ref(word, &mut |value| visitor.visit(value))
+            .map_err(BifArgAccessRejection::Resident)
+    }
+
+    fn with_argument_pair(
+        &self,
+        left: usize,
+        right: usize,
+        visitor: &mut dyn RegionTermRefPairVisitor,
+    ) -> Result<(), BifArgAccessRejection> {
+        let left_word =
+            self.arguments
+                .get(left)
+                .copied()
+                .ok_or(BifArgAccessRejection::OutOfRange {
+                    index: left,
+                    len: self.arguments.len(),
+                })?;
+        let right_word =
+            self.arguments
+                .get(right)
+                .copied()
+                .ok_or(BifArgAccessRejection::OutOfRange {
+                    index: right,
+                    len: self.arguments.len(),
+                })?;
+        self.context
+            .with_term_ref_pair(left_word, right_word, &mut |left, right| {
+                visitor.visit(left, right);
+            })
+            .map_err(BifArgAccessRejection::Resident)
+    }
+
+    fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
+        let word = self
+            .arguments
+            .get(index)
+            .copied()
+            .ok_or(BifArgAccessRejection::OutOfRange {
+                index,
+                len: self.arguments.len(),
+            })?;
+        let mut measured = None;
+        self.context
+            .with_term_ref(word, &mut |value| {
+                measured =
+                    Some(value.bounded_structural_len(dreamvm_error::BIF_COST_LIST_CELL_LIMIT));
+            })
+            .map_err(BifArgAccessRejection::Resident)?;
+        measured
+            .expect("one accepted resident term read invokes its visitor once")
+            .map_err(BifArgAccessRejection::Projection)
+    }
+}
+
+/// Synchronous terminal recipe staged by one selected BIF body.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum ResidentStatelessBifStagedTerminal {
@@ -4357,6 +4476,8 @@ pub enum ResidentStatelessBifStagedTerminal {
     ReturnArgument(usize),
     /// Return one call-local pinned resident value.
     ReturnTerm(RegionSetPinnedTerm),
+    /// Return one canonical atom through an owner-local immediate terminal.
+    ReturnAtom(erly_symbols::Atom),
     /// Construct a value over selected arguments and retained pins.
     ReturnBuild {
         /// Argument ordinals in local semantic-plan order.
@@ -4379,14 +4500,16 @@ pub enum ResidentStatelessBifStagedTerminal {
 struct ResidentStatelessBifCallBackend {
     retained_pins: Vec<Option<RegionSetPinnedTerm>>,
     terminal: Option<ResidentStatelessBifStagedTerminal>,
+    direct_fixed_atoms: bool,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentStatelessBifCallBackend {
-    fn new() -> Self {
+    fn new(direct_fixed_atoms: bool) -> Self {
         Self {
             retained_pins: Vec::new(),
             terminal: None,
+            direct_fixed_atoms,
         }
     }
 }
@@ -4413,6 +4536,14 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend {
             return false;
         }
         self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnTerm(value));
+        true
+    }
+
+    fn install_return_atom(&mut self, value: erly_symbols::Atom) -> bool {
+        if !self.direct_fixed_atoms || self.terminal.is_some() {
+            return false;
+        }
+        self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnAtom(value));
         true
     }
 
@@ -4471,6 +4602,98 @@ pub enum ResidentStatelessBifInvocation {
     Trap(dreamvm_error::TrapFuture),
     /// Process-owned yielding admission recipe.
     Yielding(dreamvm_error::YieldingBifStart),
+}
+
+/// Owned result of exactly one lexical selected process-BIF invocation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a completed process BIF must settle or contain its process"]
+pub struct ResidentProcessBifCompletion {
+    call: ResidentProcessBifCall,
+    invocation: ResidentStatelessBifInvocation,
+    effect: Option<dreamvm_process::SelectedProcessBifEffect>,
+}
+
+/// Immutable lexical coordinates for one completed selected process BIF.
+///
+/// The call retains module dispatch ownership while the scheduler settles its
+/// private terminal. Its arguments remain in the existing X-register prefix;
+/// no stateless holder, copied word cohort, or same-IP replay is involved.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentProcessBifCall {
+    bif: dreamvm_process::ProcessBifIndex,
+    resume_ip: usize,
+    continuation_ip: Option<usize>,
+    failure_ip: Option<usize>,
+    site: ResidentStatelessBifSite,
+    destination: Register,
+    prepared_destination: ResidentOperandDestination,
+    fail: Label,
+    tail: bool,
+    owner: ExecutionModuleDispatchBorrow,
+    argument_count: usize,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for ResidentProcessBifCall {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ResidentProcessBifCall")
+            .field("bif", &self.bif)
+            .field("resume_ip", &self.resume_ip)
+            .field("continuation_ip", &self.continuation_ip)
+            .field("failure_ip", &self.failure_ip)
+            .field("site", &self.site)
+            .field("destination", &self.destination)
+            .field("prepared_destination", &self.prepared_destination)
+            .field("fail", &self.fail)
+            .field("tail", &self.tail)
+            .field("argument_count", &self.argument_count)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentProcessBifCall {
+    /// Selected process inventory row invoked at the lexical site.
+    #[must_use]
+    pub const fn bif(&self) -> dreamvm_process::ProcessBifIndex {
+        self.bif
+    }
+
+    /// Whether the opcode carries a guard failure branch.
+    #[must_use]
+    pub const fn has_failure_branch(&self) -> bool {
+        self.fail != Label::NO_FAIL
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for ResidentProcessBifCompletion {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ResidentProcessBifCompletion")
+            .field("call", &self.call)
+            .field("has_effect", &self.effect.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentProcessBifCompletion {
+    /// Split the one-shot package for scheduler settlement.
+    #[doc(hidden)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        ResidentProcessBifCall,
+        ResidentStatelessBifInvocation,
+        Option<dreamvm_process::SelectedProcessBifEffect>,
+    ) {
+        (self.call, self.invocation, self.effect)
+    }
 }
 
 /// Allocation-free postcommit coordinate for a module-info result.
@@ -6319,6 +6542,20 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// trampoline, so the label travels with the park alongside
     /// [`Self::yielding_bif_dst`]. Scalar state, not a term.
     pub yielding_bif_fail: Label,
+
+    /// A direct tail process-BIF yielding continuation returns canonically
+    /// only after its final successful slice publishes the result.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    direct_tail_return_after_yielding: bool,
+
+    /// Purpose-neutral return continuation installed after a direct tail
+    /// process BIF body completes.
+    ///
+    /// This scalar owns no argument, effect, body, or resident-term authority.
+    /// The next immediate dispatcher prologue consumes it exactly once through
+    /// `tail_return_step`, including trace sentinels and return accounting.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    direct_tail_return_pending: bool,
 
     /// One-shot: on the next slot entry perform the
     /// [`APPLY_FUN_RETURN_SENTINEL`] return path with `x_regs[0]` as the closure
@@ -11739,6 +11976,20 @@ fn jit_rearm_slots() -> u16 {
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_bif_argument_count(&self, holder: &ResidentStatelessBifCohort) -> usize {
+        holder.arguments.len()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_bif_argument_word(
+        &self,
+        holder: &ResidentStatelessBifCohort,
+        index: usize,
+    ) -> Option<ProcessWord> {
+        holder.arguments.get(index).copied()
+    }
+
     fn park_module_activation_retry(
         &mut self,
         retry: dreamvm_code_server::ModuleActivationRetry,
@@ -12121,6 +12372,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 caught_exception_pending: _caught_exception_pending,
             yielding_bif_dst: _yielding_bif_dst,
             yielding_bif_fail: _yielding_bif_fail,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                direct_tail_return_after_yielding: _direct_tail_return_after_yielding,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                direct_tail_return_pending: _direct_tail_return_pending,
             resume_via_sentinel_return: _resume_via_sentinel_return,
             hibernating: _hibernating,
             pending_apply_fun: _pending_apply_fun,
@@ -12360,6 +12615,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             caught_exception_pending: false,
             yielding_bif_dst: Register::X(0),
             yielding_bif_fail: Label::NO_FAIL,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            direct_tail_return_after_yielding: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            direct_tail_return_pending: false,
             resume_via_sentinel_return: false,
             hibernating: false,
             pending_apply_fun: Vec::new(),
@@ -12403,7 +12662,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             "hibernate cannot hand off with undrained exception trace events"
         );
         assert!(
-            !self.terminate_on_resume && !self.resume_via_sentinel_return,
+            !self.terminate_on_resume && !self.resume_via_sentinel_return && {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    !self.direct_tail_return_pending && !self.direct_tail_return_after_yielding
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    true
+                }
+            },
             "hibernate cannot hand off with a trap-return one-shot armed"
         );
         assert!(
@@ -12976,7 +13244,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     #[cfg(feature = "term-heap-kernel-migration")]
     #[allow(clippy::too_many_arguments)]
-    fn prepare_resident_process_bif_x_prefix(
+    fn prepare_direct_process_bif_call(
         &mut self,
         bif: dreamvm_process::ProcessBifIndex,
         site: ResidentStatelessBifSite,
@@ -12985,22 +13253,48 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: ExecutionModuleDispatchBorrow,
         argument_count: usize,
-    ) -> Result<(), InterpError> {
+    ) -> Result<ResidentProcessBifCall, ResidentStatelessBifFailure> {
         if argument_count > self.x_regs.len() {
-            return Err(ResidentStatelessBifFailure::ForeignOperand.into());
+            return Err(ResidentStatelessBifFailure::ForeignOperand);
         }
-        let arguments = self.x_regs[..argument_count].to_vec();
-        self.reserve_resident_stateless_bif(
-            ResidentBifTarget::Process(bif),
+        if self.resident_stateless_bif.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let prepared_destination = self
+            .reserve_operand_destination(destination)
+            .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+        let resume_ip = self.ip;
+        let continuation_ip = if tail {
+            None
+        } else {
+            Some(
+                resume_ip
+                    .checked_add(1)
+                    .ok_or(ResidentStatelessBifFailure::DestinationReservation)?,
+            )
+        };
+        let failure_ip = if fail == Label::NO_FAIL {
+            None
+        } else {
+            Some(
+                resolve_label(&owner, fail)
+                    .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?,
+            )
+        };
+        Ok(ResidentProcessBifCall {
+            bif,
+            resume_ip,
+            continuation_ip,
+            failure_ip,
             site,
             destination,
+            prepared_destination,
             fail,
             tail,
             owner,
-            arguments,
-            Vec::new(),
-            Vec::new(),
-        )
+            argument_count,
+            _thread_bound: core::marker::PhantomData,
+        })
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -13604,7 +13898,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || request
                 .literal_slots
                 .iter()
-                .any(|index| *index >= holder.arguments.len())
+                .any(|index| *index >= self.resident_bif_argument_count(holder))
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
@@ -13720,7 +14014,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .min(i32::MAX as u32) as i32;
         *fcalls = fcalls.saturating_sub(scaled);
 
-        let mut call_backend = ResidentStatelessBifCallBackend::new();
+        let mut call_backend = ResidentStatelessBifCallBackend::new(false);
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
         let dispatch = table.dispatch(bif, &mut call, args);
         let asynchronous = match dispatch {
@@ -13767,86 +14061,80 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(invocation)
     }
 
-    /// Evaluate cost and invoke one selected process body over the same args.
+    /// Invoke one selected process BIF directly at its lexical instruction.
+    ///
+    /// Arguments are borrowed from the existing X-register prefix through the
+    /// scheduler's sole [`dreamvm_process::ProcessTermContext`]. The returned
+    /// package owns only terminal recipes, retained pins, and the validated
+    /// post-call effect; no resident word or shadow argument cohort escapes.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn invoke_resident_process_bif(
+    pub fn invoke_direct_process_bif(
         &mut self,
-        target: PreparedResidentStatelessBifTarget,
-        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: &ResidentProcessBifCall,
+        context: &dreamvm_process::ProcessTermContext<'_>,
         table: &dreamvm_bif_erlang::ProcessBifTable,
         caller: &Pid,
         process: &mut dreamvm_process::ProcessBifContext<'_>,
-    ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
-        let Self {
-            resident_stateless_bif,
-            fcalls,
-            ..
-        } = self;
-        let holder = resident_stateless_bif
-            .as_ref()
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        if holder.generation != target.generation || holder.terminal.is_some() {
+    ) -> Result<
+        (
+            ResidentStatelessBifInvocation,
+            Option<dreamvm_process::SelectedProcessBifEffect>,
+        ),
+        ResidentStatelessBifFailure,
+    > {
+        if call.resume_ip != self.ip || self.resident_stateless_bif.is_some() {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        let ResidentBifTarget::Process(bif) = holder.target else {
-            return Err(ResidentStatelessBifFailure::Dispatch);
-        };
-
-        let term_backend = ResidentStatelessBifTermBackend {
-            arguments: &holder.arguments,
-            scope: std::cell::RefCell::new(scope),
-        };
+        let Self { x_regs, fcalls, .. } = self;
+        let arguments = x_regs
+            .get(..call.argument_count)
+            .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
+        let term_backend = DirectProcessBifTermBackend { arguments, context };
         let brand = NativeCallBrand::new();
         let term_scope = TermScope::from_backend(&brand, &term_backend);
         let args = BifArgs::from_scope(term_scope);
-        let raw_cost = table
-            .selected_cost(bif, args)
-            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-        let scaled = raw_cost
-            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-            .unwrap_or(0)
-            .min(i32::MAX as u32) as i32;
-        *fcalls = fcalls.saturating_sub(scaled);
+        let transaction = (|| {
+            let raw_cost = table
+                .selected_cost(call.bif, args)
+                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+            let scaled = raw_cost
+                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                .unwrap_or(0)
+                .min(i32::MAX as u32) as i32;
+            *fcalls = fcalls.saturating_sub(scaled);
 
-        let mut call_backend = ResidentStatelessBifCallBackend::new();
-        let mut call = NativeCall::from_backend(&brand, &mut call_backend);
-        let dispatch = table.dispatch_selected(bif, caller, &mut call, args, process);
-        let asynchronous = match dispatch {
-            Ok(SelectedNativeOutcome::Return(_)) | Ok(SelectedNativeOutcome::Except(_)) => None,
-            Ok(SelectedNativeOutcome::TrapFuture(future)) => {
-                Some(ResidentStatelessBifInvocation::Trap(future))
-            }
-            Ok(SelectedNativeOutcome::YieldingBifStart(start)) => {
-                Some(ResidentStatelessBifInvocation::Yielding(start))
-            }
-            Err(_) => {
-                drop(call);
-                let extra = dreamvm_error::extra_reductions::take_extra_reductions();
-                let scaled_extra = extra
-                    .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                    .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                    .unwrap_or(0)
-                    .min(i32::MAX as u32) as i32;
-                *fcalls = fcalls.saturating_sub(scaled_extra);
-                return Err(ResidentStatelessBifFailure::Dispatch);
-            }
-        };
-        drop(call);
-        let invocation = match asynchronous {
-            Some(invocation) => invocation,
-            None => {
-                let terminal = call_backend
-                    .terminal
-                    .take()
-                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-                ResidentStatelessBifInvocation::Synchronous {
-                    terminal,
-                    retained_pins: call_backend.retained_pins,
+            let mut call_backend = ResidentStatelessBifCallBackend::new(true);
+            let mut native_call = NativeCall::from_backend(&brand, &mut call_backend);
+            let dispatch = table
+                .dispatch_selected(call.bif, caller, &mut native_call, args, process)
+                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+            let asynchronous = match dispatch {
+                SelectedNativeOutcome::Return(_) | SelectedNativeOutcome::Except(_) => None,
+                SelectedNativeOutcome::TrapFuture(future) => {
+                    Some(ResidentStatelessBifInvocation::Trap(future))
                 }
-            }
-        };
+                SelectedNativeOutcome::YieldingBifStart(start) => {
+                    Some(ResidentStatelessBifInvocation::Yielding(start))
+                }
+            };
+            drop(native_call);
+            let invocation = match asynchronous {
+                Some(invocation) => invocation,
+                None => {
+                    let terminal = call_backend
+                        .terminal
+                        .take()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal,
+                        retained_pins: call_backend.retained_pins,
+                    }
+                }
+            };
+            Ok((invocation, process.take_effect()))
+        })();
         let extra = dreamvm_error::extra_reductions::take_extra_reductions();
         let scaled_extra = extra
             .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
@@ -13854,7 +14142,275 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .unwrap_or(0)
             .min(i32::MAX as u32) as i32;
         *fcalls = fcalls.saturating_sub(scaled_extra);
-        Ok(invocation)
+        if transaction.is_err() {
+            let _ = process.take_effect();
+        }
+        transaction
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_direct_process_bif_call(
+        &self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        if self.ip != call.resume_ip
+            || self.resident_stateless_bif.is_some()
+            || call.argument_count > self.x_regs.len()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn direct_process_bif_argument_word(
+        &self,
+        call: &ResidentProcessBifCall,
+        index: usize,
+    ) -> Result<ProcessWord, ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(call)?;
+        self.x_regs
+            .get(index)
+            .copied()
+            .filter(|_| index < call.argument_count)
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_direct_process_bif_word(
+        &mut self,
+        call: &ResidentProcessBifCall,
+        value: ProcessWord,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(call)?;
+        match call.prepared_destination {
+            ResidentOperandDestination::X {
+                index,
+                required_len,
+            } => {
+                if self.x_regs.len() < required_len {
+                    debug_assert!(self.x_regs.capacity() >= required_len);
+                    self.x_regs.resize(required_len, self.nil_word);
+                }
+                let slot = self
+                    .x_regs
+                    .get_mut(index)
+                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+                *slot = value;
+            }
+            ResidentOperandDestination::Y { physical_index } => {
+                let slot = self
+                    .y_stack
+                    .get_mut(physical_index)
+                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+                *slot = value;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pin one existing X-prefix argument for direct terminal construction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn pin_direct_process_bif_argument(
+        &self,
+        call: &ResidentProcessBifCall,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        index: usize,
+    ) -> Result<dreamvm_term::RegionSetPinnedTerm, ResidentStatelessBifFailure> {
+        let word = self.direct_process_bif_argument_word(call, index)?;
+        scope
+            .with_term_ref(word, dreamvm_gc::ProcessTermScope::pin_term_ref)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+
+    /// Detach one tuple child from the direct call's existing X prefix.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn detach_direct_process_bif_tuple_element(
+        &self,
+        call: &ResidentProcessBifCall,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        argument: usize,
+        element: usize,
+    ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
+        let tuple = self.direct_process_bif_argument_word(call, argument)?;
+        scope
+            .detach_owned_tuple_element(lease, tuple, element)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn advance_direct_process_bif_call(
+        &mut self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<usize, ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(call)?;
+        match call.site {
+            ResidentStatelessBifSite::CallExt
+            | ResidentStatelessBifSite::Bif
+            | ResidentStatelessBifSite::GcBif => {
+                if call.tail {
+                    return Err(ResidentStatelessBifFailure::StaleRequest);
+                }
+                self.ip = call
+                    .continuation_ip
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            }
+            ResidentStatelessBifSite::CallExtOnly
+            | ResidentStatelessBifSite::NifStartBifIntercept => {
+                if !call.tail || call.continuation_ip.is_some() {
+                    return Err(ResidentStatelessBifFailure::StaleRequest);
+                }
+                if self.direct_tail_return_pending || self.direct_tail_return_after_yielding {
+                    return Err(ResidentStatelessBifFailure::StaleRequest);
+                }
+                self.direct_tail_return_pending = true;
+            }
+        }
+        Ok(self.ip)
+    }
+
+    /// Clear a prepared direct return continuation when fatal containment wins.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn cancel_direct_process_bif_tail_return(&mut self) {
+        self.direct_tail_return_pending = false;
+        self.direct_tail_return_after_yielding = false;
+    }
+
+    /// Publish a direct argument terminal before its effect becomes visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_direct_process_bif_return_argument(
+        &mut self,
+        call: ResidentProcessBifCall,
+        index: usize,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let value = self.direct_process_bif_argument_word(&call, index)?;
+        self.publish_direct_process_bif_word(&call, value)?;
+        self.advance_direct_process_bif_call(&call)?;
+        Ok(())
+    }
+
+    /// Publish one private built terminal before its effect becomes visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_direct_process_bif_return_build(
+        &mut self,
+        call: ResidentProcessBifCall,
+        result: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(&call)?;
+        match call.prepared_destination {
+            ResidentOperandDestination::X {
+                index,
+                required_len,
+            } => {
+                if self.x_regs.len() < required_len {
+                    debug_assert!(self.x_regs.capacity() >= required_len);
+                    self.x_regs.resize(required_len, self.nil_word);
+                }
+                let slot = self
+                    .x_regs
+                    .get_mut(index)
+                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+                result.publish_into(slot);
+            }
+            ResidentOperandDestination::Y { physical_index } => {
+                let slot = self
+                    .y_stack
+                    .get_mut(physical_index)
+                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+                result.publish_into(slot);
+            }
+        }
+        self.advance_direct_process_bif_call(&call)?;
+        Ok(())
+    }
+
+    /// Publish one owner-local canonical atom without opening a root inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_direct_process_bif_return_atom(
+        &mut self,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        call: ResidentProcessBifCall,
+        atom: &dreamvm_term::AtomIndex,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let value = scope
+            .atom(atom)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        self.publish_direct_process_bif_word(&call, value)?;
+        self.advance_direct_process_bif_call(&call)?;
+        Ok(())
+    }
+
+    /// Select the prevalidated direct guard branch.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_direct_process_bif_guard_failure(
+        &mut self,
+        call: ResidentProcessBifCall,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(&call)?;
+        self.ip = call
+            .failure_ip
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        Ok(())
+    }
+
+    /// Install one direct exception terminal without advancing its call site.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_direct_process_bif_exception(
+        &mut self,
+        call: ResidentProcessBifCall,
+        exception: ResidentException,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(&call)?;
+        if call.has_failure_branch() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        self.install_resident_exception(exception);
+        Ok(())
+    }
+
+    /// Advance one installed direct asynchronous trap exactly once.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_direct_process_bif_trap(
+        &mut self,
+        call: ResidentProcessBifCall,
+    ) -> Result<usize, ResidentStatelessBifFailure> {
+        self.advance_direct_process_bif_call(&call)
+    }
+
+    /// Install one direct yielding continuation over the existing X prefix.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_direct_process_bif_yielding(
+        &mut self,
+        call: ResidentProcessBifCall,
+        start: dreamvm_error::YieldingBifStart,
+    ) -> Result<usize, ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(&call)?;
+        self.install_yielding_bif_from_x_prefix(start, call.argument_count)
+            .map_err(|_| ResidentStatelessBifFailure::YieldingAdmission)?;
+        self.yielding_bif_dst = call.destination;
+        self.yielding_bif_fail = call.fail;
+        if call.tail {
+            self.validate_direct_process_bif_call(&call)?;
+            if self.direct_tail_return_pending || self.direct_tail_return_after_yielding {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
+            }
+            self.direct_tail_return_after_yielding = true;
+            Ok(self.ip)
+        } else {
+            self.advance_direct_process_bif_call(&call)
+        }
     }
 
     /// Pin one exact argument for post-call terminal construction.
@@ -13870,45 +14426,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_stateless_bif
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        let word = holder
-            .arguments
-            .get(index)
-            .copied()
+        let word = self
+            .resident_bif_argument_word(holder, index)
             .filter(|_| holder.generation == target.generation && holder.terminal.is_none())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         scope
             .with_term_ref(word, dreamvm_gc::ProcessTermScope::pin_term_ref)
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
-    }
-
-    /// Detach one tuple child from an exact lexical BIF argument.
-    ///
-    /// This purpose-bound projection is used by post-call effects whose
-    /// request identifier must leave the caller heap only after native outcome
-    /// validation. No raw word or general pin escapes the interpreter holder.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn detach_resident_stateless_bif_tuple_element(
-        &self,
-        target: PreparedResidentStatelessBifTarget,
-        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        lease: &dreamvm_term::SchedulerTermLease,
-        argument: usize,
-        element: usize,
-    ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
-        let holder = self
-            .resident_stateless_bif
-            .as_ref()
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        let tuple = holder
-            .arguments
-            .get(argument)
-            .copied()
-            .filter(|_| holder.generation == target.generation && holder.terminal.is_none())
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        scope
-            .detach_owned_tuple_element(lease, tuple, element)
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
@@ -13922,13 +14446,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
             .resident_stateless_bif
-            .as_mut()
+            .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        let value = holder
-            .arguments
-            .get(index)
-            .copied()
+        let value = self
+            .resident_bif_argument_word(holder, index)
             .filter(|_| holder.generation == target.generation && holder.terminal.is_none())
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         holder.result = value;
         holder.terminal = Some(ResidentStatelessBifTerminal::Return);
@@ -14959,11 +15485,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         start: dreamvm_error::YieldingBifStart,
         argument_count: usize,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        if argument_count > self.x_regs.len() {
+        let Self {
+            x_regs,
+            yielding_bif,
+            next_yielding_bif_generation,
+            nil_word,
+            ..
+        } = self;
+        if argument_count > x_regs.len() || yielding_bif.is_some() {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
-        let arguments = self.x_regs[..argument_count].to_vec();
-        self.install_yielding_bif_from_arguments(start, &arguments)
+        let wrapper_generation = next_yielding_bif_generation
+            .ok_or(dreamvm_error::YieldingResumeFailure::GenerationExhausted)?;
+        let candidate = ResidentYieldingBif::prepare(
+            wrapper_generation,
+            start,
+            &x_regs[..argument_count],
+            *nil_word,
+        )?;
+        *next_yielding_bif_generation = wrapper_generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        *yielding_bif = Some(candidate);
+        Ok(())
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -15609,6 +16154,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.finish_resident_yielding_bif();
         self.yielding_bif_dst = Register::X(0);
         self.yielding_bif_fail = Label::NO_FAIL;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.direct_tail_return_after_yielding = false;
+    }
+
+    /// Promote a completed direct yielding tail call to the canonical return
+    /// continuation consumed by the next immediate dispatcher prologue.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn complete_direct_yielding_tail_return(&mut self) {
+        if self.direct_tail_return_after_yielding {
+            debug_assert!(!self.direct_tail_return_pending);
+            self.direct_tail_return_after_yielding = false;
+            self.direct_tail_return_pending = true;
+        }
     }
 
     /// Load argument terms into `X[0..args.len()]`.
@@ -20648,6 +21207,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if self.process.has_resident_exception() {
             self.process.terminate_on_resume = false;
             self.process.resume_via_sentinel_return = false;
+            self.process.cancel_direct_process_bif_tail_return();
             let current_owner = self.cur_module.owner();
             let current = current_owner.dispatch_borrow();
             let request = self
@@ -20667,6 +21227,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if self.process.terminate_on_resume {
             self.process.terminate_on_resume = false;
             return Ok(self.process.x_regs[0].clone());
+        }
+        // A direct selected tail process BIF has already completed its body and
+        // installed its private result/trap terminal. Consume only the scalar
+        // return continuation here, through the canonical return path. No BIF
+        // argument, effect, or body authority survives to this prologue.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.process.direct_tail_return_pending {
+            self.process.direct_tail_return_pending = false;
+            match self.tail_return_step()? {
+                DispatchStep::Continue => {}
+                other => return self.finalize_step(other),
+            }
         }
         // Sentinel / HO-continuation trapping-tail-call resume (one-shot). A
         // trapping BIF tail-called as the last expression of a closure body run
@@ -21445,45 +22017,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     fn tail_return_step(&mut self) -> Result<DispatchStep, InterpError> {
-        match self.process.call_stack.pop() {
-            Some(frame) => {
-                if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                    return self.return_terminal();
-                }
-                if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL {
-                    // `[local]`-breakpointed tail-call trace frame (see
-                    // `op_call_only` / `op_return`): fire `return_from` then
-                    // `return_to`, then re-return through the real caller frame
-                    // below.
-                    if let Some(mark) = frame.return_trace {
-                        self.emit_tail_trace_return_from(&mark);
-                        self.emit_tail_trace_return_to(&mark);
-                    }
-                    return self.tail_return_step();
-                }
-                tracing::trace!(
-                    target: "dreamvm_interp::tail_return",
-                    pid = self.process.pid.id(),
-                    from = self.cur_module.module_name().as_str(),
-                    to_ip = frame.return_ip,
-                    to_mod = frame
-                        .return_module
-                        .as_ref()
-                        .map(|m| m.module().module_name().as_str()),
-                    "tail_return",
-                );
-                self.process.ip = frame.return_ip;
-                // Mirror op_return: restore the caller's y_top so that the
-                // caller's Y-frame is intact after a tail-BIF return.
-                self.process.y_top = frame.caller_y_top;
-                self.process.restore_stack_words(frame.caller_stack_words);
-                if let Some(caller_module) = frame.return_module {
-                    drop(self.cur_module.replace(caller_module));
-                }
-                Ok(DispatchStep::Continue)
-            }
-            None => self.return_terminal(),
-        }
+        self.op_return()
     }
 
     /// `true` when a CallExt targets `maps:iterator/2` with a *fun* `Order`
@@ -22032,9 +22566,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
 
             // --- handlers that touch canonical `self.process.ip` ---
-            Instruction::Return => {
-                self.with_canonical_dispatch(ip, fcalls, |s| s.op_return(module))
-            }
+            Instruction::Return => self.with_canonical_dispatch(ip, fcalls, |s| s.op_return()),
 
             Instruction::Call { arity, label } => {
                 self.with_canonical_dispatch(ip, fcalls, |s| s.op_call::<JIT>(arity, label, module))
@@ -22605,7 +23137,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::Move { src, dst } => self.op_move(src, dst, module),
 
-            Instruction::Return => self.op_return(module),
+            Instruction::Return => self.op_return(),
 
             // Cold path: the hot `dispatch_instr` match already handles these in
             // practice, so these arms are unreachable at steady state. Use the
@@ -23378,7 +23910,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     opcode: 0,
                     name: "selected_nif_start_legacy_process_bif",
                 })?;
-            self.process.prepare_resident_process_bif_x_prefix(
+            return self.dispatch_direct_process_bif_x_prefix(
                 selected,
                 ResidentStatelessBifSite::NifStartBifIntercept,
                 Register::X(0),
@@ -23386,8 +23918,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 true,
                 self.cur_module.owner().dispatch_borrow(),
                 arity as usize,
-            )?;
-            return self.finish_resident_stateless_bif_replay();
+            );
         }
         self.process.prepare_resident_stateless_bif_x_prefix(
             bif,
@@ -23693,8 +24224,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// return
     /// Opcode helper for [`Instruction::Return`].
-    fn op_return(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
-        let _ = module;
+    fn op_return(&mut self) -> Result<DispatchStep, InterpError> {
         match self.process.call_stack.pop() {
             Some(frame) => {
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
@@ -23719,7 +24249,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.emit_tail_trace_return_from(&mark);
                         self.emit_tail_trace_return_to(&mark);
                     }
-                    return self.op_return(module);
+                    return self.op_return();
                 }
                 // Per-Return trace (companion to `tail_return`). The tail trace
                 // fires from `tail_return_step` (BIF-tail-pop, call_ext_only
@@ -24677,7 +25207,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             NativeRecursionEntry::TailCall => {
                 let module = self.cur_module.owner().dispatch_borrow();
-                self.op_return(&module)
+                self.op_return()
             }
         }
     }
@@ -25094,7 +25624,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             match outcome {
                 LeafJitOutcome::Ran(result) => {
                     self.process.x_regs[0] = result?;
-                    return self.op_return(module);
+                    return self.op_return();
                 }
                 LeafJitOutcome::Yielded => {
                     // S3b self-tail loop yielded mid-iteration. Leave `ip` on this
@@ -32413,7 +32943,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     } else {
                         ResidentStatelessBifSite::CallExt
                     };
-                    let result = self.process.prepare_resident_process_bif_x_prefix(
+                    let result = self.dispatch_direct_process_bif_x_prefix(
                         selected,
                         selected_site,
                         Register::X(0),
@@ -32422,9 +32952,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.cur_module.owner().dispatch_borrow(),
                         arg_count,
                     );
-                    return Handled(
-                        result.and_then(|()| self.finish_resident_stateless_bif_replay()),
-                    );
+                    return Handled(result);
                 }
                 let requires_committed_activation =
                     process_bif_target_requires_wrapper(ctx.process_bif_table, idx, module_name);
@@ -33011,6 +33539,70 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             NativeOutcome::Except(exc) => Err(InterpError::Exception(
                 Self::maybe_wrap_apply_top_frame(site, exc, module_name, func_name, &args),
             )),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_direct_process_bif_x_prefix(
+        &mut self,
+        bif: dreamvm_process::ProcessBifIndex,
+        site: ResidentStatelessBifSite,
+        destination: Register,
+        fail: Label,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        argument_count: usize,
+    ) -> Result<DispatchStep, InterpError> {
+        let call = self
+            .process
+            .prepare_direct_process_bif_call(
+                bif,
+                site,
+                destination,
+                fail,
+                tail,
+                owner,
+                argument_count,
+            )
+            .map_err(|failure| InterpError::ProcessBifPrepublicationFailed { failure })?;
+        self.dispatch_direct_process_bif(call)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn dispatch_direct_process_bif(
+        &mut self,
+        call: ResidentProcessBifCall,
+    ) -> Result<DispatchStep, InterpError> {
+        let caller = self.process.pid.clone();
+        let invocation = (|| {
+            let ctx = self
+                .proc_ctx
+                .as_deref_mut()
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+            let term_context = ctx
+                .term_context
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+            let table = ctx.process_bif_table;
+            let mut process =
+                dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops);
+            self.process.invoke_direct_process_bif(
+                &call,
+                term_context,
+                table,
+                &caller,
+                &mut process,
+            )
+        })();
+        match invocation {
+            Ok((invocation, effect)) => Err(InterpError::ProcessBifSettlementReady {
+                completion: ResidentProcessBifCompletion {
+                    call,
+                    invocation,
+                    effect,
+                },
+            }),
+            Err(failure) => Err(InterpError::ProcessBifPrepublicationFailed { failure }),
         }
     }
 
@@ -34948,7 +35540,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             0,
             DispatchOutcome::ProcessBif,
         );
-        self.process.prepare_resident_process_bif_x_prefix(
+        self.dispatch_direct_process_bif_x_prefix(
             selected,
             ResidentStatelessBifSite::Bif,
             *dst,
@@ -34956,8 +35548,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             false,
             self.cur_module.owner().dispatch_borrow(),
             0,
-        )?;
-        self.finish_resident_stateless_bif_replay()
+        )
     }
 
     /// gc_bif2 {fail, live, bif, a, b, dst}

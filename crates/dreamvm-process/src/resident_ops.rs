@@ -27,6 +27,8 @@
 //! The unselected `Term` bridge remains an explicit paired scheduler conversion boundary
 //! until that producer and consumer move together.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -1741,6 +1743,180 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
     }
 }
 
+/// One lexical lender for the running process's exact term scope.
+///
+/// The scheduler creates this beside one withdrawn run lease. Semantic
+/// [`ResidentOps`] and selected lexical [`dreamvm_bif_traits::BifArgs`]
+/// backends may share the lender, but every operation acquires its sole
+/// dynamic mutable borrow. Higher-ranked callbacks prevent a term view from
+/// escaping that borrow, so argument reads and semantic heap mutation cannot
+/// overlap even though neither consumer owns the scope.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessTermContext<'scope> {
+    heap: RefCell<&'scope mut dyn CurrentProcessHeapBackend>,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'scope> ProcessTermContext<'scope> {
+    /// Bind one exact process term scope for this run slice.
+    #[must_use]
+    pub fn new(scope: &'scope mut dreamvm_gc::ProcessTermScope<'_>) -> Self {
+        Self {
+            heap: RefCell::new(scope),
+            _thread_bound: PhantomData,
+        }
+    }
+
+    fn nil(&self) -> ExecutionWord {
+        self.heap.borrow().nil()
+    }
+
+    fn observation(&self) -> ProcessHeapObservation {
+        self.heap.borrow().observation()
+    }
+
+    fn set_max_minor_gcs(&self, value: u16) {
+        self.heap.borrow_mut().set_max_minor_gcs(value);
+    }
+
+    fn set_min_bin_vheap_size(&self, value: usize) {
+        self.heap.borrow_mut().set_min_bin_vheap_size(value);
+    }
+
+    fn with_atom_word(&self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord)) {
+        self.heap.borrow_mut().with_atom_word(atom, install);
+    }
+
+    /// Lend one execution word through a non-escaping resident term view.
+    pub fn with_term_ref(
+        &self,
+        word: ExecutionWord,
+        read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>),
+    ) -> Result<(), RegionSetTermRefRejection> {
+        self.heap.borrow_mut().with_term_ref(word, read)
+    }
+
+    /// Lend two execution words through one non-escaping owner borrow.
+    pub fn with_term_ref_pair(
+        &self,
+        left: ExecutionWord,
+        right: ExecutionWord,
+        read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>, RegionSetTermRef<'term>),
+    ) -> Result<(), RegionSetTermRefRejection> {
+        self.heap.borrow_mut().with_term_ref_pair(left, right, read)
+    }
+
+    fn detach_exact_current_message(
+        &self,
+        process: &mut Process,
+        lease: &SchedulerTermLease,
+        payload: ExecutionWord,
+        io_reply_tag: &AtomIndex,
+        priority: bool,
+        intent: ResidentMessageTokenIntent,
+    ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection> {
+        self.heap.borrow_mut().detach_exact_current_message(
+            process,
+            lease,
+            payload,
+            io_reply_tag,
+            priority,
+            intent,
+        )
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+trait ProcessTermLender {
+    fn nil(&self) -> ExecutionWord;
+    fn observation(&self) -> ProcessHeapObservation;
+    fn set_max_minor_gcs(&self, value: u16);
+    fn set_min_bin_vheap_size(&self, value: usize);
+    fn with_atom_word(&self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord));
+    fn with_term_ref(
+        &self,
+        word: ExecutionWord,
+        read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>),
+    ) -> Result<(), RegionSetTermRefRejection>;
+    fn with_term_ref_pair(
+        &self,
+        left: ExecutionWord,
+        right: ExecutionWord,
+        read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>, RegionSetTermRef<'term>),
+    ) -> Result<(), RegionSetTermRefRejection>;
+    fn detach_exact_current_message(
+        &self,
+        process: &mut Process,
+        lease: &SchedulerTermLease,
+        payload: ExecutionWord,
+        io_reply_tag: &AtomIndex,
+        priority: bool,
+        intent: ResidentMessageTokenIntent,
+    ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection>;
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessTermLender for ProcessTermContext<'_> {
+    fn nil(&self) -> ExecutionWord {
+        ProcessTermContext::nil(self)
+    }
+
+    fn observation(&self) -> ProcessHeapObservation {
+        ProcessTermContext::observation(self)
+    }
+
+    fn set_max_minor_gcs(&self, value: u16) {
+        ProcessTermContext::set_max_minor_gcs(self, value);
+    }
+
+    fn set_min_bin_vheap_size(&self, value: usize) {
+        ProcessTermContext::set_min_bin_vheap_size(self, value);
+    }
+
+    fn with_atom_word(&self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord)) {
+        ProcessTermContext::with_atom_word(self, atom, install);
+    }
+
+    fn with_term_ref(
+        &self,
+        word: ExecutionWord,
+        read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>),
+    ) -> Result<(), RegionSetTermRefRejection> {
+        ProcessTermContext::with_term_ref(self, word, read)
+    }
+
+    fn with_term_ref_pair(
+        &self,
+        left: ExecutionWord,
+        right: ExecutionWord,
+        read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>, RegionSetTermRef<'term>),
+    ) -> Result<(), RegionSetTermRefRejection> {
+        ProcessTermContext::with_term_ref_pair(self, left, right, read)
+    }
+
+    fn detach_exact_current_message(
+        &self,
+        process: &mut Process,
+        lease: &SchedulerTermLease,
+        payload: ExecutionWord,
+        io_reply_tag: &AtomIndex,
+        priority: bool,
+        intent: ResidentMessageTokenIntent,
+    ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection> {
+        ProcessTermContext::detach_exact_current_message(
+            self,
+            process,
+            lease,
+            payload,
+            io_reply_tag,
+            priority,
+            intent,
+        )
+    }
+}
+
 /// Semantic process effects available for one executing resident call.
 ///
 /// The private operation backend is intentionally not exposed through
@@ -1749,7 +1925,7 @@ pub struct ResidentOps<'a> {
     backend: &'a mut dyn ResidentBackend,
     current: Option<CurrentResident<'a>>,
     #[cfg(feature = "term-heap-kernel-migration")]
-    current_heap: Option<&'a mut dyn CurrentProcessHeapBackend>,
+    current_heap: Option<&'a dyn ProcessTermLender>,
     // A process operation context belongs to one scheduler call. Keep that
     // property structural even if every field happens to become Send + Sync.
     _thread_bound: PhantomData<Rc<()>>,
@@ -1823,7 +1999,7 @@ impl<'a> ResidentOps<'a> {
     fn with_backend_and_current_heap<R>(
         backend: &mut dyn ResidentBackend,
         current: CurrentResident<'_>,
-        current_heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        current_heap: &ProcessTermContext<'_>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
     ) -> R {
         Self::validate_current(backend, Some(current));
@@ -1917,7 +2093,7 @@ impl<'a> ResidentOps<'a> {
         context: &mut C,
         callbacks: &ResidentCallbacks<C>,
         current: CurrentResident<'_>,
-        current_heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        current_heap: &ProcessTermContext<'_>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
     ) -> R {
         let mut backend = CallbackBackend { context, callbacks };
@@ -1962,7 +2138,7 @@ impl<'a> ResidentOps<'a> {
     pub fn bind_callbacks_with_current_heap<'context, 'callbacks, C>(
         backend: &'a mut ResidentCallbackBackend<'context, 'callbacks, C>,
         current: CurrentResident<'a>,
-        current_heap: &'a mut dreamvm_gc::ProcessTermScope<'_>,
+        current_heap: &'a ProcessTermContext<'a>,
     ) -> Self
     where
         'context: 'a,
@@ -2040,7 +2216,7 @@ impl<'a> ResidentOps<'a> {
         let current = self
             .current
             .expect("resident message detachment requires one exact current process");
-        let heap = self.current_heap.as_deref_mut().expect(
+        let heap = self.current_heap.expect(
             "resident message detachment requires the scheduler-bound current heap controller",
         );
         visit_process_by_key_mut_owned(self.backend, current.key, |process| {
@@ -2130,7 +2306,6 @@ impl<'a> ResidentOps<'a> {
             .expect("resident signal preparation requires one exact current process");
         let placeholder = self
             .current_heap
-            .as_deref()
             .expect("resident signal preparation requires the exact current heap controller")
             .nil();
         self.write_process(&pid, |process| {
@@ -2153,7 +2328,7 @@ impl<'a> ResidentOps<'a> {
         word: ExecutionWord,
         read: impl for<'term> FnOnce(RegionSetTermRef<'term>) -> R,
     ) -> Result<R, RegionSetTermRefRejection> {
-        let heap = self.current_heap.as_deref_mut().expect(
+        let heap = self.current_heap.expect(
             "an exact-current term read requires the scheduler-bound current heap controller",
         );
         let mut read = Some(read);
@@ -2180,7 +2355,7 @@ impl<'a> ResidentOps<'a> {
         ok: &AtomIndex,
         install: impl FnOnce(ExecutionWord) -> R,
     ) -> R {
-        let heap = self.current_heap.as_deref_mut().expect(
+        let heap = self.current_heap.expect(
             "hibernate/0 result installation requires the scheduler-bound current heap controller",
         );
         let mut install = Some(install);
@@ -2208,7 +2383,7 @@ impl<'a> ResidentOps<'a> {
         right: ExecutionWord,
         read: impl for<'term> FnOnce(RegionSetTermRef<'term>, RegionSetTermRef<'term>) -> R,
     ) -> Result<R, RegionSetTermRefRejection> {
-        let heap = self.current_heap.as_deref_mut().expect(
+        let heap = self.current_heap.expect(
             "an exact-current term-pair read requires the scheduler-bound current heap controller",
         );
         let mut read = Some(read);
@@ -4622,7 +4797,6 @@ impl<'a> ResidentOps<'a> {
                 )
             })?;
             self.current_heap
-                .as_deref_mut()
                 .expect("the current heap was checked above")
                 .set_max_minor_gcs(value.min(u16::MAX as u32) as u16);
             return Some(prior);
@@ -4644,7 +4818,6 @@ impl<'a> ResidentOps<'a> {
                 ))
             })?;
             self.current_heap
-                .as_deref_mut()
                 .expect("the current heap was checked above")
                 .set_min_bin_vheap_size(rounded);
             return Some(prior);

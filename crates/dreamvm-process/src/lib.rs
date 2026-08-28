@@ -310,6 +310,9 @@ macro_rules! __dreamvm_selected_process_bif {
 pub use inbox::RetiredSelectedSystemTaskRequest;
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use process_services::ProcessServices;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use resident_ops::ProcessTermContext;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use resident_ops::ResidentInfoSnapshot;
 #[cfg(not(feature = "term-heap-kernel-migration"))]

@@ -940,6 +940,13 @@ pub trait NativeCallBackend {
     fn install_return_argument(&mut self, index: usize) -> bool;
     /// Stage one already owner-qualified pin as the synchronous return.
     fn install_return_term(&mut self, value: RegionSetPinnedTerm) -> bool;
+    /// Stage one canonical atom through an owner-local immediate terminal.
+    ///
+    /// Backends without an immediate path return `false` without mutation;
+    /// [`NativeCall::return_atom`] then uses the ordinary semantic build plan.
+    fn install_return_atom(&mut self, _value: Atom) -> bool {
+        false
+    }
     /// Stage one destination-scoped semantic build plan.
     fn install_return_build(
         &mut self,
@@ -1072,17 +1079,31 @@ impl<'call> NativeCall<'call> {
         }))
     }
 
-    /// Build and install one canonical atom as the synchronous result.
+    /// Install one canonical atom as the synchronous result.
+    ///
+    /// An owner may opt into an immediate atom terminal. A backend that does
+    /// not opt in falls back to the ordinary destination-scoped build path.
     ///
     /// # Errors
     ///
-    /// Returns the same brand, build, terminal-latch, and backend rejection as
-    /// [`Self::return_built`].
+    /// Returns a rejection when a terminal is already installed, `args`
+    /// belongs to another call, or the ordinary build fallback is rejected.
+    /// Declining the optional immediate terminal is not an error.
     pub fn return_atom(
         &mut self,
         args: BifArgs<'call>,
         value: Atom,
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, args.scope.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if self.backend.install_return_atom(value.clone()) {
+            self.terminal_installed = true;
+            return Ok(NativeOutcome::Return(InstalledReturn {
+                _brand: PhantomData,
+            }));
+        }
         self.return_built(args, &[], move |builder| {
             let value = builder.atom(value)?;
             builder.select(value)
@@ -1106,12 +1127,15 @@ impl<'call> NativeCall<'call> {
         })
     }
 
-    /// Build and install one canonical boolean atom as the synchronous result.
+    /// Install one canonical boolean atom as the synchronous result.
+    ///
+    /// This delegates to [`Self::return_atom`], including its optional
+    /// immediate terminal and ordinary build fallback.
     ///
     /// # Errors
     ///
-    /// Returns the same brand, build, terminal-latch, and backend rejection as
-    /// [`Self::return_built`].
+    /// Returns the same terminal-latch, brand, and fallback-build rejections as
+    /// [`Self::return_atom`].
     pub fn return_bool(
         &mut self,
         args: BifArgs<'call>,

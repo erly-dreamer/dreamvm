@@ -106,11 +106,11 @@ Explicit lexical process rows are appended from a separate inventory, share
 the same MFA collision check and cost overlay, and have no legacy shadow row.
 The rootless identity cluster is the first current consumer. `erlang:node/0`
 reads no `Term` argument slice and returns the exact node atom through the
-call-local named scalar adapter. `erlang:self/0` validates the scheduler's
+owner-local immediate atom terminal. `erlang:self/0` validates the scheduler's
 exact current process identity against its caller and returns that canonical
-PID through the same destination build transaction. Cost, body, synchronous
-terminal, and panic contracts match the selected stateless table without
-merging the process capability pole into the stateless registry.
+PID through the ordinary destination-scoped build transaction. Cost, body,
+synchronous terminal, and panic contracts match the selected stateless table
+without merging the process capability pole into the stateless registry.
 
 Selected `erts_internal:request_system_task/{3,4}` parses its request through
 lexical `BifArgs`, installs `ok`, and records only a purpose-bound post-call

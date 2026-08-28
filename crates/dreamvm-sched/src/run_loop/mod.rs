@@ -2652,6 +2652,8 @@ impl Scheduler {
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let process_services = active_kernel.services().clone();
                 let mut resident_backend = active_kernel.resident_callback_backend();
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let resident_ops = ResidentOps::bind_callbacks(
                     &mut resident_backend,
@@ -2661,10 +2663,12 @@ impl Scheduler {
                 let resident_ops = ResidentOps::bind_callbacks_with_current_heap(
                     &mut resident_backend,
                     CurrentResident::new(&erl_pid, &current_pid_key),
-                    &mut heap_scope,
+                    &term_context,
                 );
                 let mut proc_ctx = ProcessBifCtx {
                     resident_ops,
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    term_context: Some(&term_context),
                     services: (&process_services).into(),
                     // Install the running process's stable identity (OTP `c_p`
                     // analog) once per slot: the pid (borrowed -- the scheduler
@@ -2989,7 +2993,6 @@ impl Scheduler {
                             task,
                             &mut heap_scope,
                             &slot.env.bifs.bif_table,
-                            &slot.env.bifs.process_bif_table,
                             request,
                         ) {
                             Ok(()) => continue,
@@ -3001,6 +3004,115 @@ impl Scheduler {
                                 continue;
                             }
                         }
+                    }
+                    Err(InterpError::ProcessBifSettlementReady { completion }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        let (call, invocation, effect) = completion.into_parts();
+                        match active_kernel.settle_running_direct_process_bif(
+                            task,
+                            &mut heap_scope,
+                            &slot.env.bifs.process_bif_table,
+                            call,
+                            invocation,
+                            effect,
+                        ) {
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => continue,
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::PostpublicationIncident(
+                                containment,
+                            )) => {
+                                let result = OwnedTerm::portable_nil();
+                                let completion = PendingActiveBeamCompletion::new(
+                                    erl_pid.clone(),
+                                    result,
+                                    PostBeamSlotEffect::None,
+                                );
+                                active_kernel.contain_running_process_bif_postpublication(
+                                    task,
+                                    &mut heap_scope,
+                                    containment,
+                                    completion,
+                                );
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Trap {
+                                call,
+                                future,
+                                publication,
+                            }) => {
+                                slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
+                                if !active_kernel.install_pending_trap(&erl_pid, future) {
+                                    active_kernel.install_running_resident_transaction_failure(
+                                        task,
+                                        &mut heap_scope,
+                                    );
+                                    continue;
+                                }
+                                let advance = task.interp.finish_direct_process_bif_trap(call);
+                                if advance.is_err() {
+                                    active_kernel.install_running_resident_transaction_failure(
+                                        task,
+                                        &mut heap_scope,
+                                    );
+                                    continue;
+                                }
+                                match active_kernel
+                                    .commit_running_selected_process_bif_effect(publication)
+                                {
+                                    crate::process_kernel::RunningSelectedProcessBifEffectCommit::Committed => {
+                                        finish_slot!(RunResult::Waiting(erl_pid));
+                                    }
+                                    crate::process_kernel::RunningSelectedProcessBifEffectCommit::PostpublicationIncident(
+                                        containment,
+                                    ) => {
+                                        let result = OwnedTerm::portable_nil();
+                                        let completion = PendingActiveBeamCompletion::new(
+                                            erl_pid.clone(),
+                                            result,
+                                            PostBeamSlotEffect::None,
+                                        );
+                                        active_kernel.contain_running_process_bif_postpublication(
+                                            task,
+                                            &mut heap_scope,
+                                            containment,
+                                            completion,
+                                        );
+                                        finish_slot!(RunResult::Waiting(erl_pid));
+                                    }
+                                }
+                            }
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Yield {
+                                resume_ip: _,
+                            }) => {
+                                finish_slot!(RunResult::Yielded(erl_pid));
+                            }
+                            Err(_) => {
+                                active_kernel.install_running_resident_transaction_failure(
+                                    task,
+                                    &mut heap_scope,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Err(InterpError::ProcessBifPrepublicationFailed { failure: _ }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        active_kernel.install_running_resident_transaction_failure(
+                            task,
+                            &mut heap_scope,
+                        );
+                        continue;
                     }
                     Err(InterpError::ResidentExceptionUnwindRequested { request }) => {
                         *slot.wakeups_scratch = iteration_wakeups;

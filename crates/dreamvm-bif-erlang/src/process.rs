@@ -10869,6 +10869,18 @@ impl ProcessBifTable {
         }
     }
 
+    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    fn from_selected_registrations(
+        regs: impl IntoIterator<Item = SelectedProcessBifRegistration>,
+    ) -> Self {
+        Self::build(
+            std::iter::empty(),
+            std::iter::empty(),
+            regs,
+            EmbeddedBifCostOverlay::EMPTY,
+        )
+    }
+
     /// Build the table from both poles' registrations: the `wants_process`
     /// bodies first, then the `wants_env` ones.
     ///
@@ -11327,10 +11339,22 @@ impl ProcessBifTable {
         }));
         match outcome {
             Ok(outcome) => {
-                Self::selected_outcome_contract(idx, call, &outcome)?;
+                if let Err(fault) = Self::selected_outcome_contract(idx, call, &outcome) {
+                    let _ = process.take_effect();
+                    return Err(fault);
+                }
+                if !process.effect_matches_outcome(&outcome) {
+                    let _ = process.take_effect();
+                    return Err(crate::dispatch::StatelessDispatchFault::OutcomeContract {
+                        index: idx.slot() as u32,
+                        outcome: "process_effect",
+                        terminal_installed: call.terminal_installed(),
+                    });
+                }
                 Ok(outcome)
             }
             Err(_) if !call.terminal_installed() => {
+                let _ = process.take_effect();
                 call.raise(ExceptionSpec::RustPanic).map_err(|rejection| {
                     crate::dispatch::StatelessDispatchFault::PanicExceptionInstall {
                         index: idx.slot() as u32,
@@ -11338,11 +11362,14 @@ impl ProcessBifTable {
                     }
                 })
             }
-            Err(_) => Err(
-                crate::dispatch::StatelessDispatchFault::PanicAfterTerminal {
-                    index: idx.slot() as u32,
-                },
-            ),
+            Err(_) => {
+                let _ = process.take_effect();
+                Err(
+                    crate::dispatch::StatelessDispatchFault::PanicAfterTerminal {
+                        index: idx.slot() as u32,
+                    },
+                )
+            }
         }
     }
 
@@ -11671,6 +11698,204 @@ mod tests {
                 "the isolated panic must raise error:rust_panic (same shape as BifTable::dispatch)"
             ),
             other => panic!("expected an atom reason, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    mod selected_effect_transactionality {
+        use super::*;
+        use dreamvm_bif_traits::{
+            BifArgAccessRejection, NativeCallBackend, NativeCallBrand, RegionTermRefPairVisitor,
+            RegionTermRefVisitor, TermScope, TermScopeBackend,
+        };
+
+        struct EmptyArgs;
+
+        impl TermScopeBackend for EmptyArgs {
+            fn argument_count(&self) -> usize {
+                0
+            }
+
+            fn with_argument(
+                &self,
+                index: usize,
+                _visitor: &mut dyn RegionTermRefVisitor,
+            ) -> Result<(), BifArgAccessRejection> {
+                Err(BifArgAccessRejection::OutOfRange { index, len: 0 })
+            }
+
+            fn with_argument_pair(
+                &self,
+                left: usize,
+                _right: usize,
+                _visitor: &mut dyn RegionTermRefPairVisitor,
+            ) -> Result<(), BifArgAccessRejection> {
+                Err(BifArgAccessRejection::OutOfRange {
+                    index: left,
+                    len: 0,
+                })
+            }
+
+            fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
+                Err(BifArgAccessRejection::OutOfRange { index, len: 0 })
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingCall {
+            exception: Option<ExceptionSpec>,
+        }
+
+        impl NativeCallBackend for RecordingCall {
+            fn retain_pin(&mut self, _value: dreamvm_term::RegionSetPinnedTerm) -> Option<usize> {
+                None
+            }
+
+            fn install_return_argument(&mut self, _index: usize) -> bool {
+                false
+            }
+
+            fn install_return_term(&mut self, _value: dreamvm_term::RegionSetPinnedTerm) -> bool {
+                false
+            }
+
+            fn install_return_build(
+                &mut self,
+                _arguments: &[usize],
+                _pins: &[usize],
+                _plan: dreamvm_term::PreparedTermBuildPlan,
+            ) -> bool {
+                false
+            }
+
+            fn install_exception(
+                &mut self,
+                exception: ExceptionSpec,
+                _value: Option<dreamvm_term::RegionSetPinnedTerm>,
+            ) -> bool {
+                self.exception = Some(exception);
+                true
+            }
+        }
+
+        fn select_system_effect(process: &mut ProcessBifContext<'_>, caller: &Pid) {
+            process
+                .select_system_task(
+                    caller.clone(),
+                    caller.clone(),
+                    dreamvm_process::SystemTaskKind::GarbageCollect {
+                        mode: dreamvm_process::GcRequest::Major,
+                    },
+                    0,
+                )
+                .expect("one test effect slot is empty");
+        }
+
+        fn effect_then_panic<'call>(
+            caller: &Pid,
+            _call: &mut NativeCall<'call>,
+            _args: BifArgs<'call>,
+            process: &mut ProcessBifContext<'_>,
+        ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+            select_system_effect(process, caller);
+            panic!("effect then panic")
+        }
+
+        fn effect_then_terminal_then_panic<'call>(
+            caller: &Pid,
+            call: &mut NativeCall<'call>,
+            _args: BifArgs<'call>,
+            process: &mut ProcessBifContext<'_>,
+        ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+            select_system_effect(process, caller);
+            let _ = call.raise(ExceptionSpec::Badarg);
+            panic!("effect then terminal then panic")
+        }
+
+        fn effect_then_except<'call>(
+            caller: &Pid,
+            call: &mut NativeCall<'call>,
+            _args: BifArgs<'call>,
+            process: &mut ProcessBifContext<'_>,
+        ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+            select_system_effect(process, caller);
+            call.raise(ExceptionSpec::Badarg)
+                .expect("exception terminal installs")
+        }
+
+        fn registration(
+            function: &'static str,
+            func: SelectedProcessBifFn,
+        ) -> SelectedProcessBifRegistration {
+            SelectedProcessBifRegistration {
+                module: "effect_test",
+                function,
+                arity: 0,
+                cost_model: SelectedBifCostModel::Constant(1),
+                cost_metadata: BifCostMetadata::legacy(),
+                func,
+                origin: module_path!(),
+                native_impl: env!("CARGO_PKG_NAME"),
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum ProbeOutcome {
+            Except,
+            PanicAfterTerminal,
+            ProcessEffectFault,
+            Other,
+        }
+
+        fn dispatch_probe(
+            func: SelectedProcessBifFn,
+        ) -> (ProbeOutcome, Option<ExceptionSpec>, bool) {
+            let table = ProcessBifTable::from_selected_registrations([registration("probe", func)]);
+            let index = table.lookup("effect_test", "probe", 0).unwrap();
+            let index = table.selected_index(index).unwrap();
+            let mut residents = make_table();
+            let caller = residents.spawn(dreamvm_process::SpawnOpts::default());
+            let mut ops = ResidentOps::bind(&mut residents, None);
+            let mut process = ProcessBifContext::from_resident_ops(&mut ops);
+            let brand = NativeCallBrand::new();
+            let arguments = EmptyArgs;
+            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+            let mut recording = RecordingCall::default();
+            let mut call = NativeCall::from_backend(&brand, &mut recording);
+            let result = table.dispatch_selected(index, &caller, &mut call, args, &mut process);
+            drop(call);
+            let effect_cleared = process.take_effect().is_none();
+            let outcome = match result {
+                Ok(dreamvm_bif_traits::NativeOutcome::Except(_)) => ProbeOutcome::Except,
+                Err(crate::dispatch::StatelessDispatchFault::PanicAfterTerminal { .. }) => {
+                    ProbeOutcome::PanicAfterTerminal
+                }
+                Err(crate::dispatch::StatelessDispatchFault::OutcomeContract {
+                    outcome: "process_effect",
+                    ..
+                }) => ProbeOutcome::ProcessEffectFault,
+                _ => ProbeOutcome::Other,
+            };
+            (outcome, recording.exception, effect_cleared)
+        }
+
+        #[test]
+        fn process_effect_is_cleared_on_panic_and_except_contract_faults() {
+            let (before_terminal, exception, cleared) = dispatch_probe(effect_then_panic);
+            assert_eq!(before_terminal, ProbeOutcome::Except);
+            assert_eq!(exception, Some(ExceptionSpec::RustPanic));
+            assert!(cleared);
+
+            let (after_terminal, exception, cleared) =
+                dispatch_probe(effect_then_terminal_then_panic);
+            assert_eq!(after_terminal, ProbeOutcome::PanicAfterTerminal);
+            assert_eq!(exception, Some(ExceptionSpec::Badarg));
+            assert!(cleared);
+
+            let (except, exception, cleared) = dispatch_probe(effect_then_except);
+            assert_eq!(except, ProbeOutcome::ProcessEffectFault);
+            assert_eq!(exception, Some(ExceptionSpec::Badarg));
+            assert!(cleared);
         }
     }
 

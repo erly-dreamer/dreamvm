@@ -1390,12 +1390,21 @@ The selected resident boundary keeps that legacy registration intact for
 unconverted process MFAs and adds `SelectedProcessBifRegistration` only for an
 MFA whose complete producer and consumer have moved. Its higher-ranked body
 receives the caller, one lexical `NativeCall` and `BifArgs` cohort, and a
-heapless `ProcessBifContext`. The context binds `ResidentOps` without a current
-heap and exposes typed identity observation only; it cannot recover `Term`, a
-raw heap, or owning off-heap storage. `ProcessBifIndex` brands the validated
-table slot carried through interpreter and scheduler settlement. These are
-internal runtime capabilities. Application and ordinary BIF authoring APIs
-should hide them behind later scoped projection and completion adapters.
+heapless `ProcessBifContext`. The context and `BifArgs` share the slot's sole
+`ProcessTermContext` lender through a private capability whose provider surface
+exposes only typed identity observation and effects; it cannot recover `Term`,
+a raw heap, or owning off-heap storage. `ProcessBifIndex` identifies the
+validated table slot and is consumed to dispatch the body at the lexical
+invocation. `ResidentProcessBifCall` retains that index only as a scalar table
+coordinate for exact settlement and exception MFA metadata. The direct call
+and completion retain scalar site, destination, continuation, and table-index
+coordinates plus one validated private invocation (terminal, trap, or yield)
+and an optional effect; liveness carries both a trap and its effect. They retain
+no body or argument authority. The eliminated authority is the
+`ResidentBifTarget::Process` holder and replay path, not the scalar index.
+These are internal runtime capabilities. Application and ordinary BIF
+authoring APIs should hide them behind later scoped projection and completion
+adapters.
 
 The C3 storage switch keeps concrete `ResidentOps<'scope>` at layer 6.
 This crate now owns its exhaustive private semantic backend and the safe,

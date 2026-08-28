@@ -69,22 +69,37 @@ fn selected_system_task_effect_detaches_only_after_return_validation() {
     let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
     let prepare = declaration_body(&kernel, "fn prepare_running_selected_process_bif_effect(");
     let compact_prepare = prepare.split_whitespace().collect::<String>();
-    assert!(prepare.contains("detach_resident_stateless_bif_tuple_element"));
+    assert!(prepare.contains("detach_direct_process_bif_tuple_element"));
     assert!(compact_prepare.contains("request_argument,1,"));
     assert!(prepare.contains("prepare_system_task_reply(request_id, &kind, false)"));
     assert!(prepare.contains("prepare_system_task(roles, requester, kind, failure_reply.take())"));
 
-    let dispatch = declaration_body(
-        &kernel,
-        "pub(crate) fn install_running_resident_stateless_bif(",
-    );
-    let validate_at = dispatch
-        .find("invoke_resident_process_bif")
-        .expect("the selected process BIF outcome is validated");
+    let dispatch = declaration_body(&kernel, "pub(crate) fn settle_running_direct_process_bif(");
     let prepare_at = dispatch
         .find("prepare_running_selected_process_bif_effect")
         .expect("the post-call effect is prepared");
-    assert!(validate_at < prepare_at);
+    let commit_at = dispatch
+        .find("commit_running_selected_process_bif_effect")
+        .expect("the validated effect is committed");
+    assert!(prepare_at < commit_at);
+    assert!(dispatch.contains("PreparedDirectTerminal::ReturnAtom"));
+    assert!(dispatch.contains("finish_direct_process_bif_return_atom"));
+
+    let interp = source("crates/dreamvm-interp/src/lib.rs");
+    let immediate = declaration_body(&interp, "pub fn finish_direct_process_bif_return_atom(");
+    let compact_immediate = immediate.split_whitespace().collect::<String>();
+    assert!(compact_immediate.contains("scope.atom(atom)"));
+    assert!(!immediate.contains("RootInventory"));
+    assert!(!immediate.contains("PreparedTermBuildPlan"));
+
+    let direct = declaration_body(&interp, "fn dispatch_direct_process_bif(");
+    let validate_at = direct
+        .find("invoke_direct_process_bif")
+        .expect("the selected process BIF outcome is validated lexically");
+    let package_at = direct
+        .find("ProcessBifSettlementReady")
+        .expect("only a validated terminal and effect leave the lexical call");
+    assert!(validate_at < package_at);
 }
 
 #[test]

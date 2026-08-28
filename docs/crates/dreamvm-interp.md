@@ -843,14 +843,20 @@ consumes the holder at the same instruction position. Abort and resident
 transaction failure retire it, and both hibernate lifecycles reject an
 in-flight holder.
 
-That request now carries a branded `ResidentBifTarget`, either the existing
-stateless `BifRef` or a validated `ProcessBifIndex`. Selected `Bif0`, direct and
-tail external calls, dynamic apply resolution, and a process sentinel reached
-through `nif_start` all reserve the same holder for `erlang:node/0`. The
-process callback receives the identical lexical argument cohort used for cost,
-runs once, and returns only the existing staged settlement protocol. The
-interpreter does not expose this kernel seam as a general process-BIF authoring
-abstraction and does not adapt it back to `Term` or `[Term]`.
+Selected process BIFs do not enter that holder or replay path. `Bif0`, direct
+and tail external calls, and a process sentinel reached through `nif_start`
+invoke the selected process table at the lexical instruction over the existing
+X prefix and the slot's one `ProcessTermContext`. Cost and body run once. The
+interpreter then hands the scheduler a purpose-neutral private terminal and an
+optional validated effect package; it never re-enters the BIF body at the same
+instruction pointer. The scheduler installs the destination, exception, trap,
+or yielding authority before publishing the effect. Direct fixed-atom returns
+use an owner-local immediate terminal rather than opening another root
+inventory. A tail result retains only a scalar return continuation, consumed
+once by the next immediate dispatcher prologue through the canonical
+`tail_return_step`, so apply and trace sentinels plus return accounting remain
+identical to ordinary calls. No path adapts the arguments back to `Term` or
+`[Term]`.
 
 Each slot picks one of two dispatch monomorphizations: hooks live, or hooks
 compiled out entirely. The pick is one branch at the slot boundary, driven by

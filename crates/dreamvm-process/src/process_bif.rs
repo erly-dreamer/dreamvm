@@ -100,16 +100,41 @@ impl ProcessBifIndex {
     }
 }
 
+trait SelectedProcessBifResidents {
+    fn local_node(&self) -> erly_symbols::Atom;
+    fn current_pid(&self) -> Option<&Pid>;
+    fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain;
+    fn is_local_node(&self, node: &erly_symbols::Atom) -> bool;
+}
+
+impl SelectedProcessBifResidents for ResidentOps<'_> {
+    fn local_node(&self) -> erly_symbols::Atom {
+        ResidentOps::local_node(self)
+    }
+
+    fn current_pid(&self) -> Option<&Pid> {
+        ResidentOps::current_pid(self)
+    }
+
+    fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
+        ResidentOps::identity_domain(self)
+    }
+
+    fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
+        ResidentOps::is_local_node(self, node)
+    }
+}
+
 /// Heapless semantic process capability for one selected BIF body.
 ///
-/// Lexical arguments retain the sole current-heap borrow through [`BifArgs`].
-/// This context deliberately binds [`ResidentOps`] without a current heap, so
-/// a body can inspect identity and perform typed nonheap mutations without
-/// recovering a process word, raw heap, or owning term carrier. Later
-/// root-bearing effects join this boundary through closed staged recipes.
+/// Lexical arguments and the underlying [`ResidentOps`] share the slot's one
+/// `ProcessTermContext` lender. The provider surface exposes only heapless
+/// identity and typed effect capabilities, so a body cannot recover a process
+/// word, raw heap, or owning term carrier. Later root-bearing effects join this
+/// boundary through closed staged recipes.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub struct ProcessBifContext<'resident> {
-    residents: ResidentOps<'resident>,
+    residents: &'resident mut dyn SelectedProcessBifResidents,
     effect: Option<SelectedProcessBifEffect>,
 }
 
@@ -118,7 +143,7 @@ impl<'resident> ProcessBifContext<'resident> {
     /// Join one heapless resident-operation facade to a lexical native call.
     #[doc(hidden)]
     #[must_use]
-    pub fn from_resident_ops(residents: ResidentOps<'resident>) -> Self {
+    pub fn from_resident_ops(residents: &'resident mut ResidentOps<'_>) -> Self {
         Self {
             residents,
             effect: None,
@@ -206,6 +231,23 @@ impl<'resident> ProcessBifContext<'resident> {
     #[doc(hidden)]
     pub fn take_effect(&mut self) -> Option<SelectedProcessBifEffect> {
         self.effect.take()
+    }
+
+    /// Validate the terminal/effect pairing before either becomes visible.
+    #[doc(hidden)]
+    pub fn effect_matches_outcome(&self, outcome: &SelectedNativeOutcome<'_>) -> bool {
+        match (&self.effect, outcome) {
+            (None, _) => true,
+            (
+                Some(SelectedProcessBifEffect::SystemTask { .. }),
+                SelectedNativeOutcome::Return(_),
+            ) => true,
+            (
+                Some(SelectedProcessBifEffect::ProcessLiveness { .. }),
+                SelectedNativeOutcome::TrapFuture(_),
+            ) => true,
+            (Some(_), _) => false,
+        }
     }
 }
 

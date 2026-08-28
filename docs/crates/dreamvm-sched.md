@@ -862,13 +862,20 @@ A guard failure branches before that allocation. Trap and yielding starts use
 their existing scheduler paths. Any failed settlement aborts the exact request
 before the shared resident transaction-failure terminal is installed.
 
-The same withdrawn-slot transaction accepts a branded selected process target.
-The scheduler binds a heapless `ProcessBifContext` from the current resident
-callbacks, invokes the process table over the request's existing `BifArgs`, and
-settles through the same argument, pinned-build, exception, trap, yield,
-hibernate, abort, and replay laws. Exception metadata is resolved from the
-target's own table row, so the synthetic MFA and argument frame remain exact.
-No callback receives the run lease, process heap, or a legacy term slice.
+Selected process BIFs use a distinct lexical authority. All selected `Bif0`,
+external-call, tail-call, and `nif_start` process sites invoke the process table
+inside the active dispatcher over the existing X prefix and the slot's single
+`ProcessTermContext`; only true stateless BIFs retain the scheduler request and
+same-IP replay route. The scheduler receives one purpose-neutral completion,
+prepares its private result and any visible effect, installs the destination or
+trap seat first, and publishes the effect last. Fixed atoms publish through an
+owner-local immediate terminal, so a system-task request ID detach and its `ok`
+return do not require two complete inventories. A caught incident after effect
+publication consumes a prevalidated owner-exit carrier and cannot return to a
+BEAM catch. Tail completions retain only a scalar return continuation that the
+next immediate dispatcher prologue consumes through canonical return, including
+trace sentinels and call-time and call-memory accounting. No callback receives
+the run lease, process heap, or a legacy term slice.
 
 Selected yielding BIFs resume before ordinary dispatcher replay while the same
 process remains withdrawn under its active resident lease. The scheduler binds
