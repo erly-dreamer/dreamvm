@@ -63,11 +63,10 @@ use crate::inbox::ResidentRootlessStagedFrontPreparation;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::inbox::{
     PreparedResidentInboxPublication, PreparedResidentSignalPublication,
-    PreparedSchedulerResidentInboxPostcommitPublication, PrevalidatedResidentInboxPublication,
-    PrevalidatedResidentSignalPublication, ResidentInboxPublicationCreditRejection,
-    ResidentInboxPublicationPreparationError, ResidentSeqTraceToken,
-    ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
-    ResidentStagedMessage, SchedulerResidentInboxPostcommitPublication,
+    PreparedSchedulerResidentInboxPostcommitPublication, ResidentInboxPublicationPreparationError,
+    ResidentSeqTraceToken, ResidentSignalPublicationPreparationError,
+    ResidentSignalPublicationRecipe, ResidentStagedMessage,
+    SchedulerResidentInboxPostcommitPublication,
 };
 use crate::pending::PendingMessageTracker;
 use crate::pending_work_limits::PendingWorkLimits;
@@ -5153,17 +5152,6 @@ impl Process {
             .prepare_resident_message_publication(placeholder, message)
     }
 
-    /// Prevalidate one exact message credit before RootInventory construction.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn prevalidate_scheduler_resident_message(
-        &self,
-        publication: PreparedResidentInboxPublication,
-    ) -> Result<PrevalidatedResidentInboxPublication, ResidentInboxPublicationCreditRejection> {
-        self.inbox
-            .prevalidate_resident_message_publication(publication)
-    }
-
     /// Reserve one exact resident signal publication and its inert role slots.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -5174,18 +5162,6 @@ impl Process {
     ) -> Result<PreparedResidentSignalPublication, ResidentSignalPublicationPreparationError> {
         self.inbox
             .prepare_resident_signal_publication(placeholder, recipe)
-    }
-
-    /// Prevalidate one exact signal credit before RootInventory construction.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn prevalidate_scheduler_resident_signal(
-        &self,
-        publication: PreparedResidentSignalPublication,
-    ) -> Result<PrevalidatedResidentSignalPublication, ResidentInboxPublicationCreditRejection>
-    {
-        self.inbox
-            .prevalidate_resident_signal_publication(publication)
     }
 
     /// Bind the sole scheduler-owned postcommit token to this exact inbox.

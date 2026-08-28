@@ -3702,16 +3702,6 @@ impl StagedSignal {
         Self::from_resident_recipe(recipe)
     }
 
-    /// Recover one staged resident purpose without projecting its cohort.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn into_resident_recipe(self) -> Result<ResidentSignalPublicationRecipe, Self> {
-        match self.0 {
-            StagedSignalKind::Resident(recipe) => Ok(recipe),
-            kind => Err(Self(kind)),
-        }
-    }
-
     /// Recover either the opaque resident recipe or one structurally term-free
     /// signal. The selected staging enum contains no raw term-bearing arm.
     #[cfg(feature = "term-heap-kernel-migration")]
