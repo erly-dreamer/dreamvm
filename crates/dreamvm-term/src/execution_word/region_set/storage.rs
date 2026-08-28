@@ -30,6 +30,8 @@
 
 mod fragment_copy;
 
+pub(in crate::execution_word) use fragment_copy::prepare_activated_module_literal_hamt_cohort;
+
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::num::NonZeroU64;
@@ -56,7 +58,7 @@ use crate::binary_storage::{
 };
 use crate::{
     AtomIndex, FunKind, MagicPayload, MigrationTermFamily, OwnerDescriptorFamilyCode, Pid, Port,
-    Ref, ResourceRef,
+    Ref, ResourceRef, VmIdentityDomain,
 };
 
 use super::{
@@ -64,12 +66,12 @@ use super::{
     RegionSetOwnerBuildRejection,
 };
 
-#[cfg(test)]
-use self::fragment_copy::FragmentCopyPlanningReport;
 use self::fragment_copy::{
     FragmentCopyPlacement, FragmentCopyPlan, FragmentHeapCopyFaultPoint,
     FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection, PreparedFragmentDescriptor,
 };
+#[cfg(test)]
+use self::fragment_copy::{FragmentCopyPlanningReport, ModuleLiteralHamtPlanningReport};
 use super::super::fragment_lifecycle::{
     DetachedInlineTerm, DetachedTerm, DetachedTermStorage, FragmentHeapCopyAdmissionFailure,
     FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource, FragmentHeapCopyTransferFailure,
@@ -97,7 +99,7 @@ use super::super::persistent_map_store::{
     PersistentNestedStoreEdge, PersistentSemanticForest, PreparedSemanticObject,
     PreparedSemanticOperation, SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity,
     SemanticEquality, SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar,
-    SemanticValue, SemanticWorkspaceBudget, SemanticWorkspaceScratchBudget,
+    SemanticValue, SemanticWorkspaceScratchBudget, scalar_equal_with,
     semantic_compare_prepared_operation, semantic_equal_prepared_operation,
     semantic_hash_prepared_operation,
 };
@@ -117,19 +119,18 @@ use super::super::structural_fragment::{
 #[cfg(test)]
 use super::super::term_domain::FragmentHeapCopyBindingRejection;
 use super::super::term_domain::{
-    ActivatedModuleLiteralInline, ActivatedModuleLiteralValue, FragmentHeapCopyDestination,
-    ModuleLiteralValueBatchPreparationRejection, PreparedModuleLiteralValue,
-    PreparedModuleLiteralValueBatch, PreparedModuleLiteralValueBatchRole,
-    PreparedModuleLiteralValueStorage, PublicationTargetMarker, PublicationTargetReceipt,
-    SchedulerTermLease, TermDomainClockRejection,
+    ActivatedModuleLiteralHamtCohort, ActivatedModuleLiteralInline, ActivatedModuleLiteralTermRef,
+    FragmentHeapCopyDestination, ModuleLiteralValueBatchPreparationRejection,
+    PreparedModuleLiteralValueBatch, PreparedModuleLiteralValueBatchRole, PublicationTargetMarker,
+    PublicationTargetReceipt, SchedulerTermLease, TermDomainClockRejection,
 };
 use super::super::{
     BINARY_WINDOW_ALIAS, BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, DecodedExecutionWord,
     DecodedFragmentStorageWord, DirectKind, DirectReference, ExecutionWord, ExecutionWordError,
     ExternalKind, ExternalReference, FragmentBuildRejection, FragmentReferenceKind,
-    FragmentStorageWord, FragmentStorageWordError, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
-    MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl, ObjectStorageWord,
-    RegionOwnerGeneration, SegmentId, TermScopeEpoch, WordCount, WordOffset,
+    FragmentStorageWord, FragmentStorageWordError, LexicalTermClass,
+    MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl,
+    ObjectStorageWord, RegionOwnerGeneration, SegmentId, TermScopeEpoch, WordCount, WordOffset,
 };
 
 const B5_FORMAT_TAG: u64 = 0b001;
@@ -690,27 +691,58 @@ impl ResidentNativeRecordDescriptor {
 
 /// Detached immutable HAMT owner selected by `persistent-map-store-v1`.
 ///
-/// The raw B5 record owns exactly one strong edge to the already-validated
-/// store. It has no resident execution-word children and relocation clones
-/// only this edge, never the store value or its HAMT nodes. Fresh descriptors
-/// start Young; stopped relocation and collection preserve the owner-local
+/// The raw B5 record owns one strong edge to the already-validated Store and
+/// one edge to its prepublication semantic forest. The forest retains only
+/// the exact immutable Store roots and canonical topology needed by lexical
+/// reads; it never reconstructs a HAMT or owns the RegionSet. Relocation clones
+/// both edges, never the Store value or its HAMT nodes. Fresh descriptors start
+/// Young; stopped relocation and collection preserve the owner-local
 /// binary-lease generation carried by the record.
 #[repr(C)]
 struct HamtDescriptor {
     store: Arc<PersistentMapStore>,
+    semantic: Arc<PersistentSemanticForest>,
+    semantic_root: usize,
     generation: BinaryLeaseGeneration,
 }
 
 impl HamtDescriptor {
-    fn fresh(store: Arc<PersistentMapStore>) -> Self {
-        Self {
+    fn fresh(store: Arc<PersistentMapStore>) -> Result<Self, PersistentMapRejection> {
+        let semantic = Arc::new(PersistentSemanticForest::from_store(Arc::clone(&store))?);
+        Ok(Self {
             store,
+            semantic,
+            semantic_root: 0,
             generation: BinaryLeaseGeneration::Young,
-        }
+        })
     }
 
-    fn relocated(store: Arc<PersistentMapStore>, generation: BinaryLeaseGeneration) -> Self {
-        Self { store, generation }
+    fn activated(
+        store: Arc<PersistentMapStore>,
+        semantic: Arc<PersistentSemanticForest>,
+        semantic_root: usize,
+    ) -> Result<Self, PersistentMapRejection> {
+        semantic.validate_root(semantic_root)?;
+        Ok(Self {
+            store,
+            semantic,
+            semantic_root,
+            generation: BinaryLeaseGeneration::Young,
+        })
+    }
+
+    fn relocated(
+        store: Arc<PersistentMapStore>,
+        semantic: Arc<PersistentSemanticForest>,
+        semantic_root: usize,
+        generation: BinaryLeaseGeneration,
+    ) -> Self {
+        Self {
+            store,
+            semantic,
+            semantic_root,
+            generation,
+        }
     }
 
     #[cfg(test)]
@@ -718,7 +750,11 @@ impl HamtDescriptor {
         store: Arc<PersistentMapStore>,
         generation: BinaryLeaseGeneration,
     ) -> Self {
-        Self::relocated(store, generation)
+        let semantic = Arc::new(
+            PersistentSemanticForest::from_store(Arc::clone(&store))
+                .expect("a test Store has valid semantic topology"),
+        );
+        Self::relocated(store, semantic, 0, generation)
     }
 
     fn validate_vm(&self, marker: &PublicationTargetMarker) -> Result<(), HamtDescriptorRejection> {
@@ -735,8 +771,11 @@ impl HamtDescriptor {
             descriptor_record_bytes: size_of::<Self>(),
             binary_lease_generation: self.generation,
             store_arc_edges: 1,
+            semantic_forest_arc_edges: 1,
+            semantic_store_arc_edges: self.semantic.retained_store_arc_edges(),
             store_allocations: 1,
             known_store_payload_bytes: size_of::<PersistentMapStore>(),
+            known_semantic_payload_bytes: self.semantic.retained_known_payload_bytes(),
             arc_header_bytes_unavailable: true,
             allocator_header_bytes_unavailable: true,
             rss_unavailable: true,
@@ -757,8 +796,11 @@ struct HamtDescriptorObservation {
     descriptor_record_bytes: usize,
     binary_lease_generation: BinaryLeaseGeneration,
     store_arc_edges: usize,
+    semantic_forest_arc_edges: usize,
+    semantic_store_arc_edges: usize,
     store_allocations: usize,
     known_store_payload_bytes: usize,
+    known_semantic_payload_bytes: usize,
     arc_header_bytes_unavailable: bool,
     allocator_header_bytes_unavailable: bool,
     rss_unavailable: bool,
@@ -1068,7 +1110,7 @@ const _: () = {
     assert!(align_of::<ResidentResourceDescriptor>() == 8);
     assert!(size_of::<ResidentPidDescriptor>() == 24);
     assert!(size_of::<ResidentFlatMapDescriptor>() == 32);
-    assert!(size_of::<HamtDescriptor>() == 16);
+    assert!(size_of::<HamtDescriptor>() == 32);
     assert!(align_of::<HamtDescriptor>() == 8);
     assert!(size_of::<ResidentBinaryLeaseDescriptor>() == 40);
     assert!(size_of::<ResidentMatchContextDescriptor>() == 24);
@@ -2137,6 +2179,361 @@ pub enum RegionSetTermProjectionRejection {
     TraversalControlMismatch,
 }
 
+/// Reusable host-only scratch for one operand-local semantic operation.
+///
+/// One executable scheduler task materializes this workspace lazily. The
+/// scheduler retains the instruction's typed holder coordinates and resolves
+/// both roots again under the current process term scope on every bounded
+/// continuation. The workspace therefore stores only owner-relative semantic
+/// coordinates protected by a weak publication receipt. It never retains an
+/// execution word, term owner, Fragment, Store, or activated module owner.
+///
+/// A lexical read never allocates. When one unchanged task needs more
+/// high-water storage it returns exact required totals, closes the read, and
+/// lets the scheduler reserve source-free scratch before a fresh RunLease.
+/// Every comparison step is reduction-bounded. A changed
+/// RegionSet publication or activated qualification discards the derived
+/// coordinates and restarts from the original holder coordinates at the same
+/// instruction pointer.
+#[doc(hidden)]
+pub struct PreparedLexicalSemanticWorkspace {
+    instruction_barrier: Option<(usize, PreparedLexicalSemanticPurpose)>,
+    operation: Option<PreparedLexicalSemanticOperation>,
+    pair_tasks: Vec<PreparedLexicalSemanticPairTask>,
+    pair_seen: HashMap<
+        (
+            PreparedLexicalSemanticObjectLocus,
+            PreparedLexicalSemanticObjectLocus,
+        ),
+        PreparedLexicalSemanticPairVisit,
+    >,
+    hash_tasks: Vec<PreparedLexicalSemanticHashTask>,
+    hash_seen: HashMap<PreparedLexicalSemanticObjectLocus, PreparedLexicalSemanticHashVisit>,
+    scalar_cursor: Option<PreparedLexicalSemanticScalarCursor>,
+    pending_pair_capacity: Option<(usize, usize)>,
+}
+
+struct PreparedLexicalSemanticOperation {
+    identity: RegionRootScanIdentity,
+    qualification: Arc<()>,
+    purpose: PreparedLexicalSemanticPurpose,
+}
+
+/// The exact semantic operation requested by one retained instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PreparedLexicalSemanticPurpose {
+    /// BEAM exact equality (`=:=`).
+    ExactEquality,
+    /// BEAM equivalent equality (`==`).
+    EquivalentEquality,
+    /// BEAM total-term ordering.
+    TotalOrder,
+    /// Numeric comparison followed by total-term ordering.
+    ArithmeticOrder,
+    /// Exact semantic hashing.
+    ExactHash,
+}
+
+/// A completed operand-local semantic operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PreparedLexicalSemanticResult {
+    /// Equality result for an exact or equivalent comparison.
+    Equality(bool),
+    /// Ordering result for a total or arithmetic comparison.
+    Ordering(core::cmp::Ordering),
+    /// Exact semantic hash.
+    Hash(u64),
+}
+
+/// One call-local operand re-resolved from an upper retained holder.
+///
+/// A resident execution word is borrowed only for this invocation and is
+/// joined to the exact RegionSet before any semantic coordinate is derived.
+/// Activated values remain behind their nonescaping term view. Neither arm is
+/// stored in [`PreparedLexicalSemanticWorkspace`].
+#[doc(hidden)]
+pub enum PreparedLexicalSemanticOperandRef<'operand> {
+    /// One current process-holder word.
+    Resident(ExecutionWord),
+    /// One exact activated module operand.
+    Activated(&'operand ActivatedModuleLiteralTermRef<'operand>),
+}
+
+/// Progress from one reduction-bounded operand-local semantic continuation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PreparedLexicalSemanticWorkspaceProgress {
+    /// More semantic work remains at the same instruction pointer.
+    Pending {
+        /// Exact work units consumed during this continuation.
+        work_charged: usize,
+    },
+    /// The read session ended before source-free high-water reservation.
+    NeedCapacity {
+        /// Exact work units consumed before capacity was requested.
+        work_charged: usize,
+        /// Additional pair-task slots required by the unchanged current task.
+        required_tasks: usize,
+        /// Required total pair-visit capacity for the unchanged current task.
+        required_seen: usize,
+    },
+    /// The semantic result is complete and the workspace is inactive again.
+    Ready {
+        /// Exact work units consumed during this continuation.
+        work_charged: usize,
+        /// Completed query result.
+        result: PreparedLexicalSemanticResult,
+    },
+}
+
+/// Why an operand-local semantic operation could not continue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PreparedLexicalSemanticWorkspaceRejection {
+    /// The scheduler lease belongs to another term domain or is terminal.
+    TermDomain(TermDomainClockRejection),
+    /// Checked scratch arithmetic exceeded the host address space.
+    Capacity,
+    /// Host-only high-water scratch could not grow before operation admission.
+    Allocation,
+    /// The current published RegionSet failed checked projection.
+    OwnerStorageMalformed,
+    /// The RegionSet publication changed between bounded continuations.
+    PublicationChanged,
+    /// The exact activated owner qualification changed between continuations.
+    ActivatedOwnerChanged,
+    /// A continuation was resumed without a positive semantic work budget.
+    EmptyWorkBudget,
+    /// A valid semantic read reached an inadmissible resident cycle.
+    CyclicSemanticSource,
+    /// A no-growth continuation exceeded its admitted high-water capacity.
+    WorkspaceCapacityMismatch,
+    /// A pair/hash entry point received the wrong semantic purpose.
+    PurposeMismatch,
+}
+
+/// A terminal lexical semantic rejection plus work already consumed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct PreparedLexicalSemanticWorkspaceFailure {
+    /// Typed reason the operation could not continue.
+    pub rejection: PreparedLexicalSemanticWorkspaceRejection,
+    /// Exact bounded work completed before the rejection.
+    pub work_charged: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PreparedLexicalSemanticObjectLocus {
+    Resident(LiveSemanticObject),
+    Activated(PreparedSemanticObject),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PreparedLexicalSemanticValueLocus {
+    Root,
+    Child {
+        object: PreparedLexicalSemanticObjectLocus,
+        index: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparedLexicalSemanticPairTask {
+    Values(
+        PreparedLexicalSemanticValueLocus,
+        PreparedLexicalSemanticValueLocus,
+    ),
+    Finish(
+        PreparedLexicalSemanticObjectLocus,
+        PreparedLexicalSemanticObjectLocus,
+    ),
+    Expand {
+        left: PreparedLexicalSemanticObjectLocus,
+        right: PreparedLexicalSemanticObjectLocus,
+        next_child: usize,
+    },
+    Install {
+        left: PreparedLexicalSemanticObjectLocus,
+        right: PreparedLexicalSemanticObjectLocus,
+        arity: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparedLexicalSemanticHashTask {
+    Value(PreparedLexicalSemanticValueLocus),
+    Finish {
+        object: PreparedLexicalSemanticObjectLocus,
+        state: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparedLexicalSemanticPairVisit {
+    Active,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparedLexicalSemanticHashVisit {
+    Active,
+    Done(u64),
+}
+
+/// A variable-width scalar operation resumed from one exact semantic locus.
+///
+/// The cursor stores offsets only. Each resume borrows the current scalar
+/// payload again from its exact source, so binary bytes, bigint limbs, atom
+/// names, and identity payloads never escape their lexical owners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparedLexicalSemanticScalarCursor {
+    Pair {
+        left: PreparedLexicalSemanticValueLocus,
+        right: PreparedLexicalSemanticValueLocus,
+        offset: u64,
+    },
+    Hash {
+        value: PreparedLexicalSemanticValueLocus,
+        offset: u64,
+        state: u64,
+    },
+    HeaderPair {
+        left: PreparedLexicalSemanticObjectLocus,
+        right: PreparedLexicalSemanticObjectLocus,
+        field: usize,
+        offset: u64,
+    },
+    HeaderHash {
+        object: PreparedLexicalSemanticObjectLocus,
+        field: usize,
+        offset: u64,
+        state: u64,
+    },
+}
+
+impl PreparedLexicalSemanticWorkspace {
+    /// Create empty reusable scratch without allocating.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            instruction_barrier: None,
+            operation: None,
+            pair_tasks: Vec::new(),
+            pair_seen: HashMap::new(),
+            hash_tasks: Vec::new(),
+            hash_seen: HashMap::new(),
+            scalar_cursor: None,
+            pending_pair_capacity: None,
+        }
+    }
+
+    /// Discard derived coordinates while retaining host-only high-water memory.
+    pub fn clear(&mut self) {
+        self.operation = None;
+        self.pair_tasks.clear();
+        self.pair_seen.clear();
+        self.hash_tasks.clear();
+        self.hash_seen.clear();
+        self.scalar_cursor = None;
+        self.pending_pair_capacity = None;
+    }
+
+    /// Grow pair scratch after the lexical source read has ended.
+    ///
+    /// This method retains no owner-relative borrow and changes no semantic
+    /// traversal state. Allocation refusal therefore leaves the current task
+    /// and every admitted holder coordinate available for an exact retry.
+    pub fn try_reserve_pair_capacity(
+        &mut self,
+        required_tasks: usize,
+        required_seen: usize,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        if self.pair_tasks.capacity() < required_tasks {
+            self.pair_tasks
+                .try_reserve(required_tasks.saturating_sub(self.pair_tasks.len()))
+                .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+        }
+        if self.pair_seen.capacity() < required_seen {
+            self.pair_seen
+                .try_reserve(required_seen.saturating_sub(self.pair_seen.len()))
+                .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+        }
+        Ok(())
+    }
+
+    /// Exact pair high-water request retained across a Service retry.
+    #[must_use]
+    pub fn pending_pair_capacity(&self) -> Option<(usize, usize)> {
+        self.pending_pair_capacity
+    }
+
+    /// Retry the retained source-free pair reservation.
+    pub fn try_reserve_pending_pair_capacity(
+        &mut self,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        let Some((required_tasks, required_seen)) = self.pending_pair_capacity else {
+            return Ok(());
+        };
+        self.try_reserve_pair_capacity(required_tasks, required_seen)?;
+        self.pending_pair_capacity = None;
+        Ok(())
+    }
+
+    /// Whether a same-IP semantic continuation owns this workspace.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.operation.is_some()
+    }
+
+    /// Arm or revalidate one same-IP scheduler Service barrier.
+    pub fn begin_instruction_barrier(
+        &mut self,
+        ip: usize,
+        purpose: PreparedLexicalSemanticPurpose,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        match self.instruction_barrier {
+            Some((active_ip, active_purpose)) if active_ip == ip && active_purpose == purpose => {
+                Ok(())
+            }
+            Some(_) => Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch),
+            None => {
+                self.instruction_barrier = Some((ip, purpose));
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether this instruction already paid its opcode reduction charge.
+    #[must_use]
+    pub fn instruction_barrier_matches(
+        &self,
+        ip: usize,
+        purpose: PreparedLexicalSemanticPurpose,
+    ) -> bool {
+        self.instruction_barrier == Some((ip, purpose))
+    }
+
+    /// Retire the same-IP barrier after its sole body terminal or fatal exit.
+    pub fn finish_instruction_barrier(&mut self) {
+        self.instruction_barrier = None;
+        self.clear();
+    }
+
+    /// Whether this Task must resume semantic Service before ordinary work.
+    #[must_use]
+    pub fn has_instruction_barrier(&self) -> bool {
+        self.instruction_barrier.is_some()
+    }
+}
+
+impl Default for PreparedLexicalSemanticWorkspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// One lexical item lent by a bounded resident-list walk.
 #[doc(hidden)]
 pub enum RegionSetListItem<'owner> {
@@ -2498,6 +2895,14 @@ impl RegionSetTermRef<'_> {
         }
     }
 
+    /// Project the BEAM-visible family without exposing resident storage.
+    pub fn class(&self) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        super::super::persistent_map_store::lexical_term_class(&source)
+            .map_err(map_live_semantic_rejection)
+    }
+
     /// Project a signed small integer.
     ///
     /// # Panics
@@ -2528,6 +2933,16 @@ impl RegionSetTermRef<'_> {
         };
         crate::atom_registry::resolve(index)
             .map(|entry| Some(entry.atom_index().atom().clone()))
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    }
+
+    /// Compare an immediate atom name without cloning canonical identity.
+    pub fn atom_name_is(&self, expected: &str) -> Result<bool, RegionSetTermProjectionRejection> {
+        let Some(index) = self.atom_registry_index() else {
+            return Ok(false);
+        };
+        crate::atom_registry::resolve(index)
+            .map(|entry| entry.name() == expected)
             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
     }
 
@@ -2633,6 +3048,34 @@ impl RegionSetTermRef<'_> {
         )
     }
 
+    /// Project the canonical port identity from this exact resident owner.
+    ///
+    /// The identity is cloned from the validated resident descriptor. No raw
+    /// execution word, descriptor coordinate, or owner capability escapes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when an external resident descriptor is
+    /// malformed for this owner.
+    pub fn as_port(&self) -> Result<Option<Port>, RegionSetTermProjectionRejection> {
+        Ok(match self.external_descriptor()? {
+            Some(ResidentDescriptorView::Port(descriptor)) => Some(descriptor.identity.clone()),
+            Some(
+                ResidentDescriptorView::BigInt(_)
+                | ResidentDescriptorView::Float(_)
+                | ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::MagicRef(_)
+                | ResidentDescriptorView::Resource(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_)
+                | ResidentDescriptorView::NativeRecord(_),
+            )
+            | None => None,
+        })
+    }
+
     /// Compare one resident source with a validator-admitted `select_val` case.
     ///
     /// OTP admits homogeneous integer, float, or atom case tables. This narrow
@@ -2733,6 +3176,14 @@ impl RegionSetTermRef<'_> {
         self.semantic_equal(other, SemanticEquality::Exact)
     }
 
+    /// Compare one resident root with one activated value using BEAM `=:=`.
+    pub fn exact_equal_activated(
+        &self,
+        other: &ActivatedModuleLiteralTermRef<'_>,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.semantic_equal_activated(other, SemanticEquality::Exact)
+    }
+
     /// Compare two lexical resident roots with BEAM `==` semantics.
     ///
     /// # Errors
@@ -2746,6 +3197,14 @@ impl RegionSetTermRef<'_> {
         self.semantic_equal(other, SemanticEquality::Equivalent)
     }
 
+    /// Compare one resident root with one activated value using BEAM `==`.
+    pub fn equivalent_equal_activated(
+        &self,
+        other: &ActivatedModuleLiteralTermRef<'_>,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.semantic_equal_activated(other, SemanticEquality::Equivalent)
+    }
+
     /// Compare two resident values under the BEAM total-term order.
     ///
     /// # Errors
@@ -2756,16 +3215,42 @@ impl RegionSetTermRef<'_> {
         &self,
         other: &RegionSetTermRef<'_>,
     ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
-        let operation = PreparedSemanticOperation::try_prepare(|budget| {
+        let operation = PreparedSemanticOperation::try_prepare(|_budget| {
             Ok((
-                LiveRegionSemanticSource::new(self.owner, self.word, budget)?,
-                LiveRegionSemanticSource::new(other.owner, other.word, budget)?,
+                LiveRegionSemanticSource::new(self.owner, self.word)?,
+                LiveRegionSemanticSource::new(other.owner, other.word)?,
             ))
         })
         .map_err(map_live_semantic_rejection)?;
         semantic_compare_prepared_operation(&operation)
             .map(|(order, _)| order)
             .map_err(map_live_semantic_rejection)
+    }
+
+    /// Compare one resident root with one activated value under BEAM order.
+    pub fn total_cmp_activated(
+        &self,
+        other: &ActivatedModuleLiteralTermRef<'_>,
+    ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
+        let operation = PreparedSemanticOperation::try_prepare(|_budget| {
+            Ok((LiveRegionSemanticSource::new(self.owner, self.word)?, other))
+        })
+        .map_err(map_live_semantic_rejection)?;
+        semantic_compare_prepared_operation(&operation)
+            .map(|(ordering, _)| ordering)
+            .map_err(map_live_semantic_rejection)
+    }
+
+    /// Compare numeric equivalence before the BEAM total-term tie-break.
+    pub fn arithmetic_cmp_activated(
+        &self,
+        other: &ActivatedModuleLiteralTermRef<'_>,
+    ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
+        if self.equivalent_equal_activated(other)? {
+            Ok(core::cmp::Ordering::Equal)
+        } else {
+            self.total_cmp_activated(other)
+        }
     }
 
     /// Lend one whole-byte resident binary for this callback invocation.
@@ -2969,14 +3454,10 @@ impl RegionSetTermRef<'_> {
     /// Returns a projection rejection when resident storage is malformed or
     /// the byte extent cannot fit the host address space.
     pub fn binary_len(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
-        let operation = PreparedSemanticOperation::try_prepare(|budget| {
-            LiveRegionSemanticSource::new(self.owner, self.word, budget)
-        })
-        .map_err(map_live_semantic_rejection)?;
-        let SemanticValue::Scalar(SemanticScalar::Binary(binary)) = operation
-            .prepared()
-            .root_value()
-            .map_err(map_live_semantic_rejection)?
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        let SemanticValue::Scalar(SemanticScalar::Binary(binary)) =
+            source.root_value().map_err(map_live_semantic_rejection)?
         else {
             return Ok(None);
         };
@@ -3026,7 +3507,7 @@ impl RegionSetTermRef<'_> {
         configured_known_payload_bytes: usize,
     ) -> Result<u64, RegionSetTermProjectionRejection> {
         let operation = PreparedSemanticOperation::try_prepare_with_limit(
-            |budget| LiveRegionSemanticSource::new(self.owner, self.word, budget),
+            |_budget| LiveRegionSemanticSource::new(self.owner, self.word),
             configured_known_payload_bytes,
         )
         .map_err(map_live_semantic_rejection)?;
@@ -3050,14 +3531,28 @@ impl RegionSetTermRef<'_> {
         configured_known_payload_bytes: usize,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
         let operation = PreparedSemanticOperation::try_prepare_with_limit(
-            |budget| {
+            |_budget| {
                 Ok((
-                    LiveRegionSemanticSource::new(self.owner, self.word, budget)?,
-                    LiveRegionSemanticSource::new(other.owner, other.word, budget)?,
+                    LiveRegionSemanticSource::new(self.owner, self.word)?,
+                    LiveRegionSemanticSource::new(other.owner, other.word)?,
                 ))
             },
             configured_known_payload_bytes,
         )
+        .map_err(map_live_semantic_rejection)?;
+        semantic_equal_prepared_operation(&operation, relation)
+            .map(|(equal, _)| equal)
+            .map_err(map_live_semantic_rejection)
+    }
+
+    fn semantic_equal_activated(
+        &self,
+        other: &ActivatedModuleLiteralTermRef<'_>,
+        relation: SemanticEquality,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        let operation = PreparedSemanticOperation::try_prepare(|_budget| {
+            Ok((LiveRegionSemanticSource::new(self.owner, self.word)?, other))
+        })
         .map_err(map_live_semantic_rejection)?;
         semantic_equal_prepared_operation(&operation, relation)
             .map(|(equal, _)| equal)
@@ -4573,8 +5068,7 @@ impl PreparedTermBuildPlan {
     /// capacity, or allocation rejection before destination mutation.
     pub fn prepare_same_vm_module_literal_term_build<ResolveError>(
         self,
-        literals: Vec<ActivatedModuleLiteralValue>,
-        lease: &SchedulerTermLease,
+        imported: PreparedModuleLiteralValueBatch,
         resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
     ) -> Result<
         PreparedModuleLiteralTermBuild,
@@ -4582,7 +5076,7 @@ impl PreparedTermBuildPlan {
     > {
         const MAXIMUM_LITERAL_ROLES: usize = 2;
 
-        let literal_count = literals.len();
+        let literal_count = imported.len();
         if literal_count > MAXIMUM_LITERAL_ROLES {
             return Err(
                 ModuleLiteralTermBuildPreparationRejection::LiteralRoleArity {
@@ -4591,19 +5085,7 @@ impl PreparedTermBuildPlan {
                 },
             );
         }
-        let (roles, shared): (
-            Box<[PreparedModuleLiteralValueBatchRole]>,
-            Box<[PreparedSharedModuleLiteralImport]>,
-        ) = if literals.is_empty() {
-            (Vec::new().into_boxed_slice(), Vec::new().into_boxed_slice())
-        } else {
-            let prepared =
-                ActivatedModuleLiteralValue::prepare_same_vm_process_module_literal_batch_import(
-                    literals, lease,
-                )
-                .map_err(ModuleLiteralTermBuildPreparationRejection::Literal)?;
-            prepared.into_module_literal_batch_parts()
-        };
+        let (roles, shared) = imported.into_module_literal_batch_parts();
         let roles = prepare_module_literal_term_build_roles(roles).map_err(|_| {
             ModuleLiteralTermBuildPreparationRejection::Plan(
                 TermBuildPlanPreparationRejection::Allocation,
@@ -4633,25 +5115,15 @@ impl PreparedTermBuildPlan {
     #[doc(hidden)]
     pub fn prepare_same_vm_native_record_term_build<ResolveError>(
         self,
-        literals: Vec<ActivatedModuleLiteralValue>,
-        lease: &SchedulerTermLease,
+        imported: PreparedModuleLiteralValueBatch,
         resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
         root_map: TermBuildRootMap,
     ) -> Result<
         PreparedModuleLiteralTermBuild,
         ModuleLiteralTermBuildPreparationRejection<ResolveError>,
     > {
-        let literal_count = literals.len();
-        let (roles, shared) = if literals.is_empty() {
-            (Vec::new().into_boxed_slice(), Vec::new().into_boxed_slice())
-        } else {
-            let prepared =
-                ActivatedModuleLiteralValue::prepare_same_vm_process_module_literal_batch_import(
-                    literals, lease,
-                )
-                .map_err(ModuleLiteralTermBuildPreparationRejection::Literal)?;
-            prepared.into_module_literal_batch_parts()
-        };
+        let literal_count = imported.len();
+        let (roles, shared) = imported.into_module_literal_batch_parts();
         let roles = prepare_module_literal_term_build_roles(roles).map_err(|_| {
             ModuleLiteralTermBuildPreparationRejection::Plan(
                 TermBuildPlanPreparationRejection::Allocation,
@@ -8133,7 +8605,7 @@ impl RegionSetOwner {
         let owner = Self {
             handle: Some(handle),
         };
-        match owner.collect_stopped_for(input, kind.into()) {
+        match owner.collect_stopped_for(lease, input, kind.into()) {
             Ok(mut success) => {
                 self.handle = success.owner.handle.take();
                 roots.copy_from_slice(&success.roots);
@@ -8212,6 +8684,7 @@ impl RegionSetOwner {
         }
 
         let prepared = self.prepare_term_build_candidate(
+            lease,
             &existing_roots,
             plan,
             replacement_young_binary_words,
@@ -8591,11 +9064,12 @@ impl RegionSetOwner {
         if !has_exact_capacity(&nested_stores, nested_count) {
             return Err(fail(RegionSetPersistentMapPairRejection::Allocation));
         }
-        nested_stores.extend(
-            nested_edges
-                .into_iter()
-                .map(|edge| Some(HamtDescriptor::fresh(edge.into_map_pair_store()))),
-        );
+        for edge in nested_edges {
+            nested_stores.push(Some(
+                HamtDescriptor::fresh(edge.into_map_pair_store())
+                    .map_err(|_| fail(RegionSetPersistentMapPairRejection::InvalidSource))?,
+            ));
+        }
 
         let mut transits = Vec::new();
         if transits.try_reserve_exact(shared_sources.len()).is_err()
@@ -8880,113 +9354,6 @@ impl RegionSetOwner {
                 })
             }
         }
-    }
-
-    /// Install one VM-qualified activated module literal.
-    ///
-    /// Portable immediates leave the owner and existing roots unchanged.
-    /// Compound values consume one shared public literal root. Small maps use
-    /// the activation-time frozen pair order, while reachable large maps build
-    /// their ordinary process-owned HAMT stores bottom-up before the single
-    /// stopped replacement publishes.
-    #[doc(hidden)]
-    pub fn install_prepared_same_vm_module_literal(
-        &mut self,
-        lease: &SchedulerTermLease,
-        existing_roots: Box<[ExecutionWord]>,
-        prepared: PreparedModuleLiteralValue,
-        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-    ) -> Result<RegionSetDetachedTermInstallCommit, RegionSetFragmentInstallFailure> {
-        self.install_prepared_same_vm_module_literal_inner(
-            lease,
-            existing_roots,
-            prepared,
-            binary_vheap_base,
-            FragmentHeapCopyFaultSelector::default(),
-        )
-    }
-
-    #[cfg(test)]
-    fn install_prepared_same_vm_module_literal_with_fault(
-        &mut self,
-        lease: &SchedulerTermLease,
-        existing_roots: Box<[ExecutionWord]>,
-        prepared: PreparedModuleLiteralValue,
-        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-        fault: FragmentHeapCopyFaultPoint,
-    ) -> Result<RegionSetDetachedTermInstallCommit, RegionSetFragmentInstallFailure> {
-        self.install_prepared_same_vm_module_literal_inner(
-            lease,
-            existing_roots,
-            prepared,
-            binary_vheap_base,
-            FragmentHeapCopyFaultSelector::selected(fault),
-        )
-    }
-
-    fn install_prepared_same_vm_module_literal_inner(
-        &mut self,
-        lease: &SchedulerTermLease,
-        existing_roots: Box<[ExecutionWord]>,
-        prepared: PreparedModuleLiteralValue,
-        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-        copy_faults: FragmentHeapCopyFaultSelector,
-    ) -> Result<RegionSetDetachedTermInstallCommit, RegionSetFragmentInstallFailure> {
-        let (selected, selected_hamt_state) = match prepared.into_module_literal_storage() {
-            PreparedModuleLiteralValueStorage::Inline(inline) => {
-                let exported_root = match inline {
-                    ActivatedModuleLiteralInline::Small(value) => self.small_word(value),
-                    ActivatedModuleLiteralInline::Atom(atom) => self.atom_word(&atom),
-                    ActivatedModuleLiteralInline::Nil => Ok(self.nil_word()),
-                }
-                .map_err(|_| RegionSetFragmentInstallFailure {
-                    rejection: RegionSetFragmentInstallRejection::OwnerStorageInvariant,
-                    retirement_incident: false,
-                })?;
-                return Ok(RegionSetDetachedTermInstallCommit {
-                    rewritten_existing_roots: None,
-                    exported_root,
-                    report: RegionSetFragmentInstallReport {
-                        exported_roots: 1,
-                        replacement_young_binary_words: binary_vheap_base.young_binary_words,
-                        replacement_old_binary_words: binary_vheap_base.old_binary_words,
-                        imported_young_binary_words: 0,
-                        imported_young_binary_leases: 0,
-                    },
-                    retirement_incident: false,
-                });
-            }
-            PreparedModuleLiteralValueStorage::Fragment(root) => (root, None),
-            PreparedModuleLiteralValueStorage::Hamt { root, state_index } => {
-                (root, Some(state_index))
-            }
-        };
-        let transit = self
-            .prepare_shared_module_literal_heap_copy_transit(lease, selected, selected_hamt_state)
-            .map_err(|failure| RegionSetFragmentInstallFailure {
-                rejection: map_fragment_install_rejection(failure.rejection),
-                retirement_incident: failure.retirement_incident.is_some(),
-            })?;
-        let commit = self.install_fragment_transit_inner(
-            lease,
-            existing_roots,
-            transit,
-            1,
-            binary_vheap_base,
-            Some(selected_hamt_state),
-            copy_faults,
-        )?;
-        assert_eq!(
-            commit.exported_roots.len(),
-            1,
-            "one module literal publishes one destination root"
-        );
-        Ok(RegionSetDetachedTermInstallCommit {
-            rewritten_existing_roots: Some(commit.rewritten_existing_roots),
-            exported_root: commit.exported_roots[0],
-            report: commit.report,
-            retirement_incident: commit.retirement_incident,
-        })
     }
 
     /// Import one ordered activated-module value batch atomically.
@@ -10589,6 +10956,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         selected: SharedFragmentRoot,
         hamt_state: Option<usize>,
+        hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
     ) -> Result<FragmentHeapCopyTransit, FragmentHeapCopyTransitFailure> {
         let (_, binding) = match self.begin_fragment_heap_copy(lease) {
             Ok(pair) => pair,
@@ -10602,7 +10970,7 @@ impl RegionSetOwner {
                 });
             }
         };
-        Ok(selected.into_module_literal_heap_copy_transit(binding, hamt_state))
+        Ok(selected.into_module_literal_heap_copy_transit(binding, hamt_state, hamts))
     }
 
     fn prepare_shared_owned_cohort_heap_copy_transit(
@@ -11084,7 +11452,7 @@ impl RegionSetOwner {
     /// Capture the exact non-authoritative identity for one lexical root scan.
     ///
     /// This reads the marker in the live B5 header and does not advance the
-    /// term-scope epoch.
+    /// owner-local publication revision.
     ///
     /// # Errors
     ///
@@ -11104,6 +11472,21 @@ impl RegionSetOwner {
         let marker = unsafe { &(*handle.0.as_ptr()).marker };
         marker
             .root_scan_stamp(lease)
+            .map(|stamp| RegionRootScanIdentity { stamp })
+    }
+
+    fn lexical_root_scan_identity(
+        &self,
+        vm: &VmIdentityDomain,
+    ) -> Result<RegionRootScanIdentity, TermDomainClockRejection> {
+        let handle = self
+            .handle
+            .expect("a borrowed RegionSet owner retains one live B5 allocation");
+        // SAFETY: the lexical ProcessTermScope holds the live owner for this
+        // complete nonescaping read.
+        let marker = unsafe { &(*handle.0.as_ptr()).marker };
+        marker
+            .root_scan_stamp_for_vm(vm)
             .map(|stamp| RegionRootScanIdentity { stamp })
     }
 
@@ -11673,27 +12056,35 @@ impl RegionSetOwner {
         Ok(draft.publish())
     }
 
+    #[cfg(test)]
     fn grow_stopped(
         self,
         roots: Box<[ExecutionWord]>,
         growth: B5Growth,
     ) -> Result<B5RelocationSuccess, B5RelocationFailure> {
-        self.grow_stopped_inner(roots, growth, RelocationFaultSelector::default())
+        self.grow_stopped_inner(None, roots, growth, RelocationFaultSelector::default())
     }
 
+    #[cfg(test)]
     fn collect_stopped(
         self,
         roots: Box<[ExecutionWord]>,
     ) -> Result<B5CollectionSuccess, B5CollectionFailure> {
-        self.collect_stopped_for(roots, B5CollectionMode::Preserve)
+        self.collect_stopped_inner(
+            None,
+            roots,
+            B5CollectionMode::Preserve,
+            RelocationFaultSelector::default(),
+        )
     }
 
     fn collect_stopped_for(
         self,
+        lease: &SchedulerTermLease,
         roots: Box<[ExecutionWord]>,
         mode: B5CollectionMode,
     ) -> Result<B5CollectionSuccess, B5CollectionFailure> {
-        self.collect_stopped_inner(roots, mode, RelocationFaultSelector::default())
+        self.collect_stopped_inner(Some(lease), roots, mode, RelocationFaultSelector::default())
     }
 
     #[cfg(test)]
@@ -11703,6 +12094,7 @@ impl RegionSetOwner {
         fault: RelocationFaultPoint,
     ) -> Result<B5CollectionSuccess, B5CollectionFailure> {
         self.collect_stopped_inner(
+            None,
             roots,
             B5CollectionMode::Preserve,
             RelocationFaultSelector::selected(fault),
@@ -11711,6 +12103,7 @@ impl RegionSetOwner {
 
     fn collect_stopped_inner(
         mut self,
+        lease: Option<&SchedulerTermLease>,
         roots: Box<[ExecutionWord]>,
         mode: B5CollectionMode,
         faults: RelocationFaultSelector,
@@ -11739,7 +12132,7 @@ impl RegionSetOwner {
         }
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.relocation_attempts += 1);
-        let prepared = match self.prepare_stopped_collection(&roots, mode, &faults) {
+        let prepared = match self.prepare_stopped_collection(lease, &roots, mode, &faults) {
             Ok(prepared) => prepared,
             Err(rejection) => {
                 return Err(B5CollectionFailure {
@@ -11774,18 +12167,24 @@ impl RegionSetOwner {
         growth: B5Growth,
         fault: RelocationFaultPoint,
     ) -> Result<B5RelocationSuccess, B5RelocationFailure> {
-        self.grow_stopped_inner(roots, growth, RelocationFaultSelector::selected(fault))
+        self.grow_stopped_inner(
+            None,
+            roots,
+            growth,
+            RelocationFaultSelector::selected(fault),
+        )
     }
 
     fn grow_stopped_inner(
         mut self,
+        lease: Option<&SchedulerTermLease>,
         roots: Box<[ExecutionWord]>,
         growth: B5Growth,
         faults: RelocationFaultSelector,
     ) -> Result<B5RelocationSuccess, B5RelocationFailure> {
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.relocation_attempts += 1);
-        let prepared = match self.prepare_stopped_relocation(&roots, growth, &faults) {
+        let prepared = match self.prepare_stopped_relocation(lease, &roots, growth, &faults) {
             Ok(prepared) => prepared,
             Err(rejection) => {
                 return Err(B5RelocationFailure {
@@ -11835,6 +12234,7 @@ impl RegionSetOwner {
 
     fn prepare_stopped_relocation(
         &self,
+        lease: Option<&SchedulerTermLease>,
         roots: &[ExecutionWord],
         growth: B5Growth,
         faults: &RelocationFaultSelector,
@@ -11879,7 +12279,7 @@ impl RegionSetOwner {
         let plan = B5LayoutPlan::prepare_descriptor(Some(replacement_descriptor), &record_kinds)?;
 
         let (mut draft, destination) =
-            begin_stopped_replacement(&source, Some(replacement_descriptor), plan, faults)?;
+            begin_stopped_replacement(lease, &source, Some(replacement_descriptor), plan, faults)?;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
             &mut draft,
@@ -11940,6 +12340,7 @@ impl RegionSetOwner {
 
     fn prepare_term_build_candidate(
         &self,
+        lease: &SchedulerTermLease,
         existing_roots: &[ExecutionWord],
         mut plan: PreparedTermBuild,
         replacement_young_binary_words: usize,
@@ -12035,7 +12436,7 @@ impl RegionSetOwner {
             .map_err(map_term_build_build_rejection)?;
         let faults = RelocationFaultSelector::default();
         let (mut draft, destination) =
-            begin_stopped_replacement(&source, Some(descriptor), layout, &faults)
+            begin_stopped_replacement(Some(lease), &source, Some(descriptor), layout, &faults)
                 .map_err(map_term_build_relocation_rejection)?;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
@@ -12759,7 +13160,7 @@ impl RegionSetOwner {
             .map_err(map_fragment_build_rejection)?;
         let faults = copy_faults.relocation();
         let (mut draft, direct) =
-            begin_stopped_replacement(&source, Some(descriptor), layout, &faults)
+            begin_stopped_replacement(Some(lease), &source, Some(descriptor), layout, &faults)
                 .map_err(map_fragment_relocation_rejection)?;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
@@ -12817,7 +13218,7 @@ impl RegionSetOwner {
         candidate
             .publication_marker()
             .map_err(|_| FragmentHeapCopyRejection::Destination)?
-            .validate_fragment_heap_copy_destination(destination_stamp, lease)
+            .validate_stopped_replacement_destination(destination_stamp, lease)
             .map_err(|rejection| {
                 FragmentHeapCopyRejection::Admission(FragmentHeapCopyAdmissionRejection::Binding(
                     rejection,
@@ -13103,7 +13504,7 @@ impl RegionSetOwner {
         }
         let faults = copy_faults.relocation();
         let (mut draft, direct) =
-            begin_stopped_replacement(&source, Some(descriptor), layout, &faults)
+            begin_stopped_replacement(Some(lease), &source, Some(descriptor), layout, &faults)
                 .map_err(map_fragment_relocation_rejection)?;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
@@ -13448,7 +13849,7 @@ impl RegionSetOwner {
         candidate
             .publication_marker()
             .map_err(|_| FragmentHeapCopyRejection::Destination)?
-            .validate_fragment_heap_copy_destination(destination_stamp, lease)
+            .validate_stopped_replacement_destination(destination_stamp, lease)
             .map_err(|rejection| {
                 FragmentHeapCopyRejection::Admission(FragmentHeapCopyAdmissionRejection::Binding(
                     rejection,
@@ -13577,6 +13978,7 @@ impl RegionSetOwner {
 
     fn prepare_stopped_collection(
         &self,
+        lease: Option<&SchedulerTermLease>,
         roots: &[ExecutionWord],
         mode: B5CollectionMode,
         faults: &RelocationFaultSelector,
@@ -13611,7 +14013,7 @@ impl RegionSetOwner {
             B5LayoutPlan::prepare_descriptor(descriptor_for_layout, &collection.cold.record_kinds)?;
 
         let (mut draft, destination) =
-            begin_stopped_replacement(&source, descriptor_for_layout, plan, faults)?;
+            begin_stopped_replacement(lease, &source, descriptor_for_layout, plan, faults)?;
         let mut work = B5RelocationWork::default();
         initialize_collected_direct_space(
             &mut draft,
@@ -14443,12 +14845,22 @@ impl Drop for RegionSetOwner {
 }
 
 fn begin_stopped_replacement(
+    lease: Option<&SchedulerTermLease>,
     source: &LiveB5Source<'_>,
     descriptor: Option<CanonicalDescriptor>,
     plan: B5LayoutPlan,
     faults: &RelocationFaultSelector,
 ) -> Result<(B5Draft, DirectLayout), B5RelocationRejection> {
     faults.check(RelocationFaultPoint::BeforeAllocation)?;
+    let layout_format = LayoutFormatWord::encode(plan.allocation)?;
+    let marker = match lease {
+        Some(lease) => source.marker().next_for_stopped_relocation(lease),
+        #[cfg(test)]
+        None => source.marker().next_for_stopped_relocation_for_test(),
+        #[cfg(not(test))]
+        None => unreachable!("production stopped replacement retains one scheduler lease"),
+    }
+    .map_err(B5BuildRejection::TermDomain)?;
     #[cfg(test)]
     update_test_lifecycle(|snapshot| snapshot.allocation_attempts += 1);
     // SAFETY: checked planning includes the nonzero leading header and fixes
@@ -14458,9 +14870,6 @@ fn begin_stopped_replacement(
     #[cfg(test)]
     update_test_lifecycle(|snapshot| snapshot.allocations += 1);
     let mut draft = B5Draft::new(base, plan);
-
-    let layout_format = LayoutFormatWord::encode(draft.layout)?;
-    let marker = source.marker().clone_for_stopped_relocation();
     // SAFETY: the checked allocation begins with one aligned header and that
     // complete extent is still uninitialized.
     unsafe {
@@ -14549,7 +14958,7 @@ enum LiveResidentSemanticObject {
 enum LiveSemanticObject {
     Resident(LiveResidentSemanticObject),
     Store {
-        root: usize,
+        descriptor: DescriptorReference,
         object: PreparedSemanticObject,
     },
 }
@@ -14557,24 +14966,21 @@ enum LiveSemanticObject {
 /// One operation-scoped semantic source over a single live resident root.
 ///
 /// The source retains no execution word beyond the lexical owner borrow. It
-/// discovers only HAMT descriptors reachable from that root, clones their
-/// immutable Store edges into one capped semantic forest, and otherwise
-/// projects typed resident values on demand.
+/// projects typed resident values on demand and follows each published HAMT
+/// descriptor through its already-prepared immutable semantic forest. Source
+/// construction neither discovers maps nor clones Store edges.
 struct LiveRegionSemanticSource<'owner> {
     owner: &'owner RegionSetOwner,
     source: LiveB5Source<'owner>,
     root: ExecutionWord,
     local_node: Atom,
     local_creation: u32,
-    hamt_roots: HashMap<DescriptorReference, usize>,
-    forest: PersistentSemanticForest,
 }
 
 impl<'owner> LiveRegionSemanticSource<'owner> {
     fn new(
         owner: &'owner RegionSetOwner,
         root: ExecutionWord,
-        budget: &SemanticWorkspaceBudget,
     ) -> Result<Self, PersistentMapRejection> {
         let source = LiveB5Source::open_region_set_detach(owner)
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
@@ -14582,194 +14988,17 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             .marker()
             .current_vm_wire_identity()
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-        let mut discovery_scratch = budget.scratch();
-        let mut stack = Vec::new();
-        discovery_scratch.reserve_vec(&mut stack, 1, true, "live semantic root stack")?;
-        stack.push(root);
-        let mut seen = HashSet::new();
-        let mut stores = Vec::new();
-        let mut hamt_roots = HashMap::new();
-
-        while let Some(word) = stack.pop() {
-            match word
-                .decode()
-                .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
-            {
-                DecodedExecutionWord::Small(_)
-                | DecodedExecutionWord::Atom(_)
-                | DecodedExecutionWord::Nil => {}
-                DecodedExecutionWord::NonValue => {
-                    return Err(PersistentMapRejection::InvalidFragmentWord);
-                }
-                DecodedExecutionWord::Direct(reference) => {
-                    let (space, start, _) = source
-                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                    let object = LiveResidentSemanticObject::Direct { space, start };
-                    discovery_scratch.reserve_set(&mut seen, 1, "live semantic resident visits")?;
-                    if !seen.insert(object) {
-                        continue;
-                    }
-                    let end = direct_object_end(&source, space, start)
-                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                    match source
-                        .start(space, start)
-                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                    {
-                        DirectStartShape::Cons => {
-                            for index in start..end {
-                                Self::push_stored_execution(
-                                    &source,
-                                    &mut stack,
-                                    space,
-                                    index,
-                                    &mut discovery_scratch,
-                                )?;
-                            }
-                        }
-                        DirectStartShape::Boxed => {
-                            let header = Self::direct_header(&source, space, start)?;
-                            match header.kind() {
-                                ObjectKind::Tuple => {
-                                    for index in start + 1..end {
-                                        Self::push_stored_execution(
-                                            &source,
-                                            &mut stack,
-                                            space,
-                                            index,
-                                            &mut discovery_scratch,
-                                        )?;
-                                    }
-                                }
-                                ObjectKind::Binary | ObjectKind::BitBinary => {
-                                    source
-                                        .validate_binary_window(space, start, header)
-                                        .map_err(|_| {
-                                            PersistentMapRejection::InvalidFragmentProjection
-                                        })?;
-                                }
-                                _ => {
-                                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                                }
-                            }
-                        }
-                        DirectStartShape::Interior | DirectStartShape::Vacant => {
-                            return Err(PersistentMapRejection::InvalidFragmentProjection);
-                        }
-                    }
-                }
-                DecodedExecutionWord::External(reference) => {
-                    let qualified = Self::qualified_descriptor(owner, &source, reference)?;
-                    let object = LiveResidentSemanticObject::Descriptor(qualified);
-                    discovery_scratch.reserve_set(
-                        &mut seen,
-                        1,
-                        "live semantic descriptor visits",
-                    )?;
-                    if !seen.insert(object) {
-                        continue;
-                    }
-                    match qualified.kind {
-                        DescriptorRecordKind::ResidentFun => {
-                            let fun = owner
-                                .project_fun_descriptor(qualified)
-                                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                            Self::push_children(
-                                &mut stack,
-                                fun.environment,
-                                &mut discovery_scratch,
-                            )?;
-                        }
-                        DescriptorRecordKind::ResidentFlatMap => {
-                            let ResidentDescriptorView::FlatMap(map) = owner
-                                .project_descriptor(qualified)
-                                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                            else {
-                                return Err(PersistentMapRejection::InvalidFragmentProjection);
-                            };
-                            if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-                                return Err(PersistentMapRejection::SemanticContract {
-                                    message: "live resident flat map is not canonical at build",
-                                });
-                            }
-                            Self::push_children(
-                                &mut stack,
-                                &map.children.slots,
-                                &mut discovery_scratch,
-                            )?;
-                        }
-                        DescriptorRecordKind::ResidentNativeRecord => {
-                            let ResidentDescriptorView::NativeRecord(record) = owner
-                                .project_descriptor(qualified)
-                                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                            else {
-                                return Err(PersistentMapRejection::InvalidFragmentProjection);
-                            };
-                            Self::push_children(
-                                &mut stack,
-                                &record.children.slots,
-                                &mut discovery_scratch,
-                            )?;
-                        }
-                        DescriptorRecordKind::HamtMap => {
-                            let descriptor = owner
-                                .project_hamt_descriptor(qualified)
-                                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                            discovery_scratch.reserve_vec(
-                                &mut stores,
-                                1,
-                                false,
-                                "live semantic HAMT roots",
-                            )?;
-                            discovery_scratch.reserve_table(
-                                &mut hamt_roots,
-                                1,
-                                "live semantic HAMT root index",
-                            )?;
-                            let root = stores.len();
-                            stores.push(Arc::clone(&descriptor.store));
-                            hamt_roots.insert(qualified, root);
-                        }
-                        DescriptorRecordKind::ResidentBigInt
-                        | DescriptorRecordKind::ResidentFloat
-                        | DescriptorRecordKind::ResidentRef
-                        | DescriptorRecordKind::ResidentMagicRef
-                        | DescriptorRecordKind::ResidentPort
-                        | DescriptorRecordKind::ResidentResource
-                        | DescriptorRecordKind::ResidentPid => {
-                            owner
-                                .project_descriptor(qualified)
-                                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                        }
-                        DescriptorRecordKind::ResidentBinaryLease
-                        | DescriptorRecordKind::ResidentMatchContext => {
-                            return Err(PersistentMapRejection::InvalidFragmentProjection);
-                        }
-                    }
-                }
-            }
-        }
-
-        let forest = PersistentSemanticForest::from_stores(stores, budget)?;
-        let retained_known_payload_bytes = hamt_roots
-            .capacity()
-            .checked_mul(size_of::<(DescriptorReference, usize)>())
-            .and_then(|index| index.checked_add(forest.retained_known_payload_bytes()))
-            .ok_or(PersistentMapRejection::CounterOverflow)?;
-        drop((stack, seen));
-        discovery_scratch.retain_known_payload_bytes(retained_known_payload_bytes)?;
-        drop(discovery_scratch);
         Ok(Self {
             owner,
             source,
             root,
             local_node,
             local_creation,
-            hamt_roots,
-            forest,
         })
     }
+}
 
+impl LiveRegionSemanticSource<'_> {
     fn push_children(
         stack: &mut Vec<ExecutionWord>,
         children: &[ExecutionWord],
@@ -14835,13 +15064,13 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
     }
 
     fn wrap_store_value(
-        root: usize,
+        descriptor: DescriptorReference,
         value: SemanticValue<'_, PreparedSemanticObject>,
     ) -> SemanticValue<'_, LiveSemanticObject> {
         match value {
             SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
             SemanticValue::Object(object) => {
-                SemanticValue::Object(LiveSemanticObject::Store { root, object })
+                SemanticValue::Object(LiveSemanticObject::Store { descriptor, object })
             }
         }
     }
@@ -14984,13 +15213,15 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                     Err(B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
                         kind: DescriptorRecordKind::HamtMap,
                     }) => {
-                        let root = *self
-                            .hamt_roots
-                            .get(&qualified)
-                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                        let descriptor = self
+                            .owner
+                            .project_hamt_descriptor(qualified)
+                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                         Ok(Self::wrap_store_value(
-                            root,
-                            self.forest.root_value_at(root)?,
+                            qualified,
+                            descriptor
+                                .semantic
+                                .root_value_at(descriptor.semantic_root)?,
                         ))
                     }
                     Err(_) => Err(PersistentMapRejection::InvalidFragmentProjection),
@@ -15183,8 +15414,14 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
     ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
         match object {
             LiveSemanticObject::Resident(object) => self.resident_object_header(object),
-            LiveSemanticObject::Store { root, object } => {
-                self.forest.object_header_at(root, object)
+            LiveSemanticObject::Store { descriptor, object } => {
+                let descriptor = self
+                    .owner
+                    .project_hamt_descriptor(descriptor)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                descriptor
+                    .semantic
+                    .object_header_at(descriptor.semantic_root, object)
             }
         }
     }
@@ -15211,8 +15448,16 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
                     .map(|name| name.atom().as_str())
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)
             }
-            LiveSemanticObject::Store { root, object } => {
-                self.forest.native_record_field_name_at(root, object, index)
+            LiveSemanticObject::Store { descriptor, object } => {
+                let descriptor = self
+                    .owner
+                    .project_hamt_descriptor(descriptor)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                descriptor.semantic.native_record_field_name_at(
+                    descriptor.semantic_root,
+                    object,
+                    index,
+                )
             }
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
@@ -15227,10 +15472,21 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
             LiveSemanticObject::Resident(object) => {
                 self.word_value(self.resident_field_word(object, index)?)
             }
-            LiveSemanticObject::Store { root, object } => Ok(Self::wrap_store_value(
-                root,
-                self.forest.object_field_value_at(root, object, index)?,
-            )),
+            LiveSemanticObject::Store { descriptor, object } => {
+                let descriptor_ref = descriptor;
+                let descriptor = self
+                    .owner
+                    .project_hamt_descriptor(descriptor)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                Ok(Self::wrap_store_value(
+                    descriptor_ref,
+                    descriptor.semantic.object_field_value_at(
+                        descriptor.semantic_root,
+                        object,
+                        index,
+                    )?,
+                ))
+            }
         }
     }
 }
@@ -15290,6 +15546,836 @@ impl SemanticBinarySource for LiveRegionSemanticSource<'_> {
             chunk |= bit << (63 - offset);
         }
         Some((chunk, width))
+    }
+}
+
+enum PreparedLexicalSemanticSource<'source> {
+    Resident(LiveRegionSemanticSource<'source>),
+    Activated(&'source ActivatedModuleLiteralTermRef<'source>),
+}
+
+impl PreparedLexicalSemanticSource<'_> {
+    fn wrap_resident_value(
+        value: SemanticValue<'_, LiveSemanticObject>,
+    ) -> SemanticValue<'_, PreparedLexicalSemanticObjectLocus> {
+        match value {
+            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+            SemanticValue::Object(object) => {
+                SemanticValue::Object(PreparedLexicalSemanticObjectLocus::Resident(object))
+            }
+        }
+    }
+
+    fn wrap_activated_value(
+        value: SemanticValue<'_, PreparedSemanticObject>,
+    ) -> SemanticValue<'_, PreparedLexicalSemanticObjectLocus> {
+        match value {
+            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+            SemanticValue::Object(object) => {
+                SemanticValue::Object(PreparedLexicalSemanticObjectLocus::Activated(object))
+            }
+        }
+    }
+
+    fn value(
+        &self,
+        locus: PreparedLexicalSemanticValueLocus,
+    ) -> Result<SemanticValue<'_, PreparedLexicalSemanticObjectLocus>, PersistentMapRejection> {
+        match (self, locus) {
+            (Self::Resident(source), PreparedLexicalSemanticValueLocus::Root) => {
+                source.root_value().map(Self::wrap_resident_value)
+            }
+            (
+                Self::Resident(source),
+                PreparedLexicalSemanticValueLocus::Child {
+                    object: PreparedLexicalSemanticObjectLocus::Resident(object),
+                    index,
+                },
+            ) => source
+                .object_field_value(object, index)
+                .map(Self::wrap_resident_value),
+            (Self::Activated(source), PreparedLexicalSemanticValueLocus::Root) => {
+                source.root_value().map(Self::wrap_activated_value)
+            }
+            (
+                Self::Activated(source),
+                PreparedLexicalSemanticValueLocus::Child {
+                    object: PreparedLexicalSemanticObjectLocus::Activated(object),
+                    index,
+                },
+            ) => source
+                .object_field_value(object, index)
+                .map(Self::wrap_activated_value),
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        }
+    }
+}
+
+impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
+    type Object = PreparedLexicalSemanticObjectLocus;
+
+    fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        self.value(PreparedLexicalSemanticValueLocus::Root)
+    }
+
+    fn object_header(
+        &self,
+        object: Self::Object,
+    ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+        match (self, object) {
+            (Self::Resident(source), PreparedLexicalSemanticObjectLocus::Resident(object)) => {
+                source.object_header(object)
+            }
+            (Self::Activated(source), PreparedLexicalSemanticObjectLocus::Activated(object)) => {
+                source.object_header(object)
+            }
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        }
+    }
+
+    fn native_record_field_name(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<&str, PersistentMapRejection> {
+        match (self, object) {
+            (Self::Resident(source), PreparedLexicalSemanticObjectLocus::Resident(object)) => {
+                source.native_record_field_name(object, index)
+            }
+            (Self::Activated(source), PreparedLexicalSemanticObjectLocus::Activated(object)) => {
+                source.native_record_field_name(object, index)
+            }
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        }
+    }
+
+    fn object_field_value(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        self.value(PreparedLexicalSemanticValueLocus::Child { object, index })
+    }
+}
+
+enum PreparedLexicalScalarPairStep {
+    Pending { next_offset: u64 },
+    Done(bool),
+}
+
+enum PreparedLexicalHeaderPairStep {
+    Pending { field: usize, next_offset: u64 },
+    Done(bool),
+}
+
+enum PreparedLexicalNamePairStep {
+    Pending { next_offset: u64 },
+    Done(bool),
+}
+
+fn resume_lexical_name_pair(
+    left: &str,
+    right: &str,
+    offset: u64,
+) -> Result<PreparedLexicalNamePairStep, PersistentMapRejection> {
+    if left.len() != right.len() {
+        return Ok(PreparedLexicalNamePairStep::Done(false));
+    }
+    let offset = usize::try_from(offset).map_err(|_| PersistentMapRejection::CounterOverflow)?;
+    if offset >= left.len() {
+        return Ok(PreparedLexicalNamePairStep::Done(true));
+    }
+    let end = offset
+        .checked_add(64)
+        .ok_or(PersistentMapRejection::CounterOverflow)?
+        .min(left.len());
+    if left.as_bytes()[offset..end] != right.as_bytes()[offset..end] {
+        return Ok(PreparedLexicalNamePairStep::Done(false));
+    }
+    Ok(if end == left.len() {
+        PreparedLexicalNamePairStep::Done(true)
+    } else {
+        PreparedLexicalNamePairStep::Pending {
+            next_offset: u64::try_from(end).map_err(|_| PersistentMapRejection::CounterOverflow)?,
+        }
+    })
+}
+
+fn resume_exact_header_pair(
+    left_source: &PreparedLexicalSemanticSource<'_>,
+    right_source: &PreparedLexicalSemanticSource<'_>,
+    left_object: PreparedLexicalSemanticObjectLocus,
+    right_object: PreparedLexicalSemanticObjectLocus,
+    field: usize,
+    offset: u64,
+) -> Result<PreparedLexicalHeaderPairStep, PersistentMapRejection> {
+    let left = left_source.object_header(left_object)?;
+    let right = right_source.object_header(right_object)?;
+    if left.rank() != right.rank() {
+        return Ok(PreparedLexicalHeaderPairStep::Done(false));
+    }
+    let name = |left: &str, right: &str, next_field: usize| {
+        Ok(match resume_lexical_name_pair(left, right, offset)? {
+            PreparedLexicalNamePairStep::Pending { next_offset } => {
+                PreparedLexicalHeaderPairStep::Pending { field, next_offset }
+            }
+            PreparedLexicalNamePairStep::Done(false) => PreparedLexicalHeaderPairStep::Done(false),
+            PreparedLexicalNamePairStep::Done(true) => PreparedLexicalHeaderPairStep::Pending {
+                field: next_field,
+                next_offset: 0,
+            },
+        })
+    };
+    match (left, right) {
+        (
+            SemanticObjectHeader::FunLocal {
+                module: left_module,
+                index: left_index,
+                old_uniq: left_uniq,
+                env_count: left_env,
+            },
+            SemanticObjectHeader::FunLocal {
+                module: right_module,
+                index: right_index,
+                old_uniq: right_uniq,
+                env_count: right_env,
+            },
+        ) => match field {
+            0 => name(left_module, right_module, 1),
+            _ => Ok(PreparedLexicalHeaderPairStep::Done(
+                left_index == right_index && left_uniq == right_uniq && left_env == right_env,
+            )),
+        },
+        (
+            SemanticObjectHeader::FunExternal {
+                module: left_module,
+                function: left_function,
+                arity: left_arity,
+            },
+            SemanticObjectHeader::FunExternal {
+                module: right_module,
+                function: right_function,
+                arity: right_arity,
+            },
+        ) => match field {
+            0 => name(left_module, right_module, 1),
+            1 => name(left_function, right_function, 2),
+            _ => Ok(PreparedLexicalHeaderPairStep::Done(
+                left_arity == right_arity,
+            )),
+        },
+        (SemanticObjectHeader::FunLocal { .. }, SemanticObjectHeader::FunExternal { .. })
+        | (SemanticObjectHeader::FunExternal { .. }, SemanticObjectHeader::FunLocal { .. }) => {
+            Ok(PreparedLexicalHeaderPairStep::Done(false))
+        }
+        (
+            SemanticObjectHeader::Tuple { arity: left },
+            SemanticObjectHeader::Tuple { arity: right },
+        ) => Ok(PreparedLexicalHeaderPairStep::Done(left == right)),
+        (SemanticObjectHeader::Cons, SemanticObjectHeader::Cons) => {
+            Ok(PreparedLexicalHeaderPairStep::Done(true))
+        }
+        (
+            SemanticObjectHeader::NativeRecord {
+                module: left_module,
+                name: left_name,
+                is_exported: left_exported,
+                field_count: left_count,
+            },
+            SemanticObjectHeader::NativeRecord {
+                module: right_module,
+                name: right_name,
+                is_exported: right_exported,
+                field_count: right_count,
+            },
+        ) => {
+            if left_exported != right_exported || left_count != right_count {
+                return Ok(PreparedLexicalHeaderPairStep::Done(false));
+            }
+            match field {
+                0 => name(left_module, right_module, 1),
+                1 => name(left_name, right_name, 2),
+                field if field < left_count.saturating_add(2) => {
+                    let index = field - 2;
+                    name(
+                        left_source.native_record_field_name(left_object, index)?,
+                        right_source.native_record_field_name(right_object, index)?,
+                        field
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?,
+                    )
+                }
+                _ => Ok(PreparedLexicalHeaderPairStep::Done(true)),
+            }
+        }
+        (
+            SemanticObjectHeader::Map {
+                pair_count: left_pairs,
+                field_count: left_fields,
+            },
+            SemanticObjectHeader::Map {
+                pair_count: right_pairs,
+                field_count: right_fields,
+            },
+        ) => Ok(PreparedLexicalHeaderPairStep::Done(
+            left_pairs == right_pairs && left_fields == right_fields,
+        )),
+        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+    }
+}
+
+fn resume_exact_scalar_pair(
+    left_source: &PreparedLexicalSemanticSource<'_>,
+    right_source: &PreparedLexicalSemanticSource<'_>,
+    left_locus: PreparedLexicalSemanticValueLocus,
+    right_locus: PreparedLexicalSemanticValueLocus,
+    offset: u64,
+) -> Result<PreparedLexicalScalarPairStep, PersistentMapRejection> {
+    let (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) = (
+        left_source.value(left_locus)?,
+        right_source.value(right_locus)?,
+    ) else {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    };
+    match (left, right) {
+        (SemanticScalar::Binary(left), SemanticScalar::Binary(right)) => {
+            if left.bit_len() != right.bit_len() {
+                return Ok(PreparedLexicalScalarPairStep::Done(false));
+            }
+            if offset >= left.bit_len() {
+                return Ok(PreparedLexicalScalarPairStep::Done(true));
+            }
+            let (left_chunk, left_width) = left
+                .chunk_bits(offset)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let (right_chunk, right_width) = right
+                .chunk_bits(offset)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            if left_width != right_width || left_chunk != right_chunk {
+                return Ok(PreparedLexicalScalarPairStep::Done(false));
+            }
+            Ok(
+                if offset
+                    .checked_add(u64::from(left_width))
+                    .ok_or(PersistentMapRejection::CounterOverflow)?
+                    >= left.bit_len()
+                {
+                    PreparedLexicalScalarPairStep::Done(true)
+                } else {
+                    PreparedLexicalScalarPairStep::Pending {
+                        next_offset: offset
+                            .checked_add(u64::from(left_width))
+                            .ok_or(PersistentMapRejection::CounterOverflow)?,
+                    }
+                },
+            )
+        }
+        (SemanticScalar::BigInt(left), SemanticScalar::BigInt(right)) => {
+            if left.negative() != right.negative() || left.limb_count() != right.limb_count() {
+                return Ok(PreparedLexicalScalarPairStep::Done(false));
+            }
+            let index =
+                usize::try_from(offset).map_err(|_| PersistentMapRejection::CounterOverflow)?;
+            if index >= left.limb_count() {
+                return Ok(PreparedLexicalScalarPairStep::Done(true));
+            }
+            if left.limb(index) != right.limb(index) {
+                return Ok(PreparedLexicalScalarPairStep::Done(false));
+            }
+            Ok(if index + 1 == left.limb_count() {
+                PreparedLexicalScalarPairStep::Done(true)
+            } else {
+                PreparedLexicalScalarPairStep::Pending {
+                    next_offset: offset
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                }
+            })
+        }
+        (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => {
+            Ok(match resume_lexical_name_pair(left, right, offset)? {
+                PreparedLexicalNamePairStep::Pending { next_offset } => {
+                    PreparedLexicalScalarPairStep::Pending { next_offset }
+                }
+                PreparedLexicalNamePairStep::Done(equal) => {
+                    PreparedLexicalScalarPairStep::Done(equal)
+                }
+            })
+        }
+        (left, right) => Ok(PreparedLexicalScalarPairStep::Done(scalar_equal_with(
+            &left,
+            &right,
+            SemanticEquality::Exact,
+        ))),
+    }
+}
+
+fn map_lexical_semantic_rejection(
+    rejection: PersistentMapRejection,
+) -> PreparedLexicalSemanticWorkspaceRejection {
+    match rejection {
+        PersistentMapRejection::CounterOverflow => {
+            PreparedLexicalSemanticWorkspaceRejection::Capacity
+        }
+        PersistentMapRejection::Storage { .. }
+        | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+            PreparedLexicalSemanticWorkspaceRejection::Allocation
+        }
+        PersistentMapRejection::CyclicFragmentGraph => {
+            PreparedLexicalSemanticWorkspaceRejection::CyclicSemanticSource
+        }
+        _ => PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed,
+    }
+}
+
+fn install_no_growth_lexical_pair_object(
+    workspace: &mut PreparedLexicalSemanticWorkspace,
+    left: PreparedLexicalSemanticObjectLocus,
+    right: PreparedLexicalSemanticObjectLocus,
+    arity: usize,
+) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+    match workspace.pair_seen.get(&(left, right)).copied() {
+        Some(PreparedLexicalSemanticPairVisit::Active) => {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::CyclicSemanticSource);
+        }
+        Some(PreparedLexicalSemanticPairVisit::Done) => {
+            workspace.pair_tasks.pop();
+        }
+        None => {
+            let additional = if arity == 0 { 1 } else { 2 };
+            let required_tasks = workspace
+                .pair_tasks
+                .len()
+                .checked_sub(1)
+                .and_then(|len| len.checked_add(additional))
+                .ok_or(PreparedLexicalSemanticWorkspaceRejection::Capacity)?;
+            if workspace.pair_seen.len() == workspace.pair_seen.capacity()
+                || required_tasks > workspace.pair_tasks.capacity()
+            {
+                return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
+            }
+            workspace
+                .pair_seen
+                .insert((left, right), PreparedLexicalSemanticPairVisit::Active);
+            workspace.pair_tasks.pop();
+            workspace
+                .pair_tasks
+                .push(PreparedLexicalSemanticPairTask::Finish(left, right));
+            if arity != 0 {
+                workspace
+                    .pair_tasks
+                    .push(PreparedLexicalSemanticPairTask::Expand {
+                        left,
+                        right,
+                        next_child: arity,
+                    });
+            }
+        }
+    }
+    Ok(())
+}
+
+impl RegionSetOwner {
+    fn lexical_semantic_source<'source>(
+        &'source self,
+        operand: PreparedLexicalSemanticOperandRef<'source>,
+    ) -> Result<PreparedLexicalSemanticSource<'source>, PersistentMapRejection> {
+        match operand {
+            PreparedLexicalSemanticOperandRef::Resident(word) => {
+                LiveRegionSemanticSource::new(self, word)
+                    .map(PreparedLexicalSemanticSource::Resident)
+            }
+            PreparedLexicalSemanticOperandRef::Activated(term) => {
+                Ok(PreparedLexicalSemanticSource::Activated(term))
+            }
+        }
+    }
+
+    /// Lower owner-only backend for one exact-equality lexical read.
+    ///
+    /// This method grants no scheduler RunLease or continuation authority.
+    /// Production live process owners are reachable only through
+    /// `dreamvm-gc`'s `ProcessTermScope`, whose wrapper re-resolves the upper
+    /// holder coordinates for each bounded invocation. Direct term-crate calls
+    /// are confined to owner-local evidence.
+    #[doc(hidden)]
+    pub fn start_or_resume_lexical_semantic_pair(
+        &self,
+        workspace: &mut PreparedLexicalSemanticWorkspace,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: PreparedLexicalSemanticPurpose,
+        left: PreparedLexicalSemanticOperandRef<'_>,
+        right: PreparedLexicalSemanticOperandRef<'_>,
+        work_budget: usize,
+    ) -> Result<PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceFailure>
+    {
+        let mut failure_work_charged = 0;
+        let result = self.start_or_resume_lexical_semantic_pair_inner(
+            workspace,
+            capability,
+            purpose,
+            left,
+            right,
+            work_budget,
+            &mut failure_work_charged,
+        );
+        match result {
+            Ok(progress) => Ok(progress),
+            Err(rejection) => {
+                workspace.clear();
+                Err(PreparedLexicalSemanticWorkspaceFailure {
+                    rejection,
+                    work_charged: failure_work_charged,
+                })
+            }
+        }
+    }
+
+    fn start_or_resume_lexical_semantic_pair_inner(
+        &self,
+        workspace: &mut PreparedLexicalSemanticWorkspace,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: PreparedLexicalSemanticPurpose,
+        left: PreparedLexicalSemanticOperandRef<'_>,
+        right: PreparedLexicalSemanticOperandRef<'_>,
+        work_budget: usize,
+        failure_work_charged: &mut usize,
+    ) -> Result<PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceRejection>
+    {
+        if work_budget == 0 {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::EmptyWorkBudget);
+        }
+        if purpose != PreparedLexicalSemanticPurpose::ExactEquality {
+            workspace.clear();
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        }
+        if let Some((required_tasks, required_seen)) = workspace.pending_pair_capacity {
+            return Ok(PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                work_charged: 0,
+                required_tasks,
+                required_seen,
+            });
+        }
+        let observed = self
+            .lexical_root_scan_identity(capability.vm())
+            .map_err(PreparedLexicalSemanticWorkspaceRejection::TermDomain)?;
+        if let Some(operation) = workspace.operation.as_ref() {
+            if !operation.identity.same_publication(&observed) {
+                workspace.clear();
+                return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
+            }
+            if operation.purpose != purpose {
+                workspace.clear();
+                return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+            }
+            if !Arc::ptr_eq(&operation.qualification, capability.qualification()) {
+                workspace.clear();
+                return Err(PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged);
+            }
+        } else {
+            if workspace.pair_tasks.capacity() == 0 {
+                return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
+            }
+            workspace.clear();
+            workspace.operation = Some(PreparedLexicalSemanticOperation {
+                identity: observed,
+                qualification: Arc::clone(capability.qualification()),
+                purpose,
+            });
+            workspace
+                .pair_tasks
+                .push(PreparedLexicalSemanticPairTask::Values(
+                    PreparedLexicalSemanticValueLocus::Root,
+                    PreparedLexicalSemanticValueLocus::Root,
+                ));
+        }
+        let left_source = self
+            .lexical_semantic_source(left)
+            .map_err(map_lexical_semantic_rejection)?;
+        let right_source = self
+            .lexical_semantic_source(right)
+            .map_err(map_lexical_semantic_rejection)?;
+        let mut work_charged = 0usize;
+
+        while work_charged < work_budget {
+            match workspace.scalar_cursor {
+                Some(PreparedLexicalSemanticScalarCursor::Pair {
+                    left,
+                    right,
+                    offset,
+                }) => {
+                    *failure_work_charged = work_charged + 1;
+                    let step =
+                        resume_exact_scalar_pair(&left_source, &right_source, left, right, offset)
+                            .map_err(map_lexical_semantic_rejection)?;
+                    work_charged += 1;
+                    *failure_work_charged = work_charged;
+                    match step {
+                        PreparedLexicalScalarPairStep::Pending { next_offset } => {
+                            workspace.scalar_cursor =
+                                Some(PreparedLexicalSemanticScalarCursor::Pair {
+                                    left,
+                                    right,
+                                    offset: next_offset,
+                                });
+                            continue;
+                        }
+                        PreparedLexicalScalarPairStep::Done(true) => {
+                            workspace.scalar_cursor = None;
+                            workspace.pair_tasks.pop();
+                        }
+                        PreparedLexicalScalarPairStep::Done(false) => {
+                            workspace.clear();
+                            return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                                work_charged,
+                                result: PreparedLexicalSemanticResult::Equality(false),
+                            });
+                        }
+                    }
+                }
+                Some(PreparedLexicalSemanticScalarCursor::HeaderPair {
+                    left,
+                    right,
+                    field,
+                    offset,
+                }) => {
+                    *failure_work_charged = work_charged + 1;
+                    let step = resume_exact_header_pair(
+                        &left_source,
+                        &right_source,
+                        left,
+                        right,
+                        field,
+                        offset,
+                    )
+                    .map_err(map_lexical_semantic_rejection)?;
+                    work_charged += 1;
+                    *failure_work_charged = work_charged;
+                    match step {
+                        PreparedLexicalHeaderPairStep::Pending { field, next_offset } => {
+                            workspace.scalar_cursor =
+                                Some(PreparedLexicalSemanticScalarCursor::HeaderPair {
+                                    left,
+                                    right,
+                                    field,
+                                    offset: next_offset,
+                                });
+                            continue;
+                        }
+                        PreparedLexicalHeaderPairStep::Done(false) => {
+                            workspace.clear();
+                            return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                                work_charged,
+                                result: PreparedLexicalSemanticResult::Equality(false),
+                            });
+                        }
+                        PreparedLexicalHeaderPairStep::Done(true) => {
+                            workspace.scalar_cursor = None;
+                            let left_header = left_source
+                                .object_header(left)
+                                .map_err(map_lexical_semantic_rejection)?;
+                            let right_header = right_source
+                                .object_header(right)
+                                .map_err(map_lexical_semantic_rejection)?;
+                            let arity = left_header.value_count();
+                            if arity != right_header.value_count() {
+                                workspace.clear();
+                                return Err(PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed);
+                            }
+                            *workspace
+                                .pair_tasks
+                                .last_mut()
+                                .expect("the header cursor retains its current pair task") =
+                                PreparedLexicalSemanticPairTask::Install { left, right, arity };
+                            continue;
+                        }
+                    }
+                }
+                Some(
+                    PreparedLexicalSemanticScalarCursor::Hash { .. }
+                    | PreparedLexicalSemanticScalarCursor::HeaderHash { .. },
+                ) => {
+                    workspace.clear();
+                    return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+                }
+                None => {
+                    let Some(task) = workspace.pair_tasks.last().copied() else {
+                        workspace.clear();
+                        return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                            work_charged,
+                            result: PreparedLexicalSemanticResult::Equality(true),
+                        });
+                    };
+                    *failure_work_charged = work_charged + 1;
+                    match task {
+                        PreparedLexicalSemanticPairTask::Finish(left, right) => {
+                            workspace.pair_tasks.pop();
+                            workspace
+                                .pair_seen
+                                .insert((left, right), PreparedLexicalSemanticPairVisit::Done);
+                            work_charged += 1;
+                            *failure_work_charged = work_charged;
+                        }
+                        PreparedLexicalSemanticPairTask::Install { left, right, arity } => {
+                            if workspace.pair_seen.get(&(left, right)).is_none() {
+                                let required_tasks = workspace
+                                    .pair_tasks
+                                    .len()
+                                    .checked_add(usize::from(arity != 0))
+                                    .ok_or(PreparedLexicalSemanticWorkspaceRejection::Capacity)?;
+                                let required_seen =
+                                    workspace.pair_seen.len().checked_add(1).ok_or(
+                                        PreparedLexicalSemanticWorkspaceRejection::Capacity,
+                                    )?;
+                                if required_tasks > workspace.pair_tasks.capacity()
+                                    || required_seen > workspace.pair_seen.capacity()
+                                {
+                                    workspace.pending_pair_capacity =
+                                        Some((required_tasks, required_seen));
+                                    return Ok(
+                                        PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                                            work_charged,
+                                            required_tasks,
+                                            required_seen,
+                                        },
+                                    );
+                                }
+                            }
+                            if let Err(rejection) =
+                                install_no_growth_lexical_pair_object(workspace, left, right, arity)
+                            {
+                                workspace.clear();
+                                return Err(rejection);
+                            }
+                            work_charged += 1;
+                            *failure_work_charged = work_charged;
+                        }
+                        PreparedLexicalSemanticPairTask::Expand {
+                            left,
+                            right,
+                            next_child,
+                        } => {
+                            if next_child == 0 {
+                                workspace.pair_tasks.pop();
+                            } else {
+                                let required =
+                                    workspace.pair_tasks.len().checked_add(1).ok_or(
+                                        PreparedLexicalSemanticWorkspaceRejection::Capacity,
+                                    )?;
+                                if required > workspace.pair_tasks.capacity() {
+                                    workspace.pending_pair_capacity =
+                                        Some((required, workspace.pair_seen.len()));
+                                    return Ok(
+                                        PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                                            work_charged,
+                                            required_tasks: required,
+                                            required_seen: workspace.pair_seen.len(),
+                                        },
+                                    );
+                                }
+                                let index = next_child - 1;
+                                *workspace
+                                    .pair_tasks
+                                    .last_mut()
+                                    .expect("the current expansion task remains present") =
+                                    PreparedLexicalSemanticPairTask::Expand {
+                                        left,
+                                        right,
+                                        next_child: index,
+                                    };
+                                workspace
+                                    .pair_tasks
+                                    .push(PreparedLexicalSemanticPairTask::Values(
+                                        PreparedLexicalSemanticValueLocus::Child {
+                                            object: left,
+                                            index,
+                                        },
+                                        PreparedLexicalSemanticValueLocus::Child {
+                                            object: right,
+                                            index,
+                                        },
+                                    ));
+                            }
+                            work_charged += 1;
+                            *failure_work_charged = work_charged;
+                        }
+                        PreparedLexicalSemanticPairTask::Values(left_locus, right_locus) => {
+                            match (
+                                left_source
+                                    .value(left_locus)
+                                    .map_err(map_lexical_semantic_rejection)?,
+                                right_source
+                                    .value(right_locus)
+                                    .map_err(map_lexical_semantic_rejection)?,
+                            ) {
+                                (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) => {
+                                    let chunked = matches!(
+                                        left,
+                                        SemanticScalar::Binary(_)
+                                            | SemanticScalar::BigInt(_)
+                                            | SemanticScalar::Atom(_)
+                                    ) && matches!(
+                                        right,
+                                        SemanticScalar::Binary(_)
+                                            | SemanticScalar::BigInt(_)
+                                            | SemanticScalar::Atom(_)
+                                    );
+                                    if chunked {
+                                        workspace.scalar_cursor =
+                                            Some(PreparedLexicalSemanticScalarCursor::Pair {
+                                                left: left_locus,
+                                                right: right_locus,
+                                                offset: 0,
+                                            });
+                                        continue;
+                                    }
+                                    workspace.pair_tasks.pop();
+                                    work_charged += 1;
+                                    *failure_work_charged = work_charged;
+                                    if !scalar_equal_with(&left, &right, SemanticEquality::Exact) {
+                                        workspace.clear();
+                                        return Ok(
+                                            PreparedLexicalSemanticWorkspaceProgress::Ready {
+                                                work_charged,
+                                                result: PreparedLexicalSemanticResult::Equality(
+                                                    false,
+                                                ),
+                                            },
+                                        );
+                                    }
+                                }
+                                (SemanticValue::Object(left), SemanticValue::Object(right)) => {
+                                    workspace.scalar_cursor =
+                                        Some(PreparedLexicalSemanticScalarCursor::HeaderPair {
+                                            left,
+                                            right,
+                                            field: 0,
+                                            offset: 0,
+                                        });
+                                    continue;
+                                }
+                                _ => {
+                                    workspace.clear();
+                                    return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                                        work_charged: work_charged + 1,
+                                        result: PreparedLexicalSemanticResult::Equality(false),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if workspace.pair_tasks.is_empty() {
+                workspace.clear();
+                return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                    work_charged,
+                    result: PreparedLexicalSemanticResult::Equality(true),
+                });
+            }
+        }
+        Ok(PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged })
     }
 }
 
@@ -16047,6 +17133,8 @@ fn initialize_relocated_descriptors(
                 .map_err(DescriptorPayloadRejection::HamtMap)?;
             let record = HamtDescriptor::relocated(
                 Arc::clone(&source_descriptor.store),
+                Arc::clone(&source_descriptor.semantic),
+                source_descriptor.semantic_root,
                 collection.map_or(source_descriptor.generation, |collection| {
                     collection.relocated_binary_generation(source_descriptor.generation)
                 }),
@@ -21518,6 +22606,34 @@ mod tests {
     impl<T: ?Sized> AmbiguousIfClone<()> for PhantomData<T> {}
     impl<T: Clone> AmbiguousIfClone<u8> for PhantomData<T> {}
 
+    fn module_literal_activation_identity() -> crate::ModuleLiteralActivationIdentity {
+        crate::ModuleLiteralActivationIdentity::new(
+            NonZeroU64::new(1).unwrap(),
+            NonZeroU64::new(1).unwrap(),
+        )
+    }
+
+    fn prepare_module_literal_batch(
+        cohort: &crate::ActivatedModuleLiteralCohort,
+        roles: &[usize],
+        lease: &crate::SchedulerTermLease,
+    ) -> crate::PreparedModuleLiteralValueBatch {
+        let selections = roles
+            .iter()
+            .map(|role| {
+                cohort
+                    .roles()
+                    .get(*role)
+                    .and_then(|role| cohort.select_role(role))
+                    .expect("the test role belongs to its activated cohort")
+            })
+            .collect();
+        crate::ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+            selections, lease,
+        )
+        .expect("the test cohort belongs to the destination VM")
+    }
+
     struct TestNativeAllocation {
         bytes: Box<[u8]>,
         reference: Ref,
@@ -26050,7 +27166,8 @@ mod tests {
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
         let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let identity = owner.owner_identity().unwrap();
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let owner_generation = owner.owner_identity().unwrap().0;
         let before = fragments.fragment_domain.lifecycle_snapshot();
         let (fragment, probe) = fragments.sealed_tuple(&[11, 22]);
         let transit = owner
@@ -26061,7 +27178,10 @@ mod tests {
             Ok(success) => success,
             Err(_) => panic!("closed Fragment copy must install"),
         };
-        assert_eq!(success.owner.owner_identity().unwrap(), identity);
+        assert_eq!(success.owner.owner_identity().unwrap().0, owner_generation);
+        assert!(
+            !identity.same_publication(&success.owner.root_scan_identity(&domain.lease).unwrap())
+        );
         assert!(success.existing_roots.is_empty());
         assert_eq!(success.exported_roots.len(), 1);
         let candidate = LiveB5Source::open(&success.owner).unwrap();
@@ -26771,7 +27891,7 @@ mod tests {
         let store = persistent_store(&domain);
         let hamt_owner =
             RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
-        assert_eq!(Arc::strong_count(&store), 2);
+        assert_eq!(Arc::strong_count(&store), 4);
         let (payload_fragment, _) = fixtures.sealed_two_root_alias_graph();
         let payload_transit = hamt_owner
             .prepare_fragment_heap_copy_transit(&domain.lease, payload_fragment)
@@ -26779,14 +27899,14 @@ mod tests {
         let installed = hamt_owner
             .install_fragment_copy(&domain.lease, Box::new([]), payload_transit)
             .unwrap_or_else(|_| panic!("payload fixture must preserve the HAMT sibling"));
-        assert_eq!(Arc::strong_count(&store), 2);
+        assert_eq!(Arc::strong_count(&store), 4);
 
         arm_persistent_map_fault(PersistentMapFault::BeforeExternalLeaseObservation);
         let detached = installed
             .owner
             .detach_fragment_root_batch(&domain.lease, &installed.exported_roots)
             .expect("a cohort-local detach must not census an unselected HAMT sibling");
-        assert_eq!(Arc::strong_count(&store), 2);
+        assert_eq!(Arc::strong_count(&store), 4);
 
         assert_eq!(
             store.external_lease_census().unwrap_err(),
@@ -26796,7 +27916,7 @@ mod tests {
             "the detacher must leave the unselected Store census fault armed"
         );
         drop(detached.fragment);
-        assert_eq!(Arc::strong_count(&store), 2);
+        assert_eq!(Arc::strong_count(&store), 4);
         installed.owner.close();
         assert_eq!(Arc::strong_count(&store), 1);
     }
@@ -26829,7 +27949,7 @@ mod tests {
         let roots = [external_word(1), external_word(1)];
         let owner_before = owner_projection_state(&owner);
         let root_identity = owner.root_scan_identity(&domain.lease).unwrap();
-        assert_eq!(Arc::strong_count(&store), 2);
+        assert_eq!(Arc::strong_count(&store), 4);
 
         for (fault, expected) in [
             (
@@ -26924,7 +28044,7 @@ mod tests {
                 expected
             );
             assert_eq!(owner_projection_state(&owner), owner_before);
-            assert_eq!(Arc::strong_count(&store), 2);
+            assert_eq!(Arc::strong_count(&store), 4);
             assert_eq!(store.observe().unwrap(), store_before);
             assert_eq!(store.external_lease_census().unwrap(), census_before);
             for root in roots {
@@ -26937,7 +28057,7 @@ mod tests {
         let detached = owner
             .detach_fragment_root_batch(&domain.lease, &roots)
             .unwrap();
-        assert_eq!(Arc::strong_count(&store), 3);
+        assert_eq!(Arc::strong_count(&store), 5);
         assert!(fragment_probe.upgrade().is_some());
         owner.close();
         assert_eq!(Arc::strong_count(&store), 2);
@@ -26965,8 +28085,8 @@ mod tests {
             descriptor.store.external_lease_census().unwrap(),
             census_before
         );
-        assert_eq!(Arc::strong_count(&store), 2);
-        assert_eq!(Arc::strong_count(&nested_store), 2);
+        assert_eq!(Arc::strong_count(&store), 4);
+        assert_eq!(Arc::strong_count(&nested_store), 3);
         drop(store);
         receiver.close();
         assert_eq!(Arc::strong_count(&nested_store), 1);
@@ -28450,8 +29570,7 @@ mod tests {
         let root_map = TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap();
         let prepared = plan
             .prepare_same_vm_native_record_term_build(
-                Vec::new(),
-                &domain.lease,
+                crate::PreparedModuleLiteralValueBatch::empty(),
                 |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
                 root_map,
             )
@@ -28496,8 +29615,7 @@ mod tests {
         let mut empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let zero = module_literal_enclosing_tuple_plan(0)
             .prepare_same_vm_module_literal_term_build(
-                Vec::new(),
-                &domain.lease,
+                crate::PreparedModuleLiteralValueBatch::empty(),
                 |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
             )
             .unwrap();
@@ -28530,19 +29648,19 @@ mod tests {
         let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(29)]);
         let cohort = domain
             .lease
-            .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
-                Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
-            })
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
             .unwrap();
-        let literal = cohort.into_values().next().unwrap();
         let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
         let stale = owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
             .unwrap();
         let one = module_literal_enclosing_tuple_plan(1)
             .prepare_same_vm_module_literal_term_build(
-                vec![literal],
-                &domain.lease,
+                prepare_module_literal_batch(&cohort, &[0], &domain.lease),
                 |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
             )
             .unwrap();
@@ -28587,11 +29705,12 @@ mod tests {
         let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(29)]);
         let cohort = domain
             .lease
-            .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
-                Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
-            })
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
             .unwrap();
-        let imported = cohort.into_values().next().unwrap();
         let prepared = PreparedTermBuildPlan::build(1, |builder, roots| {
             let addr = builder.existing(roots.get(0).unwrap())?;
             let family = builder.atom(Atom::known("inet"))?;
@@ -28602,9 +29721,10 @@ mod tests {
             builder.select_result(map)
         })
         .unwrap()
-        .prepare_same_vm_module_literal_term_build(vec![imported], &domain.lease, |atom| {
-            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
-        })
+        .prepare_same_vm_module_literal_term_build(
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
         .unwrap();
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let commit = owner
@@ -28658,19 +29778,13 @@ mod tests {
                     ModuleLiteralInput::etf(&equal),
                     ModuleLiteralInput::etf(&equal),
                 ],
+                module_literal_activation_identity(),
                 |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
             )
             .unwrap();
-        let mut values = cohort.into_values();
-        let first = values.next().unwrap();
-        let second = values.next().unwrap();
-        assert!(values.next().is_none());
-        let first_distinct = first.clone();
-
         let alias = module_literal_enclosing_tuple_plan(2)
             .prepare_same_vm_module_literal_term_build(
-                vec![first.clone(), first],
-                &domain.lease,
+                prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease),
                 |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
             )
             .unwrap();
@@ -28700,8 +29814,7 @@ mod tests {
 
         let distinct = module_literal_enclosing_tuple_plan(2)
             .prepare_same_vm_module_literal_term_build(
-                vec![first_distinct, second],
-                &domain.lease,
+                prepare_module_literal_batch(&cohort, &[0, 1], &domain.lease),
                 |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
             )
             .unwrap();
@@ -28749,26 +29862,28 @@ mod tests {
         let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(47)]);
         let cohort = source
             .lease
-            .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
-                Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
-            })
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
             .unwrap();
-        let foreign = cohort.into_values().next().unwrap();
         let destination = Domain::new();
-        let rejection = match module_literal_enclosing_tuple_plan(1)
-            .prepare_same_vm_module_literal_term_build(
+        let foreign = cohort
+            .select_role(&cohort.roles()[0])
+            .expect("the role belongs to its activated cohort");
+        let rejection = match crate::ActivatedModuleLiteralSelection::
+            prepare_same_vm_process_module_literal_batch_import(
                 vec![foreign],
                 &destination.lease,
-                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-            ) {
+            )
+        {
             Ok(_) => panic!("a foreign module literal must not prepare"),
             Err(rejection) => rejection,
         };
         assert!(matches!(
             rejection,
-            ModuleLiteralTermBuildPreparationRejection::Literal(
-                ModuleLiteralValueBatchPreparationRejection::SourceVmMismatch
-            )
+            ModuleLiteralValueBatchPreparationRejection::SourceVmMismatch
         ));
 
         let inline_cohort = destination
@@ -28779,13 +29894,13 @@ mod tests {
                     ModuleLiteralInput::etf(&EtfTerm::SmallInteger(2)),
                     ModuleLiteralInput::etf(&EtfTerm::SmallInteger(3)),
                 ],
+                module_literal_activation_identity(),
                 |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
             )
             .unwrap();
         let rejection = match module_literal_enclosing_tuple_plan(3)
             .prepare_same_vm_module_literal_term_build(
-                inline_cohort.into_values().collect(),
-                &destination.lease,
+                prepare_module_literal_batch(&inline_cohort, &[0, 1, 2], &destination.lease),
                 |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
             ) {
             Ok(_) => panic!("three module-literal roles must not prepare"),
@@ -28817,12 +29932,12 @@ mod tests {
             let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(53)]);
             let cohort = domain
                 .lease
-                .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
-                    Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
-                })
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(&literal)],
+                    module_literal_activation_identity(),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
                 .unwrap();
-            let selected = cohort.into_values().next().unwrap();
-            let survivor = selected.clone();
             let expected_pid = domain.vm.mint_pid(101, 3).unwrap();
             let expected_ref = domain.vm.mint_ref_words(&[103, 107]).unwrap();
             let expected_port = domain.vm.mint_port((1_u64 << 60) - 1).unwrap();
@@ -28835,8 +29950,7 @@ mod tests {
                 expected_resource,
             )
             .prepare_same_vm_module_literal_term_build(
-                vec![selected],
-                &domain.lease,
+                prepare_module_literal_batch(&cohort, &[0], &domain.lease),
                 |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
             )
             .unwrap();
@@ -28871,8 +29985,7 @@ mod tests {
                 resource_survivor.clone(),
             )
             .prepare_same_vm_module_literal_term_build(
-                vec![survivor],
-                &domain.lease,
+                prepare_module_literal_batch(&cohort, &[0], &domain.lease),
                 |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
             )
             .unwrap();
@@ -29561,14 +30674,11 @@ mod tests {
                     ModuleLiteralInput::etf(&flat),
                     ModuleLiteralInput::etf(&hamt),
                 ],
+                module_literal_activation_identity(),
                 |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
             )
             .unwrap();
-        let mut values = cohort.into_values();
-        let flat = values.next().unwrap();
-        let hamt = values.next().unwrap();
-        assert!(values.next().is_none());
-        drop(values);
+        assert_eq!(cohort.roles().len(), 2);
 
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let (existing_fragment, _) = fragments.sealed_tuple(&[41]);
@@ -29583,11 +30693,9 @@ mod tests {
             .unwrap();
         let stale_existing = existing.exported_roots[0];
 
-        let prepared = flat
-            .prepare_same_vm_module_literal_process_import(&domain.lease)
-            .unwrap();
+        let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
         let installed_flat = owner
-            .install_prepared_same_vm_module_literal(
+            .install_prepared_same_vm_module_literal_batch(
                 &domain.lease,
                 Box::new([stale_existing]),
                 prepared,
@@ -29605,7 +30713,7 @@ mod tests {
                 assert_eq!(term.tuple_arity().unwrap(), Some(1));
             })
             .unwrap();
-        let flat_root = installed_flat.exported_root;
+        let flat_root = installed_flat.exported_roots[0];
         let after_flat = owner_projection_state(&owner);
         let DescriptorProjectionState::FlatMap {
             pair_count,
@@ -29627,11 +30735,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(flat_values, [1, 10, 2, 20]);
 
-        let prepared = hamt
-            .prepare_same_vm_module_literal_process_import(&domain.lease)
-            .unwrap();
+        let prepared = prepare_module_literal_batch(&cohort, &[1], &domain.lease);
         let installed_hamt = owner
-            .install_prepared_same_vm_module_literal(
+            .install_prepared_same_vm_module_literal_batch(
                 &domain.lease,
                 Box::new([rewritten_existing, flat_root]),
                 prepared,
@@ -29653,14 +30759,27 @@ mod tests {
             .unwrap()
             .iter()
             .copied()
-            .chain([installed_hamt.exported_root])
+            .chain(installed_hamt.exported_roots.iter().copied())
         {
             owner.with_term_ref(&domain.lease, root, |_| ()).unwrap();
         }
         let after = domain.lease.fragment_lifecycle_snapshot_for_test();
-        assert_eq!(after.live_registrations, before.live_registrations);
-        assert_eq!(after.retirements, before.retirements + 1);
+        assert_eq!(after.live_registrations, before.live_registrations + 1);
+        drop(cohort);
+        assert_eq!(
+            domain
+                .lease
+                .fragment_lifecycle_snapshot_for_test()
+                .live_registrations,
+            before.live_registrations
+        );
+        owner
+            .with_term_ref(&domain.lease, installed_hamt.exported_roots[0], |_| ())
+            .unwrap();
         owner.close();
+        let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(retired.live_registrations, before.live_registrations);
+        assert_eq!(retired.retirements, before.retirements + 1);
     }
 
     #[test]
@@ -29687,21 +30806,18 @@ mod tests {
         let before = domain.lease.fragment_lifecycle_snapshot_for_test();
         let cohort = domain
             .lease
-            .activate_module_literal_image(&[ModuleLiteralInput::etf(&outer)], |atom| {
-                Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
-            })
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&outer)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
             .unwrap();
-        let first = cohort.into_values().next().unwrap();
-        let second = first.clone();
-
         let mut first_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let first_commit = first_owner
-            .install_prepared_same_vm_module_literal(
+            .install_prepared_same_vm_module_literal_batch(
                 &domain.lease,
                 Box::new([]),
-                first
-                    .prepare_same_vm_module_literal_process_import(&domain.lease)
-                    .unwrap(),
+                prepare_module_literal_batch(&cohort, &[0], &domain.lease),
                 RegionSetFragmentInstallVHeapBase::default(),
             )
             .unwrap();
@@ -29715,17 +30831,15 @@ mod tests {
             panic!("the outer literal must install as HAMT");
         };
         first_owner
-            .with_term_ref(&domain.lease, first_commit.exported_root, |_| ())
+            .with_term_ref(&domain.lease, first_commit.exported_roots[0], |_| ())
             .unwrap();
 
         let mut second_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let second_commit = second_owner
-            .install_prepared_same_vm_module_literal(
+            .install_prepared_same_vm_module_literal_batch(
                 &domain.lease,
                 Box::new([]),
-                second
-                    .prepare_same_vm_module_literal_process_import(&domain.lease)
-                    .unwrap(),
+                prepare_module_literal_batch(&cohort, &[0], &domain.lease),
                 RegionSetFragmentInstallVHeapBase::default(),
             )
             .unwrap();
@@ -29738,10 +30852,10 @@ mod tests {
         else {
             panic!("the second literal must install as HAMT");
         };
-        assert_ne!(*first_store, *second_store);
+        assert_eq!(*first_store, *second_store);
         assert_eq!(*first_observation, *second_observation);
         second_owner
-            .with_term_ref(&domain.lease, second_commit.exported_root, |_| ())
+            .with_term_ref(&domain.lease, second_commit.exported_roots[0], |_| ())
             .unwrap();
         let retained = domain.lease.fragment_lifecycle_snapshot_for_test();
         assert_eq!(retained.live_registrations, before.live_registrations + 1);
@@ -29755,6 +30869,7 @@ mod tests {
             before.live_registrations + 1
         );
         second_owner.close();
+        drop(cohort);
         let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
         assert_eq!(retired.live_registrations, before.live_registrations);
         assert_eq!(retired.retirements, before.retirements + 1);
@@ -29785,15 +30900,13 @@ mod tests {
             let lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
             let cohort = domain
                 .lease
-                .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
-                    Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
-                })
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(&literal)],
+                    module_literal_activation_identity(),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
                 .unwrap();
-            let selected = cohort.into_values().next().unwrap();
-            let survivor = selected.clone();
-            let prepared = selected
-                .prepare_same_vm_module_literal_process_import(&domain.lease)
-                .unwrap();
+            let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
 
             let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
             let (existing_fragment, _) = fragments.sealed_tuple(&[41]);
@@ -29809,7 +30922,7 @@ mod tests {
             let existing = installed.exported_roots[0];
             let owner_before = owner_projection_state(&owner);
             let failure = owner
-                .install_prepared_same_vm_module_literal_with_fault(
+                .install_prepared_same_vm_module_literal_batch_with_fault(
                     &domain.lease,
                     Box::new([existing]),
                     prepared,
@@ -29817,7 +30930,7 @@ mod tests {
                         young_binary_words: 7,
                         old_binary_words: 11,
                     },
-                    fault,
+                    OwnedTermImportBatchFaultPoint::Copy(fault),
                 )
                 .unwrap_err();
             assert_eq!(
@@ -29836,7 +30949,7 @@ mod tests {
                 retained.live_registrations,
                 lifecycle_before.live_registrations + 1
             );
-            drop(survivor);
+            drop(cohort);
             let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
             assert_eq!(
                 retired.live_registrations,
@@ -31918,7 +33031,7 @@ mod tests {
     }
 
     #[test]
-    fn activated_module_literal_hamt_planning_report_accounts_stores_and_scratch() {
+    fn activated_module_literal_hamt_import_reuses_prebuilt_store_without_replanning() {
         let domain = Domain::new();
         let literal = EtfTerm::Map(
             (0_u8..33)
@@ -31932,26 +33045,20 @@ mod tests {
         );
         let cohort = domain
             .lease
-            .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
-                Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
-            })
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
             .unwrap();
-        let prepared = cohort
-            .into_values()
-            .next()
-            .unwrap()
-            .prepare_same_vm_module_literal_process_import(&domain.lease)
-            .unwrap();
-        let PreparedModuleLiteralValueStorage::Hamt { root, state_index } =
-            prepared.into_module_literal_storage()
-        else {
-            panic!("a 33-pair module literal must prepare one HAMT role");
-        };
+        let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
+        let (_roles, shared) = prepared.into_module_literal_batch_parts();
+        let mut shared = shared.into_vec();
+        assert_eq!(shared.len(), 1);
+        let prepared_source = shared.pop().unwrap();
         let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let transit = owner
-            .prepare_shared_module_literal_heap_copy_transit(&domain.lease, root, Some(state_index))
-            .unwrap();
-        let (destination, _) = owner.begin_fragment_heap_copy(&domain.lease).unwrap();
+        let (destination, binding) = owner.begin_fragment_heap_copy(&domain.lease).unwrap();
+        let transit = prepared_source.into_import_heap_copy_transit(binding);
         let source = match transit.into_heap_copy_source(&destination) {
             Ok(source) => source,
             Err(_) => panic!("matching module-literal destination must admit"),
@@ -31967,51 +33074,19 @@ mod tests {
         let report = plan.planning_report;
         let hamt = report.module_literal_hamt;
         assert_eq!(report.map_schedule.map_count(), 0);
-        assert_eq!(hamt.store_census.store_count, 1);
-        assert!(hamt.reachable_capacity > 0);
-        assert!(hamt.reachable_hamt_capacity > 0);
-        assert!(hamt.traversal_stack_capacity > 0);
-        assert!(hamt.store_index_capacity > 0);
-        assert_eq!(hamt.largest_pair_capacity, 33);
-        assert_eq!(hamt.internal_root_clone_operations, 33);
-        assert_eq!(hamt.peak_temporary_internal_root_clones, 33);
-        assert_eq!(hamt.nested_store_clone_operations, 0);
-        assert!(hamt.scratch_known_payload_bytes > 0);
-        assert_eq!(hamt.scratch_known_allocations, 5);
-        assert!(hamt.scratch_control_inline_bytes > 0);
-        assert!(hamt.retained_known_payload_bytes > 0);
-        assert!(hamt.retained_known_allocations > 0);
-        assert_eq!(
-            hamt.simultaneous_known_payload_bytes,
-            hamt.scratch_known_payload_bytes
-                + hamt.store_census.retained_requested_payload_bytes
-                + hamt.store_census.transient_census_known_payload_bytes
-        );
-        assert_eq!(
-            hamt.simultaneous_known_allocations,
-            hamt.scratch_known_allocations
-                + hamt.store_census.retained_requested_allocations
-                + hamt.store_census.transient_census_known_allocations
-        );
+        assert_eq!(hamt, ModuleLiteralHamtPlanningReport::default());
         assert_eq!(
             report.schedule_build_phase_known_payload_bytes,
-            report.root_payload_bytes + hamt.simultaneous_known_payload_bytes
+            report.root_payload_bytes
         );
         assert_eq!(
             report.post_schedule_peak_known_payload_bytes,
-            hamt.retained_known_payload_bytes
-                + report.post_schedule_generic_peak_known_payload_bytes
+            report.post_schedule_generic_peak_known_payload_bytes
         );
         assert_eq!(
             report.post_schedule_known_allocation_peak,
-            hamt.retained_known_allocations + report.post_schedule_generic_allocation_peak
+            report.post_schedule_generic_allocation_peak
         );
-        assert_eq!(hamt.hash_table_bucket_bytes, None);
-        assert_eq!(hamt.allocator_header_bytes, None);
-        assert_eq!(hamt.rss_bytes, None);
-        assert_eq!(hamt.store_census.hash_table_bucket_bytes, None);
-        assert_eq!(hamt.store_census.allocator_header_bytes, None);
-        assert_eq!(hamt.store_census.rss_bytes, None);
         drop(plan);
         assert!(!source.retire_contained());
         owner.close();
@@ -34068,7 +35143,10 @@ mod tests {
     ) -> FreshHamtDescriptorInput {
         FreshHamtDescriptorInput {
             slot_index,
-            descriptor: Some(HamtDescriptor::fresh(Arc::clone(store))),
+            descriptor: Some(
+                HamtDescriptor::fresh(Arc::clone(store))
+                    .expect("a test Store has valid semantic topology"),
+            ),
         }
     }
 
@@ -34444,8 +35522,8 @@ mod tests {
                         Err(RegionSetTermProjectionRejection::Allocation)
                     );
                     let expected = left.exact_hash().unwrap();
-                    let outer = PreparedSemanticOperation::try_prepare(|budget| {
-                        LiveRegionSemanticSource::new(left.owner, left.word, budget)
+                    let outer = PreparedSemanticOperation::try_prepare(|_budget| {
+                        LiveRegionSemanticSource::new(left.owner, left.word)
                     })
                     .unwrap();
                     assert_eq!(right.exact_hash().unwrap(), expected);
@@ -36083,7 +37161,15 @@ mod tests {
             .ok()
             .expect("a MagicRef owner grows without changing its shell");
         assert_eq!(grown.retirement_incident, None);
-        match grown.owner.project_descriptor(source).unwrap() {
+        assert!(matches!(
+            grown.owner.project_descriptor(source),
+            Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+        ));
+        let grown_reference = grown
+            .owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        match grown.owner.project_descriptor(grown_reference).unwrap() {
             ResidentDescriptorView::MagicRef(descriptor) => {
                 assert_eq!(descriptor.identity, expected);
                 assert!(!descriptor.identity.is_internal());
@@ -36121,7 +37207,11 @@ mod tests {
             }
             _ => panic!("collection preserves the exact MagicRef descriptor"),
         }
-        assert_eq!(fresh, source);
+        assert_eq!(fresh.owner_generation, source.owner_generation);
+        assert_ne!(fresh.scope_epoch, grown_reference.scope_epoch);
+        assert_eq!(fresh.one_based_slot, source.one_based_slot);
+        assert_eq!(fresh.generation, source.generation);
+        assert_eq!(fresh.kind, source.kind);
         assert_eq!(saves.load(Ordering::SeqCst), 0);
         collected.owner.close();
         assert_eq!(drops.load(Ordering::SeqCst), 0);
@@ -36567,7 +37657,15 @@ mod tests {
             .expect("the leaf resource owner grows without changing identity");
         assert_eq!(grown.retirement_incident, None);
         assert_eq!(grown.roots.as_ref(), [external_word(2), external_word(2)]);
-        match grown.owner.project_descriptor(source).unwrap() {
+        assert!(matches!(
+            grown.owner.project_descriptor(source),
+            Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+        ));
+        let grown_reference = grown
+            .owner
+            .descriptor_reference(NonZeroU32::new(2).unwrap())
+            .unwrap();
+        match grown.owner.project_descriptor(grown_reference).unwrap() {
             ResidentDescriptorView::Resource(descriptor) => {
                 assert!(descriptor.resource.ptr_eq(&alias));
             }
@@ -36600,8 +37698,12 @@ mod tests {
             }
             _ => panic!("collection preserves the exact resource descriptor"),
         }
+        let stale_slot = DescriptorReference {
+            scope_epoch: fresh.scope_epoch,
+            ..source
+        };
         assert!(matches!(
-            collected.owner.project_descriptor(source),
+            collected.owner.project_descriptor(stale_slot),
             Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
                 | Err(B5ProjectionRejection::SlotOutOfBounds)
         ));
@@ -36645,7 +37747,15 @@ mod tests {
             )
             .ok()
             .expect("a closed opaque resource remains relocatable");
-        match grown.owner.project_descriptor(initial).unwrap() {
+        assert!(matches!(
+            grown.owner.project_descriptor(initial),
+            Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+        ));
+        let grown_reference = grown
+            .owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        match grown.owner.project_descriptor(grown_reference).unwrap() {
             ResidentDescriptorView::Resource(descriptor) => {
                 assert!(descriptor.resource.ptr_eq(&alias));
                 assert_eq!(descriptor.resource.type_name(), alias.type_name());
@@ -36861,7 +37971,7 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
 
         assert_send_sync::<HamtDescriptor>();
-        assert_eq!(size_of::<HamtDescriptor>(), 16);
+        assert_eq!(size_of::<HamtDescriptor>(), 32);
         assert_eq!(align_of::<HamtDescriptor>(), 8);
 
         let domain = Domain::new();
@@ -36876,11 +37986,11 @@ mod tests {
                 .iter()
                 .all(|record| record.kind == DescriptorRecordKind::HamtMap)
         );
-        assert_eq!(plan.records[1].offset - plan.records[0].offset, 16);
+        assert_eq!(plan.records[1].offset - plan.records[0].offset, 32);
 
         let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
         assert_eq!(owner.requested_bytes().unwrap(), plan.allocation.size());
-        assert_eq!(Arc::strong_count(&store), 3);
+        assert_eq!(Arc::strong_count(&store), 7);
         let first = owner
             .descriptor_reference(NonZeroU32::new(1).unwrap())
             .unwrap();
@@ -36904,11 +38014,16 @@ mod tests {
             assert_eq!(
                 descriptor.observe().unwrap(),
                 HamtDescriptorObservation {
-                    descriptor_record_bytes: 16,
+                    descriptor_record_bytes: 32,
                     binary_lease_generation: BinaryLeaseGeneration::Young,
                     store_arc_edges: 1,
+                    semantic_forest_arc_edges: 1,
+                    semantic_store_arc_edges: 2,
                     store_allocations: 1,
                     known_store_payload_bytes: size_of::<PersistentMapStore>(),
+                    known_semantic_payload_bytes: descriptor
+                        .semantic
+                        .retained_known_payload_bytes(),
                     arc_header_bytes_unavailable: true,
                     allocator_header_bytes_unavailable: true,
                     rss_unavailable: true,
@@ -36960,7 +38075,7 @@ mod tests {
             Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
         ));
         foreign_owner.close();
-        assert_eq!(Arc::strong_count(&store), 3);
+        assert_eq!(Arc::strong_count(&store), 7);
         owner.close();
         assert_eq!(Arc::strong_count(&store), 1);
     }
@@ -37467,7 +38582,7 @@ mod tests {
             let original_roots = roots.clone();
             let original_roots_address = roots.as_ptr().addr();
             let source = owner_projection_state(&owner);
-            assert_eq!(Arc::strong_count(&store), 3);
+            assert_eq!(Arc::strong_count(&store), 7);
             reset_test_lifecycle();
 
             let B5RelocationFailure {
@@ -37493,7 +38608,7 @@ mod tests {
             assert_eq!(roots, original_roots);
             assert_eq!(roots.as_ptr().addr(), original_roots_address);
             assert_eq!(owner_projection_state(&owner), source);
-            assert_eq!(Arc::strong_count(&store), 3);
+            assert_eq!(Arc::strong_count(&store), 7);
             let snapshot = test_lifecycle();
             assert_eq!(snapshot.allocations, 1);
             assert_eq!(snapshot.deallocations, 1);
@@ -37532,7 +38647,7 @@ mod tests {
             .unwrap();
         let roots = vec![external_word(1), external_word(2), external_word(1)].into_boxed_slice();
         let source_roots_address = roots.as_ptr().addr();
-        assert_eq!(Arc::strong_count(&store), 3);
+        assert_eq!(Arc::strong_count(&store), 7);
         reset_test_lifecycle();
         let success = owner
             .grow_stopped(
@@ -37550,7 +38665,15 @@ mod tests {
             success.roots.as_ref(),
             [external_word(1), external_word(2), external_word(1)]
         );
-        for reference in [first, second] {
+        for stale_reference in [first, second] {
+            assert!(matches!(
+                success.owner.project_hamt_descriptor(stale_reference),
+                Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+            ));
+            let reference = success
+                .owner
+                .descriptor_reference(stale_reference.one_based_slot)
+                .unwrap();
             assert!(Arc::ptr_eq(
                 &success
                     .owner
@@ -37564,7 +38687,7 @@ mod tests {
             success.owner.scan_binary_vheap(&success.roots).unwrap(),
             B5BinaryVHeapScan::default()
         );
-        assert_eq!(Arc::strong_count(&store), 3);
+        assert_eq!(Arc::strong_count(&store), 7);
         let snapshot = test_lifecycle();
         assert_eq!(snapshot.allocations, 1);
         assert_eq!(snapshot.deallocations, 1);
@@ -38785,7 +39908,7 @@ mod tests {
                 vec![stale_pin],
             ),
             Err(RegionSetPinnedTermBatchRejection::Pin {
-                rejection: RegionSetPinnedTermRejection::StaleRoot(_),
+                rejection: RegionSetPinnedTermRejection::ScopeEpochMismatch,
                 ..
             })
         ));
@@ -39525,7 +40648,8 @@ mod tests {
             assert_eq!(report.previous, source.descriptor);
             let relocated = owner_projection_state(&owner);
             assert_ne!(relocated.base_address, source.base_address);
-            assert_eq!(relocated.identity, source.identity);
+            assert_eq!(relocated.identity.0, source.identity.0);
+            assert_ne!(relocated.identity.1, source.identity.1);
             let identity = owner.root_scan_identity(&worker_lease).unwrap();
             for word in roots.iter().copied() {
                 owner.shallow_validate_root_word(&identity, word).unwrap();
@@ -39547,7 +40671,8 @@ mod tests {
             );
             let collected = owner_projection_state(&owner);
             assert_ne!(collected.base_address, relocated.base_address);
-            assert_eq!(collected.identity, source.identity);
+            assert_eq!(collected.identity.0, source.identity.0);
+            assert_ne!(collected.identity.1, relocated.identity.1);
             let identity = owner.root_scan_identity(&worker_lease).unwrap();
             for word in roots.iter().copied() {
                 owner.shallow_validate_root_word(&identity, word).unwrap();
@@ -39561,7 +40686,8 @@ mod tests {
         assert_eq!(worker_snapshot.deallocations, 2);
         assert_eq!(worker_snapshot.relocation_commits, 2);
         let destination = owner_projection_state(&owner);
-        assert_eq!(destination.identity, source.identity);
+        assert_eq!(destination.identity.0, source.identity.0);
+        assert_ne!(destination.identity.1, source.identity.1);
         let identity = owner.root_scan_identity(&domain.lease).unwrap();
         for word in roots.iter().copied() {
             owner.shallow_validate_root_word(&identity, word).unwrap();
@@ -39575,7 +40701,7 @@ mod tests {
         let domain = Domain::new();
         let store = persistent_store(&domain);
         let owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
-        assert_eq!(Arc::strong_count(&store), 2);
+        assert_eq!(Arc::strong_count(&store), 4);
 
         let (store, snapshot) = std::thread::spawn(move || {
             reset_test_lifecycle();
@@ -39910,7 +41036,8 @@ mod tests {
         assert_ne!(after.base_address, before.base_address);
         assert_ne!(roots.as_ptr().addr(), source_roots_address);
         assert!(after.requested_bytes > before.requested_bytes);
-        assert_eq!(after.identity, before.identity);
+        assert_eq!(after.identity.0, before.identity.0);
+        assert_ne!(after.identity.1, before.identity.1);
         assert_eq!(
             report,
             B5RelocationReport {
@@ -39960,6 +41087,16 @@ mod tests {
         );
         assert_eq!(execution_at(&owner, DirectSpace::Old, 1), nil_word());
 
+        assert!(matches!(
+            owner.project_descriptor(flat_map_reference),
+            Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+        ));
+        let flat_map_reference = owner
+            .descriptor_reference(flat_map_reference.one_based_slot)
+            .unwrap();
+        let native_record_reference = owner
+            .descriptor_reference(native_record_reference.one_based_slot)
+            .unwrap();
         match owner.project_descriptor(flat_map_reference).unwrap() {
             ResidentDescriptorView::FlatMap(descriptor) => assert_eq!(
                 descriptor.children.slots.as_ref(),
@@ -40048,7 +41185,7 @@ mod tests {
         let stale_flat_map = owner
             .descriptor_reference(NonZeroU32::new(2).unwrap())
             .unwrap();
-        assert_eq!(Arc::strong_count(&unreachable_store), 2);
+        assert_eq!(Arc::strong_count(&unreachable_store), 4);
         reset_test_lifecycle();
 
         let B5CollectionSuccess {
@@ -40064,7 +41201,8 @@ mod tests {
         let after = owner_projection_state(&owner);
         assert_ne!(after.base_address, before.base_address);
         assert_ne!(roots.as_ptr().addr(), original_roots_address);
-        assert_eq!(after.identity, before.identity);
+        assert_eq!(after.identity.0, before.identity.0);
+        assert_ne!(after.identity.1, before.identity.1);
         assert_eq!(Arc::strong_count(&unreachable_store), 1);
         assert_eq!(roots[0], roots[2]);
         assert_eq!(roots[1], external_word(2));
@@ -40105,7 +41243,8 @@ mod tests {
         );
         assert!(matches!(
             owner.project_descriptor(stale_flat_map),
-            Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
+            Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+                | Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
                 | Err(B5ProjectionRejection::RecordKindMismatch { .. })
         ));
         assert!(
@@ -40188,7 +41327,7 @@ mod tests {
             } = collection_fixture(&domain);
             let before = owner_projection_state(&owner);
             let before_roots = roots.clone();
-            assert_eq!(Arc::strong_count(&unreachable_store), 2);
+            assert_eq!(Arc::strong_count(&unreachable_store), 4);
             reset_test_lifecycle();
 
             let failure = owner
@@ -40201,7 +41340,7 @@ mod tests {
             ));
             assert_eq!(owner_projection_state(&failure.owner), before);
             assert_eq!(failure.roots, before_roots);
-            assert_eq!(Arc::strong_count(&unreachable_store), 2);
+            assert_eq!(Arc::strong_count(&unreachable_store), 4);
             assert_eq!(test_lifecycle().relocation_attempts, 1);
             assert_eq!(test_lifecycle().relocation_commits, 0);
             assert_eq!(
@@ -40264,14 +41403,14 @@ mod tests {
         let owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 2, 4)).unwrap();
         let roots = vec![external_word(2), external_word(2)].into_boxed_slice();
         let original_roots = roots.clone();
-        assert_eq!(Arc::strong_count(&store), 3);
+        assert_eq!(Arc::strong_count(&store), 7);
         reset_test_lifecycle();
         let failure = owner
             .collect_stopped_with_fault(roots, RelocationFaultPoint::AfterDescriptorPayloadClone(1))
             .err()
             .expect("the cloned survivor rolls back before publication");
         assert_eq!(failure.roots, original_roots);
-        assert_eq!(Arc::strong_count(&store), 3);
+        assert_eq!(Arc::strong_count(&store), 7);
         assert_eq!(test_lifecycle().relocation_commits, 0);
         assert_eq!(test_lifecycle().allocations, test_lifecycle().deallocations);
         failure.owner.close();
@@ -40282,13 +41421,13 @@ mod tests {
         let stale = owner
             .descriptor_reference(NonZeroU32::new(2).unwrap())
             .unwrap();
-        assert_eq!(Arc::strong_count(&store), 3);
+        assert_eq!(Arc::strong_count(&store), 7);
         reset_test_lifecycle();
         let success = owner
             .collect_stopped(roots)
             .ok()
             .expect("the sole reachable alias moves to the dense prefix");
-        assert_eq!(Arc::strong_count(&store), 2);
+        assert_eq!(Arc::strong_count(&store), 4);
         assert_eq!(success.roots.as_ref(), [external_word(1), external_word(1)]);
         assert_eq!(success.report.reachable_descriptors, 1);
         assert_eq!(success.report.replacement.cold_len, 1);
@@ -40310,7 +41449,8 @@ mod tests {
         ));
         assert!(matches!(
             success.owner.project_hamt_descriptor(stale),
-            Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
+            Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+                | Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
                 | Err(B5ProjectionRejection::SlotOutOfBounds)
         ));
         assert_eq!(test_lifecycle().initialized_records_dropped, 2);
@@ -40436,7 +41576,7 @@ mod tests {
             let fixture = binary_graph_fixture(&domain);
             let success = fixture
                 .owner
-                .collect_stopped_for(fixture.roots, mode)
+                .collect_stopped_for(&domain.lease, fixture.roots, mode)
                 .unwrap_or_else(|failure| {
                     panic!(
                         "collection mode {mode:?} retains the binary graph: {:?}",
@@ -40519,6 +41659,7 @@ mod tests {
             let success = RegionSetOwner::build(&domain.lease, input)
                 .unwrap()
                 .collect_stopped_for(
+                    &domain.lease,
                     vec![external_word(1), external_word(2)].into_boxed_slice(),
                     mode,
                 )
@@ -40569,6 +41710,7 @@ mod tests {
             reset_test_lifecycle();
             let success = owner
                 .collect_stopped_for(
+                    &domain.lease,
                     vec![nil_word(), ExecutionWord::small(7).unwrap()].into_boxed_slice(),
                     mode,
                 )
@@ -40624,10 +41766,21 @@ mod tests {
         let after = owner_projection_state(&owner);
         assert_ne!(after.base_address, original_base);
         assert_ne!(roots.as_ptr().addr(), original_roots_address);
-        assert_eq!(&after.descriptors[..4], &before.descriptors[..4]);
-        assert_eq!(&after.descriptors[5..8], &before.descriptors[5..8]);
-        assert_eq!(after.descriptors[9], before.descriptors[9]);
-        assert_eq!(after.descriptors[10], before.descriptors[10]);
+        assert_eq!(after.identity.0, before.identity.0);
+        assert_ne!(after.identity.1, before.identity.1);
+        for reference in &references {
+            assert!(matches!(
+                owner.project_descriptor(*reference),
+                Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+            ));
+        }
+        let references = (1..=13)
+            .map(|slot| {
+                owner
+                    .descriptor_reference(NonZeroU32::new(slot).unwrap())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
         assert_eq!(roots[0], roots[1]);
         for (index, original) in original_external_roots {
             assert_eq!(roots[index], original);
@@ -42023,7 +43176,15 @@ mod tests {
                 .old_words,
             128
         );
-        match success.owner.project_descriptor(source_lease).unwrap() {
+        assert!(matches!(
+            success.owner.project_descriptor(source_lease),
+            Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+        ));
+        let relocated_lease = success
+            .owner
+            .descriptor_reference(source_lease.one_based_slot)
+            .unwrap();
+        match success.owner.project_descriptor(relocated_lease).unwrap() {
             ResidentDescriptorView::BinaryLease(descriptor) => {
                 let bytes = descriptor
                     .owner
@@ -42126,7 +43287,19 @@ mod tests {
                 old_leases: 0,
             }
         );
-        match success.owner.project_descriptor(source_reference).unwrap() {
+        assert!(matches!(
+            success.owner.project_descriptor(source_reference),
+            Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+        ));
+        let relocated_reference = success
+            .owner
+            .descriptor_reference(source_reference.one_based_slot)
+            .unwrap();
+        match success
+            .owner
+            .project_descriptor(relocated_reference)
+            .unwrap()
+        {
             ResidentDescriptorView::BinaryLease(descriptor) => {
                 let relocated = descriptor
                     .owner
@@ -42156,17 +43329,26 @@ mod tests {
     }
 
     #[test]
-    fn b5_growth_preserves_three_clocks_and_rejects_stale_descriptor_references() {
+    fn b5_growth_advances_publication_revision_and_rejects_stale_descriptor_references() {
         let domain = Domain::new();
         let (owner, roots) = relocation_fixture(&domain);
         let reference = owner
             .descriptor_reference(NonZeroU32::new(1).unwrap())
             .unwrap();
+        let stale_reference = reference;
         let success = owner
             .grow_stopped(roots, RELOCATION_GROWTH)
             .ok()
             .expect("the admitted graph grows successfully");
         let owner = success.owner;
+        assert!(matches!(
+            owner.project_descriptor(reference),
+            Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+        ));
+
+        let reference = owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
         assert!(matches!(
             owner.project_descriptor(reference).unwrap(),
             ResidentDescriptorView::FlatMap(_)
@@ -42186,7 +43368,7 @@ mod tests {
         ));
 
         let stale_scope = DescriptorReference {
-            scope_epoch: foreign_reference.scope_epoch,
+            scope_epoch: stale_reference.scope_epoch,
             ..reference
         };
         assert!(matches!(
@@ -42210,7 +43392,8 @@ mod tests {
     fn b5_empty_first_growth_preserves_zero_live_lengths_and_canonical_spare_capacity() {
         let domain = Domain::new();
         let owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
-        let identity = owner.owner_identity().unwrap();
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let owner_generation = owner.owner_identity().unwrap().0;
         let roots = vec![nil_word(), ExecutionWord::small(8).unwrap()].into_boxed_slice();
         let first_growth = B5Growth {
             young_capacity: 3,
@@ -42221,7 +43404,9 @@ mod tests {
             .grow_stopped(roots, first_growth)
             .ok()
             .expect("header-only storage grows successfully");
-        assert_eq!(first.owner.owner_identity().unwrap(), identity);
+        assert_eq!(first.owner.owner_identity().unwrap().0, owner_generation);
+        let first_identity = first.owner.root_scan_identity(&domain.lease).unwrap();
+        assert!(!identity.same_publication(&first_identity));
         assert_eq!(
             first.roots.as_ref(),
             [nil_word(), ExecutionWord::small(8).unwrap()]
@@ -42249,6 +43434,8 @@ mod tests {
             .grow_stopped(first.roots, second_growth)
             .ok()
             .expect("empty live prefixes grow again successfully");
+        let second_identity = second.owner.root_scan_identity(&domain.lease).unwrap();
+        assert!(!first_identity.same_publication(&second_identity));
         let source = LiveB5Source::open(&second.owner).unwrap();
         assert_eq!(source.descriptor.young_len, 0);
         assert_eq!(source.descriptor.old_len, 0);
@@ -43310,7 +44497,15 @@ mod tests {
                 .ok()
                 .expect("every checked detached alias pattern relocates");
             prop_assert_eq!(success.roots.as_ref(), original_roots.as_ref());
-            for (index, reference) in references.into_iter().enumerate() {
+            for (index, stale_reference) in references.into_iter().enumerate() {
+                prop_assert!(matches!(
+                    success.owner.project_hamt_descriptor(stale_reference),
+                    Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+                ), "a stopped replacement rejects the stale HAMT qualification");
+                let reference = success
+                    .owner
+                    .descriptor_reference(stale_reference.one_based_slot)
+                    .unwrap();
                 let descriptor = success.owner.project_hamt_descriptor(reference).unwrap();
                 prop_assert_eq!(
                     Arc::as_ptr(&descriptor.store).addr(),
@@ -43419,7 +44614,8 @@ mod tests {
                 descriptor_capacity: cold_capacity,
             };
             let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
-            let identity = owner.owner_identity().unwrap();
+            let identity = owner.root_scan_identity(&domain.lease).unwrap();
+            let owner_generation = owner.owner_identity().unwrap().0;
             let roots = vec![
                 nil_word(),
                 ExecutionWord::small(young_len as i64).unwrap(),
@@ -43436,7 +44632,10 @@ mod tests {
                 .ok()
                 .expect("checked random geometry grows successfully");
             prop_assert_eq!(success.roots.as_ref(), roots.as_ref());
-            prop_assert_eq!(success.owner.owner_identity().unwrap(), identity);
+            prop_assert_eq!(success.owner.owner_identity().unwrap().0, owner_generation);
+            prop_assert!(!identity.same_publication(
+                &success.owner.root_scan_identity(&domain.lease).unwrap()
+            ));
             prop_assert_eq!(
                 success.report.replacement,
                 CanonicalDescriptor {
@@ -43692,7 +44891,15 @@ mod tests {
                 .ok()
                 .expect("every admitted ordinary binary graph relocates");
             prop_assert_eq!(success.owner.scan_binary_vheap(&success.roots).unwrap(), expected);
-            match success.owner.project_descriptor(source_lease).unwrap() {
+            prop_assert!(matches!(
+                success.owner.project_descriptor(source_lease),
+                Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+            ), "a stopped replacement rejects the stale binary qualification");
+            let relocated_lease = success
+                .owner
+                .descriptor_reference(source_lease.one_based_slot)
+                .unwrap();
+            match success.owner.project_descriptor(relocated_lease).unwrap() {
                 ResidentDescriptorView::BinaryLease(descriptor) => {
                     let Some(bytes) = descriptor.owner.storage().ordinary_arc() else {
                         prop_assert!(
@@ -43801,7 +45008,19 @@ mod tests {
                 .ok()
                 .expect("every admitted native binary graph relocates");
             prop_assert_eq!(success.owner.scan_binary_vheap(&success.roots).unwrap(), expected);
-            match success.owner.project_descriptor(source_reference).unwrap() {
+            prop_assert!(matches!(
+                success.owner.project_descriptor(source_reference),
+                Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+            ), "a stopped replacement rejects the stale native binary qualification");
+            let relocated_reference = success
+                .owner
+                .descriptor_reference(source_reference.one_based_slot)
+                .unwrap();
+            match success
+                .owner
+                .project_descriptor(relocated_reference)
+                .unwrap()
+            {
                 ResidentDescriptorView::BinaryLease(descriptor) => {
                     let Some(relocated) =
                         descriptor.owner.storage().native_resource_lease()
@@ -43912,5 +45131,149 @@ mod tests {
                 index: 0,
             })
         ));
+    }
+
+    fn resume_activated_exact(
+        owner: &RegionSetOwner,
+        workspace: &mut PreparedLexicalSemanticWorkspace,
+        resident: ExecutionWord,
+        cohort: &crate::ActivatedModuleLiteralCohort,
+        work_budget: usize,
+    ) -> Result<PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceFailure>
+    {
+        let role = cohort.roles().first().expect("the fixture has one role");
+        let selected = cohort
+            .select_role(role)
+            .expect("the role belongs to its exact cohort");
+        let capability = cohort.lexical_semantic_capability();
+        selected
+            .with_term_ref(|activated| {
+                owner.start_or_resume_lexical_semantic_pair(
+                    workspace,
+                    &capability,
+                    PreparedLexicalSemanticPurpose::ExactEquality,
+                    PreparedLexicalSemanticOperandRef::Resident(resident),
+                    PreparedLexicalSemanticOperandRef::Activated(&activated),
+                    work_budget,
+                )
+            })
+            .expect("the activated fixture projects through its prepared forest")
+    }
+
+    #[test]
+    fn operand_local_exact_equality_is_one_pass_bounded_and_revalidates_receipts() {
+        const ARITY: usize = 257;
+
+        let domain = Domain::new();
+        let literal = EtfTerm::Tuple(vec![EtfTerm::Nil; ARITY]);
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let input = FreshB5Input {
+            young: direct_input(ARITY + 1, DirectStartShape::Boxed),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        };
+        let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
+        let resident = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let mut workspace = PreparedLexicalSemanticWorkspace::new();
+
+        workspace.try_reserve_pair_capacity(1, 0).unwrap();
+        let mut charged = 0usize;
+        let mut capacity_yields = 0usize;
+        loop {
+            match resume_activated_exact(&owner, &mut workspace, resident, &cohort, 1).unwrap() {
+                PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged } => {
+                    assert_eq!(work_charged, 1);
+                    charged += work_charged;
+                }
+                PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                    work_charged,
+                    required_tasks: _,
+                    required_seen: _,
+                } => {
+                    assert!(work_charged <= 1);
+                    charged += work_charged;
+                    capacity_yields += 1;
+                    let tasks = workspace.pair_tasks.clone();
+                    let seen = workspace.pair_seen.clone();
+                    workspace.try_reserve_pending_pair_capacity().unwrap();
+                    assert_eq!(workspace.pair_tasks, tasks);
+                    assert_eq!(workspace.pair_seen, seen);
+                }
+                PreparedLexicalSemanticWorkspaceProgress::Ready {
+                    work_charged,
+                    result,
+                } => {
+                    charged += work_charged;
+                    assert_eq!(result, PreparedLexicalSemanticResult::Equality(true));
+                    break;
+                }
+            }
+        }
+        assert!(capacity_yields > 0);
+        assert!(charged <= ARITY * 2 + 6, "one pass charged {charged}");
+
+        let unlike = EtfTerm::List {
+            elements: vec![EtfTerm::Nil],
+            tail: Box::new(EtfTerm::Nil),
+        };
+        let unlike_cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&unlike)],
+                crate::ModuleLiteralActivationIdentity::new(
+                    NonZeroU64::new(1).unwrap(),
+                    NonZeroU64::new(2).unwrap(),
+                ),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let pair_input = FreshB5Input {
+            young: direct_input(3, DirectStartShape::Boxed),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        };
+        let pair_owner = RegionSetOwner::build(&domain.lease, pair_input).unwrap();
+        let pair_word = pair_owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        workspace.try_reserve_pair_capacity(1, 0).unwrap();
+        assert_eq!(
+            resume_activated_exact(&pair_owner, &mut workspace, pair_word, &unlike_cohort, 1,)
+                .unwrap(),
+            PreparedLexicalSemanticWorkspaceProgress::Ready {
+                work_charged: 1,
+                result: PreparedLexicalSemanticResult::Equality(false),
+            }
+        );
+
+        workspace.try_reserve_pair_capacity(1, 0).unwrap();
+        assert!(matches!(
+            resume_activated_exact(&owner, &mut workspace, resident, &cohort, 1,).unwrap(),
+            PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged: 1 }
+        ));
+        owner.advance_scope_epoch_for_test(&domain.lease).unwrap();
+        assert_eq!(
+            resume_activated_exact(&owner, &mut workspace, resident, &cohort, 1,),
+            Err(PreparedLexicalSemanticWorkspaceFailure {
+                rejection: PreparedLexicalSemanticWorkspaceRejection::PublicationChanged,
+                work_charged: 0,
+            })
+        );
+        assert!(!workspace.is_active());
+        owner.close();
+        pair_owner.close();
     }
 }

@@ -742,9 +742,10 @@ the canonical `ResidentFlatMapDescriptor`; the detached physical
 `HamtDescriptor` remains the separate Store owner. The
 admitted transaction validates every root and interior reference, rewrites
 mixed cycles and DAG aliases from replacement provenance without recursive
-traversal, preserves the three clocks and descriptor generations, and commits
-with one owner-handle replacement only after complete candidate validation. The
-source owner and original roots remain authoritative on every failure. The
+traversal, preserves owner and descriptor generations, advances the
+owner-local nonwrapping publication revision, and commits with one owner-handle
+replacement only after complete candidate validation. The source owner and
+original roots remain authoritative on every failure. The
 selected `ProcessHeap` reaches this transaction only through its exact
 `ProcessTermScope` coordinators. It still exposes no raw or public constructor,
 owner selector, or default-runtime adapter.
@@ -851,8 +852,8 @@ The private B5 join stores one HAMT `Arc` and one owner-local binary-lease
 generation in an exact 16-byte record. Fresh descriptors start Young, while
 stopped relocation and collection preserve the recorded generation. Build
 validates exact VM provenance, input order, and the Store's fallible neutral
-binary-lease census before publication-marker clock advancement or any raw B5
-allocation attempt.
+binary-lease census before candidate publication-revision derivation or any
+raw B5 allocation attempt.
 Qualified projection revalidates owner generation, scope epoch, slot
 generation, kind, record locus, and VM. Raw B5 requested bytes exclude the
 detached store allocation; descriptor observation reports the one known
@@ -1078,8 +1079,10 @@ field, scheduler table, or PID table. Fixed direct process-space authority is
 hot; descriptor storage is lazy and cold. Coallocated B5 is the sole selected
 organization; B4 and its selector are deleted. A later inline owner after C3
 remains a private placement question. Owner generation, scope epoch, and
-per-slot `DescriptorSlotGeneration` are the three distinct nonzero,
-nonwrapping clocks.
+per-slot `DescriptorSlotGeneration` are distinct nonzero, nonwrapping
+identities. A stopped replacement keeps the globally unique owner generation
+and advances only its owner-local scope epoch. Independent owners therefore do
+not serialize publication through a VM-global revision clock.
 
 Direct process projection touches only fixed owner-local process-space state.
 It performs zero attachment-page or VM-domain work and no lookup, lock,
@@ -1468,8 +1471,9 @@ alone is not a Fragment or production attachment authority.
 The production conservation snapshot states, per payload family,
 `acquired = released + outstanding`. Cumulative ownership transitions are
 separate telemetry because one entry can cross seal, attach, and partition
-boundaries. The domain pays a fixed twenty `AtomicU64` fields plus a saturation
-flag, 168 bytes on the supported 64-bit target. Acquisition and release issue
+boundaries. The domain pays a fixed twenty-four `AtomicU64` fields plus a
+saturation flag, 200 bytes on the supported 64-bit target. Acquisition and
+release issue
 relaxed atomic updates only on cold manifest lifecycle boundaries. Zero-count
 families and empty transitions issue no update. Saturation makes the aggregate
 snapshot explicitly inconclusive rather than wrapping. Direct process-word

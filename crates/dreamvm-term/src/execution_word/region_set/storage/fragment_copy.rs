@@ -10,7 +10,8 @@ use std::{collections::HashMap, sync::Arc};
 use super::*;
 use crate::execution_word::fragment_lifecycle::{
     B5ExternalIdentityHandoff, JoinedFragmentBinaryProjection, JoinedFragmentMagicProjection,
-    JoinedFragmentResourceProjection,
+    JoinedFragmentResourceProjection, ModuleLiteralImportPreparationRejection,
+    PreparedSharedModuleLiteralImport,
 };
 use crate::execution_word::persistent_map::{PersistentRoot, PortableImmediate};
 #[cfg(test)]
@@ -29,6 +30,7 @@ use crate::execution_word::structural_fragment::{
 };
 use crate::execution_word::{
     DecodedFragmentStorageWord, FragmentStorageWord, FragmentStorageWordError,
+    PreparedActivatedModuleLiteralHamtCohort,
 };
 use crate::vm_identity::LocalIdentityMaterialization;
 
@@ -415,6 +417,70 @@ fn prepare_module_literal_hamt_stores(
     })
 }
 
+pub(in crate::execution_word) fn prepare_activated_module_literal_hamt_cohort(
+    prepared: PreparedSharedModuleLiteralImport,
+) -> Result<PreparedActivatedModuleLiteralHamtCohort, ModuleLiteralImportPreparationRejection> {
+    fn map_rejection(
+        rejection: FragmentHeapCopyRejection,
+    ) -> ModuleLiteralImportPreparationRejection {
+        match rejection {
+            FragmentHeapCopyRejection::Allocation => {
+                ModuleLiteralImportPreparationRejection::Storage
+            }
+            _ => ModuleLiteralImportPreparationRejection::InvalidLineage,
+        }
+    }
+
+    let source = prepared.into_activation_heap_copy_source();
+    let root_count = source.root_count();
+    let mut roots = Vec::new();
+    roots
+        .try_reserve_exact(root_count)
+        .map_err(|_| ModuleLiteralImportPreparationRejection::Storage)?;
+    if !has_exact_capacity(&roots, root_count) {
+        return Err(ModuleLiteralImportPreparationRejection::Storage);
+    }
+    for index in 0..root_count {
+        roots.push(
+            source
+                .resolve_root(index)
+                .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?,
+        );
+    }
+    let lineage = source
+        .module_literal_map_lineage()
+        .ok_or(ModuleLiteralImportPreparationRejection::InvalidLineage)?;
+    let state_count = lineage.large_postorder().len();
+    if state_count == 0 {
+        return Err(ModuleLiteralImportPreparationRejection::InvalidLineage);
+    }
+    let prepared =
+        prepare_module_literal_hamt_stores(&source, &roots, lineage).map_err(map_rejection)?;
+    let mut stores = prepared.stores;
+    let mut dense = Vec::new();
+    dense
+        .try_reserve_exact(state_count)
+        .map_err(|_| ModuleLiteralImportPreparationRejection::Storage)?;
+    if !has_exact_capacity(&dense, state_count) {
+        return Err(ModuleLiteralImportPreparationRejection::Storage);
+    }
+    for state_index in 0..state_count {
+        dense.push(
+            stores
+                .remove(&state_index)
+                .ok_or(ModuleLiteralImportPreparationRejection::InvalidLineage)?,
+        );
+    }
+    if !stores.is_empty() {
+        return Err(ModuleLiteralImportPreparationRejection::InvalidLineage);
+    }
+    Ok(PreparedActivatedModuleLiteralHamtCohort::new(
+        source.fragment_identity(),
+        lineage.declared_root_count(),
+        dense.into_boxed_slice(),
+    ))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FragmentCopyPlacement {
     Direct { index: usize, kind: DirectKind },
@@ -657,17 +723,22 @@ impl FragmentCopyPlan {
             .map_or_else(CanonicalFragmentMapScheduleReport::default, |schedule| {
                 schedule.report()
             });
-        let module_literal_hamt_preparation = match module_literal_lineage {
-            Some(lineage) => prepare_module_literal_hamt_stores(source, &roots, lineage)?,
-            None => PreparedModuleLiteralHamtStores {
-                stores: HashMap::new(),
-                #[cfg(test)]
-                report: ModuleLiteralHamtPlanningReport::default(),
-            },
-        };
+        if let Some(lineage) = module_literal_lineage {
+            let state_count = lineage.large_postorder().len();
+            match (state_count, source.module_literal_hamt_cohort()) {
+                (0, None) => {}
+                (0, Some(_)) => return Err(FragmentHeapCopyRejection::InvalidRoot),
+                (_, Some(cohort))
+                    if cohort.matches_source(
+                        source.fragment_identity(),
+                        lineage.declared_root_count(),
+                        state_count,
+                    ) => {}
+                (_, None | Some(_)) => return Err(FragmentHeapCopyRejection::InvalidRoot),
+            }
+        }
         #[cfg(test)]
-        let module_literal_hamt_report = module_literal_hamt_preparation.report;
-        let module_literal_hamt_stores = module_literal_hamt_preparation.stores;
+        let module_literal_hamt_report = ModuleLiteralHamtPlanningReport::default();
 
         let mut states = HashMap::new();
         states
@@ -1276,7 +1347,10 @@ impl FragmentCopyPlan {
                                     )
                                 })?
                             {
-                                PreparedFragmentDescriptor::Hamt(HamtDescriptor::fresh(store))
+                                PreparedFragmentDescriptor::Hamt(
+                                    HamtDescriptor::fresh(store)
+                                        .map_err(FragmentHeapCopyRejection::MapSemantics)?,
+                                )
                             } else {
                                 let projection = source
                                     .storage()
@@ -1294,13 +1368,24 @@ impl FragmentCopyPlan {
                                             PersistentMapRejection::InvalidFragmentProjection,
                                         ));
                                     }
-                                    let store = module_literal_hamt_stores
-                                        .get(&state_index)
+                                    let store = source
+                                        .module_literal_hamt_cohort()
+                                        .and_then(|cohort| cohort.store(state_index))
                                         .cloned()
                                         .ok_or(FragmentHeapCopyRejection::MapSemantics(
                                             PersistentMapRejection::InvalidFragmentProjection,
                                         ))?;
-                                    PreparedFragmentDescriptor::Hamt(HamtDescriptor::fresh(store))
+                                    let (semantic, semantic_root) = source
+                                        .module_literal_hamt_cohort()
+                                        .and_then(|cohort| cohort.semantic(state_index))
+                                        .map(|(semantic, root)| (Arc::clone(semantic), root))
+                                        .ok_or(FragmentHeapCopyRejection::MapSemantics(
+                                            PersistentMapRejection::InvalidFragmentProjection,
+                                        ))?;
+                                    PreparedFragmentDescriptor::Hamt(
+                                        HamtDescriptor::activated(store, semantic, semantic_root)
+                                            .map_err(FragmentHeapCopyRejection::MapSemantics)?,
+                                    )
                                 } else {
                                     let field_count = pair_count
                                         .checked_mul(2)

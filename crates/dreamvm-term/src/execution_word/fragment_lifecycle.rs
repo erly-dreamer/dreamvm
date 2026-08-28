@@ -54,8 +54,8 @@ use super::structural_fragment::{
     FragmentProjectionRejection, ResolvedFragmentRoot, ValidatedFragmentRootTable,
 };
 use super::term_domain::{
-    FragmentHeapCopyBinding, FragmentHeapCopyBindingRejection, FragmentHeapCopyDestination,
-    TermDomainClockRejection,
+    ActivatedModuleLiteralHamtCohort, FragmentHeapCopyBinding, FragmentHeapCopyBindingRejection,
+    FragmentHeapCopyDestination, TermDomainClockRejection,
 };
 use super::{
     ExecutionWord, ExecutionWordError, FragmentBackingRejection, FragmentBackingV1,
@@ -1364,7 +1364,8 @@ pub(super) enum JoinedFragmentExternalIdentityNumericRef<'backing> {
     Pid { id: u32, serial: u32 },
 }
 
-/// Move-only whole-owner handoff used only by Fragment-to-B5 copy planning.
+/// Move-only whole-owner handoff for Fragment-to-B5 copy and consuming
+/// `OwnedTerm` visitation.
 pub(super) enum B5ExternalIdentityHandoff {
     Ref(Ref),
     Port(Port),
@@ -3834,6 +3835,7 @@ pub(super) struct PreparedSharedModuleLiteralImport {
     fragment: SharedImmutableFragment,
     roots: Box<[ResolvedFragmentRoot]>,
     hamt_states: Box<[Option<usize>]>,
+    hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4430,8 +4432,93 @@ impl PreparedSharedOwnedTermImport {
 }
 
 impl PreparedSharedModuleLiteralImport {
-    pub(super) fn prepare(
+    pub(in crate::execution_word) fn prepare_activation(
         selected: Box<[(SharedFragmentRoot, Option<usize>)]>,
+    ) -> Result<Self, ModuleLiteralImportPreparationRejection> {
+        if selected.is_empty() {
+            return Err(ModuleLiteralImportPreparationRejection::InvalidRoot);
+        }
+        let selected_count = selected.len();
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(selected_count)
+            .map_err(|_| ModuleLiteralImportPreparationRejection::Storage)?;
+        let mut hamt_states = Vec::new();
+        hamt_states
+            .try_reserve_exact(selected_count)
+            .map_err(|_| ModuleLiteralImportPreparationRejection::Storage)?;
+        if roots.capacity() != selected_count || hamt_states.capacity() != selected_count {
+            return Err(ModuleLiteralImportPreparationRejection::Storage);
+        }
+
+        let mut retained_fragment: Option<SharedImmutableFragment> = None;
+        for (selected_root, expected_hamt_state) in selected.into_vec() {
+            let resolved = selected_root
+                .resolve()
+                .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+            let SharedFragmentRoot { fragment, root } = selected_root;
+            if let Some(expected_fragment) = &retained_fragment
+                && !Arc::ptr_eq(&expected_fragment.backing, &fragment.backing)
+            {
+                return Err(ModuleLiteralImportPreparationRejection::MixedBacking);
+            }
+            let declared_root_count =
+                usize::try_from(fragment.backing.root_group.roots.count().get())
+                    .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+            let root_index = usize::try_from(root.ordinal.get() - 1)
+                .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+            let lineage = fragment
+                .backing
+                .module_literal_map_lineage()
+                .ok_or(ModuleLiteralImportPreparationRejection::InvalidLineage)?;
+            if !lineage.belongs_to(fragment.identity(), declared_root_count)
+                || root_index >= lineage.public_root_count()
+            {
+                return Err(ModuleLiteralImportPreparationRejection::InvalidLineage);
+            }
+            match (expected_hamt_state, lineage.representation(resolved)) {
+                (
+                    Some(expected),
+                    Some(ModuleLiteralMapRepresentation::Hamt { state_index, .. }),
+                ) if expected == state_index => {}
+                (None, Some(ModuleLiteralMapRepresentation::Flat { .. }) | None) => {}
+                _ => return Err(ModuleLiteralImportPreparationRejection::InvalidLineage),
+            }
+            roots.push(resolved);
+            hamt_states.push(expected_hamt_state);
+            if retained_fragment.is_none() {
+                retained_fragment = Some(fragment);
+            }
+        }
+        Ok(Self {
+            fragment: retained_fragment.expect("a nonempty selection retains one backing"),
+            roots: roots.into_boxed_slice(),
+            hamt_states: hamt_states.into_boxed_slice(),
+            hamts: None,
+        })
+    }
+
+    pub(in crate::execution_word) fn into_activation_heap_copy_source(
+        self,
+    ) -> FragmentHeapCopySource {
+        FragmentHeapCopySource {
+            backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
+            roots: FragmentHeapCopyRootSelection::ModuleLiteralCohort {
+                roots: self.roots,
+                hamt_states: self.hamt_states,
+                hamts: None,
+            },
+        }
+    }
+
+    pub(super) fn prepare(
+        selected: Box<
+            [(
+                SharedFragmentRoot,
+                Option<usize>,
+                Option<Arc<ActivatedModuleLiteralHamtCohort>>,
+            )],
+        >,
     ) -> Result<Self, ModuleLiteralImportPreparationRejection> {
         if selected.is_empty() {
             return Err(ModuleLiteralImportPreparationRejection::InvalidRoot);
@@ -4453,7 +4540,8 @@ impl PreparedSharedModuleLiteralImport {
         }
 
         let mut retained_fragment: Option<SharedImmutableFragment> = None;
-        for (selected_root, expected_hamt_state) in selected.into_vec() {
+        let mut retained_hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>> = None;
+        for (selected_root, expected_hamt_state, hamts) in selected.into_vec() {
             let resolved = selected_root
                 .resolve()
                 .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
@@ -4494,6 +4582,29 @@ impl PreparedSharedModuleLiteralImport {
                 None => return Err(ModuleLiteralImportPreparationRejection::InvalidLineage),
             }
 
+            if let Some(cohort) = hamts {
+                let lineage = fragment
+                    .backing
+                    .module_literal_map_lineage()
+                    .ok_or(ModuleLiteralImportPreparationRejection::InvalidLineage)?;
+                if !cohort.matches_source(
+                    fragment.identity(),
+                    declared_root_count,
+                    lineage.large_postorder().len(),
+                ) || expected_hamt_state
+                    .is_some_and(|state_index| cohort.store(state_index).is_none())
+                {
+                    return Err(ModuleLiteralImportPreparationRejection::InvalidLineage);
+                }
+                match &retained_hamts {
+                    Some(expected) if !Arc::ptr_eq(expected, &cohort) => {
+                        return Err(ModuleLiteralImportPreparationRejection::InvalidLineage);
+                    }
+                    Some(_) => {}
+                    None => retained_hamts = Some(cohort),
+                }
+            }
+
             roots.push(resolved);
             hamt_states.push(expected_hamt_state);
             if retained_fragment.is_none() {
@@ -4505,6 +4616,7 @@ impl PreparedSharedModuleLiteralImport {
             fragment: retained_fragment.expect("a nonempty selection retains one backing"),
             roots: roots.into_boxed_slice(),
             hamt_states: hamt_states.into_boxed_slice(),
+            hamts: retained_hamts,
         })
     }
 
@@ -4535,6 +4647,7 @@ impl PreparedSharedModuleLiteralImport {
             roots: FragmentHeapCopyRootSelection::ModuleLiteralCohort {
                 roots: self.roots,
                 hamt_states: self.hamt_states,
+                hamts: self.hamts,
             },
         }
     }
@@ -5085,6 +5198,10 @@ impl SharedFragmentRoot {
         self.fragment.backing.resolve_root(&self.root)
     }
 
+    pub(super) fn module_literal_map_lineage(&self) -> Option<&ModuleLiteralMapLineage> {
+        self.fragment.backing.module_literal_map_lineage()
+    }
+
     pub(super) fn reject_heap_copy_destination(
         self,
         _rejection: TermDomainClockRejection,
@@ -5114,6 +5231,7 @@ impl SharedFragmentRoot {
         self,
         destination: FragmentHeapCopyBinding,
         hamt_state: Option<usize>,
+        hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
     ) -> FragmentHeapCopyTransit {
         let root = self
             .resolve()
@@ -5125,6 +5243,7 @@ impl SharedFragmentRoot {
             roots: FragmentHeapCopyRootSelection::ModuleLiteralCohort {
                 roots: Box::new([root]),
                 hamt_states: Box::new([hamt_state]),
+                hamts,
             },
         }
     }
@@ -5367,6 +5486,7 @@ enum FragmentHeapCopyRootSelection {
     ModuleLiteralCohort {
         roots: Box<[ResolvedFragmentRoot]>,
         hamt_states: Box<[Option<usize>]>,
+        hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
     },
 }
 
@@ -5606,13 +5726,23 @@ impl FragmentHeapCopySource {
 
     pub(super) fn module_literal_hamt_states(&self) -> Option<&[Option<usize>]> {
         match &self.roots {
-            FragmentHeapCopyRootSelection::ModuleLiteralCohort { roots, hamt_states }
-                if roots.len() == hamt_states.len() =>
-            {
-                Some(hamt_states)
-            }
+            FragmentHeapCopyRootSelection::ModuleLiteralCohort {
+                roots, hamt_states, ..
+            } if roots.len() == hamt_states.len() => Some(hamt_states),
             FragmentHeapCopyRootSelection::ModuleLiteralCohort { .. }
             | FragmentHeapCopyRootSelection::All
+            | FragmentHeapCopyRootSelection::One(_)
+            | FragmentHeapCopyRootSelection::Batch { .. }
+            | FragmentHeapCopyRootSelection::OwnedCohort(_) => None,
+        }
+    }
+
+    pub(super) fn module_literal_hamt_cohort(
+        &self,
+    ) -> Option<&Arc<ActivatedModuleLiteralHamtCohort>> {
+        match &self.roots {
+            FragmentHeapCopyRootSelection::ModuleLiteralCohort { hamts, .. } => hamts.as_ref(),
+            FragmentHeapCopyRootSelection::All
             | FragmentHeapCopyRootSelection::One(_)
             | FragmentHeapCopyRootSelection::Batch { .. }
             | FragmentHeapCopyRootSelection::OwnedCohort(_) => None,

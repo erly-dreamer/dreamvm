@@ -2,7 +2,7 @@
 
 use core::fmt;
 use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use erly_etf::{BigInt as EtfBigInt, NativeRecord, NewFun, Sign as EtfSign, Term as EtfTerm};
@@ -16,16 +16,21 @@ use super::super::fragment_lifecycle::{
     ModuleLiteralImportPreparationRejection, ModuleLiteralManifestEntry,
     PreparedSharedModuleLiteralImport,
 };
+use super::super::persistent_map::{PersistentRoot, PortableImmediate};
 use super::super::persistent_map_store::{
-    ModuleLiteralMapRepresentation, prepare_module_literal_fragment_map_schedule,
+    CanonicalSmall, ExactMapKeySemanticSource, ModuleLiteralMapRepresentation,
+    PersistentMapRejection, PersistentMapStore, PersistentSemanticForest,
+    PersistentSemanticForestRoot, PreparedSemanticObject, SemanticObjectHeader, SemanticScalar,
+    SemanticValue, lexical_term_class, prepare_module_literal_fragment_map_schedule,
 };
 use super::super::{
     BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, ExecutionWordError, FragmentBigIntSign,
     FragmentBuildRejection, FragmentNumericPayloadRejection, FragmentObjectShape,
     FragmentReferenceKind, FragmentResourcePayloadRejection, FragmentRootShape,
-    FragmentShareRejection, FragmentStorageWord, FragmentStorageWordError, ObjectKind, SegmentId,
-    SharedFragmentRoot, StructuralFragmentSealRejection, WordCount, WordOffset,
-    execution_word_proof,
+    FragmentShareRejection, FragmentStorageWord, FragmentStorageWordError, LexicalTermClass,
+    ObjectKind, RegionSetTermProjectionRejection, SegmentId, SharedFragmentRoot,
+    StructuralFragmentSealRejection, UniqueFragmentIdentity, WordCount, WordOffset,
+    execution_word_proof, prepare_activated_module_literal_hamt_cohort,
 };
 use super::SchedulerTermLease;
 
@@ -104,6 +109,31 @@ pub struct ModuleLiteralInput<'image> {
     storage: ModuleLiteralInputStorage<'image>,
 }
 
+/// Exact code-server reservation that owns one literal activation.
+///
+/// The pair is minted before activation starts and remains unique across code
+/// servers and generations. Keeping it explicit avoids a process-global
+/// counter and makes role qualification part of the same reserved authority
+/// that publishes the executable module.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleLiteralActivationIdentity {
+    code_server: NonZeroU64,
+    generation: NonZeroU64,
+}
+
+impl ModuleLiteralActivationIdentity {
+    /// Bind one already reserved code-server generation.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn new(code_server: NonZeroU64, generation: NonZeroU64) -> Self {
+        Self {
+            code_server,
+            generation,
+        }
+    }
+}
+
 impl<'image> ModuleLiteralInput<'image> {
     /// Borrow one canonical ETF graph.
     #[must_use]
@@ -123,59 +153,212 @@ impl<'image> ModuleLiteralInput<'image> {
 }
 
 /// Immutable, VM-qualified roots for one complete activated module image.
-#[derive(Clone)]
 #[doc(hidden)]
 #[must_use = "an activated module literal cohort must remain with its module generation"]
 pub struct ActivatedModuleLiteralCohort {
     state: Arc<ActivatedModuleLiteralState>,
 }
 
+impl ActivatedModuleLiteralCohort {
+    /// Borrow the nonforgable semantic authority of this exact activation.
+    ///
+    /// The capability contains no owning `Arc` and cannot outlive this cohort.
+    /// Its fields remain private so a caller cannot substitute census numbers
+    /// or generation scalars for the exact activation state.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn lexical_semantic_capability(&self) -> ActivatedModuleLiteralSemanticCapability<'_> {
+        ActivatedModuleLiteralSemanticCapability { state: &self.state }
+    }
+}
+
+/// One borrowed, nonforgable authority for an activated literal cohort.
+///
+/// This type intentionally exposes no semantic topology, root, Store,
+/// backing, portable ordinal, or identity scalar. The Task-cold operand
+/// workspace accepts it only for one bounded lexical operation and
+/// revalidates the same exact state on every fresh scheduler lease.
+#[doc(hidden)]
+pub struct ActivatedModuleLiteralSemanticCapability<'activation> {
+    state: &'activation ActivatedModuleLiteralState,
+}
+
+impl ActivatedModuleLiteralSemanticCapability<'_> {
+    pub(in crate::execution_word) fn qualification(&self) -> &Arc<()> {
+        &self.state.qualification
+    }
+
+    pub(in crate::execution_word) fn vm(&self) -> &VmIdentityDomain {
+        &self.state.vm
+    }
+}
+
 struct ActivatedModuleLiteralState {
+    identity: ModuleLiteralActivationIdentity,
+    qualification: Arc<()>,
     vm: VmIdentityDomain,
     roles: Box<[ActivatedModuleLiteralRole]>,
     roots: Box<[SharedFragmentRoot]>,
+    hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
+    semantic: Arc<PersistentSemanticForest>,
 }
 
-enum ActivatedModuleLiteralRole {
+/// One opaque dense role in an activated module literal image.
+#[doc(hidden)]
+pub struct ActivatedModuleLiteralRole {
+    activation: Arc<()>,
+    ordinal: usize,
+    storage: ActivatedModuleLiteralRoleStorage,
+}
+
+enum ActivatedModuleLiteralRoleStorage {
     Inline(ActivatedModuleLiteralInline),
     Fragment { root: usize },
     Hamt { root: usize, state_index: usize },
 }
 
-#[derive(Clone)]
-/// One opaque value selected from an activated module generation.
-///
-/// Cloning retains the generation-qualified activation state. It exposes no
-/// Fragment root, image ordinal, Store, packed word, or projection authority.
-pub struct ActivatedModuleLiteralValue {
-    state: Arc<ActivatedModuleLiteralState>,
-    role: usize,
-}
-
-/// Consuming traversal of one complete activated module image.
-///
-/// The traversal exposes only opaque VM-qualified values in stable image
-/// order. It never exposes the backing's role ordinal or root partition.
+/// One non-cloneable lexical selection from an activated module generation.
 #[doc(hidden)]
-pub struct ActivatedModuleLiteralValues {
-    state: Arc<ActivatedModuleLiteralState>,
-    next: usize,
+pub struct ActivatedModuleLiteralSelection<'activation> {
+    state: &'activation ActivatedModuleLiteralState,
+    storage: ActivatedModuleLiteralSelectionStorage<'activation>,
 }
 
-pub(crate) enum PreparedModuleLiteralValueStorage {
+enum ActivatedModuleLiteralSelectionStorage<'activation> {
     Inline(ActivatedModuleLiteralInline),
-    Fragment(SharedFragmentRoot),
-    Hamt {
-        root: SharedFragmentRoot,
-        state_index: usize,
+    Role(&'activation ActivatedModuleLiteralRole),
+}
+
+#[derive(Clone, Copy)]
+enum ActivatedModuleLiteralTermCoordinate {
+    Root,
+    Object(PreparedSemanticObject),
+    Field {
+        object: PreparedSemanticObject,
+        index: usize,
     },
 }
 
-/// Move-only activated literal prepared for one same-VM process import.
+enum ActivatedModuleLiteralTermSource<'activation> {
+    Small(i64),
+    Atom(&'activation AtomIndex),
+    Nil,
+    Forest(PersistentSemanticForestRoot<'activation>),
+}
+
+/// One non-escaping semantic read of an exact activated module operand.
+///
+/// This view exposes only BEAM-visible scalar classification and semantic
+/// operations. It cannot recover an image ordinal, Fragment root, Store,
+/// backing, execution word, or owner capability.
 #[doc(hidden)]
-#[must_use = "a prepared module literal must install or retire"]
-pub struct PreparedModuleLiteralValue {
-    storage: PreparedModuleLiteralValueStorage,
+pub struct ActivatedModuleLiteralTermRef<'activation> {
+    source: ActivatedModuleLiteralTermSource<'activation>,
+    coordinate: ActivatedModuleLiteralTermCoordinate,
+}
+
+/// Stores built once for every large map in one activated literal backing.
+///
+/// This owner is a sibling of the Fragment backing. It never enters that
+/// backing, which prevents a backing to Store to backing ownership cycle.
+pub(in crate::execution_word) struct ActivatedModuleLiteralHamtCohort {
+    source: UniqueFragmentIdentity,
+    declared_root_count: usize,
+    stores: Box<[Arc<PersistentMapStore>]>,
+    semantic: Arc<PersistentSemanticForest>,
+    semantic_root_offset: usize,
+}
+
+pub(in crate::execution_word) struct PreparedActivatedModuleLiteralHamtCohort {
+    source: UniqueFragmentIdentity,
+    declared_root_count: usize,
+    stores: Box<[Arc<PersistentMapStore>]>,
+}
+
+impl PreparedActivatedModuleLiteralHamtCohort {
+    pub(in crate::execution_word) fn new(
+        source: UniqueFragmentIdentity,
+        declared_root_count: usize,
+        stores: Box<[Arc<PersistentMapStore>]>,
+    ) -> Self {
+        Self {
+            source,
+            declared_root_count,
+            stores,
+        }
+    }
+
+    fn stores(&self) -> &[Arc<PersistentMapStore>] {
+        &self.stores
+    }
+
+    fn finish(self) -> Result<ActivatedModuleLiteralHamtCohort, PersistentMapRejection> {
+        let semantic = Arc::new(PersistentSemanticForest::from_store_cohort(&self.stores)?);
+        ActivatedModuleLiteralHamtCohort::new(
+            self.source,
+            self.declared_root_count,
+            self.stores,
+            semantic,
+            0,
+        )
+    }
+}
+
+impl ActivatedModuleLiteralHamtCohort {
+    pub(in crate::execution_word) fn new(
+        source: UniqueFragmentIdentity,
+        declared_root_count: usize,
+        stores: Box<[Arc<PersistentMapStore>]>,
+        semantic: Arc<PersistentSemanticForest>,
+        semantic_root_offset: usize,
+    ) -> Result<Self, PersistentMapRejection> {
+        let semantic_root_end = semantic_root_offset
+            .checked_add(stores.len())
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        for root in semantic_root_offset..semantic_root_end {
+            semantic.validate_root(root)?;
+        }
+        Ok(Self {
+            source,
+            declared_root_count,
+            stores,
+            semantic,
+            semantic_root_offset,
+        })
+    }
+
+    pub(in crate::execution_word) fn matches_source(
+        &self,
+        source: UniqueFragmentIdentity,
+        declared_root_count: usize,
+        state_count: usize,
+    ) -> bool {
+        self.source == source
+            && self.declared_root_count == declared_root_count
+            && self.stores.len() == state_count
+    }
+
+    pub(in crate::execution_word) fn store(
+        &self,
+        state_index: usize,
+    ) -> Option<&Arc<PersistentMapStore>> {
+        self.stores.get(state_index)
+    }
+
+    #[cfg(test)]
+    pub(in crate::execution_word) fn stores(&self) -> &[Arc<PersistentMapStore>] {
+        &self.stores
+    }
+
+    pub(in crate::execution_word) fn semantic(
+        &self,
+        state_index: usize,
+    ) -> Option<(&Arc<PersistentSemanticForest>, usize)> {
+        self.store(state_index)?;
+        self.semantic_root_offset
+            .checked_add(state_index)
+            .map(|root| (&self.semantic, root))
+    }
 }
 
 pub(in crate::execution_word) enum PreparedModuleLiteralValueBatchRole {
@@ -194,14 +377,6 @@ pub(in crate::execution_word) enum PreparedModuleLiteralValueBatchRole {
 pub struct PreparedModuleLiteralValueBatch {
     roles: Box<[PreparedModuleLiteralValueBatchRole]>,
     shared: Box<[PreparedSharedModuleLiteralImport]>,
-}
-
-/// Why an activated literal could not enter one destination transaction.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModuleLiteralValuePreparationRejection {
-    SourceVmMismatch,
-    InvalidRole,
 }
 
 /// Why an ordered activated-literal batch could not enter destination prep.
@@ -241,128 +416,306 @@ impl ActivatedModuleLiteralCohort {
         self.state.vm.same_vm(vm)
     }
 
+    /// Whether this cohort was minted for the exact reserved code generation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn belongs_to_activation(&self, identity: ModuleLiteralActivationIdentity) -> bool {
+        self.state.identity == identity
+    }
+
+    /// Borrow the complete opaque role image in activation order.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn roles(&self) -> &[ActivatedModuleLiteralRole] {
+        &self.state.roles
+    }
+
+    /// Bind one dense role borrowed from this exact activation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn select_role<'activation>(
+        &'activation self,
+        role: &'activation ActivatedModuleLiteralRole,
+    ) -> Option<ActivatedModuleLiteralSelection<'activation>> {
+        let exact_role = self
+            .state
+            .roles
+            .get(role.ordinal)
+            .is_some_and(|expected| core::ptr::eq(expected, role));
+        (exact_role && Arc::ptr_eq(&role.activation, &self.state.qualification)).then_some(
+            ActivatedModuleLiteralSelection {
+                state: &self.state,
+                storage: ActivatedModuleLiteralSelectionStorage::Role(role),
+            },
+        )
+    }
+
     /// Bind one already validated inline small to this exact activation.
     #[doc(hidden)]
-    pub fn activate_inline_small(
+    pub fn select_inline_small(
         &self,
         value: i64,
-    ) -> Result<ActivatedModuleLiteralValue, ExecutionWordError> {
+    ) -> Result<ActivatedModuleLiteralSelection<'_>, ExecutionWordError> {
         super::super::ExecutionWord::small(value)?;
-        Ok(ActivatedModuleLiteralValue::activate_inline(
-            &self.state.vm,
-            ActivatedModuleLiteralInline::Small(value),
-        ))
+        Ok(ActivatedModuleLiteralSelection {
+            state: &self.state,
+            storage: ActivatedModuleLiteralSelectionStorage::Inline(
+                ActivatedModuleLiteralInline::Small(value),
+            ),
+        })
     }
 
     /// Bind one exact-owner packed atom to this exact activation.
     #[doc(hidden)]
-    pub fn activate_inline_atom(
+    pub fn select_inline_atom(
         &self,
-        atom: AtomIndex,
-    ) -> Result<ActivatedModuleLiteralValue, ExecutionWordError> {
+        atom: &AtomIndex,
+    ) -> Result<ActivatedModuleLiteralSelection<'_>, ExecutionWordError> {
         super::super::ExecutionWord::atom(atom.index())?;
-        Ok(ActivatedModuleLiteralValue::activate_inline(
-            &self.state.vm,
-            ActivatedModuleLiteralInline::Atom(atom),
-        ))
+        Ok(ActivatedModuleLiteralSelection {
+            state: &self.state,
+            storage: ActivatedModuleLiteralSelectionStorage::Inline(
+                ActivatedModuleLiteralInline::Atom(atom.clone()),
+            ),
+        })
     }
 
     /// Bind canonical nil to this exact activation.
     #[doc(hidden)]
     #[must_use]
-    pub fn activate_inline_nil(&self) -> ActivatedModuleLiteralValue {
-        ActivatedModuleLiteralValue::activate_inline(
-            &self.state.vm,
-            ActivatedModuleLiteralInline::Nil,
+    pub fn select_inline_nil(&self) -> ActivatedModuleLiteralSelection<'_> {
+        ActivatedModuleLiteralSelection {
+            state: &self.state,
+            storage: ActivatedModuleLiteralSelectionStorage::Inline(
+                ActivatedModuleLiteralInline::Nil,
+            ),
+        }
+    }
+}
+
+fn map_semantic_projection_rejection(
+    rejection: PersistentMapRejection,
+) -> RegionSetTermProjectionRejection {
+    match rejection {
+        PersistentMapRejection::Storage { .. }
+        | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+            RegionSetTermProjectionRejection::Allocation
+        }
+        _ => RegionSetTermProjectionRejection::OwnerStorageMalformed,
+    }
+}
+
+impl ActivatedModuleLiteralTermRef<'_> {
+    /// Project the BEAM-visible family without exposing storage identity.
+    pub fn class(&self) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
+        lexical_term_class(self).map_err(map_semantic_projection_rejection)
+    }
+
+    /// Project one signed small integer.
+    pub fn as_small(&self) -> Result<Option<i64>, RegionSetTermProjectionRejection> {
+        Ok(
+            match self
+                .root_value()
+                .map_err(map_semantic_projection_rejection)?
+            {
+                SemanticValue::Scalar(SemanticScalar::Small(value)) => Some(value.value()),
+                _ => None,
+            },
         )
     }
 
-    /// Consume this cohort into its complete stable value traversal.
-    ///
-    /// The CodeServer-owned activated module wrapper pairs this traversal with
-    /// the exact portable image loci. A caller cannot select by a raw ordinal.
-    #[must_use]
-    pub fn into_values(self) -> ActivatedModuleLiteralValues {
-        ActivatedModuleLiteralValues {
-            state: self.state,
-            next: 0,
-        }
+    /// Compare one atom with a borrowed canonical spelling.
+    pub fn atom_name_is(&self, expected: &str) -> Result<bool, RegionSetTermProjectionRejection> {
+        Ok(matches!(
+            self.root_value()
+                .map_err(map_semantic_projection_rejection)?,
+            SemanticValue::Scalar(SemanticScalar::Atom(atom)) if atom == expected
+        ))
     }
-}
 
-impl Iterator for ActivatedModuleLiteralValues {
-    type Item = ActivatedModuleLiteralValue;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let role = self.next;
-        self.state.roles.get(role)?;
-        self.next = self.next.checked_add(1).expect("role count fits usize");
-        Some(ActivatedModuleLiteralValue {
-            state: Arc::clone(&self.state),
-            role,
+    /// Project the arity of one tuple.
+    pub fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        Ok(match self.class()? {
+            LexicalTermClass::Tuple { arity } => Some(arity),
+            _ => None,
         })
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.state.roles.len().saturating_sub(self.next);
-        (remaining, Some(remaining))
+    fn object(&self) -> Result<Option<PreparedSemanticObject>, RegionSetTermProjectionRejection> {
+        Ok(
+            match self
+                .root_value()
+                .map_err(map_semantic_projection_rejection)?
+            {
+                SemanticValue::Object(object) => Some(object),
+                SemanticValue::Scalar(_) => None,
+            },
+        )
+    }
+
+    fn child(
+        &self,
+        object: PreparedSemanticObject,
+        index: usize,
+    ) -> Result<ActivatedModuleLiteralTermRef<'_>, RegionSetTermProjectionRejection> {
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        };
+        let coordinate = match source
+            .object_field_value(object, index)
+            .map_err(map_semantic_projection_rejection)?
+        {
+            SemanticValue::Object(child) => ActivatedModuleLiteralTermCoordinate::Object(child),
+            SemanticValue::Scalar(_) => {
+                ActivatedModuleLiteralTermCoordinate::Field { object, index }
+            }
+        };
+        Ok(ActivatedModuleLiteralTermRef {
+            source: ActivatedModuleLiteralTermSource::Forest(*source),
+            coordinate,
+        })
+    }
+
+    /// Lend one tuple element through the same activated owner borrow.
+    pub fn with_tuple_element<R>(
+        &self,
+        index: usize,
+        read: impl for<'child> FnOnce(ActivatedModuleLiteralTermRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let Some(object) = self.object()? else {
+            return Ok(None);
+        };
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Ok(None);
+        };
+        let SemanticObjectHeader::Tuple { arity } = source
+            .object_header(object)
+            .map_err(map_semantic_projection_rejection)?
+        else {
+            return Ok(None);
+        };
+        if index >= arity {
+            return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds { index, arity });
+        }
+        Ok(Some(read(self.child(object, index)?)))
+    }
+
+    /// Lend one cons head and tail through the same activated owner borrow.
+    pub fn with_cons<R>(
+        &self,
+        read: impl for<'child> FnOnce(
+            ActivatedModuleLiteralTermRef<'child>,
+            ActivatedModuleLiteralTermRef<'child>,
+        ) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let Some(object) = self.object()? else {
+            return Ok(None);
+        };
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Ok(None);
+        };
+        if !matches!(
+            source
+                .object_header(object)
+                .map_err(map_semantic_projection_rejection)?,
+            SemanticObjectHeader::Cons
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(read(self.child(object, 0)?, self.child(object, 1)?)))
     }
 }
 
-impl ExactSizeIterator for ActivatedModuleLiteralValues {}
-
-impl ActivatedModuleLiteralValue {
-    fn activate_inline(vm: &VmIdentityDomain, inline: ActivatedModuleLiteralInline) -> Self {
-        Self {
-            state: Arc::new(ActivatedModuleLiteralState {
-                vm: vm.clone(),
-                roles: Box::new([ActivatedModuleLiteralRole::Inline(inline)]),
-                roots: Box::new([]),
-            }),
-            role: 0,
-        }
-    }
-
-    /// Qualify this value for one exact destination VM before root scratch or
-    /// Fragment transit begins.
-    #[doc(hidden)]
-    pub fn prepare_same_vm_module_literal_process_import(
-        self,
-        lease: &SchedulerTermLease,
-    ) -> Result<PreparedModuleLiteralValue, ModuleLiteralValuePreparationRejection> {
-        if !lease.belongs_to_vm(&self.state.vm) {
-            return Err(ModuleLiteralValuePreparationRejection::SourceVmMismatch);
-        }
-        let role = self
-            .state
-            .roles
-            .get(self.role)
-            .ok_or(ModuleLiteralValuePreparationRejection::InvalidRole)?;
-        let storage = match role {
-            ActivatedModuleLiteralRole::Inline(value) => {
-                PreparedModuleLiteralValueStorage::Inline(value.clone())
+impl ActivatedModuleLiteralSelection<'_> {
+    /// Lend this exact activated value through one non-escaping semantic view.
+    pub fn with_term_ref<R>(
+        &self,
+        read: impl for<'term> FnOnce(ActivatedModuleLiteralTermRef<'term>) -> R,
+    ) -> Result<R, RegionSetTermProjectionRejection> {
+        let source = match &self.storage {
+            ActivatedModuleLiteralSelectionStorage::Inline(
+                ActivatedModuleLiteralInline::Small(value),
+            ) => ActivatedModuleLiteralTermSource::Small(*value),
+            ActivatedModuleLiteralSelectionStorage::Inline(ActivatedModuleLiteralInline::Atom(
+                atom,
+            )) => ActivatedModuleLiteralTermSource::Atom(atom),
+            ActivatedModuleLiteralSelectionStorage::Inline(ActivatedModuleLiteralInline::Nil) => {
+                ActivatedModuleLiteralTermSource::Nil
             }
-            ActivatedModuleLiteralRole::Fragment { root } => self
-                .state
-                .roots
-                .get(*root)
-                .cloned()
-                .map(PreparedModuleLiteralValueStorage::Fragment)
-                .ok_or(ModuleLiteralValuePreparationRejection::InvalidRole)?,
-            ActivatedModuleLiteralRole::Hamt { root, state_index } => self
-                .state
-                .roots
-                .get(*root)
-                .cloned()
-                .map(|root| PreparedModuleLiteralValueStorage::Hamt {
-                    root,
-                    state_index: *state_index,
-                })
-                .ok_or(ModuleLiteralValuePreparationRejection::InvalidRole)?,
+            ActivatedModuleLiteralSelectionStorage::Role(role) => {
+                let source = self
+                    .state
+                    .semantic
+                    .root(role.ordinal)
+                    .map_err(map_semantic_projection_rejection)?;
+                ActivatedModuleLiteralTermSource::Forest(source)
+            }
         };
-        Ok(PreparedModuleLiteralValue { storage })
+        Ok(read(ActivatedModuleLiteralTermRef {
+            source,
+            coordinate: ActivatedModuleLiteralTermCoordinate::Root,
+        }))
+    }
+}
+
+impl ExactMapKeySemanticSource for ActivatedModuleLiteralTermRef<'_> {
+    type Object = PreparedSemanticObject;
+
+    fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        match &self.source {
+            ActivatedModuleLiteralTermSource::Small(value) => Ok(SemanticValue::Scalar(
+                SemanticScalar::Small(CanonicalSmall::new(*value)?),
+            )),
+            ActivatedModuleLiteralTermSource::Atom(atom) => Ok(SemanticValue::Scalar(
+                SemanticScalar::Atom(atom.atom().as_str()),
+            )),
+            ActivatedModuleLiteralTermSource::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
+            ActivatedModuleLiteralTermSource::Forest(source) => match self.coordinate {
+                ActivatedModuleLiteralTermCoordinate::Root => source.root_value(),
+                ActivatedModuleLiteralTermCoordinate::Object(object) => {
+                    Ok(SemanticValue::Object(object))
+                }
+                ActivatedModuleLiteralTermCoordinate::Field { object, index } => {
+                    source.object_field_value(object, index)
+                }
+            },
+        }
     }
 
+    fn object_header(
+        &self,
+        object: Self::Object,
+    ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        source.object_header(object)
+    }
+
+    fn native_record_field_name(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<&str, PersistentMapRejection> {
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        source.native_record_field_name(object, index)
+    }
+
+    fn object_field_value(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        source.object_field_value(object, index)
+    }
+}
+
+impl ActivatedModuleLiteralSelection<'_> {
     /// Prepare one ordered activated-value batch for a single destination
     /// RegionSet transaction.
     ///
@@ -375,20 +728,26 @@ impl ActivatedModuleLiteralValue {
     /// Returns a batch preparation rejection when a value belongs to another
     /// VM, a retained role or map lineage is invalid, counters overflow, or
     /// exact grouping storage cannot be allocated.
-    pub fn prepare_same_vm_process_module_literal_batch_import(
-        values: Vec<Self>,
+    pub fn prepare_same_vm_process_module_literal_batch_import<'activation>(
+        values: Vec<ActivatedModuleLiteralSelection<'activation>>,
         lease: &SchedulerTermLease,
     ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
         struct SharedBuilder {
-            state: Arc<ActivatedModuleLiteralState>,
-            roots: Vec<(usize, SharedFragmentRoot, Option<usize>)>,
+            activation: Arc<()>,
+            roots: Vec<(
+                usize,
+                SharedFragmentRoot,
+                Option<usize>,
+                Option<Arc<ActivatedModuleLiteralHamtCohort>>,
+            )>,
         }
 
         enum InputRole {
             Inline(ActivatedModuleLiteralInline),
             SharedRoot {
                 root: usize,
-                hamt_state: Option<usize>,
+                expected_hamt_state: Option<usize>,
+                hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
             },
         }
 
@@ -409,30 +768,49 @@ impl ActivatedModuleLiteralValue {
             if !lease.belongs_to_vm(&value.state.vm) {
                 return Err(ModuleLiteralValueBatchPreparationRejection::SourceVmMismatch);
             }
-            let input = match value.state.roles.get(value.role) {
-                Some(ActivatedModuleLiteralRole::Inline(inline)) => {
-                    InputRole::Inline(inline.clone())
-                }
-                Some(ActivatedModuleLiteralRole::Fragment { root }) => InputRole::SharedRoot {
+            let input = match value.storage {
+                ActivatedModuleLiteralSelectionStorage::Inline(inline) => InputRole::Inline(inline),
+                ActivatedModuleLiteralSelectionStorage::Role(ActivatedModuleLiteralRole {
+                    storage: ActivatedModuleLiteralRoleStorage::Inline(inline),
+                    ..
+                }) => InputRole::Inline(inline.clone()),
+                ActivatedModuleLiteralSelectionStorage::Role(ActivatedModuleLiteralRole {
+                    storage: ActivatedModuleLiteralRoleStorage::Fragment { root },
+                    ..
+                }) => InputRole::SharedRoot {
                     root: *root,
-                    hamt_state: None,
+                    expected_hamt_state: None,
+                    hamts: value.state.hamts.clone(),
                 },
-                Some(ActivatedModuleLiteralRole::Hamt { root, state_index }) => {
-                    InputRole::SharedRoot {
-                        root: *root,
-                        hamt_state: Some(*state_index),
-                    }
-                }
-                None => return Err(ModuleLiteralValueBatchPreparationRejection::InvalidRole),
+                ActivatedModuleLiteralSelectionStorage::Role(ActivatedModuleLiteralRole {
+                    storage: ActivatedModuleLiteralRoleStorage::Hamt { root, state_index },
+                    ..
+                }) => InputRole::SharedRoot {
+                    root: *root,
+                    expected_hamt_state: Some(*state_index),
+                    hamts: Some(
+                        value
+                            .state
+                            .hamts
+                            .as_ref()
+                            .filter(|cohort| cohort.store(*state_index).is_some())
+                            .cloned()
+                            .ok_or(ModuleLiteralValueBatchPreparationRejection::InvalidRole)?,
+                    ),
+                },
             };
             match input {
                 InputRole::Inline(inline) => {
                     roles.push(PreparedModuleLiteralValueBatchRole::Inline(inline));
                 }
-                InputRole::SharedRoot { root, hamt_state } => {
-                    let source = shared
-                        .iter()
-                        .position(|candidate| Arc::ptr_eq(&candidate.state, &value.state));
+                InputRole::SharedRoot {
+                    root,
+                    expected_hamt_state,
+                    hamts,
+                } => {
+                    let source = shared.iter().position(|candidate| {
+                        Arc::ptr_eq(&candidate.activation, &value.state.qualification)
+                    });
                     let source = match source {
                         Some(source) => source,
                         None => {
@@ -441,7 +819,7 @@ impl ActivatedModuleLiteralValue {
                             })?;
                             let source = shared.len();
                             shared.push(SharedBuilder {
-                                state: Arc::clone(&value.state),
+                                activation: Arc::clone(&value.state.qualification),
                                 roots: Vec::new(),
                             });
                             source
@@ -450,10 +828,17 @@ impl ActivatedModuleLiteralValue {
                     let selected = shared[source]
                         .roots
                         .iter()
-                        .position(|(candidate, _, _)| *candidate == root);
+                        .position(|(candidate, _, _, _)| *candidate == root);
                     let selected = match selected {
                         Some(selected) => {
-                            if shared[source].roots[selected].2 != hamt_state {
+                            let same_hamts = match (&shared[source].roots[selected].3, &hamts) {
+                                (None, None) => true,
+                                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                                (None, Some(_)) | (Some(_), None) => false,
+                            };
+                            if shared[source].roots[selected].2 != expected_hamt_state
+                                || !same_hamts
+                            {
                                 return Err(
                                     ModuleLiteralValueBatchPreparationRejection::InvalidRole,
                                 );
@@ -469,7 +854,12 @@ impl ActivatedModuleLiteralValue {
                                 ModuleLiteralValueBatchPreparationRejection::Storage
                             })?;
                             let selected = shared[source].roots.len();
-                            shared[source].roots.push((root, selected_root, hamt_state));
+                            shared[source].roots.push((
+                                root,
+                                selected_root,
+                                expected_hamt_state,
+                                hamts,
+                            ));
                             selected
                         }
                     };
@@ -502,7 +892,9 @@ impl ActivatedModuleLiteralValue {
                 source
                     .roots
                     .into_iter()
-                    .map(|(_, root, hamt_state)| (root, hamt_state)),
+                    .map(|(_, root, expected_hamt_state, hamts)| {
+                        (root, expected_hamt_state, hamts)
+                    }),
             );
             let prepared = PreparedSharedModuleLiteralImport::prepare(selected.into_boxed_slice())
                 .map_err(|rejection| match rejection {
@@ -526,13 +918,32 @@ impl ActivatedModuleLiteralValue {
     }
 }
 
-impl PreparedModuleLiteralValue {
-    pub(crate) fn into_module_literal_storage(self) -> PreparedModuleLiteralValueStorage {
-        self.storage
-    }
-}
-
 impl PreparedModuleLiteralValueBatch {
+    /// Construct an empty imported-role batch for an enclosing build with no
+    /// activated inputs.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            roles: Box::new([]),
+            shared: Box::new([]),
+        }
+    }
+
+    /// Number of ordered activated roles retained by this batch.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.roles.len()
+    }
+
+    /// Whether the batch retains no activated roles.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.roles.is_empty()
+    }
+
     pub(in crate::execution_word) fn into_module_literal_batch_parts(
         self,
     ) -> (
@@ -1555,8 +1966,10 @@ where
     fn finish(
         mut self,
         inputs: &'image [ModuleLiteralInput<'image>],
+        activation: ModuleLiteralActivationIdentity,
     ) -> Result<ActivatedModuleLiteralCohort, ModuleLiteralActivationRejection<Resolve::Error>>
     {
+        let qualification = Arc::new(());
         self.resolve_atoms(inputs)?;
         Self::reserve_vec(&mut self.roles, inputs.len())?;
         for input in inputs {
@@ -1572,21 +1985,28 @@ where
         if self.roots.is_empty() {
             debug_assert!(self.manifest.is_empty());
             let mut roles = empty_exact_vec(self.roles.len())?;
-            for role in self.roles {
+            for (ordinal, role) in self.roles.into_iter().enumerate() {
                 match role {
-                    RootRole::Inline(value) => {
-                        roles.push(ActivatedModuleLiteralRole::Inline(value))
-                    }
+                    RootRole::Inline(value) => roles.push(ActivatedModuleLiteralRole {
+                        activation: Arc::clone(&qualification),
+                        ordinal,
+                        storage: ActivatedModuleLiteralRoleStorage::Inline(value),
+                    }),
                     RootRole::Fragment(_) => {
                         return Err(ModuleLiteralActivationRejection::RootArity);
                     }
                 }
             }
+            let semantic = activated_semantic_forest(&roles, &[], &[])?;
             return Ok(ActivatedModuleLiteralCohort {
                 state: Arc::new(ActivatedModuleLiteralState {
+                    identity: activation,
+                    qualification,
                     vm: self.lease.state.vm.clone(),
                     roles: roles.into_boxed_slice(),
                     roots: Box::new([]),
+                    hamts: None,
+                    semantic: Arc::new(semantic),
                 }),
             });
         }
@@ -1629,7 +2049,16 @@ where
             &building,
             lineage.as_deref().map(|lineage| &lineage[0]),
             public_root_count,
+            &qualification,
         )?;
+        let public_hamt_states = activated_public_hamt_states(
+            &building,
+            lineage.as_deref().map(|lineage| &lineage[0]),
+            public_root_count,
+        )?;
+        let has_hamt_states = lineage
+            .as_deref()
+            .is_some_and(|lineage| !lineage[0].large_postorder().is_empty());
         let fragment = match lineage {
             Some(lineage) => building
                 .retain_module_literal_map_lineage(lineage)
@@ -1653,11 +2082,68 @@ where
             return Err(ModuleLiteralActivationRejection::RootArity);
         }
         let roots = exact_boxed(roots)?;
+        let prepared_hamts = if has_hamt_states {
+            let mut selected = empty_exact_vec(public_root_count)?;
+            selected.extend(
+                roots
+                    .iter()
+                    .cloned()
+                    .zip(public_hamt_states.iter().copied()),
+            );
+            let prepared =
+                PreparedSharedModuleLiteralImport::prepare_activation(selected.into_boxed_slice())
+                    .map_err(|rejection| match rejection {
+                        ModuleLiteralImportPreparationRejection::Storage => {
+                            ModuleLiteralActivationRejection::Allocation
+                        }
+                        ModuleLiteralImportPreparationRejection::InvalidRoot
+                        | ModuleLiteralImportPreparationRejection::InvalidLineage
+                        | ModuleLiteralImportPreparationRejection::MixedBacking => {
+                            ModuleLiteralActivationRejection::MapSemantics
+                        }
+                    })?;
+            Some(
+                prepare_activated_module_literal_hamt_cohort(prepared).map_err(|rejection| {
+                    match rejection {
+                        ModuleLiteralImportPreparationRejection::Storage => {
+                            ModuleLiteralActivationRejection::Allocation
+                        }
+                        ModuleLiteralImportPreparationRejection::InvalidRoot
+                        | ModuleLiteralImportPreparationRejection::InvalidLineage
+                        | ModuleLiteralImportPreparationRejection::MixedBacking => {
+                            ModuleLiteralActivationRejection::MapSemantics
+                        }
+                    }
+                })?,
+            )
+        } else {
+            None
+        };
+        let semantic = activated_semantic_forest(
+            &roles,
+            &roots,
+            prepared_hamts.as_ref().map_or(&[], |hamts| hamts.stores()),
+        )?;
+        let semantic = Arc::new(semantic);
+        let hamts = prepared_hamts
+            .map(|hamts| hamts.finish().map(Arc::new))
+            .transpose()
+            .map_err(|rejection| match rejection {
+                PersistentMapRejection::Storage { .. }
+                | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+                    ModuleLiteralActivationRejection::Allocation
+                }
+                _ => ModuleLiteralActivationRejection::MapSemantics,
+            })?;
         Ok(ActivatedModuleLiteralCohort {
             state: Arc::new(ActivatedModuleLiteralState {
+                identity: activation,
+                qualification,
                 vm: self.lease.state.vm.clone(),
                 roles,
                 roots,
+                hamts,
+                semantic,
             }),
         })
     }
@@ -1774,11 +2260,12 @@ fn activated_roles<Error>(
     building: &super::super::LocalFragmentBuilding,
     lineage: Option<&super::super::persistent_map_store::ModuleLiteralMapLineage>,
     public_root_count: usize,
+    qualification: &Arc<()>,
 ) -> Result<Box<[ActivatedModuleLiteralRole]>, ModuleLiteralActivationRejection<Error>> {
     let mut values = empty_exact_vec(roles.len())?;
-    for role in roles {
-        values.push(match role {
-            RootRole::Inline(value) => ActivatedModuleLiteralRole::Inline(value),
+    for (ordinal, role) in roles.into_iter().enumerate() {
+        let storage = match role {
+            RootRole::Inline(value) => ActivatedModuleLiteralRoleStorage::Inline(value),
             RootRole::Fragment(root) => {
                 if root >= public_root_count {
                     return Err(ModuleLiteralActivationRejection::RootArity);
@@ -1788,16 +2275,82 @@ fn activated_roles<Error>(
                     .map_err(|_| ModuleLiteralActivationRejection::RootArity)?;
                 match lineage.and_then(|lineage| lineage.representation(resolved)) {
                     Some(ModuleLiteralMapRepresentation::Hamt { state_index, .. }) => {
-                        ActivatedModuleLiteralRole::Hamt { root, state_index }
+                        ActivatedModuleLiteralRoleStorage::Hamt { root, state_index }
                     }
                     Some(ModuleLiteralMapRepresentation::Flat { .. }) | None => {
-                        ActivatedModuleLiteralRole::Fragment { root }
+                        ActivatedModuleLiteralRoleStorage::Fragment { root }
                     }
                 }
             }
+        };
+        values.push(ActivatedModuleLiteralRole {
+            activation: Arc::clone(qualification),
+            ordinal,
+            storage,
         });
     }
     Ok(values.into_boxed_slice())
+}
+
+fn activated_semantic_forest<Error>(
+    roles: &[ActivatedModuleLiteralRole],
+    roots: &[SharedFragmentRoot],
+    stores: &[Arc<PersistentMapStore>],
+) -> Result<PersistentSemanticForest, ModuleLiteralActivationRejection<Error>> {
+    let mut semantic_roots = empty_exact_vec(roles.len())?;
+    for role in roles {
+        let root = match &role.storage {
+            ActivatedModuleLiteralRoleStorage::Inline(ActivatedModuleLiteralInline::Small(
+                value,
+            )) => PersistentRoot::inline(
+                PortableImmediate::small(*value)
+                    .map_err(|_| ModuleLiteralActivationRejection::RootArity)?,
+            ),
+            ActivatedModuleLiteralRoleStorage::Inline(ActivatedModuleLiteralInline::Atom(atom)) => {
+                PersistentRoot::inline(PortableImmediate::atom(atom.atom().clone()))
+            }
+            ActivatedModuleLiteralRoleStorage::Inline(ActivatedModuleLiteralInline::Nil) => {
+                PersistentRoot::inline(PortableImmediate::nil())
+            }
+            ActivatedModuleLiteralRoleStorage::Fragment { root }
+            | ActivatedModuleLiteralRoleStorage::Hamt { root, .. } => {
+                let root = roots
+                    .get(*root)
+                    .ok_or(ModuleLiteralActivationRejection::RootArity)?;
+                PersistentRoot::from_module_literal_fragment(root.clone())
+            }
+        };
+        semantic_roots.push(root);
+    }
+    PersistentSemanticForest::from_module_literal_roots(semantic_roots, stores).map_err(
+        |rejection| match rejection {
+            PersistentMapRejection::Storage { .. }
+            | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+                ModuleLiteralActivationRejection::Allocation
+            }
+            _ => ModuleLiteralActivationRejection::MapSemantics,
+        },
+    )
+}
+
+fn activated_public_hamt_states<Error>(
+    building: &super::super::LocalFragmentBuilding,
+    lineage: Option<&super::super::persistent_map_store::ModuleLiteralMapLineage>,
+    public_root_count: usize,
+) -> Result<Box<[Option<usize>]>, ModuleLiteralActivationRejection<Error>> {
+    let mut states = empty_exact_vec(public_root_count)?;
+    for root in 0..public_root_count {
+        let resolved = building
+            .module_literal_resolve_root(root)
+            .map_err(|_| ModuleLiteralActivationRejection::RootArity)?;
+        states.push(
+            match lineage.and_then(|lineage| lineage.representation(resolved)) {
+                Some(ModuleLiteralMapRepresentation::Hamt { state_index, .. }) => Some(state_index),
+                Some(ModuleLiteralMapRepresentation::Flat { .. }) | None => None,
+            },
+        );
+    }
+    Ok(states.into_boxed_slice())
 }
 
 fn empty_exact_vec<T, Error>(
@@ -1842,12 +2395,13 @@ impl SchedulerTermLease {
     pub fn activate_module_literal_image<'image, Resolve>(
         &self,
         inputs: &'image [ModuleLiteralInput<'image>],
+        activation: ModuleLiteralActivationIdentity,
         resolve_atom: Resolve,
     ) -> Result<ActivatedModuleLiteralCohort, ModuleLiteralActivationRejection<Resolve::Error>>
     where
         Resolve: ModuleLiteralAtomResolver,
     {
-        ModuleLiteralPlanner::new(self, resolve_atom).finish(inputs)
+        ModuleLiteralPlanner::new(self, resolve_atom).finish(inputs, activation)
     }
 }
 
@@ -1874,6 +2428,13 @@ mod tests {
         Ok(atom_registry::intern_atom(&atom))
     }
 
+    fn activation_identity() -> ModuleLiteralActivationIdentity {
+        ModuleLiteralActivationIdentity::new(
+            NonZeroU64::new(1).unwrap(),
+            NonZeroU64::new(1).unwrap(),
+        )
+    }
+
     #[test]
     fn portable_inline_image_uses_no_fragment_and_resolves_each_atom_once() {
         let (_runtime, _owner, lease) = term_domain();
@@ -1891,7 +2452,7 @@ mod tests {
         let before = lease.fragment_lifecycle_snapshot_for_test();
         let mut resolutions = 0_usize;
         let cohort = lease
-            .activate_module_literal_image(&inputs, |atom| {
+            .activate_module_literal_image(&inputs, activation_identity(), |atom| {
                 resolutions += 1;
                 resolve_atom(atom)
             })
@@ -1899,10 +2460,10 @@ mod tests {
         assert_eq!(resolutions, 1);
         assert_eq!(cohort.len(), 4);
         assert!(cohort.belongs_to_vm(&lease.state.vm));
-        let mut values = cohort.into_values();
-        assert_eq!(values.len(), 4);
-        assert!(values.next().is_some());
-        assert_eq!(values.len(), 3);
+        assert_eq!(cohort.roles().len(), 4);
+        for role in cohort.roles() {
+            assert!(cohort.select_role(role).is_some());
+        }
         assert_eq!(lease.fragment_lifecycle_snapshot_for_test(), before);
     }
 
@@ -1918,7 +2479,7 @@ mod tests {
         ];
         let before = lease.fragment_lifecycle_snapshot_for_test();
         let cohort = lease
-            .activate_module_literal_image(&inputs, resolve_atom)
+            .activate_module_literal_image(&inputs, activation_identity(), resolve_atom)
             .unwrap();
         let live = lease.fragment_lifecycle_snapshot_for_test();
         assert_eq!(live.live_registrations, before.live_registrations + 1);
@@ -1926,7 +2487,13 @@ mod tests {
             live.live_manifest_retained_binary_bytes,
             before.live_manifest_retained_binary_bytes + 65
         );
-        let retained = cohort.into_values().next().unwrap();
+        let retained =
+            ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+                vec![cohort.select_role(&cohort.roles()[0]).unwrap()],
+                &lease,
+            )
+            .unwrap();
+        drop(cohort);
         assert_eq!(
             lease
                 .fragment_lifecycle_snapshot_for_test()
@@ -1954,7 +2521,7 @@ mod tests {
         let inputs = [ModuleLiteralInput::etf(&map)];
         let before = lease.fragment_lifecycle_snapshot_for_test();
         assert!(matches!(
-            lease.activate_module_literal_image(&inputs, resolve_atom),
+            lease.activate_module_literal_image(&inputs, activation_identity(), resolve_atom,),
             Err(ModuleLiteralActivationRejection::MapSemantics)
         ));
         let after = lease.fragment_lifecycle_snapshot_for_test();
@@ -1985,21 +2552,23 @@ mod tests {
                     ModuleLiteralInput::etf(&flat),
                     ModuleLiteralInput::etf(&hamt),
                 ],
+                activation_identity(),
                 resolve_atom,
             )
             .unwrap();
         assert_eq!(cohort.state.roots.len(), 2);
         assert!(matches!(
-            cohort.state.roles[0],
-            ActivatedModuleLiteralRole::Fragment { root: 0 }
+            cohort.state.roles[0].storage,
+            ActivatedModuleLiteralRoleStorage::Fragment { root: 0 }
         ));
         assert!(matches!(
-            cohort.state.roles[1],
-            ActivatedModuleLiteralRole::Hamt {
+            cohort.state.roles[1].storage,
+            ActivatedModuleLiteralRoleStorage::Hamt {
                 root: 1,
                 state_index: 0
             }
         ));
+        assert_eq!(cohort.state.hamts.as_ref().unwrap().stores.len(), 1);
     }
 
     #[test]
@@ -2011,11 +2580,53 @@ mod tests {
         let inputs = [ModuleLiteralInput::etf(&value)];
         let before = lease.fragment_lifecycle_snapshot_for_test();
         assert!(matches!(
-            lease.activate_module_literal_image(&inputs, |_atom| {
-                Ok::<_, Infallible>(other.clone())
-            }),
+            lease.activate_module_literal_image(&inputs, activation_identity(), |_atom| Ok::<
+                _,
+                Infallible,
+            >(
+                other.clone()
+            ),),
             Err(ModuleLiteralActivationRejection::AtomIdentity)
         ));
         assert_eq!(lease.fragment_lifecycle_snapshot_for_test(), before);
+    }
+
+    #[test]
+    fn activated_semantic_forest_reuses_nested_and_sibling_hamt_stores() {
+        let (_runtime, _owner, lease) = term_domain();
+        let large_map = |value_offset: u8| {
+            EtfTerm::Map(
+                (0_u8..33)
+                    .map(|key| {
+                        (
+                            EtfTerm::SmallInteger(key),
+                            EtfTerm::SmallInteger(key + value_offset),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let nested = EtfTerm::Tuple(vec![large_map(1)]);
+        let sibling = large_map(2);
+        let cohort = lease
+            .activate_module_literal_image(
+                &[
+                    ModuleLiteralInput::etf(&nested),
+                    ModuleLiteralInput::etf(&sibling),
+                ],
+                activation_identity(),
+                resolve_atom,
+            )
+            .unwrap();
+        let hamts = cohort
+            .state
+            .hamts
+            .as_ref()
+            .expect("both large maps retain one activation HAMT cohort");
+
+        assert_eq!(hamts.stores().len(), 2);
+        for store in hamts.stores() {
+            assert!(cohort.state.semantic.shares_store_for_test(store));
+        }
     }
 }

@@ -341,7 +341,6 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
         "one private resident Fun projector remains"
     );
     let authorized_resident_fun_projections = [
-        "let fun = owner\n                                .project_fun_descriptor(qualified)",
         "let fun = self\n                        .owner\n                        .project_fun_descriptor(reference)",
         "DescriptorRecordKind::ResidentFun => self\n                    .owner\n                    .project_fun_descriptor(reference)",
     ];
@@ -357,7 +356,7 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
             .matches(".project_fun_descriptor(")
             .count(),
         authorized_resident_fun_projections.len(),
-        "only semantic discovery, header observation, and field observation project resident Fun state"
+        "only semantic header and field observation project resident Fun state"
     );
     assert!(storage.contains(
         "DescriptorRecordKind::ResidentFun => Err(\n                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection"
@@ -546,8 +545,9 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
     );
     assert!(
         structural.contains(
-            "ObjectKind::HamtMap if payload.len() % 2 == 0 => FragmentObjectShape::HamtMap"
-        )
+            "ObjectKind::HamtMap\n            if fragment_persistent_map_payload(payload, offset).is_ok()\n                || payload.len() % 2 == 0"
+        ),
+        "HAMT shape admission accepts one sealed Store payload or a topology-neutral raw pair carrier"
     );
     assert!(planner.contains("FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {"));
     assert!(
@@ -795,13 +795,20 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
     );
     assert_eq!(
         lifecycle.matches("fn joined_magic_projection(").count(),
-        2,
-        "one MagicRef backing join and one heap-copy forwarding seam remain"
+        3,
+        "one MagicRef backing join plus shared-root detachment and heap-copy forwarding seams remain"
     );
     assert_eq!(
         lifecycle.matches(".magic_projection(resolved)").count(),
         1,
         "lifecycle alone joins structural MagicRef projection to its carrier"
+    );
+    assert_eq!(
+        lifecycle
+            .matches("self.fragment.backing.joined_magic_projection(resolved)")
+            .count(),
+        1,
+        "one selected shared-root detachment seam forwards the proven MagicRef join"
     );
     assert_eq!(
         lifecycle
@@ -1111,6 +1118,38 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
             "the private planner must not admit external or magic identity family {forbidden}"
         );
     }
+    let owned_term_visit =
+        fs::read_to_string(manifest.join("src/execution_word/owned_term_visit.rs"))
+            .expect("consuming OwnedTerm visitor source");
+    assert_eq!(
+        owned_term_visit
+            .matches(".clone_external_identity_for_portable(resolved)")
+            .count(),
+        1,
+        "the consuming OwnedTerm visitor has one purpose-specific External identity handoff"
+    );
+    assert_eq!(
+        owned_term_visit
+            .matches("B5ExternalIdentityHandoff::")
+            .count(),
+        3,
+        "the consuming visitor handles Ref, Port, and Pid handoffs exhaustively"
+    );
+    for (projection, expected) in [
+        (".identity_projection(", 1),
+        (".fun_projection(", 1),
+        (".native_record_projection(", 1),
+        (".structural_map_projection(", 2),
+        (".joined_magic_projection(", 1),
+        (".joined_binary_semantic_view(", 1),
+        (".materialize(owner.vm())", 2),
+    ] {
+        assert_eq!(
+            owned_term_visit.matches(projection).count(),
+            expected,
+            "the consuming OwnedTerm visitor owns the exact {projection} projection census"
+        );
+    }
 
     let mut sources = Vec::new();
     for entry in fs::read_dir(workspace.join("crates")).expect("workspace crates") {
@@ -1129,6 +1168,7 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
         if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
             && source_path
                 != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+            && source_path != manifest.join("src/execution_word/owned_term_visit.rs")
         {
             for caller in [
                 ".has_joined_external_identity(",
@@ -1192,6 +1232,7 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
             && source_path
                 != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
             && source_path != manifest.join("src/execution_word/persistent_map_store.rs")
+            && source_path != manifest.join("src/execution_word/owned_term_visit.rs")
         {
             assert!(
                 !source.contains(".identity_projection("),
@@ -1213,6 +1254,7 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
             && source_path
                 != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
             && source_path != manifest.join("src/execution_word/persistent_map_store.rs")
+            && source_path != manifest.join("src/execution_word/owned_term_visit.rs")
         {
             assert!(
                 !source.contains(".native_record_projection("),
@@ -1233,6 +1275,7 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
         if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
             && source_path != manifest.join("src/execution_word/persistent_map.rs")
             && source_path != manifest.join("src/execution_word/persistent_map_store.rs")
+            && source_path != manifest.join("src/execution_word/owned_term_visit.rs")
         {
             assert!(
                 !source.contains(".joined_binary_semantic_view("),
@@ -1253,6 +1296,7 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
         if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
             && source_path
                 != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+            && source_path != manifest.join("src/execution_word/owned_term_visit.rs")
         {
             assert!(
                 !source.contains(".joined_magic_projection("),
@@ -1351,6 +1395,7 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
             );
         } else if source_path
             != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+            && source_path != manifest.join("src/execution_word/owned_term_visit.rs")
         {
             assert!(
                 !source.contains(".materialize("),

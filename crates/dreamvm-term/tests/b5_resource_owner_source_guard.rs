@@ -131,8 +131,8 @@ fn b5_resource_owner_stays_private_and_has_only_selected_consumers() {
         production
             .matches(".cast::<ResidentResourceDescriptor>()")
             .count(),
-        5,
-        "validation, projection, relocation, write, and retirement share one concrete record"
+        6,
+        "validation, projection, relocation, selected detachment, write, and retirement share one concrete record"
     );
 
     for forbidden in [
@@ -143,7 +143,6 @@ fn b5_resource_owner_stays_private_and_has_only_selected_consumers() {
         "force_close",
         ".resource.close(",
         "ExternalManifest",
-        "FragmentObjectShape::Resource",
         "Term::Resource",
     ] {
         assert!(
@@ -151,6 +150,20 @@ fn b5_resource_owner_stays_private_and_has_only_selected_consumers() {
             "the selected private resource owner must not gain {forbidden} authority"
         );
     }
+    assert_eq!(
+        production
+            .matches("shape: FragmentObjectShape::Resource,")
+            .count(),
+        1,
+        "selected detachment has one purpose-specific Resource shape plan"
+    );
+    assert_eq!(
+        production
+            .matches("(FragmentObjectShape::Resource, DescriptorRecordKind::ResidentResource) =>")
+            .count(),
+        1,
+        "selected detachment writes one purpose-specific Resource Fragment record"
+    );
     for symbol in ["ResidentResourceDescriptor", "ContainedResourceDescriptor"] {
         assert!(
             !library.contains(symbol),

@@ -25,6 +25,9 @@ mod persistent_map;
 )]
 mod persistent_map_store;
 mod region_set;
+
+pub(in crate::execution_word) use region_set::prepare_activated_module_literal_hamt_cohort;
+pub(in crate::execution_word) use term_domain::PreparedActivatedModuleLiteralHamtCohort;
 mod structural_fragment;
 pub(crate) mod term_domain;
 
@@ -32,6 +35,29 @@ use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use std::rc::Rc;
+
+/// Allocation-free semantic family projected by one lexical term authority.
+///
+/// The classification contains only BEAM-visible scalar facts. It exposes no
+/// execution word, owner coordinate, Fragment root, Store, or backing handle.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LexicalTermClass {
+    Integer,
+    Float,
+    Atom,
+    Nil,
+    Reference,
+    Function,
+    Port,
+    Pid,
+    Tuple { arity: usize },
+    NativeRecord { fields: usize },
+    Map { pairs: usize },
+    ListCell,
+    Resource,
+    Binary { bit_len: u64 },
+}
 
 pub use fragment_lifecycle::{
     DetachedTerm, FragmentBuildRejection, FragmentLifecycleSnapshot, FragmentOwnerGeneration,
@@ -61,13 +87,17 @@ pub use persistent_map::{
 pub use region_set::{
     BuiltTerm, ModuleLiteralTermBuildPreparationRejection, OwnedBinaryBytes, OwnedBitstringBytes,
     OwnedBitstringBytesRejection, OwnedTermTermBuildPreparationRejection,
-    PreparedModuleLiteralTermBuild, PreparedOwnedTermTermBuild, PreparedTermBuild,
-    PreparedTermBuildPlan, RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
-    RegionSetCollectionCommit, RegionSetCollectionKind, RegionSetCollectionRejection,
-    RegionSetCollectionReport, RegionSetDetachedMailboxCohort,
-    RegionSetDetachedMailboxInstallCommit, RegionSetDetachedMessageCommit,
-    RegionSetDetachedTermDetachRejection, RegionSetDetachedTermInstallCommit,
-    RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
+    PreparedLexicalSemanticOperandRef, PreparedLexicalSemanticPurpose,
+    PreparedLexicalSemanticResult, PreparedLexicalSemanticWorkspace,
+    PreparedLexicalSemanticWorkspaceFailure, PreparedLexicalSemanticWorkspaceProgress,
+    PreparedLexicalSemanticWorkspaceRejection, PreparedModuleLiteralTermBuild,
+    PreparedOwnedTermTermBuild, PreparedTermBuild, PreparedTermBuildPlan, RegionRootLocus,
+    RegionRootScanIdentity, RegionRootValidationRejection, RegionSetCollectionCommit,
+    RegionSetCollectionKind, RegionSetCollectionRejection, RegionSetCollectionReport,
+    RegionSetDetachedMailboxCohort, RegionSetDetachedMailboxInstallCommit,
+    RegionSetDetachedMessageCommit, RegionSetDetachedTermDetachRejection,
+    RegionSetDetachedTermInstallCommit, RegionSetFragmentDetachCommit,
+    RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
     RegionSetFragmentInstallCommit, RegionSetFragmentInstallFailure,
     RegionSetFragmentInstallRejection, RegionSetFragmentInstallReport,
     RegionSetFragmentInstallVHeapBase, RegionSetListItem, RegionSetListVisit,
@@ -92,10 +122,10 @@ pub use structural_fragment::{
     ValidatedFragmentStorageProof,
 };
 pub use term_domain::{
-    ActivatedModuleLiteralCohort, ActivatedModuleLiteralValue, ActivatedModuleLiteralValues,
-    ModuleLiteralActivationRejection, ModuleLiteralAtomResolver, ModuleLiteralInput,
-    ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
-    ModuleLiteralValuePreparationRejection, PreparedModuleLiteralValue,
+    ActivatedModuleLiteralCohort, ActivatedModuleLiteralRole, ActivatedModuleLiteralSelection,
+    ActivatedModuleLiteralSemanticCapability, ActivatedModuleLiteralTermRef,
+    ModuleLiteralActivationIdentity, ModuleLiteralActivationRejection, ModuleLiteralAtomResolver,
+    ModuleLiteralInput, ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
     PreparedModuleLiteralValueBatch, RegionOwnerGeneration, RustPanicReasonBuildRejection,
     SchedulerTermLease, SchedulerTermLeaseRejection, TermDomainClockRejection,
     TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationPhase, TermScopeEpoch,

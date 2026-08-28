@@ -55,11 +55,12 @@ use super::structural_fragment::{
 };
 use super::{
     DecodedFragmentStorageWord, FragmentObjectShape, FragmentStorageWord, FragmentStorageWordError,
-    ObjectKind, SMALL_MAX, SMALL_MIN, UniqueFragmentIdentity,
+    LexicalTermClass, ObjectKind, SMALL_MAX, SMALL_MIN, UniqueFragmentIdentity,
 };
 
 mod semantic_kernel;
 pub(in crate::execution_word) use semantic_kernel::SemanticEquality;
+pub(in crate::execution_word) use semantic_kernel::scalar_equal_with;
 #[cfg(test)]
 use semantic_kernel::semantic_equal_with;
 
@@ -560,7 +561,7 @@ pub(super) struct SemanticWorkspaceBudget {
 }
 
 impl SemanticWorkspaceBudget {
-    fn new(configured_known_payload_bytes: usize) -> Self {
+    pub(super) fn new(configured_known_payload_bytes: usize) -> Self {
         Self {
             live_known_payload_bytes: Cell::new(0),
             peak_known_payload_bytes: Cell::new(0),
@@ -1178,6 +1179,14 @@ impl<'source> CanonicalBigInt<'source> {
             Self::NumBigInt(value) => value.iter_u64_digits().len(),
             Self::Fragment { limbs, .. } => limbs.len(),
             Self::Borrowed { limbs, .. } => limbs.len(),
+        }
+    }
+
+    pub(super) fn limb(self, index: usize) -> Option<u64> {
+        match self {
+            Self::NumBigInt(value) => value.iter_u64_digits().nth(index),
+            Self::Fragment { limbs, .. } => limbs.get(index),
+            Self::Borrowed { limbs, .. } => limbs.get(index).copied(),
         }
     }
 }
@@ -2132,6 +2141,95 @@ pub(super) trait ExactMapKeySemanticSource {
         object: Self::Object,
         index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection>;
+}
+
+impl<Source> ExactMapKeySemanticSource for &Source
+where
+    Source: ExactMapKeySemanticSource,
+{
+    type Object = Source::Object;
+
+    fn semantic_workspace_budget(&self) -> Option<&SemanticWorkspaceBudget> {
+        Source::semantic_workspace_budget(self)
+    }
+
+    fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        Source::root_value(self)
+    }
+
+    fn object_header(
+        &self,
+        object: Self::Object,
+    ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+        Source::object_header(self, object)
+    }
+
+    fn native_record_field_name(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<&str, PersistentMapRejection> {
+        Source::native_record_field_name(self, object, index)
+    }
+
+    fn object_field_value(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        Source::object_field_value(self, object, index)
+    }
+}
+
+pub(super) fn lexical_term_class<Source>(
+    source: &Source,
+) -> Result<LexicalTermClass, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    Ok(match source.root_value()? {
+        SemanticValue::Scalar(scalar) => match scalar {
+            SemanticScalar::Small(_) | SemanticScalar::BigInt(_) => LexicalTermClass::Integer,
+            SemanticScalar::Float(_) => LexicalTermClass::Float,
+            SemanticScalar::Atom(_) => LexicalTermClass::Atom,
+            SemanticScalar::LocalIdentity(identity) => match identity {
+                SemanticLocalIdentity::Ref { .. } => LexicalTermClass::Reference,
+                SemanticLocalIdentity::Port { .. } => LexicalTermClass::Port,
+                SemanticLocalIdentity::Pid { .. } => LexicalTermClass::Pid,
+            },
+            SemanticScalar::ExternalIdentity(identity) => match identity.kind() {
+                ObjectKind::Ref => LexicalTermClass::Reference,
+                ObjectKind::Port => LexicalTermClass::Port,
+                ObjectKind::Pid => LexicalTermClass::Pid,
+                _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+            },
+            SemanticScalar::CanonicalIdentity(identity) => match identity.value {
+                SemanticLocalIdentity::Ref { .. } => LexicalTermClass::Reference,
+                SemanticLocalIdentity::Port { .. } => LexicalTermClass::Port,
+                SemanticLocalIdentity::Pid { .. } => LexicalTermClass::Pid,
+            },
+            SemanticScalar::Resource(_) => LexicalTermClass::Resource,
+            SemanticScalar::Binary(binary) => LexicalTermClass::Binary {
+                bit_len: binary.bit_len(),
+            },
+            SemanticScalar::Nil => LexicalTermClass::Nil,
+        },
+        SemanticValue::Object(object) => match source.object_header(object)? {
+            SemanticObjectHeader::FunLocal { .. } | SemanticObjectHeader::FunExternal { .. } => {
+                LexicalTermClass::Function
+            }
+            SemanticObjectHeader::Tuple { arity } => LexicalTermClass::Tuple { arity },
+            SemanticObjectHeader::NativeRecord { field_count, .. } => {
+                LexicalTermClass::NativeRecord {
+                    fields: field_count,
+                }
+            }
+            SemanticObjectHeader::Cons => LexicalTermClass::ListCell,
+            SemanticObjectHeader::Map { pair_count, .. } => {
+                LexicalTermClass::Map { pairs: pair_count }
+            }
+        },
+    })
 }
 
 fn immediate_value<Object>(immediate: &PortableImmediate) -> SemanticValue<'_, Object> {
@@ -3247,6 +3345,8 @@ struct PreparedSemanticSource<'source> {
     fragment_edge_indices: &'source SemanticTable<UniqueFragmentIdentity, usize>,
     fragment_owner_schedule_indices: &'source [Option<usize>],
     fragment_schedules: &'source [CanonicalFragmentMapSchedule],
+    fragment_map_store_overrides:
+        &'source SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>,
     nested_stores: &'source [PersistentNestedStoreEdge],
     nested_store_indices: &'source SemanticTable<PersistentNestedStoreIdentity, usize>,
     nested_orders: &'source [Option<NestedMapOrder>],
@@ -3293,6 +3393,15 @@ impl<'source> PreparedSemanticSource<'source> {
             object.shape(),
             FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
         ) {
+            if let Some(store) = self
+                .fragment_map_store_overrides
+                .get(&(owner, object))
+                .copied()
+            {
+                return Ok(SemanticValue::Object(PreparedSemanticObject::Map(
+                    SemanticMapLocation::Store(store),
+                )));
+            }
             let map = self
                 .fragment_plan(owner)?
                 .map_index(object)
@@ -5124,6 +5233,8 @@ struct PersistentSemanticWorkspace {
     fragment_owner_schedule_indices: Vec<Option<usize>>,
     fragment_schedules: Vec<CanonicalFragmentMapSchedule>,
     fragment_schedule_indices: SemanticTable<UniqueFragmentIdentity, Option<usize>>,
+    fragment_map_store_overrides:
+        SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>,
     fragment_signature_identities: Vec<UniqueFragmentIdentity>,
     fragment_edge_clone_operations: u64,
     fragment_edge_peak: usize,
@@ -5183,6 +5294,7 @@ impl Default for PersistentSemanticWorkspace {
             fragment_owner_schedule_indices: Vec::new(),
             fragment_schedules: Vec::new(),
             fragment_schedule_indices: SemanticTable::default(),
+            fragment_map_store_overrides: SemanticTable::default(),
             fragment_signature_identities: Vec::new(),
             fragment_edge_clone_operations: 0,
             fragment_edge_peak: 0,
@@ -5209,23 +5321,58 @@ impl Default for PersistentSemanticWorkspace {
     }
 }
 
-/// Capped operation-scoped semantic plan for live HAMT descriptor roots.
+/// Immutable semantic plan retained beside activated or resident HAMT Stores.
 ///
-/// The forest owns only temporary Store edges and canonical map-order scratch.
-/// It exposes the same narrowed semantic source consumed by the detached Store
-/// kernel and cannot publish or mutate a Store.
+/// One forest owns the exact Store cohort edges, canonical map order, and a
+/// deduplicated topology census prepared before its descriptor can publish.
+/// It exposes only the narrowed typed semantic source and cannot publish or
+/// mutate a Store.
 pub(super) struct PersistentSemanticForest {
     roots: Box<[PersistentRoot]>,
+    cohort_census: PersistentSemanticRootCensus,
     workspace: PersistentSemanticWorkspace,
+    retained_store_arc_edges: usize,
     retained_known_payload_bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PersistentSemanticRootCensus {
+    pub(super) objects: usize,
+    pub(super) fields: usize,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct PersistentSemanticForestRoot<'forest> {
     forest: &'forest PersistentSemanticForest,
     root: usize,
 }
 
 impl PersistentSemanticForest {
+    pub(super) fn from_module_literal_roots(
+        roots: Vec<PersistentRoot>,
+        stores: &[Arc<PersistentMapStore>],
+    ) -> Result<Self, PersistentMapRejection> {
+        let budget = SemanticWorkspaceBudget::new(usize::MAX);
+        let preparation_scratch = budget.scratch();
+        Self::finish_roots(roots, Some(stores), &budget, preparation_scratch)
+    }
+
+    pub(super) fn from_store_cohort(
+        stores: &[Arc<PersistentMapStore>],
+    ) -> Result<Self, PersistentMapRejection> {
+        let mut cohort = Vec::new();
+        cohort
+            .try_reserve_exact(stores.len())
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "activated semantic Store cohort",
+            })?;
+        for store in stores {
+            cohort.push(Arc::clone(store));
+        }
+        let budget = SemanticWorkspaceBudget::new(usize::MAX);
+        Self::from_stores(cohort, &budget)
+    }
+
     pub(super) fn from_stores(
         stores: Vec<Arc<PersistentMapStore>>,
         budget: &SemanticWorkspaceBudget,
@@ -5241,6 +5388,29 @@ impl PersistentSemanticForest {
         roots.extend(stores.into_iter().map(|store| {
             PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(store))
         }));
+        Self::finish_roots(roots, None, budget, preparation_scratch)
+    }
+
+    pub(super) fn from_store(
+        store: Arc<PersistentMapStore>,
+    ) -> Result<Self, PersistentMapRejection> {
+        let budget = SemanticWorkspaceBudget::new(usize::MAX);
+        let mut stores = Vec::new();
+        stores
+            .try_reserve_exact(1)
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "semantic Store root",
+            })?;
+        stores.push(store);
+        Self::from_stores(stores, &budget)
+    }
+
+    fn finish_roots(
+        roots: Vec<PersistentRoot>,
+        module_literal_stores: Option<&[Arc<PersistentMapStore>]>,
+        budget: &SemanticWorkspaceBudget,
+        mut preparation_scratch: SemanticWorkspaceScratchBudget<'_>,
+    ) -> Result<Self, PersistentMapRejection> {
         let roots =
             finish_semantic_exact_box(roots, "live semantic Store roots box", Some(budget))?;
         let mut root_refs = Vec::new();
@@ -5252,24 +5422,103 @@ impl PersistentSemanticForest {
         )?;
         root_refs.extend(roots.iter());
         let mut workspace = PersistentSemanticWorkspace::default();
+        if let Some(stores) = module_literal_stores {
+            workspace.prepare_module_literal_store_overrides(&root_refs, stores, Some(budget))?;
+        }
         workspace.prepare_nested_maps(&root_refs, Some(budget))?;
+        let mut census_stack = Vec::new();
+        preparation_scratch.reserve_vec(
+            &mut census_stack,
+            roots.len(),
+            true,
+            "live semantic cohort census roots",
+        )?;
+        for root in roots.iter() {
+            let source = workspace.prepared_source(root)?;
+            if let SemanticValue::Object(object) = source.root_value_borrowed()? {
+                census_stack.push(object);
+            }
+        }
+        let mut census_seen = HashSet::new();
+        let mut cohort_census = PersistentSemanticRootCensus {
+            objects: 0,
+            fields: 0,
+        };
+        while let Some(object) = census_stack.pop() {
+            preparation_scratch.reserve_set(
+                &mut census_seen,
+                1,
+                "live semantic cohort census objects",
+            )?;
+            if !census_seen.insert(object) {
+                continue;
+            }
+            cohort_census.objects = cohort_census
+                .objects
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let source = workspace.prepared_source(
+                roots
+                    .first()
+                    .ok_or(PersistentMapRejection::InvalidFragmentRoot)?,
+            )?;
+            let field_count = source.object_header_borrowed(object)?.value_count();
+            cohort_census.fields = cohort_census
+                .fields
+                .checked_add(field_count)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            preparation_scratch.reserve_vec(
+                &mut census_stack,
+                field_count,
+                false,
+                "live semantic cohort census children",
+            )?;
+            for field in 0..field_count {
+                if let SemanticValue::Object(child) =
+                    source.object_field_value_borrowed(object, field)?
+                {
+                    census_stack.push(child);
+                }
+            }
+        }
         let workspace_known_payload_bytes = workspace.bulk_latched_known_payload_bytes()?;
+        let retained_store_arc_edges = roots
+            .iter()
+            .filter(|root| root.is_nested_map())
+            .count()
+            .checked_add(workspace.nested_stores.len())
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
         let retained_known_payload_bytes = roots
             .len()
             .checked_mul(size_of::<PersistentRoot>())
             .and_then(|roots| roots.checked_add(workspace_known_payload_bytes))
+            .and_then(|bytes| bytes.checked_add(size_of::<PersistentSemanticRootCensus>()))
             .ok_or(PersistentMapRejection::CounterOverflow)?;
         preparation_scratch.retain_known_payload_bytes(retained_known_payload_bytes)?;
         drop(preparation_scratch);
         Ok(Self {
             roots,
+            cohort_census,
             workspace,
+            retained_store_arc_edges,
             retained_known_payload_bytes,
         })
     }
 
     pub(super) fn retained_known_payload_bytes(&self) -> usize {
         self.retained_known_payload_bytes
+    }
+
+    pub(super) fn retained_store_arc_edges(&self) -> usize {
+        self.retained_store_arc_edges
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_store_for_test(&self, expected: &Arc<PersistentMapStore>) -> bool {
+        self.workspace
+            .nested_stores
+            .iter()
+            .any(|edge| Arc::ptr_eq(&edge.0, expected))
     }
 
     pub(super) fn root(
@@ -5283,6 +5532,17 @@ impl PersistentSemanticForest {
             forest: self,
             root: index,
         })
+    }
+
+    pub(super) const fn cohort_census(&self) -> PersistentSemanticRootCensus {
+        self.cohort_census
+    }
+
+    pub(super) fn validate_root(&self, index: usize) -> Result<(), PersistentMapRejection> {
+        self.roots
+            .get(index)
+            .ok_or(PersistentMapRejection::InvalidFragmentRoot)?;
+        Ok(())
     }
 
     fn source_for(
@@ -5625,6 +5885,84 @@ impl PersistentSemanticWorkspace {
         Ok(Some((owner, resolved)))
     }
 
+    fn prepare_module_literal_store_overrides(
+        &mut self,
+        roots: &[&PersistentRoot],
+        stores: &[Arc<PersistentMapStore>],
+        budget: Option<&SemanticWorkspaceBudget>,
+    ) -> Result<(), PersistentMapRejection> {
+        for root in roots {
+            self.register_fragment_root(root, budget)?;
+        }
+        if stores.is_empty() {
+            return Ok(());
+        }
+        if self.fragment_edges.len() != 1 {
+            return Err(PersistentMapRejection::InvalidHamtInvariant {
+                message: "activated module semantic roots must share one Fragment backing",
+            });
+        }
+        let owner = SemanticFragmentOwnerLocus(0);
+        let mut loci = Vec::new();
+        Self::reserve_vec(
+            &mut loci,
+            stores.len(),
+            true,
+            "activated semantic HAMT lineage loci",
+            budget,
+        )?;
+        {
+            let lineage = self.fragment_edges[0]
+                .module_literal_map_lineage()
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "activated module HAMT stores require retained map lineage",
+                })?;
+            if lineage.large_postorder().len() != stores.len() {
+                return Err(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "activated module HAMT Store cohort differs from lineage",
+                });
+            }
+            for state_index in 0..stores.len() {
+                loci.push(
+                    lineage
+                        .large_map(state_index)
+                        .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                            message: "activated module HAMT state has no lineage locus",
+                        })?
+                        .0,
+                );
+            }
+        }
+        Self::reserve_table(
+            &mut self.fragment_map_store_overrides,
+            stores.len(),
+            self.allow_growth,
+            "activated semantic Fragment map Store overrides",
+            budget,
+        )?;
+        for (locus, store) in loci.into_iter().zip(stores) {
+            let edge = PersistentNestedStoreEdge::from_shared(Arc::clone(store));
+            let simultaneous = self
+                .nested_stores
+                .len()
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            self.record_nested_edge_clone(simultaneous)?;
+            let store = self.register_nested_edge(edge, budget)?;
+            if self
+                .fragment_map_store_overrides
+                .insert((owner, locus), store)
+                .is_some()
+            {
+                return Err(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "activated module HAMT locus was registered twice",
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn prepared_source<'source>(
         &'source self,
         root: &'source PersistentRoot,
@@ -5665,6 +6003,7 @@ impl PersistentSemanticWorkspace {
             fragment_edge_indices: &self.fragment_edge_indices,
             fragment_owner_schedule_indices: &self.fragment_owner_schedule_indices,
             fragment_schedules: &self.fragment_schedules,
+            fragment_map_store_overrides: &self.fragment_map_store_overrides,
             nested_stores: &self.nested_stores,
             nested_store_indices: &self.nested_store_indices,
             nested_orders: &self.nested_orders,
@@ -5735,6 +6074,10 @@ impl PersistentSemanticWorkspace {
             (
                 self.fragment_owner_schedule_indices.capacity(),
                 size_of::<Option<usize>>(),
+            ),
+            (
+                self.fragment_map_store_overrides.capacity(),
+                size_of::<((SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize)>(),
             ),
             (
                 self.fragment_signature_identities.capacity(),
@@ -6253,6 +6596,7 @@ impl PersistentSemanticWorkspace {
         self.fragment_edges.clear();
         self.fragment_edge_indices.clear();
         self.fragment_owner_schedule_indices.clear();
+        self.fragment_map_store_overrides.clear();
         self.fragment_edge_clone_operations = 0;
         self.fragment_edge_peak = 0;
         self.fragment_schedule_builder_peak = 0;
@@ -23298,6 +23642,19 @@ mod tests {
         assert!(report.rss_bytes.is_none());
         let unique_only = observe_module_literal_hamt_stores([&left, &right]).unwrap();
         assert_eq!(unique_only, report);
+
+        let forest = PersistentSemanticForest::from_store_cohort(&stores).unwrap();
+        assert_eq!(
+            forest.cohort_census(),
+            PersistentSemanticRootCensus {
+                objects: 3,
+                fields: 6,
+            }
+        );
+        for root in 0..stores.len() {
+            forest.validate_root(root).unwrap();
+        }
+        assert_eq!(forest.retained_store_arc_edges(), 7);
     }
 
     #[test]

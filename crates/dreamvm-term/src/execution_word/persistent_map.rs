@@ -278,6 +278,16 @@ impl PersistentFragmentSemanticEdge {
         self.owner.projection().map(|(backing, _)| backing)
     }
 
+    pub(super) fn module_literal_map_lineage(
+        &self,
+    ) -> Result<
+        Option<&super::persistent_map_store::ModuleLiteralMapLineage>,
+        RootResolutionRejection,
+    > {
+        self.owner.projection()?;
+        Ok(self.owner.module_literal_map_lineage())
+    }
+
     pub(super) fn joined_resource_identity(
         &self,
         resolved: ResolvedFragmentRoot,

@@ -14,15 +14,15 @@
 mod module_literal;
 
 pub use module_literal::{
-    ActivatedModuleLiteralCohort, ActivatedModuleLiteralValue, ActivatedModuleLiteralValues,
-    ModuleLiteralActivationRejection, ModuleLiteralAtomResolver, ModuleLiteralInput,
-    ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
-    ModuleLiteralValuePreparationRejection, PreparedModuleLiteralValue,
+    ActivatedModuleLiteralCohort, ActivatedModuleLiteralRole, ActivatedModuleLiteralSelection,
+    ActivatedModuleLiteralSemanticCapability, ActivatedModuleLiteralTermRef,
+    ModuleLiteralActivationIdentity, ModuleLiteralActivationRejection, ModuleLiteralAtomResolver,
+    ModuleLiteralInput, ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
     PreparedModuleLiteralValueBatch,
 };
 pub(in crate::execution_word) use module_literal::{
-    ActivatedModuleLiteralInline, PreparedModuleLiteralValueBatchRole,
-    PreparedModuleLiteralValueStorage,
+    ActivatedModuleLiteralHamtCohort, ActivatedModuleLiteralInline,
+    PreparedActivatedModuleLiteralHamtCohort, PreparedModuleLiteralValueBatchRole,
 };
 
 use core::marker::PhantomData;
@@ -267,11 +267,13 @@ impl RegionOwnerGeneration {
     }
 }
 
-/// Nonzero identity of one projection, collection, or publication scope.
+/// Nonzero owner-local publication revision.
 ///
-/// This clock is distinct from [`RegionOwnerGeneration`] and from every
-/// attachment slot generation. Exhaustion refuses a new scope rather than
-/// wrapping into stale authority.
+/// The globally unique [`RegionOwnerGeneration`] qualifies this local
+/// revision, so stopped replacements advance it without consulting a
+/// VM-global clock. It is distinct from every attachment slot generation.
+/// Exhaustion refuses a new publication rather than wrapping into stale
+/// authority.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TermScopeEpoch(NonZeroU64);
@@ -302,7 +304,7 @@ pub struct TermDomainLifecycleSnapshot {
     pub active_leases: u64,
     /// RegionSet-owner generations issued by the distinct owner clock.
     pub region_owner_generations_issued: u64,
-    /// Term-scope epochs issued by the distinct scope clock.
+    /// Initial term-scope epochs issued while owners are admitted.
     pub term_scope_epochs_issued: u64,
     /// Open-to-closing transitions. This is at most one.
     pub close_transitions: u64,
@@ -1120,6 +1122,12 @@ impl PublicationTargetReceipt {
         self.epoch
     }
 
+    pub(super) fn same_publication(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.domain, &other.domain)
+            && self.generation == other.generation
+            && self.epoch == other.epoch
+    }
+
     #[cfg(test)]
     pub(super) fn domain_strong_count(&self) -> usize {
         self.domain.strong_count()
@@ -1308,21 +1316,96 @@ impl PublicationTargetMarker {
         Ok(())
     }
 
-    /// Duplicate only the cold marker ownership needed by a stopped RegionSet
-    /// relocation candidate.
+    /// Prove that this stopped candidate is the exact next publication.
+    ///
+    /// Fragment transit is bound to the still-published source marker. The
+    /// unreachable candidate deliberately carries the next owner-local
+    /// revision, so candidate validation accepts only that one successor and
+    /// does not serialize independent owners on the term-domain control lock.
+    pub(super) fn validate_stopped_replacement_destination(
+        &self,
+        destination: &FragmentHeapCopyDestination,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), FragmentHeapCopyBindingRejection> {
+        let own_domain = Arc::downgrade(&lease.state);
+        if !Weak::ptr_eq(&self.domain, &own_domain)
+            || !Weak::ptr_eq(&self.domain, &destination.domain)
+        {
+            return Err(FragmentHeapCopyBindingRejection::DomainMismatch);
+        }
+        if !lease.state.vm.same_vm(&destination.vm) {
+            return Err(FragmentHeapCopyBindingRejection::VmMismatch);
+        }
+        if !lease.state.vm.accepts_fragment_publication() {
+            return Err(FragmentHeapCopyBindingRejection::VmTerminal);
+        }
+        if self.generation != destination.generation {
+            return Err(FragmentHeapCopyBindingRejection::OwnerGenerationMismatch);
+        }
+        let next_epoch = destination
+            .epoch
+            .0
+            .get()
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(FragmentHeapCopyBindingRejection::ScopeEpochExhausted)?;
+        if self.epoch != TermScopeEpoch(next_epoch) {
+            return Err(FragmentHeapCopyBindingRejection::ScopeEpochMismatch);
+        }
+        Ok(())
+    }
+
+    /// Mint the next marker for a stopped RegionSet replacement candidate.
     ///
     /// The candidate remains unreachable while both markers exist. A failed
     /// preparation drops this clone and leaves the original target unchanged;
     /// a successful one-pointer publication retires the original allocation
-    /// immediately afterward. The owner and scope identities therefore do not
-    /// advance merely because physical storage moved.
-    pub(super) fn clone_for_stopped_relocation(&self) -> Self {
-        Self {
+    /// immediately afterward. The owner generation remains stable, while the
+    /// scope epoch advances without wrapping so owner-relative semantic loci
+    /// cannot survive a successful physical replacement.
+    pub(super) fn next_for_stopped_relocation(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<Self, TermDomainClockRejection> {
+        let own_domain = Arc::downgrade(&lease.state);
+        if !Weak::ptr_eq(&self.domain, &own_domain) {
+            return Err(TermDomainClockRejection::DomainMismatch);
+        }
+        if !lease.state.vm.accepts_fragment_publication() {
+            return Err(TermDomainClockRejection::VmIdentityTerminal);
+        }
+        let epoch = self
+            .epoch
+            .0
+            .get()
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(TermDomainClockRejection::TermScopeEpochExhausted)?;
+        Ok(Self {
             domain: self.domain.clone(),
             generation: self.generation,
-            epoch: self.epoch,
+            epoch: TermScopeEpoch(epoch),
             _not_sync: PhantomData,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn next_for_stopped_relocation_for_test(
+        &self,
+    ) -> Result<Self, TermDomainClockRejection> {
+        let epoch = self
+            .epoch
+            .0
+            .get()
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(TermDomainClockRejection::TermScopeEpochExhausted)?;
+        Ok(Self {
+            domain: self.domain.clone(),
+            generation: self.generation,
+            epoch: TermScopeEpoch(epoch),
+            _not_sync: PhantomData,
+        })
     }
 
     /// Whether this live marker belongs to the exact VM semantic domain.
@@ -1351,6 +1434,20 @@ impl PublicationTargetMarker {
         })
     }
 
+    pub(super) fn root_scan_stamp_for_vm(
+        &self,
+        vm: &VmIdentityDomain,
+    ) -> Result<PublicationTargetReceipt, TermDomainClockRejection> {
+        if !self.belongs_to_vm(vm) {
+            return Err(TermDomainClockRejection::DomainMismatch);
+        }
+        Ok(PublicationTargetReceipt {
+            domain: self.domain.clone(),
+            generation: self.generation,
+            epoch: self.epoch,
+        })
+    }
+
     pub(super) fn advance_scope_epoch(
         &mut self,
         lease: &SchedulerTermLease,
@@ -1359,24 +1456,16 @@ impl PublicationTargetMarker {
         if !Weak::ptr_eq(&self.domain, &own_domain) {
             return Err(TermDomainClockRejection::DomainMismatch);
         }
-        let mut control = lease.state.lock_control();
-        match control.phase {
-            TermPublicationPhase::Open => {}
-            TermPublicationPhase::Closing => return Err(TermDomainClockRejection::Closing),
-            TermPublicationPhase::Terminal => return Err(TermDomainClockRejection::Terminal),
-        }
         if !lease.state.vm.accepts_fragment_publication() {
             return Err(TermDomainClockRejection::VmIdentityTerminal);
         }
-        let Some(issued) = control.term_scope_epochs_issued.checked_add(1) else {
-            return Err(TermDomainClockRejection::TermScopeEpochExhausted);
-        };
-        let mut scope_clock = control.term_scope_epoch;
-        let epoch = scope_clock
-            .issue()
+        let epoch = self
+            .epoch
+            .0
+            .get()
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
             .ok_or(TermDomainClockRejection::TermScopeEpochExhausted)?;
-        control.term_scope_epoch = scope_clock;
-        control.term_scope_epochs_issued = issued;
         self.epoch = TermScopeEpoch(epoch);
         Ok(self.epoch)
     }

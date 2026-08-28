@@ -19,8 +19,8 @@
 //! capability. The `Attached` location below describes carrier location, not
 //! fragment sharing policy.
 //!
-//! Production telemetry is fixed-size cold-path state: twenty-two `AtomicU64`
-//! fields plus a saturation flag (184 bytes on the supported 64-bit target)
+//! Production telemetry is fixed-size cold-path state: twenty-four `AtomicU64`
+//! fields plus a saturation flag (200 bytes on the supported 64-bit target)
 //! per protocol domain. Acquisition, release, and owner transitions use
 //! relaxed atomics only at manifest lifecycle boundaries. Ordinary direct
 //! process-word projection performs no manifest lookup and no telemetry
@@ -2813,7 +2813,7 @@ mod tests {
     fn production_counter_storage_is_fixed_and_off_word_projection() {
         assert_eq!(
             std::mem::size_of::<DomainCounters>(),
-            22 * std::mem::size_of::<AtomicU64>() + 8
+            24 * std::mem::size_of::<AtomicU64>() + 8
         );
         assert_eq!(
             std::mem::size_of::<ExternalManifestDomain>(),

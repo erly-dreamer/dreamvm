@@ -2,15 +2,45 @@
 
 #![cfg(feature = "term-heap-kernel-migration")]
 
-use core::convert::Infallible;
+use core::{convert::Infallible, num::NonZeroU64};
 
 use dreamvm_gc::{ProcessHeap, Rootset};
 use dreamvm_term::{
-    AtomIndex, ModuleLiteralInput, ModuleLiteralValueBatchPreparationRejection, OwnedBinaryBytes,
+    ActivatedModuleLiteralCohort, ActivatedModuleLiteralSelection, AtomIndex,
+    ModuleLiteralActivationIdentity, ModuleLiteralInput,
+    ModuleLiteralValueBatchPreparationRejection, OwnedBinaryBytes, PreparedModuleLiteralValueBatch,
     PreparedTermBuildPlan, RegionSetFragmentInstallRejection, RegionSetTermRefRejection,
-    TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
+    SchedulerTermLease, TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
 };
 use erly_etf::Term as EtfTerm;
+
+fn activation(generation: u64) -> ModuleLiteralActivationIdentity {
+    ModuleLiteralActivationIdentity::new(
+        NonZeroU64::new(1).unwrap(),
+        NonZeroU64::new(generation).unwrap(),
+    )
+}
+
+fn prepare_roles(
+    cohort: &ActivatedModuleLiteralCohort,
+    roles: &[usize],
+    lease: &SchedulerTermLease,
+) -> PreparedModuleLiteralValueBatch {
+    let selections = roles
+        .iter()
+        .map(|role| {
+            cohort
+                .roles()
+                .get(*role)
+                .and_then(|role| cohort.select_role(role))
+                .expect("dense role belongs to its exact activation")
+        })
+        .collect();
+    ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+        selections, lease,
+    )
+    .unwrap()
+}
 
 #[test]
 fn direct_binary_builder_settles_all_five_vheap_policy_words_once() {
@@ -265,30 +295,39 @@ fn activated_module_literal_batch_preserves_alias_locus_and_hamt_roles() {
                 ModuleLiteralInput::etf(&first_equal),
                 ModuleLiteralInput::etf(&second_equal),
             ],
+            activation(1),
             |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
-    let mut values = tuple_cohort.into_values();
-    let aliased = values.next().unwrap();
-    let equal_distinct_locus = values.next().unwrap();
-    assert!(values.next().is_none());
     let hamt_cohort = lease
-        .activate_module_literal_image(&[ModuleLiteralInput::etf(&hamt)], |atom| {
+        .activate_module_literal_image(&[ModuleLiteralInput::etf(&hamt)], activation(2), |atom| {
             Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
         })
         .unwrap();
-    let hamt = hamt_cohort.into_values().next().unwrap();
+    assert_eq!(tuple_cohort.roles().len(), 2);
+    assert_eq!(hamt_cohort.roles().len(), 1);
+    let tuple_roles = tuple_cohort.roles();
+    let hamt_roles = hamt_cohort.roles();
+    let prepared =
+        ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+            vec![
+                tuple_cohort.select_role(&tuple_roles[0]).unwrap(),
+                tuple_cohort.select_role(&tuple_roles[0]).unwrap(),
+                tuple_cohort.select_role(&tuple_roles[1]).unwrap(),
+                hamt_cohort.select_role(&hamt_roles[0]).unwrap(),
+            ],
+            &lease,
+        )
+        .unwrap();
 
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let policy_before = heap.observation();
     let commit = heap
         .with_term_scope(|mut scope| {
             scope
-                .prepare_same_vm_module_literal_batch_install(
-                    &lease,
-                    vec![aliased.clone(), aliased, equal_distinct_locus, hamt],
-                    |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
-                )
+                .prepare_same_vm_module_literal_batch_install(&lease, prepared, |_admission| {
+                    Ok::<_, Infallible>(Rootset::with_capacity(0))
+                })
                 .unwrap()
                 .install()
         })
@@ -340,54 +379,107 @@ fn activated_module_literal_batch_preserves_alias_locus_and_hamt_roles() {
 }
 
 #[test]
+fn nested_sibling_hamts_reuse_one_activation_cohort_across_aliases() {
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let left = EtfTerm::Map(
+        (0_u8..33)
+            .map(|key| {
+                (
+                    EtfTerm::SmallInteger(key),
+                    EtfTerm::Tuple(vec![EtfTerm::SmallInteger(key + 1)]),
+                )
+            })
+            .collect(),
+    );
+    let right = EtfTerm::Map(
+        (0_u8..33)
+            .rev()
+            .map(|key| {
+                (
+                    EtfTerm::SmallInteger(key),
+                    EtfTerm::Tuple(vec![EtfTerm::SmallInteger(key + 2)]),
+                )
+            })
+            .collect(),
+    );
+    let nested = EtfTerm::Tuple(vec![left, right]);
+    let cohort = lease
+        .activate_module_literal_image(&[ModuleLiteralInput::etf(&nested)], activation(6), |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    let prepared = prepare_roles(&cohort, &[0, 0], &lease);
+
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let commit = heap
+        .with_term_scope(|mut scope| {
+            scope
+                .prepare_same_vm_module_literal_batch_install(&lease, prepared, |_admission| {
+                    Ok::<_, Infallible>(Rootset::with_capacity(0))
+                })
+                .unwrap()
+                .install()
+        })
+        .unwrap();
+    let (built, report, retirement_incident) = commit.into_parts();
+    assert!(!retirement_incident);
+    assert_eq!(report.exported_roots, 1);
+    let mut outputs = heap.with_term_scope(|scope| [scope.nil(); 2]);
+    for (built, output) in built.into_values().zip(outputs.iter_mut()) {
+        built.publish_into(output);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    heap.with_term_scope(|mut scope| {
+        scope
+            .with_term_ref(outputs[0], |root| {
+                assert_eq!(root.tuple_arity().unwrap(), Some(2));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
 fn activated_module_literal_batch_foreign_vm_rejects_before_inventory() {
     let source_vm = VmIdentityDomain::new();
     let source_runtime = VmIdentityRuntimeOwner::new(source_vm);
     let (_source_domain, source_lease) = source_runtime.claim_term_domain_owner().unwrap();
     let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(41)]);
     let source_cohort = source_lease
-        .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
-            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
-        })
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            activation(3),
+            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+        )
         .unwrap();
-    let selected = source_cohort.into_values().next().unwrap();
-    let surviving_source = selected.clone();
-
     let destination_runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
     let (_destination_domain, destination_lease) =
         destination_runtime.claim_term_domain_owner().unwrap();
-    let mut destination = ProcessHeap::new_in_term_domain(&destination_lease).unwrap();
+    let destination = ProcessHeap::new_in_term_domain(&destination_lease).unwrap();
     let policy_before = destination.observation();
-    let mut inventory_called = false;
-    destination.with_term_scope(|mut scope| {
-        let failure = match scope.prepare_same_vm_module_literal_batch_install(
+    let source_role = source_cohort.roles().first().unwrap();
+    let failure =
+        match ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+            vec![source_cohort.select_role(source_role).unwrap()],
             &destination_lease,
-            vec![selected],
-            |_admission| {
-                inventory_called = true;
-                Ok::<_, Infallible>(Rootset::with_capacity(0))
-            },
         ) {
             Ok(_) => panic!("a foreign activated batch must not prepare"),
             Err(failure) => failure,
         };
-        assert!(matches!(
-            failure,
-            dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure::Literal(
-                ModuleLiteralValueBatchPreparationRejection::SourceVmMismatch
-            )
-        ));
-    });
-    assert!(!inventory_called);
+    assert_eq!(
+        failure,
+        ModuleLiteralValueBatchPreparationRejection::SourceVmMismatch
+    );
     assert_eq!(destination.observation(), policy_before);
 
     let mut source_heap = ProcessHeap::new_in_term_domain(&source_lease).unwrap();
+    let surviving_source = prepare_roles(&source_cohort, &[0], &source_lease);
     let committed = source_heap
         .with_term_scope(|mut scope| {
             scope
                 .prepare_same_vm_module_literal_batch_install(
                     &source_lease,
-                    vec![surviving_source],
+                    surviving_source,
                     |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
                 )
                 .unwrap()
@@ -446,11 +538,13 @@ fn fused_module_literal_build_rewrites_complete_roots_and_publishes_once() {
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
     let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(79)]);
     let cohort = lease
-        .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
-            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
-        })
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            activation(4),
+            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+        )
         .unwrap();
-    let selected = cohort.into_values().next().unwrap();
+    let imported = prepare_roles(&cohort, &[0, 0], &lease);
     let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
         let left = builder.existing(roots.get(0).unwrap())?;
         let right = builder.existing(roots.get(1).unwrap())?;
@@ -469,7 +563,7 @@ fn fused_module_literal_build_rewrites_complete_roots_and_publishes_once() {
             scope
                 .prepare_same_vm_module_literal_term_build(
                     &lease,
-                    vec![selected.clone(), selected],
+                    imported,
                     plan,
                     |_| -> Result<AtomIndex, Infallible> { unreachable!() },
                     |_admission| {
@@ -531,12 +625,13 @@ fn fused_module_literal_build_overflow_rolls_back_roots_and_all_vheap_words() {
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
     let literal = EtfTerm::Binary(vec![0x5a; 65]);
     let cohort = lease
-        .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
-            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
-        })
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            activation(5),
+            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+        )
         .unwrap();
-    let selected = cohort.into_values().next().unwrap();
-    let survivor = selected.clone();
+    let imported = prepare_roles(&cohort, &[0], &lease);
     let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
         let literal = builder.existing(roots.get(0).unwrap())?;
         let result = builder.tuple(&[literal])?;
@@ -555,7 +650,7 @@ fn fused_module_literal_build_overflow_rolls_back_roots_and_all_vheap_words() {
             scope
                 .prepare_same_vm_module_literal_term_build(
                     &lease,
-                    vec![selected],
+                    imported,
                     plan,
                     |_| -> Result<AtomIndex, Infallible> { unreachable!() },
                     |_admission| {
@@ -584,6 +679,7 @@ fn fused_module_literal_build_overflow_rolls_back_roots_and_all_vheap_words() {
     });
 
     let mut recovery = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let survivor = prepare_roles(&cohort, &[0], &lease);
     let recovery_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
         let literal = builder.existing(roots.get(0).unwrap())?;
         let result = builder.tuple(&[literal])?;
@@ -595,7 +691,7 @@ fn fused_module_literal_build_overflow_rolls_back_roots_and_all_vheap_words() {
             scope
                 .prepare_same_vm_module_literal_term_build(
                     &lease,
-                    vec![survivor],
+                    survivor,
                     recovery_plan,
                     |_| -> Result<AtomIndex, Infallible> { unreachable!() },
                     |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),

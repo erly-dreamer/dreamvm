@@ -684,9 +684,13 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         .expect("B5 traversal-bound validation body");
     assert!(traversal_bound.contains(".external_lease_census()"));
     assert!(!traversal_bound.contains("fold_binary_lease_charge("));
-    assert!(b5.contains("fn fresh(store: Arc<PersistentMapStore>) -> Self"));
+    assert!(b5.contains(
+        "fn fresh(store: Arc<PersistentMapStore>) -> Result<Self, PersistentMapRejection>"
+    ));
     assert!(b5.contains("generation: BinaryLeaseGeneration::Young"));
-    assert!(b5.contains("fn relocated(store: Arc<PersistentMapStore>, generation:"));
+    assert!(b5.contains(
+        "fn relocated(\n        store: Arc<PersistentMapStore>,\n        semantic: Arc<PersistentSemanticForest>,\n        semantic_root: usize,\n        generation: BinaryLeaseGeneration,"
+    ));
     assert!(b5.contains("source_descriptor.generation,"));
     assert!(!b5.contains("PersistentMapExternalLeaseClosureRequired"));
 
@@ -792,7 +796,7 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         (".nested_store_edge()", 7),
         (".into_nested_store_edge()", 1),
         ("PersistentRoot::from_nested_store_edge(", 3),
-        (".is_nested_map()", 1),
+        (".is_nested_map()", 2),
         (".clone_for_semantic_operation()", 3),
         (".into_unique_store()", 1),
         ("OtpHamtConsumingVisitor::new(", 1),
@@ -1585,16 +1589,27 @@ fn store_semantic_operation_preparation_has_no_unbudgeted_growth_path() {
         );
     }
     for forbidden in [
-        "SemanticWorkspaceBudget::new(",
         "prepare_nested_maps(&root_refs, None)",
         "roots.into_boxed_slice()",
-        ".try_reserve",
+        ".try_reserve(",
     ] {
         assert!(
             !forest.contains(forbidden),
             "live Store forest must not acquire or bypass its budget through {forbidden}"
         );
     }
+    assert_eq!(
+        forest
+            .matches("SemanticWorkspaceBudget::new(usize::MAX)")
+            .count(),
+        3,
+        "only the prepublication module-literal, Store-cohort, and single-Store constructors own an unbounded semantic preparation budget"
+    );
+    assert_eq!(
+        forest.matches(".try_reserve_exact(").count(),
+        2,
+        "the prepublication Store-cohort and single-Store constructors make only their exact root-vector allocation"
+    );
 
     let fragment_registration =
         section("fn register_fragment_root(", "fn prepared_source<'source>(");
@@ -1625,15 +1640,15 @@ fn store_semantic_operation_preparation_has_no_unbudgeted_growth_path() {
     }
     assert_eq!(
         fragment_registration.matches("Self::reserve_vec(").count(),
-        3
+        4
     );
     assert_eq!(
         fragment_registration
             .matches("Self::reserve_table(")
             .count(),
-        2
+        3
     );
-    assert_eq!(fragment_registration.matches("budget,\n").count(), 6);
+    assert_eq!(fragment_registration.matches("budget,\n").count(), 8);
 
     let nested_registration = section("fn register_nested_edge(", "fn nested_store_index(");
     for required in [
@@ -1901,7 +1916,7 @@ fn store_semantic_operation_preparation_has_no_unbudgeted_growth_path() {
         live_equality
             .matches("LiveRegionSemanticSource::new(")
             .count(),
-        2
+        3
     );
     assert_eq!(
         live_equality
@@ -1913,39 +1928,39 @@ fn store_semantic_operation_preparation_has_no_unbudgeted_growth_path() {
         live_equality
             .matches("semantic_equal_prepared_operation(")
             .count(),
+        2
+    );
+    assert_eq!(
+        live_equality
+            .matches("PreparedSemanticOperation::try_prepare(")
+            .count(),
         1
     );
     assert!(!live_equality.contains("semantic_equal_with("));
 
-    let live_preparation = region_section(
+    let live_open = region_section(
         "impl<'owner> LiveRegionSemanticSource<'owner> {",
-        "fn direct_header(",
+        "impl LiveRegionSemanticSource<'_> {",
     );
     for required in [
-        "budget: &SemanticWorkspaceBudget",
-        "let mut discovery_scratch = budget.scratch();",
-        "discovery_scratch.reserve_vec(",
-        "discovery_scratch.reserve_set(",
-        "discovery_scratch.reserve_table(",
-        "PersistentSemanticForest::from_stores(stores, budget)?;",
-        "discovery_scratch.retain_known_payload_bytes(retained_known_payload_bytes)?;",
-        "FlatMapPhysicalOrder::CanonicalAtBuild",
+        "LiveB5Source::open_region_set_detach(owner)",
+        ".current_vm_wire_identity()",
+        "owner,\n            source,\n            root,\n            local_node,\n            local_creation,",
     ] {
         assert!(
-            live_preparation.contains(required),
-            "live semantic preparation must retain {required}"
+            live_open.contains(required),
+            "live semantic source opening must retain {required}"
         );
     }
     for forbidden in [
         ".try_reserve",
         "SemanticWorkspaceBudget::new(",
-        "check_scratch_bound",
-        "MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES",
-        "FlatMapPhysicalOrder::RetainedLifecycleOrder",
+        "PersistentSemanticForest::from_stores(",
+        "discovery_scratch",
     ] {
         assert!(
-            !live_preparation.contains(forbidden),
-            "live semantic preparation must not bypass its operation through {forbidden}"
+            !live_open.contains(forbidden),
+            "live semantic source opening must remain nonallocating and avoid {forbidden}"
         );
     }
     for (definition, expected) in [
@@ -1956,9 +1971,9 @@ fn store_semantic_operation_preparation_has_no_unbudgeted_growth_path() {
         ("fn exact_hash_with_limit(", 1),
         ("fn semantic_equal_with_limit(", 1),
         ("semantic_hash_prepared_operation(", 1),
-        ("semantic_equal_prepared_operation(", 1),
+        ("semantic_equal_prepared_operation(", 2),
         ("PreparedSemanticOperation::try_prepare_with_limit(", 2),
-        ("LiveRegionSemanticSource::new(", 6),
+        ("LiveRegionSemanticSource::new(", 10),
     ] {
         assert_eq!(
             region_production.matches(definition).count(),
@@ -1970,15 +1985,15 @@ fn store_semantic_operation_preparation_has_no_unbudgeted_growth_path() {
         crate_production
             .matches("LiveRegionSemanticSource::new(")
             .count(),
-        6,
-        "recursive term source census must retain only the prepared live callers"
+        10,
+        "recursive term source census must retain only the exact operation and narrow projection callers"
     );
     assert_eq!(
         crate_production
             .matches("PersistentSemanticForest::from_stores(")
             .count(),
-        1,
-        "recursive term source census must retain one live Store forest caller"
+        0,
+        "live recursive term reads must use the prepublished Store forest"
     );
 }
 

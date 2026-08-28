@@ -25,12 +25,18 @@ use super::{ExecutionWordError, ExecutionWordProof, RegionOwnerGeneration, TermS
 )]
 mod storage;
 
+pub(in crate::execution_word) use storage::prepare_activated_module_literal_hamt_cohort;
+
 pub use storage::{
     BuiltTerm, ModuleLiteralTermBuildPreparationRejection, OwnedBinaryBytes, OwnedBitstringBytes,
     OwnedBitstringBytesRejection, OwnedTermTermBuildPreparationRejection,
-    PreparedModuleLiteralTermBuild, PreparedOwnedTermTermBuild, PreparedTermBuild,
-    PreparedTermBuildPlan, RegionSetCollectionCommit, RegionSetCollectionKind,
-    RegionSetCollectionRejection, RegionSetCollectionReport, RegionSetDetachedMailboxCohort,
+    PreparedLexicalSemanticOperandRef, PreparedLexicalSemanticPurpose,
+    PreparedLexicalSemanticResult, PreparedLexicalSemanticWorkspace,
+    PreparedLexicalSemanticWorkspaceFailure, PreparedLexicalSemanticWorkspaceProgress,
+    PreparedLexicalSemanticWorkspaceRejection, PreparedModuleLiteralTermBuild,
+    PreparedOwnedTermTermBuild, PreparedTermBuild, PreparedTermBuildPlan,
+    RegionSetCollectionCommit, RegionSetCollectionKind, RegionSetCollectionRejection,
+    RegionSetCollectionReport, RegionSetDetachedMailboxCohort,
     RegionSetDetachedMailboxInstallCommit, RegionSetDetachedMessageCommit,
     RegionSetDetachedTermDetachRejection, RegionSetDetachedTermInstallCommit,
     RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
@@ -159,6 +165,16 @@ impl RegionRootScanIdentity {
     #[must_use]
     pub const fn scope_epoch(&self) -> TermScopeEpoch {
         self.stamp.epoch()
+    }
+
+    /// Whether both weak stamps name the same live-domain publication.
+    ///
+    /// This comparison retains neither domain and grants no owner access. It
+    /// exists so process-owned, host-only semantic indexes can reject a stale
+    /// cache after any RegionSet replacement or lexical scope transition.
+    #[must_use]
+    pub fn same_publication(&self, other: &Self) -> bool {
+        self.stamp.same_publication(&other.stamp)
     }
 
     #[cfg(test)]

@@ -100,7 +100,7 @@ fn integer_matches_float(
     big.is_some_and(|big| shifted_u64_matches_bigint(big, significand, shift))
 }
 
-fn scalar_equal_with(
+pub(in crate::execution_word) fn scalar_equal_with(
     left: &SemanticScalar<'_>,
     right: &SemanticScalar<'_>,
     relation: SemanticEquality,

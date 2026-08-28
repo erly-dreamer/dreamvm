@@ -86,8 +86,8 @@ fn b5_magic_ref_owner_stays_private_and_narrowly_consumed() {
         production
             .matches(".cast::<ResidentMagicRefDescriptor>()")
             .count(),
-        7,
-        "projection, trace, relocation, write, and retirement share one record"
+        9,
+        "projection, trace, relocation, selected detachment, write, and retirement share one record"
     );
     for forbidden in [
         ".save_reference(",

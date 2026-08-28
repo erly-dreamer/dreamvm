@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::num::NonZeroU64;
 use std::path::Path;
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -10,17 +12,48 @@ use dreamvm_gc::{INITIAL_HEAP_SIZE, ProcessHeap, Rootset};
 use dreamvm_term::external_manifest::ExternalManifestVmOwner;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    AtomIndex, FragmentObjectShape, FragmentReferenceKind, FragmentRootShape, FragmentVmDomain,
-    FragmentVmOwner, ModuleLiteralInput, ModuleLiteralValueBatchPreparationRejection,
-    ModuleLiteralValuePreparationRejection, ObjectKind, OwnedBinaryBytes, OwnedBitstringBytes,
+    ActivatedModuleLiteralCohort, ActivatedModuleLiteralSelection, AtomIndex, FragmentObjectShape,
+    FragmentReferenceKind, FragmentRootShape, FragmentVmDomain, FragmentVmOwner,
+    ModuleLiteralActivationIdentity, ModuleLiteralInput,
+    ModuleLiteralValueBatchPreparationRejection, ObjectKind, OwnedBinaryBytes, OwnedBitstringBytes,
     OwnedTerm, OwnedTermCohort, OwnedTermCohortRejection, OwnedTermImportBatchPreparationRejection,
-    OwnedTermInstallPreparationRejection, PreparedTermBuildPlan, RegionSetCollectionKind,
-    RegionSetFragmentInstallRejection, SealedUniqueFragment, SegmentId, TermBuildRootMap,
-    VmIdentityDomain, VmIdentityRuntimeOwner, WordCount, WordOffset, atom_registry,
-    execution_word_proof,
+    OwnedTermInstallPreparationRejection, PreparedModuleLiteralValueBatch, PreparedTermBuildPlan,
+    RegionSetCollectionKind, RegionSetFragmentInstallRejection, SchedulerTermLease,
+    SealedUniqueFragment, SegmentId, TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner,
+    WordCount, WordOffset, atom_registry, execution_word_proof,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_etf::Term as EtfTerm;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn activation(generation: u64) -> ModuleLiteralActivationIdentity {
+    ModuleLiteralActivationIdentity::new(
+        NonZeroU64::new(1).unwrap(),
+        NonZeroU64::new(generation).unwrap(),
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_literal_roles(
+    cohort: &ActivatedModuleLiteralCohort,
+    roles: &[usize],
+    lease: &SchedulerTermLease,
+) -> PreparedModuleLiteralValueBatch {
+    let selections = roles
+        .iter()
+        .map(|role| {
+            cohort
+                .roles()
+                .get(*role)
+                .and_then(|role| cohort.select_role(role))
+                .expect("dense role belongs to its exact activation")
+        })
+        .collect();
+    ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+        selections, lease,
+    )
+    .unwrap()
+}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn sealed_two_root_fragment(domain: &FragmentVmDomain) -> SealedUniqueFragment {
@@ -238,6 +271,145 @@ fn rust_source_token_census(root: &Path, token: &str) -> BTreeMap<String, usize>
 }
 
 #[test]
+fn activated_module_literal_authority_is_batch_only() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = manifest
+        .parent()
+        .and_then(Path::parent)
+        .expect("dreamvm workspace");
+
+    for (token, expected, message) in [
+        (
+            concat!("install_prepared_same_vm_module_literal_", "batch("),
+            BTreeMap::from([
+                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
+                (
+                    "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
+                    5,
+                ),
+            ]),
+            "ProcessHeap is the sole production consumer of a prepared activated-literal batch",
+        ),
+        (
+            concat!(
+                "install_prepared_same_vm_module_literal_batch_with_",
+                "fault("
+            ),
+            BTreeMap::from([(
+                "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
+                2,
+            )]),
+            "the activated-literal batch fault terminal stays confined to lower proofs",
+        ),
+        (
+            concat!("install_prepared_same_vm_module_literal_batch_", "inner("),
+            BTreeMap::from([(
+                "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
+                3,
+            )]),
+            "the activated-literal batch transaction has one lower implementation and two bounded entry points",
+        ),
+        (
+            concat!("pub fn prepare_same_vm_module_literal_batch_", "install"),
+            BTreeMap::from([("crates/dreamvm-gc/src/heap.rs".to_owned(), 1)]),
+            "the complete-inventory batch preparation capability has one definition",
+        ),
+        (
+            concat!(".prepare_same_vm_module_literal_batch_", "install("),
+            BTreeMap::from([
+                (
+                    "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
+                    3,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
+                    4,
+                ),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
+            ]),
+            "only the scheduler and focused complete-inventory proofs prepare activated-literal batches",
+        ),
+        (
+            concat!(
+                "pub fn prepare_same_vm_process_module_literal_batch_",
+                "import"
+            ),
+            BTreeMap::from([(
+                "crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs".to_owned(),
+                1,
+            )]),
+            "the VM-qualified activated-literal batch preparation capability has one definition",
+        ),
+        (
+            concat!("::prepare_same_vm_process_module_literal_batch_", "import("),
+            BTreeMap::from([
+                (
+                    "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
+                    3,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
+                    4,
+                ),
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 1),
+                (
+                    "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
+                    1,
+                ),
+                (
+                    "crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs"
+                        .to_owned(),
+                    1,
+                ),
+            ]),
+            "only the interpreter and focused lower proofs qualify activated-literal batches for import",
+        ),
+        (
+            concat!("fn into_module_literal_batch_", "parts("),
+            BTreeMap::from([(
+                "crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs".to_owned(),
+                1,
+            )]),
+            "the prepared activated-literal batch extractor has one private definition",
+        ),
+        (
+            concat!(".into_module_literal_batch_", "parts()"),
+            BTreeMap::from([(
+                "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
+                4,
+            )]),
+            "only RegionSet batch import and focused accounting proofs extract prepared literal storage",
+        ),
+    ] {
+        assert_eq!(
+            rust_source_token_census(workspace, token),
+            expected,
+            "{message}"
+        );
+    }
+
+    for retired in [
+        concat!(".install_prepared_same_vm_module_", "literal("),
+        concat!(".install_prepared_same_vm_module_literal_with_", "fault("),
+        concat!(".prepare_same_vm_module_literal_", "install("),
+        concat!(".prepare_same_vm_module_literal_process_", "import("),
+        concat!(".into_module_literal_", "storage()"),
+    ] {
+        assert!(
+            rust_source_token_census(workspace, retired).is_empty(),
+            "the single activated-literal authority `{retired}` must stay deleted"
+        );
+    }
+
+    let module_literal = fs::read_to_string(
+        workspace.join("crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs"),
+    )
+    .expect("module-literal source");
+    assert!(!module_literal.contains(concat!("pub struct ActivatedModuleLiteral", "Value {")));
+    assert!(!module_literal.contains(concat!("pub struct PreparedModuleLiteral", "Value {")));
+}
+
+#[test]
 fn fragment_install_capabilities_have_exact_recursive_callers() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = manifest
@@ -252,7 +424,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
             ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
             (
                 "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                11,
+                13,
             ),
         ]),
         "only ProcessHeap may call the raw RegionSet Fragment installer in production"
@@ -260,7 +432,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
 
     for (token, expected, message) in [
         (
-            concat!("install_prepared_same_vm_module_", "literal("),
+            concat!("install_prepared_same_vm_module_literal_", "batch("),
             BTreeMap::from([
                 ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
                 (
@@ -268,71 +440,97 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     5,
                 ),
             ]),
-            "ProcessHeap is the sole production consumer of a prepared activated literal",
+            "ProcessHeap is the sole production consumer of a prepared activated-literal batch",
         ),
         (
-            concat!("install_prepared_same_vm_module_literal_with_", "fault("),
+            concat!(
+                "install_prepared_same_vm_module_literal_batch_with_",
+                "fault("
+            ),
             BTreeMap::from([(
                 "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
                 2,
             )]),
-            "the activated-literal fault terminal has one test-only definition and caller",
+            "the activated-literal batch fault terminal has one test-only definition",
         ),
         (
-            concat!("install_prepared_same_vm_module_literal_", "inner("),
+            concat!("install_prepared_same_vm_module_literal_batch_", "inner("),
             BTreeMap::from([(
                 "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
                 3,
             )]),
-            "the activated-literal transaction has one lower implementation and two bounded entry points",
+            "the activated-literal batch transaction has one lower implementation and two bounded entry points",
         ),
         (
-            concat!("pub fn prepare_same_vm_module_literal_", "install"),
+            concat!("pub fn prepare_same_vm_module_literal_batch_", "install"),
             BTreeMap::from([("crates/dreamvm-gc/src/heap.rs".to_owned(), 1)]),
-            "the activated-literal complete-inventory preparation capability has one definition",
+            "the activated-literal batch complete-inventory preparation capability has one definition",
         ),
         (
-            concat!(".prepare_same_vm_module_literal_", "install("),
-            BTreeMap::from([(
-                "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
-                3,
-            )]),
-            "only the focused complete-inventory proof consumes activated literals before CodeServer wiring",
+            concat!(".prepare_same_vm_module_literal_batch_", "install("),
+            BTreeMap::from([
+                (
+                    "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
+                    3,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
+                    4,
+                ),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
+            ]),
+            "only the scheduler and focused complete-inventory proofs prepare activated-literal batches",
         ),
         (
-            concat!("pub fn prepare_same_vm_module_literal_process_", "import"),
+            concat!(
+                "pub fn prepare_same_vm_process_module_literal_batch_",
+                "import"
+            ),
             BTreeMap::from([(
                 "crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs".to_owned(),
                 1,
             )]),
-            "the VM-qualified activated-literal preparation capability has one definition",
+            "the VM-qualified activated-literal batch preparation capability has one definition",
         ),
         (
-            concat!(".prepare_same_vm_module_literal_process_", "import("),
+            concat!("::prepare_same_vm_process_module_literal_batch_", "import("),
             BTreeMap::from([
-                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
+                (
+                    "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
+                    3,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
+                    4,
+                ),
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 1),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    6,
+                    1,
+                ),
+                (
+                    "crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs"
+                        .to_owned(),
+                    1,
                 ),
             ]),
-            "only ProcessHeap and focused term proofs qualify activated literals for import",
+            "only the interpreter and focused lower proofs qualify activated-literal batches for import",
         ),
         (
-            concat!("fn into_module_literal_", "storage("),
+            concat!("fn into_module_literal_batch_", "parts("),
             BTreeMap::from([(
                 "crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs".to_owned(),
                 1,
             )]),
-            "the prepared activated-literal storage extractor has one private definition",
+            "the prepared activated-literal batch extractor has one private definition",
         ),
         (
-            concat!(".into_module_literal_", "storage()"),
+            concat!(".into_module_literal_batch_", "parts()"),
             BTreeMap::from([(
                 "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                2,
+                4,
             )]),
-            "only the RegionSet installer and focused accounting proof extract prepared literal storage",
+            "only RegionSet batch import and focused accounting proofs extract prepared literal storage",
         ),
         (
             concat!("FragmentCopyPlan::prepare_module_", "literal("),
@@ -340,7 +538,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
                 3,
             )]),
-            "the literal-specific copy planner has single and batch RegionSet callers plus one focused accounting proof",
+            "the literal-specific copy planner has batch RegionSet callers plus one focused accounting proof",
         ),
         (
             concat!("prepare_module_literal_hamt_", "stores("),
@@ -371,7 +569,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ("crates/dreamvm-code-server/src/registry.rs".to_owned(), 1),
                 (
                     "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
-                    5,
+                    6,
                 ),
                 (
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
@@ -379,12 +577,12 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    9,
+                    12,
                 ),
                 (
                     "crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs"
                         .to_owned(),
-                    5,
+                    6,
                 ),
             ]),
             "module-image activation remains confined to CodeServer and focused lower proofs",
@@ -400,13 +598,13 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         (
             concat!("install_detached_", "term("),
             BTreeMap::from([
-                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
+                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
                     4,
                 ),
             ]),
-            "ProcessHeap is the sole production consumer of the opaque detached-term installer",
+            "ProcessHeap owns the exported-slot and opaque built-result detached-term terminals",
         ),
         (
             concat!("install_detached_mailbox_", "cohort("),
@@ -428,14 +626,19 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    1,
+                    2,
                 ),
                 (
                     "crates/dreamvm-term/src/execution_word/term_domain.rs".to_owned(),
+                    2,
+                ),
+                (
+                    "crates/dreamvm-term/tests/rust_panic_reason_builder_source_guard.rs"
+                        .to_owned(),
                     1,
                 ),
             ]),
-            "the checked selected-root consumer has only its definition, typed storage installer, and trap tuple builder",
+            "the checked selected-root consumer has only typed storage, trap tuple, panic-reason, and focused proof callers",
         ),
         (
             concat!("into_message_root_", "batch("),
@@ -457,10 +660,10 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    2,
+                    3,
                 ),
             ]),
-            "the typed process-message classifier has one GC bridge and one focused proof",
+            "the typed process-message classifier has one GC bridge and focused lower proofs",
         ),
         (
             concat!("install_prepared_mailbox_", "cohort("),
@@ -477,10 +680,10 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         (
             concat!("install_prepared_term_", "build("),
             BTreeMap::from([
-                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
+                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    17,
+                    18,
                 ),
             ]),
             "the ProcessHeap coordinator is the sole production caller, beside accepted binary and bitstring lower proofs",
@@ -827,6 +1030,19 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         );
     }
 
+    for retired in [
+        concat!(".install_prepared_same_vm_module_", "literal("),
+        concat!(".install_prepared_same_vm_module_literal_with_", "fault("),
+        concat!(".prepare_same_vm_module_literal_", "install("),
+        concat!(".prepare_same_vm_module_literal_process_", "import("),
+        concat!(".into_module_literal_", "storage()"),
+    ] {
+        assert!(
+            rust_source_token_census(workspace, retired).is_empty(),
+            "the single activated-literal authority `{retired}` must stay deleted"
+        );
+    }
+
     let error_source = fs::read_to_string(workspace.join("crates/dreamvm-error/src/exception.rs"))
         .expect("exception source");
     let owned_exception_storage = error_source
@@ -1169,8 +1385,8 @@ fn current_term_ref_capabilities_have_exact_recursive_callers() {
     );
     assert_eq!(
         process.matches(concat!("with_atom_", "word(")).count(),
-        3,
-        "the private atom mint has one trait role, one implementation, and one forwarding call"
+        8,
+        "the private atom mint remains confined to the two lexical backends and their proof"
     );
     for definition in [
         "pub fn with_exact_current_term_ref<R>(",
@@ -1206,6 +1422,40 @@ fn current_term_ref_capabilities_have_exact_recursive_callers() {
         BTreeMap::new(),
         "the retired hibernate scalar-mint seam must have no production caller"
     );
+
+    let direct_region_owner = rust_source_token_census(
+        workspace,
+        concat!(".region_set.start_or_resume_lexical_", "semantic_pair("),
+    );
+    assert_eq!(
+        direct_region_owner,
+        BTreeMap::from([("crates/dreamvm-gc/src/heap.rs".to_owned(), 1,)]),
+        "only the GC ProcessTermScope wrapper may call the live RegionSet owner backend"
+    );
+
+    let term_storage = fs::read_to_string(
+        workspace.join("crates/dreamvm-term/src/execution_word/region_set/storage.rs"),
+    )
+    .expect("RegionSet storage source");
+    assert_eq!(
+        term_storage
+            .matches(concat!("pub fn start_or_resume_lexical_", "semantic_pair("))
+            .count(),
+        1,
+        "term exposes one doc-hidden lower owner projection backend"
+    );
+
+    let guards = fs::read_to_string(workspace.join("crates/dreamvm-interp/src/dispatch/guards.rs"))
+        .expect("interpreter guard source");
+    for definition in ["is_eq_exact", "is_ne_exact"] {
+        let selector = format!(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\npub(crate) fn {definition}"
+        );
+        assert!(
+            guards.contains(&selector),
+            "legacy `{definition}` must be absent from selected compilation"
+        );
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2143,7 +2393,7 @@ fn same_vm_owned_term_install_resolves_atoms_and_preserves_shared_sources() {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[test]
-fn activated_module_literal_installs_through_complete_process_roots() {
+fn activated_module_literal_batch_installs_through_complete_process_roots() {
     use core::convert::Infallible;
 
     let vm = VmIdentityDomain::new();
@@ -2164,13 +2414,12 @@ fn activated_module_literal_installs_through_complete_process_roots() {
             .collect(),
     );
     let cohort = lease
-        .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
-            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
-        })
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            activation(1),
+            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+        )
         .unwrap();
-    let selected = cohort.into_values().next().unwrap();
-    let surviving_source = selected.clone();
-    let foreign_source = selected.clone();
 
     let mut destination = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let mut existing = destination.with_term_scope(|scope| [scope.nil(), scope.nil()]);
@@ -2189,11 +2438,11 @@ fn activated_module_literal_installs_through_complete_process_roots() {
         .unwrap();
     let stale_existing = existing;
     let policy_before = destination.observation();
-    let mut output = destination.with_term_scope(|scope| scope.nil());
+    let prepared = prepare_literal_roles(&cohort, &[0], &lease);
     let commit = destination
         .with_term_scope(|mut scope| {
             let installer = scope
-                .prepare_same_vm_module_literal_install(&lease, selected, |admission| {
+                .prepare_same_vm_module_literal_batch_install(&lease, prepared, |admission| {
                     let mut roots = Rootset::with_capacity(existing.len());
                     for root in &mut existing {
                         admission.admit(*root).unwrap();
@@ -2202,12 +2451,20 @@ fn activated_module_literal_installs_through_complete_process_roots() {
                     Ok::<_, Infallible>(roots)
                 })
                 .unwrap();
-            installer.install(&mut output)
+            installer.install()
         })
         .unwrap();
-    assert_eq!(commit.report.exported_roots, 1);
-    assert_eq!(commit.report.imported_young_binary_words, 0);
-    assert_eq!(commit.report.imported_young_binary_leases, 0);
+    let (built, report, retirement_incident) = commit.into_parts();
+    assert!(!retirement_incident);
+    assert_eq!(report.exported_roots, 1);
+    assert_eq!(report.imported_young_binary_words, 0);
+    assert_eq!(report.imported_young_binary_leases, 0);
+    let mut output = destination.with_term_scope(|scope| scope.nil());
+    built
+        .into_values()
+        .next()
+        .unwrap()
+        .publish_into(&mut output);
     let policy_after = destination.observation();
     assert_eq!(policy_after.bin_vheap, policy_before.bin_vheap);
     assert_eq!(policy_after.bin_old_vheap, policy_before.bin_old_vheap);
@@ -2232,16 +2489,23 @@ fn activated_module_literal_installs_through_complete_process_roots() {
 
     let mut second_destination = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let mut second_output = second_destination.with_term_scope(|scope| scope.nil());
-    second_destination
-        .with_term_scope(|mut scope| {
-            scope
-                .prepare_same_vm_module_literal_install(&lease, surviving_source, |_admission| {
-                    Ok::<_, Infallible>(Rootset::with_capacity(0))
-                })
-                .unwrap()
-                .install(&mut second_output)
-        })
-        .unwrap();
+    let surviving_source = prepare_literal_roles(&cohort, &[0], &lease);
+    second_destination.with_term_scope(|mut scope| {
+        let commit = scope
+            .prepare_same_vm_module_literal_batch_install(&lease, surviving_source, |_admission| {
+                Ok::<_, Infallible>(Rootset::with_capacity(0))
+            })
+            .unwrap()
+            .install()
+            .unwrap();
+        commit
+            .into_parts()
+            .0
+            .into_values()
+            .next()
+            .unwrap()
+            .publish_into(&mut second_output);
+    });
     second_destination.with_term_scope(|mut scope| {
         scope.with_term_ref(second_output, |_| ()).unwrap();
     });
@@ -2249,29 +2513,21 @@ fn activated_module_literal_installs_through_complete_process_roots() {
     let foreign_vm = VmIdentityDomain::new();
     let foreign_runtime = VmIdentityRuntimeOwner::new(foreign_vm);
     let (_foreign_domain, foreign_lease) = foreign_runtime.claim_term_domain_owner().unwrap();
-    let mut foreign_destination = ProcessHeap::new_in_term_domain(&foreign_lease).unwrap();
+    let foreign_destination = ProcessHeap::new_in_term_domain(&foreign_lease).unwrap();
     let foreign_before = foreign_destination.observation();
-    let mut inventory_called = false;
-    foreign_destination.with_term_scope(|mut scope| {
-        let failure = match scope.prepare_same_vm_module_literal_install(
+    let source_role = cohort.roles().first().unwrap();
+    let failure =
+        match ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+            vec![cohort.select_role(source_role).unwrap()],
             &foreign_lease,
-            foreign_source,
-            |_admission| {
-                inventory_called = true;
-                Ok::<_, Infallible>(Rootset::with_capacity(0))
-            },
         ) {
             Ok(_) => panic!("a foreign activated literal must not prepare"),
             Err(failure) => failure,
         };
-        assert!(matches!(
-            failure,
-            dreamvm_gc::ProcessRegionModuleLiteralInstallPreparationFailure::Literal(
-                ModuleLiteralValuePreparationRejection::SourceVmMismatch
-            )
-        ));
-    });
-    assert!(!inventory_called);
+    assert_eq!(
+        failure,
+        ModuleLiteralValueBatchPreparationRejection::SourceVmMismatch
+    );
     assert_eq!(foreign_destination.observation(), foreign_before);
 }
 
@@ -2304,19 +2560,28 @@ fn activated_module_literal_batch_preserves_alias_locus_and_hamt_roles() {
                 ModuleLiteralInput::etf(&first_equal),
                 ModuleLiteralInput::etf(&second_equal),
             ],
+            activation(2),
             |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
-    let mut values = tuple_cohort.into_values();
-    let aliased = values.next().unwrap();
-    let equal_distinct_locus = values.next().unwrap();
-    assert!(values.next().is_none());
     let hamt_cohort = lease
-        .activate_module_literal_image(&[ModuleLiteralInput::etf(&hamt)], |atom| {
+        .activate_module_literal_image(&[ModuleLiteralInput::etf(&hamt)], activation(3), |atom| {
             Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
         })
         .unwrap();
-    let hamt = hamt_cohort.into_values().next().unwrap();
+    let tuple_roles = tuple_cohort.roles();
+    let hamt_roles = hamt_cohort.roles();
+    let prepared =
+        ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+            vec![
+                tuple_cohort.select_role(&tuple_roles[0]).unwrap(),
+                tuple_cohort.select_role(&tuple_roles[0]).unwrap(),
+                tuple_cohort.select_role(&tuple_roles[1]).unwrap(),
+                hamt_cohort.select_role(&hamt_roles[0]).unwrap(),
+            ],
+            &lease,
+        )
+        .unwrap();
 
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let mut existing = heap.with_term_scope(|scope| [scope.nil(), scope.nil()]);
@@ -2334,18 +2599,14 @@ fn activated_module_literal_batch_preserves_alias_locus_and_hamt_roles() {
     let commit = heap
         .with_term_scope(|mut scope| {
             scope
-                .prepare_same_vm_module_literal_batch_install(
-                    &lease,
-                    vec![aliased.clone(), aliased, equal_distinct_locus, hamt],
-                    |admission| {
-                        let mut roots = Rootset::with_capacity(existing.len());
-                        for root in &mut existing {
-                            admission.admit(*root).unwrap();
-                            roots.push(root);
-                        }
-                        Ok::<_, Infallible>(roots)
-                    },
-                )
+                .prepare_same_vm_module_literal_batch_install(&lease, prepared, |admission| {
+                    let mut roots = Rootset::with_capacity(existing.len());
+                    for root in &mut existing {
+                        admission.admit(*root).unwrap();
+                        roots.push(root);
+                    }
+                    Ok::<_, Infallible>(roots)
+                })
                 .unwrap()
                 .install()
         })
@@ -2412,49 +2673,41 @@ fn activated_module_literal_batch_foreign_vm_rejects_before_inventory() {
     let (_source_domain, source_lease) = source_runtime.claim_term_domain_owner().unwrap();
     let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(41)]);
     let source_cohort = source_lease
-        .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
-            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
-        })
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            activation(4),
+            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+        )
         .unwrap();
-    let selected = source_cohort.into_values().next().unwrap();
-    let surviving_source = selected.clone();
-
     let destination_vm = VmIdentityDomain::new();
     let destination_runtime = VmIdentityRuntimeOwner::new(destination_vm);
     let (_destination_domain, destination_lease) =
         destination_runtime.claim_term_domain_owner().unwrap();
-    let mut destination = ProcessHeap::new_in_term_domain(&destination_lease).unwrap();
+    let destination = ProcessHeap::new_in_term_domain(&destination_lease).unwrap();
     let policy_before = destination.observation();
-    let mut inventory_called = false;
-    destination.with_term_scope(|mut scope| {
-        let failure = match scope.prepare_same_vm_module_literal_batch_install(
+    let source_role = source_cohort.roles().first().unwrap();
+    let failure =
+        match ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+            vec![source_cohort.select_role(source_role).unwrap()],
             &destination_lease,
-            vec![selected],
-            |_admission| {
-                inventory_called = true;
-                Ok::<_, Infallible>(Rootset::with_capacity(0))
-            },
         ) {
             Ok(_) => panic!("a foreign activated batch must not prepare"),
             Err(failure) => failure,
         };
-        assert!(matches!(
-            failure,
-            dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure::Literal(
-                ModuleLiteralValueBatchPreparationRejection::SourceVmMismatch
-            )
-        ));
-    });
-    assert!(!inventory_called);
+    assert_eq!(
+        failure,
+        ModuleLiteralValueBatchPreparationRejection::SourceVmMismatch
+    );
     assert_eq!(destination.observation(), policy_before);
 
     let mut source_heap = ProcessHeap::new_in_term_domain(&source_lease).unwrap();
+    let surviving_source = prepare_literal_roles(&source_cohort, &[0], &source_lease);
     let committed = source_heap
         .with_term_scope(|mut scope| {
             scope
                 .prepare_same_vm_module_literal_batch_install(
                     &source_lease,
-                    vec![surviving_source],
+                    surviving_source,
                     |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
                 )
                 .unwrap()
