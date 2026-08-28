@@ -4286,8 +4286,13 @@ impl Scheduler {
             // Not a closure: the native consumer handed a non-fun through the fun
             // path. Deliver `{'EXIT', undef}` (the unresolvable-target shape) so
             // the caller stops rather than hanging.
-            let undef = Term::tuple(vec![self.intern_atom("EXIT"), self.intern_atom("undef")]);
-            self.deliver_apply_outcome(route, undef);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let undef = Term::tuple(vec![self.intern_atom("EXIT"), self.intern_atom("undef")]);
+                self.deliver_apply_outcome(route, undef);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.fail_selected_apply_result_route(route);
             return None;
         };
         let defining_module = closure.module.clone();
@@ -4323,8 +4328,13 @@ impl Scheduler {
         route: crate::io::ApplyResultRoute,
     ) -> Option<DreamPid> {
         let ReprView::Fun(closure) = fun.view() else {
-            let undef = Term::tuple(vec![self.intern_atom("EXIT"), self.intern_atom("undef")]);
-            self.deliver_apply_outcome(route, undef);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let undef = Term::tuple(vec![self.intern_atom("EXIT"), self.intern_atom("undef")]);
+                self.deliver_apply_outcome(route, undef);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.fail_selected_apply_result_route(route);
             return None;
         };
 
@@ -4447,30 +4457,40 @@ impl Scheduler {
                 })
             });
             let Some(module_arc) = module_arc.filter(|_| resolvable) else {
-                // OTP's apply of an absent M:F/arity raises `{undef, [{M, F,
-                // Args, []}]}` (the same shape the spawn path builds); `catch`
-                // wraps it as `{'EXIT', Reason}`. The trace names the target so
-                // a native caller can classify a stale target structurally.
-                let (reason, stacktrace) =
-                    self.build_undef_exception(&module_idx, &function_idx, &args);
-                match route {
-                    crate::io::ApplyResultRoute::EvalAlias { alias } => {
-                        self.deliver_eval_raise(alias, ExceptionClass::Error, reason, stacktrace);
-                    }
-                    crate::io::ApplyResultRoute::FiberEval { fiber } => {
-                        self.deliver_fiber_eval_raise(
-                            fiber,
-                            ExceptionClass::Error,
-                            reason,
-                            stacktrace,
-                        );
-                    }
-                    route => {
-                        let reason = Term::tuple(vec![reason, stacktrace]);
-                        let caught = Term::tuple(vec![self.intern_atom("EXIT"), reason]);
-                        self.deliver_apply_outcome(route, caught);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    // OTP's apply of an absent M:F/arity raises `{undef, [{M, F,
+                    // Args, []}]}` (the same shape the spawn path builds); `catch`
+                    // wraps it as `{'EXIT', Reason}`. The trace names the target so
+                    // a native caller can classify a stale target structurally.
+                    let (reason, stacktrace) =
+                        self.build_undef_exception(&module_idx, &function_idx, &args);
+                    match route {
+                        crate::io::ApplyResultRoute::EvalAlias { alias } => {
+                            self.deliver_eval_raise(
+                                alias,
+                                ExceptionClass::Error,
+                                reason,
+                                stacktrace,
+                            );
+                        }
+                        crate::io::ApplyResultRoute::FiberEval { fiber } => {
+                            self.deliver_fiber_eval_raise(
+                                fiber,
+                                ExceptionClass::Error,
+                                reason,
+                                stacktrace,
+                            );
+                        }
+                        route => {
+                            let reason = Term::tuple(vec![reason, stacktrace]);
+                            let caught = Term::tuple(vec![self.intern_atom("EXIT"), reason]);
+                            self.deliver_apply_outcome(route, caught);
+                        }
                     }
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.fail_selected_apply_result_route(route);
                 return None;
             };
             module_arc
@@ -4620,6 +4640,7 @@ impl Scheduler {
     /// - atom `remove` -> untrace the tracee (`remove_module_tracer`).
     /// - anything else (`discard`, an `{'EXIT', _}` raise, an unresolvable
     ///   `enabled/3`) -> drop the event.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn handle_module_trace_enabled(
         &mut self,
         payload: crate::io::ModuleTracePayload,
@@ -4686,6 +4707,7 @@ impl Scheduler {
     ///
     /// Called from `run_one`'s exit arms with the applier's outcome: the return
     /// value on a normal return, or `{'EXIT', Reason}` on a raise (OTP `catch`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(super) fn route_transient_apply_result(&mut self, pid: &DreamPid, result: Term) {
         if self.io.apply_result_routes.is_empty() {
             return;
@@ -4698,6 +4720,27 @@ impl Scheduler {
         }
     }
 
+    /// Consume one selected transient-applier result without projecting its
+    /// owner-backed value into a `Term` delivery surface.
+    ///
+    /// The route is removed before its terminal runs. Additive callers therefore
+    /// observe one fail-closed completion, even when a stale duplicate process
+    /// exit is presented later.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn route_transient_apply_result(&mut self, pid: &DreamPid, result: OwnedTerm) {
+        if self.io.apply_result_routes.is_empty() {
+            return;
+        }
+        let Some(key) = self.apply_result_route_key(pid) else {
+            return;
+        };
+        let Some(route) = self.io.apply_result_routes.remove(&key) else {
+            return;
+        };
+        drop(result);
+        self.fail_selected_apply_result_route(route);
+    }
+
     /// Deliver a transient applier's outcome to its route sink.
     ///
     /// - [`ApplyResultRoute::Device`]: `{'$file_io_apply_result', token,
@@ -4707,6 +4750,7 @@ impl Scheduler {
     ///   receiver (caller cancelled) or an unencodable term (a NIF resource the
     ///   ETF codec rejects) is a benign no-op -- the native caller observes the
     ///   channel error and surfaces it as a failed callback.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_apply_outcome(&mut self, route: crate::io::ApplyResultRoute, result: Term) {
         match route {
             crate::io::ApplyResultRoute::Device { device_pid, token } => {
@@ -4742,6 +4786,84 @@ impl Scheduler {
         }
     }
 
+    /// Terminalize one selected apply-result route without crossing a mailbox
+    /// or raw-term boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn fail_selected_apply_result_route(&mut self, route: crate::io::ApplyResultRoute) {
+        match route {
+            crate::io::ApplyResultRoute::Device { .. }
+            | crate::io::ApplyResultRoute::ModuleTraceEnabled(_)
+            | crate::io::ApplyResultRoute::Discard => {
+                // These routes have no additive caller to resume. Consuming the
+                // route retires its applier and retained payload without trying
+                // the selected runtime's forbidden Term mailbox surface.
+            }
+            crate::io::ApplyResultRoute::Native { reply } => {
+                // Dropping the one-shot sender makes NativeCallbackHandle map
+                // the closed receiver to NativeCallbackError::Cancelled.
+                drop(reply);
+            }
+            crate::io::ApplyResultRoute::FiberResolver(payload) => {
+                self.fail_selected_fiber_resolver(*payload);
+            }
+            crate::io::ApplyResultRoute::FiberEval { fiber } => {
+                self.fail_selected_fiber_eval(fiber);
+            }
+            crate::io::ApplyResultRoute::EvalAlias { alias } => {
+                self.fail_selected_eval_alias(alias);
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn fail_selected_fiber_eval(&mut self, fiber: DreamPid) {
+        let pending = self.kernel.with_resident_mut(&fiber, |process| {
+            if !matches!(process.fiber_park(), Some(FiberPark::EvalPending { .. })) {
+                return false;
+            }
+            process.set_fiber_park(FiberPark::Deliver(FiberDeliver::EvalUnavailable));
+            true
+        }) == Some(true);
+        if !pending {
+            return;
+        }
+        self.kernel.clear_fiber_wake(&fiber);
+        self.kernel
+            .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn fail_selected_fiber_resolver(&mut self, payload: crate::io::FiberResolverPayload) {
+        let crate::io::FiberResolverPayload { fiber, operation } = payload;
+        let delivery = match operation {
+            crate::io::FiberResolvedOperation::Send { .. } => FiberDeliver::EffectUnroutable,
+            crate::io::FiberResolvedOperation::Call { .. } => FiberDeliver::CallUnroutable,
+        };
+        let pending = self.kernel.with_resident_mut(&fiber, |process| {
+            if !matches!(
+                process.fiber_park(),
+                Some(FiberPark::ResolverPending { .. })
+            ) {
+                return false;
+            }
+            process.set_fiber_park(FiberPark::Deliver(delivery));
+            true
+        }) == Some(true);
+        if pending {
+            self.kernel
+                .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn fail_selected_eval_alias(&mut self, alias: DreamRef) {
+        if let Some(alias_key) = self.local_ref_registry_key(&alias) {
+            self.io.eval_runners.remove(&alias_key);
+        }
+        drop(self.kernel.state_mut().take_channel_alias(&alias));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn continue_fiber_after_resolver(
         &mut self,
         payload: crate::io::FiberResolverPayload,
@@ -4803,6 +4925,7 @@ impl Scheduler {
     /// the exception to its caller and prints no crash report. A routeless
     /// applier -- nobody is waiting -- is an ordinary uncaught death and is
     /// reported.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(super) fn route_transient_apply_exception(
         &mut self,
         pid: &DreamPid,
@@ -4835,6 +4958,33 @@ impl Scheduler {
         true
     }
 
+    /// Consume one selected transient-applier exception through the same
+    /// fail-closed route terminal as a normal return.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn route_transient_apply_exception(
+        &mut self,
+        pid: &DreamPid,
+        class: ExceptionClass,
+        reason: OwnedTerm,
+        stacktrace: OwnedTerm,
+        caught_reason: OwnedTerm,
+        exception_from: Box<[dreamvm_interp::ResidentExceptionFromMark]>,
+    ) -> bool {
+        if self.io.apply_result_routes.is_empty() {
+            return false;
+        }
+        let Some(key) = self.apply_result_route_key(pid) else {
+            return false;
+        };
+        let Some(route) = self.io.apply_result_routes.remove(&key) else {
+            return false;
+        };
+        drop((class, reason, stacktrace, caught_reason, exception_from));
+        self.fail_selected_apply_result_route(route);
+        true
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_fiber_eval_return(&mut self, fiber: DreamPid, result: Term) {
         let Some(deadline_ms) = self.fiber_eval_deadline(&fiber) else {
             return;
@@ -4854,6 +5004,7 @@ impl Scheduler {
             .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_fiber_eval_raise(
         &mut self,
         fiber: DreamPid,
@@ -4881,6 +5032,7 @@ impl Scheduler {
             .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn fiber_eval_deadline(&self, fiber: &DreamPid) -> Option<u64> {
         self.kernel
             .with_resident(fiber, |process| match process.fiber_park()? {
@@ -4899,11 +5051,13 @@ impl Scheduler {
     /// The reply term is detached off-heap before it crosses the channel to the
     /// off-VM caller's thread (the boundary-detach discipline the alias
     /// resolution point itself follows).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_eval_return(&mut self, alias: DreamRef, result: Term) {
         let outcome = Term::tuple(vec![self.intern_atom("return"), result]);
         self.deliver_eval_outcome(alias, outcome);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_eval_raise(
         &mut self,
         alias: DreamRef,
@@ -4920,6 +5074,7 @@ impl Scheduler {
         self.deliver_eval_outcome(alias, outcome);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_eval_outcome(&mut self, alias: DreamRef, outcome: Term) {
         if let Some(alias_key) = self.local_ref_registry_key(&alias) {
             self.io.eval_runners.remove(&alias_key);
@@ -4941,6 +5096,7 @@ impl Scheduler {
     /// after this slot's process arena may have collected (the same escape the
     /// message-send seam makes -- `Mailbox::push` stores the term verbatim, so
     /// the caller owns the off-heaping).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_apply_result(&mut self, device_pid: DreamPid, token: u64, result: Term) {
         let msg = Term::tuple(vec![
             self.intern_atom("$file_io_apply_result"),
@@ -9870,6 +10026,207 @@ fn ram_reply_payload(reply: &dreamvm_port::RamReply, binary_mode: bool) -> Term 
         .iter()
         .rev()
         .fold(tail, |acc, &b| Term::cons(Term::from(b as i64), acc))
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_apply_route_fail_close_tests {
+    use super::*;
+
+    fn scheduler() -> Scheduler {
+        Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        )
+    }
+
+    fn register_route(
+        scheduler: &mut Scheduler,
+        transient: &DreamPid,
+        route: crate::io::ApplyResultRoute,
+    ) {
+        let key = scheduler
+            .apply_result_route_key(transient)
+            .expect("the transient belongs to the selected scheduler");
+        assert!(
+            scheduler
+                .io
+                .apply_result_routes
+                .insert(key, route)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn native_route_closes_once_for_selected_return_and_exception() {
+        for exceptional in [false, true] {
+            let mut scheduler = scheduler();
+            let transient = scheduler.test_admit_resident(SpawnOpts::default());
+            let (reply, mut receiver) = tokio::sync::oneshot::channel();
+            register_route(
+                &mut scheduler,
+                &transient,
+                crate::io::ApplyResultRoute::Native { reply },
+            );
+
+            if exceptional {
+                assert!(scheduler.route_transient_apply_exception(
+                    &transient,
+                    ExceptionClass::Error,
+                    OwnedTerm::portable_nil(),
+                    OwnedTerm::portable_nil(),
+                    OwnedTerm::portable_nil(),
+                    Box::new([]),
+                ));
+            } else {
+                scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
+            }
+
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ));
+            assert!(!scheduler.route_transient_apply_exception(
+                &transient,
+                ExceptionClass::Error,
+                OwnedTerm::portable_nil(),
+                OwnedTerm::portable_nil(),
+                OwnedTerm::portable_nil(),
+                Box::new([]),
+            ));
+        }
+    }
+
+    #[test]
+    fn selected_fiber_eval_clears_wake_and_publishes_unavailable_once() {
+        let mut scheduler = scheduler();
+        let fiber = scheduler.test_admit_resident(SpawnOpts::default());
+        let transient = scheduler.test_admit_resident(SpawnOpts::default());
+        let wake = scheduler
+            .vm_identity_domain()
+            .mint_ref([41, 0, 0])
+            .expect("the selected VM mints one wake reference");
+        scheduler
+            .test_with_resident_mut_preserving_membership(&fiber, |process| {
+                process.set_fiber_park(FiberPark::EvalPending {
+                    runner: Some(transient.clone()),
+                    deadline_ms: u64::MAX,
+                });
+                process.set_fiber_wake_timer(wake);
+            })
+            .expect("the selected fiber remains resident");
+        register_route(
+            &mut scheduler,
+            &transient,
+            crate::io::ApplyResultRoute::FiberEval {
+                fiber: fiber.clone(),
+            },
+        );
+
+        scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
+        scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
+
+        scheduler
+            .test_with_resident(&fiber, |process| {
+                assert!(matches!(
+                    process.fiber_park(),
+                    Some(FiberPark::Deliver(FiberDeliver::EvalUnavailable))
+                ));
+                assert!(process.fiber_wake_timer().is_none());
+            })
+            .expect("the selected fiber remains resident");
+    }
+
+    #[test]
+    fn selected_fiber_resolver_reports_each_unroutable_operation() {
+        let cases = [
+            (
+                crate::io::FiberResolvedOperation::Send {
+                    msg: OffHeapTerm::detach(&Term::nil()),
+                },
+                false,
+            ),
+            (
+                crate::io::FiberResolvedOperation::Call {
+                    req: OffHeapTerm::detach(&Term::nil()),
+                    deadline_ms: Some(100),
+                },
+                true,
+            ),
+        ];
+        for (operation, is_call) in cases {
+            let mut scheduler = scheduler();
+            let fiber = scheduler.test_admit_resident(SpawnOpts::default());
+            let transient = scheduler.test_admit_resident(SpawnOpts::default());
+            scheduler
+                .test_with_resident_mut_preserving_membership(&fiber, |process| {
+                    process.set_fiber_park(FiberPark::ResolverPending {
+                        runner: Some(transient.clone()),
+                    });
+                })
+                .expect("the selected fiber remains resident");
+            register_route(
+                &mut scheduler,
+                &transient,
+                crate::io::ApplyResultRoute::FiberResolver(Box::new(
+                    crate::io::FiberResolverPayload {
+                        fiber: fiber.clone(),
+                        operation,
+                    },
+                )),
+            );
+
+            scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
+
+            scheduler
+                .test_with_resident(&fiber, |process| match process.fiber_park() {
+                    Some(FiberPark::Deliver(FiberDeliver::CallUnroutable)) if is_call => {}
+                    Some(FiberPark::Deliver(FiberDeliver::EffectUnroutable)) if !is_call => {}
+                    other => panic!("unexpected resolver terminal: {other:?}"),
+                })
+                .expect("the selected fiber remains resident");
+        }
+    }
+
+    #[test]
+    fn selected_eval_alias_drops_channel_and_runner_registration_once() {
+        let mut scheduler = scheduler();
+        let transient = scheduler.test_admit_resident(SpawnOpts::default());
+        let alias = scheduler
+            .vm_identity_domain()
+            .mint_ref([42, 0, 0])
+            .expect("the selected VM mints one eval alias");
+        let alias_key = scheduler
+            .local_ref_registry_key(&alias)
+            .expect("the eval alias belongs to the selected VM");
+        let (closed_sender, closed_receiver) = std::sync::mpsc::channel::<()>();
+        assert!(scheduler.kernel.state_mut().insert_channel_alias(
+            alias.clone(),
+            dreamvm_process::CompletionSender::new(move |_| {
+                let _ = closed_sender.send(());
+            }),
+        ));
+        assert!(
+            scheduler
+                .io
+                .eval_runners
+                .insert(alias_key.clone(), transient.clone())
+                .is_none()
+        );
+        register_route(
+            &mut scheduler,
+            &transient,
+            crate::io::ApplyResultRoute::EvalAlias { alias },
+        );
+
+        scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
+        scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
+
+        assert!(!scheduler.io.eval_runners.contains_key(&alias_key));
+        assert_eq!(
+            closed_receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
 }
 
 #[cfg(test)]

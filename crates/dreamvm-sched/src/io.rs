@@ -24,7 +24,11 @@ use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 
 use crate::NoprocReply;
 use crate::autoload::{AutoloadCompletion, AutoloadPrepared, ModuleLoadIntentId};
@@ -180,7 +184,10 @@ pub struct SchedulerIo {
     /// abnormal port-exit delivery run in the scheduler's auxiliary drains;
     /// they store the same outcome here so the next dispatch boundary surfaces
     /// it instead of silently keeping the node alive.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub pending_node_termination: Option<OffHeapTerm>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub pending_node_termination: Option<OwnedTerm>,
 
     /// Armed halt waiting for the run queue to drain.
     ///
