@@ -559,6 +559,7 @@ impl ResidentExecution {
         Ok(())
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_selected_terminal_holder_reprojection(
         &mut self,
         expected: ResidentTerminalAttachment,
