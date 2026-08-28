@@ -8,9 +8,11 @@ use dreamvm_error::{
     YieldingBifStart,
 };
 use dreamvm_term::{
-    BuiltTerm, OwnedBinaryBytes, Pid, PreparedTermBuildPlan, RegionSetNumber, RegionSetPinnedTerm,
-    RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
-    RegionSetTermRefRejection, TermBuildRootCohort, TermBuilder,
+    BuiltTerm, OwnedBinaryBytes, Pid, PreparedTermBuildPlan, RegionSetListItem, RegionSetListVisit,
+    RegionSetNumber, RegionSetPinnedTerm, RegionSetTermBuildRejection,
+    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
+    RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkEvent,
+    RegionSetTermWalkVisit, TermBuildRootCohort, TermBuilder,
 };
 use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
@@ -139,6 +141,112 @@ pub struct TermRef<'view> {
     brand: &'view NativeCallBrand,
     joined: &'view RegionSetTermRef<'view>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+/// One lexical item lent by a bounded selected list walk.
+pub enum TermRefListItem<'view> {
+    /// One proper-list spine element.
+    Element(TermRef<'view>),
+    /// The final non-list tail of an improper list.
+    ImproperTail(TermRef<'view>),
+}
+
+/// How one bounded selected list walk ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermRefListVisit {
+    /// The list ended at nil.
+    Proper {
+        /// Number of proper-list elements lent.
+        elements: usize,
+    },
+    /// The list ended at a non-list tail, which was lent once.
+    Improper {
+        /// Number of proper-list elements lent before the tail.
+        elements: usize,
+    },
+    /// The visitor requested an early stop.
+    Stopped {
+        /// Number of proper-list elements lent before the stop.
+        elements: usize,
+    },
+    /// The caller-requested element bound was reached first.
+    Limit {
+        /// Number of proper-list elements lent before the bound.
+        elements: usize,
+    },
+    /// One owner-validated cons cell repeated in this spine.
+    Cycle {
+        /// Number of distinct proper-list elements lent first.
+        elements: usize,
+    },
+}
+
+/// Structural role through which a lexical walk reached one value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermRefWalkEdge {
+    /// The selected root.
+    Root,
+    /// One selected tuple element.
+    TupleElement {
+        /// Zero-based tuple element ordinal.
+        index: usize,
+    },
+    /// The head of one selected cons cell.
+    ListHead,
+    /// The tail of one selected cons cell.
+    ListTail,
+}
+
+/// One non-escaping event in a depth-first lexical term walk.
+pub enum TermRefWalkEvent<'view> {
+    /// A value is entering the active path.
+    Enter {
+        /// Structural role from its parent.
+        edge: TermRefWalkEdge,
+        /// Value lent only for this callback invocation.
+        value: TermRef<'view>,
+    },
+    /// A descended value and its selected children have completed.
+    Leave {
+        /// Structural role from its parent.
+        edge: TermRefWalkEdge,
+    },
+}
+
+/// Closed child-selection vocabulary for a lexical term walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermRefWalkControl {
+    /// Do not inspect children of this value.
+    Skip,
+    /// Descend into one tuple element.
+    TupleElement {
+        /// Zero-based tuple element ordinal.
+        index: usize,
+    },
+    /// Descend into the head and then tail of one cons cell.
+    ListCell,
+    /// Stop without inspecting another value.
+    Stop,
+}
+
+/// How one lexical depth-first walk ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermRefWalkVisit {
+    /// Every selected child completed.
+    Complete {
+        /// Number of values that entered the walk.
+        entered: usize,
+    },
+    /// The callback stopped the walk.
+    Stopped {
+        /// Number of values that entered before the stop.
+        entered: usize,
+    },
+    /// A compound value repeated on its own active path.
+    Cycle {
+        /// Number of values that entered before the repeated edge.
+        entered: usize,
+    },
 }
 
 impl TermRef<'_> {
@@ -327,6 +435,107 @@ impl TermRef<'_> {
                 },
             )
         })
+    }
+
+    /// Lend one list spine sequentially without exposing resident storage.
+    ///
+    /// The callback receives each element and an optional improper tail under
+    /// a fresh higher-ranked borrow. The walk is iterative, detects an actual
+    /// repeated cons coordinate, and stops at `element_limit`. A `false`
+    /// callback result stops before another cell is inspected.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when a traversed resident cons cell is
+    /// malformed for the exact owner.
+    pub fn visit_list(
+        self,
+        element_limit: usize,
+        mut visit: impl for<'child> FnMut(TermRefListItem<'child>) -> bool,
+    ) -> Result<TermRefListVisit, RegionSetTermProjectionRejection> {
+        let result = self.joined.visit_list(element_limit, |item| match item {
+            RegionSetListItem::Element(value) => visit(TermRefListItem::Element(TermRef {
+                brand: self.brand,
+                joined: &value,
+                _thread_bound: PhantomData,
+            })),
+            RegionSetListItem::ImproperTail(value) => {
+                visit(TermRefListItem::ImproperTail(TermRef {
+                    brand: self.brand,
+                    joined: &value,
+                    _thread_bound: PhantomData,
+                }))
+            }
+        })?;
+        Ok(match result {
+            RegionSetListVisit::Proper { elements } => TermRefListVisit::Proper { elements },
+            RegionSetListVisit::Improper { elements } => TermRefListVisit::Improper { elements },
+            RegionSetListVisit::Stopped { elements } => TermRefListVisit::Stopped { elements },
+            RegionSetListVisit::Limit { elements } => TermRefListVisit::Limit { elements },
+            RegionSetListVisit::Cycle { elements } => TermRefListVisit::Cycle { elements },
+        })
+    }
+
+    /// Walk caller-selected tuple and list edges without a semantic depth cap.
+    ///
+    /// Entered values are lent under a fresh higher-ranked callback borrow.
+    /// The owner, work stack, active-path coordinates, and execution words
+    /// remain below this facade. Shared acyclic descendants may be visited on
+    /// more than one completed path; an actual active-path repeat reports
+    /// [`TermRefWalkVisit::Cycle`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed owner storage, allocation
+    /// failure, an invalid tuple ordinal, or a child directive that does not
+    /// match the current value.
+    pub fn walk_selected(
+        self,
+        mut visit: impl for<'child> FnMut(TermRefWalkEvent<'child>) -> TermRefWalkControl,
+    ) -> Result<TermRefWalkVisit, RegionSetTermProjectionRejection> {
+        let result = self.joined.walk_selected(|event| match event {
+            RegionSetTermWalkEvent::Enter { edge, value } => {
+                let control = visit(TermRefWalkEvent::Enter {
+                    edge: term_ref_walk_edge(edge),
+                    value: TermRef {
+                        brand: self.brand,
+                        joined: &value,
+                        _thread_bound: PhantomData,
+                    },
+                });
+                region_set_walk_control(control)
+            }
+            RegionSetTermWalkEvent::Leave { edge } => {
+                region_set_walk_control(visit(TermRefWalkEvent::Leave {
+                    edge: term_ref_walk_edge(edge),
+                }))
+            }
+        })?;
+        Ok(match result {
+            RegionSetTermWalkVisit::Complete { entered } => TermRefWalkVisit::Complete { entered },
+            RegionSetTermWalkVisit::Stopped { entered } => TermRefWalkVisit::Stopped { entered },
+            RegionSetTermWalkVisit::Cycle { entered } => TermRefWalkVisit::Cycle { entered },
+        })
+    }
+}
+
+fn term_ref_walk_edge(edge: RegionSetTermWalkEdge) -> TermRefWalkEdge {
+    match edge {
+        RegionSetTermWalkEdge::Root => TermRefWalkEdge::Root,
+        RegionSetTermWalkEdge::TupleElement { index } => TermRefWalkEdge::TupleElement { index },
+        RegionSetTermWalkEdge::ListHead => TermRefWalkEdge::ListHead,
+        RegionSetTermWalkEdge::ListTail => TermRefWalkEdge::ListTail,
+    }
+}
+
+fn region_set_walk_control(control: TermRefWalkControl) -> RegionSetTermWalkControl {
+    match control {
+        TermRefWalkControl::Skip => RegionSetTermWalkControl::Skip,
+        TermRefWalkControl::TupleElement { index } => {
+            RegionSetTermWalkControl::TupleElement { index }
+        }
+        TermRefWalkControl::ListCell => RegionSetTermWalkControl::ListCell,
+        TermRefWalkControl::Stop => RegionSetTermWalkControl::Stop,
     }
 }
 
@@ -1572,6 +1781,42 @@ mod tests {
         (ResidentArgs { owner, lease, word }, pid)
     }
 
+    fn resident_list(elements: usize, improper_tail: Option<i64>) -> ResidentArgs {
+        let runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut owner = dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap();
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let mut tail = match improper_tail {
+                Some(value) => builder.small(value)?,
+                None => builder.nil()?,
+            };
+            for value in (0..elements).rev() {
+                let value = builder.small(i64::try_from(value).unwrap())?;
+                tail = builder.cons(value, tail)?;
+            }
+            builder.select_result(tail)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> { unreachable!() },
+            term_crate::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                .unwrap(),
+        )
+        .unwrap();
+        let word = owner
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        ResidentArgs { owner, lease, word }
+    }
+
     #[test]
     fn empty_argument_cohort_has_no_owning_term_array() {
         let brand = NativeCallBrand::new();
@@ -1643,6 +1888,83 @@ mod tests {
 
         assert_eq!(projected, expected);
         assert_eq!(callbacks.get(), 1);
+    }
+
+    #[test]
+    fn term_ref_list_walk_is_stackless_bounded_and_reports_improper_tail() {
+        const DEEP: usize = 20_000;
+        let resident = resident_list(DEEP, None);
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        let mut expected = 0usize;
+        let visit = args
+            .with_term_ref(0, |list| {
+                list.visit_list(DEEP + 1, |item| match item {
+                    TermRefListItem::Element(value) => {
+                        assert_eq!(value.as_small(), Some(i64::try_from(expected).unwrap()));
+                        expected += 1;
+                        true
+                    }
+                    TermRefListItem::ImproperTail(_) => panic!("proper fixture has no tail"),
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(visit, TermRefListVisit::Proper { elements: DEEP });
+        assert_eq!(expected, DEEP);
+
+        let resident = resident_list(4, Some(99));
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        let mut tail = None;
+        let visit = args
+            .with_term_ref(0, |list| {
+                list.visit_list(8, |item| {
+                    if let TermRefListItem::ImproperTail(value) = item {
+                        tail = value.as_small();
+                    }
+                    true
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(visit, TermRefListVisit::Improper { elements: 4 });
+        assert_eq!(tail, Some(99));
+
+        let visit = args
+            .with_term_ref(0, |list| list.visit_list(2, |_| true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(visit, TermRefListVisit::Limit { elements: 2 });
+    }
+
+    #[test]
+    fn selected_term_walk_crosses_a_deep_list_without_a_depth_cap() {
+        const DEEP: usize = 20_000;
+        let resident = resident_list(DEEP, None);
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        let walk = args
+            .with_term_ref(0, |list| {
+                list.walk_selected(|event| match event {
+                    TermRefWalkEvent::Enter { value, .. } => {
+                        if value.with_cons(|_, _| ()).unwrap().is_some() {
+                            TermRefWalkControl::ListCell
+                        } else {
+                            TermRefWalkControl::Skip
+                        }
+                    }
+                    TermRefWalkEvent::Leave { .. } => TermRefWalkControl::Skip,
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            walk,
+            TermRefWalkVisit::Complete {
+                entered: DEEP * 2 + 1
+            }
+        );
     }
 
     #[test]

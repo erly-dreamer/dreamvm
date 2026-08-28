@@ -29,6 +29,8 @@
 //! `ber_decode_begin` (line 841), `ber_decode_tag` (line 895),
 //! `encode_ber_tlv` (line 1276).
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_asn1::BifTable;
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprOwned, ReprView, Term};

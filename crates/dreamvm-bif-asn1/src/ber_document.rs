@@ -6,8 +6,13 @@
 
 use std::ops::Range;
 
-/// The maximum constructed nesting accepted by the OTP-shaped decoder.
-const MAX_DEPTH: usize = 1024;
+/// Deepest zero-based BER recursion depth accepted by pinned OTP 29.0.5.
+///
+/// OTP's x86_64 NIF stack guard accepts 511 constructed wrappers and rejects
+/// the next child. Since DREAM's parser is iterative, this explicit bound
+/// preserves the NIF's observable `unknown` failure instead of protecting the
+/// Rust stack.
+const MAX_DEPTH: usize = 511;
 
 /// A flat, owned BER document containing one decoded root element.
 ///
@@ -411,7 +416,6 @@ impl<'a> Parser<'a> {
         if depth > MAX_DEPTH {
             return Err(BerDecodeFailure::unknown(self.cursor));
         }
-
         let length_start = self.cursor;
         let len_byte = self.source[self.cursor];
         let (length_encoding, content_start, boundary) = if len_byte & 0x80 == 0 {

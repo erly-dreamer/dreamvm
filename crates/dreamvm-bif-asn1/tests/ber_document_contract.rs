@@ -10,6 +10,18 @@ fn ranges_equal(actual: Range<usize>, expected: Range<usize>) {
     assert_eq!(actual, expected);
 }
 
+fn nested_indefinite_ber(depth: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(depth * 4 + 3);
+    for _ in 0..depth {
+        bytes.extend_from_slice(&[0xa0, 0x80]);
+    }
+    bytes.extend_from_slice(&[0x02, 0x01, 0x00]);
+    for _ in 0..depth {
+        bytes.extend_from_slice(&[0x00, 0x00]);
+    }
+    bytes
+}
+
 #[test]
 fn definite_tree_retains_preorder_children_ranges_and_rest() {
     let document = BerDocument::decode(vec![
@@ -140,6 +152,16 @@ fn malformed_inputs_keep_the_existing_reason_and_position_contract() {
 }
 
 #[test]
+fn pinned_otp_decode_depth_boundary_is_exact() {
+    BerDocument::decode(nested_indefinite_ber(511))
+        .expect("pinned OTP accepts 511 constructed wrappers");
+    let failure = BerDocument::decode(nested_indefinite_ber(512))
+        .expect_err("pinned OTP rejects the next recursive child");
+    assert_eq!(failure.reason(), BerFailureReason::Unknown);
+    assert_eq!(failure.position(), 1_025);
+}
+
+#[test]
 fn decoder_and_bif_sources_keep_one_term_free_authority() {
     let bif_source = include_str!("../src/ber.rs");
     let document_source = include_str!("../src/ber_document.rs");
@@ -147,8 +169,8 @@ fn decoder_and_bif_sources_keep_one_term_free_authority() {
 
     assert_eq!(
         bif_source.matches("BerDocument::decode(bytes)").count(),
-        1,
-        "decode_ber_tlv/1 must call the Term-free decoder exactly once"
+        2,
+        "each cfg-selected decode_ber_tlv/1 must call the Term-free decoder exactly once"
     );
     for removed_parser in [
         "fn decode_tlv(",

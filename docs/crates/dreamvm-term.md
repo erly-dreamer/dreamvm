@@ -243,6 +243,18 @@ referenced allocation and lease.
   callback. The owned whole-binary and caller-buffer window operations now
   reuse this scoped projection, so a rejected copy still changes no caller
   storage;
+- `RegionSetTermRef::visit_list` walks one spine iteratively under the same
+  owner borrow. A higher-ranked callback receives each head and at most one
+  improper tail, so neither a child handle nor its storage identity can
+  escape. The explicit caller limit remains exact, an owner-validated repeated
+  cons coordinate reports `Cycle`, and early callback stop inspects no later
+  cell;
+- `RegionSetTermRef::walk_selected` lends a cap-free depth-first sequence of
+  `Enter` and `Leave` events. Its closed control vocabulary selects one tuple
+  element or one cons cell at a time. The hidden heap-backed work stack and
+  active-path coordinate set reserve before mutation, distinguish a real
+  cycle from a shared acyclic descendant, and expose neither an execution word
+  nor a coordinate;
 - `detach_message_root_batch` creates one exact move-only mailbox cohort;
 - `prepare_fragment_root_install` admits a sealed Fragment root batch;
 - `prepare_same_vm_owned_term_install`,

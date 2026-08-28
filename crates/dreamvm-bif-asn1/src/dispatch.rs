@@ -10,12 +10,17 @@
 //!
 //! These are the three functions OTP's `asn1rt_nif` NIF normally provides.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::collections::HashMap;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{BifRef, BifResolver, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::ber::{decode_ber_tlv_shim, encode_ber_tlv_shim};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::per::encode_per_complete_shim;
 
 // ---------------------------------------------------------------------------
@@ -24,6 +29,7 @@ use crate::per::encode_per_complete_shim;
 
 /// BIF function pointer type (matches the shape used in `dreamvm-bif-erlang`
 /// and `dreamvm-bif-lists`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
@@ -31,6 +37,7 @@ pub use dreamvm_error::BifFn;
 // ---------------------------------------------------------------------------
 
 /// A single BIF registration entry.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct BifEntry {
     /// Erlang module (always `"asn1rt_nif"`).
     pub module: &'static str,
@@ -53,6 +60,7 @@ pub struct BifEntry {
 /// Static BIF registry for `asn1rt_nif:*`.
 ///
 /// Index into this slice is stable within a VM instance (the `BifRef` index).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "asn1rt_nif",
@@ -85,10 +93,12 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
 ///
 /// Built once at VM startup from [`BIF_REGISTRY`]. Maps `(module, function,
 /// arity)` MFA triples to [`BifRef`] handles.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct BifTable {
     by_mfa: HashMap<(String, String, u32), BifRef>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl BifTable {
     /// Build the dispatch table from [`BIF_REGISTRY`].
     ///
@@ -159,19 +169,21 @@ impl BifTable {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl Default for BifTable {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl BifResolver for BifTable {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::ReprView;

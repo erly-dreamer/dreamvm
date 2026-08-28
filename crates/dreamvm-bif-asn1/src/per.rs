@@ -36,10 +36,22 @@
 //! rightmost bits of that byte still unassigned (`1..=8`); bits fill from the
 //! most-significant end.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativeOutcome,
+};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::iolist::flatten_iolist;
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
 
 /// The integer error code `encode_per_complete` surfaces in the
 /// `{error, Code}` tuple on a malformed instruction stream.
@@ -69,6 +81,7 @@ const PER_ASN1_ERROR_CODE: i64 = '1' as i64;
     arity = 1,
     cost = 10
 )]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn encode_per_complete(input_term: Term) -> Result<Term, Exception> {
     // OTP: enif_inspect_iolist_as_binary -- accepts binaries and iolists.
     // Line 1208. Returns badarg only when the term cannot be flattened.
@@ -90,6 +103,103 @@ pub fn encode_per_complete(input_term: Term) -> Result<Term, Exception> {
             Ok(tuple)
         }
     }
+}
+
+/// Selected lexical `asn1rt_nif:encode_per_complete/1` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "asn1rt_nif",
+    name = "encode_per_complete",
+    arity = 1,
+    cost = 10
+)]
+pub fn encode_per_complete_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let bytes = match args.with_term_ref(0, flatten_iolist_ref) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(SelectedIolistFailure::Invalid)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("an invalid iolist leaves the exception terminal available");
+        }
+        Ok(Err(
+            SelectedIolistFailure::Allocation
+            | SelectedIolistFailure::Projection(RegionSetTermProjectionRejection::Allocation),
+        )) => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("an iolist resource failure leaves the exception terminal available");
+        }
+        Ok(Err(SelectedIolistFailure::Projection(_))) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("an iolist invariant failure leaves the exception terminal available");
+        }
+        Err(failure) => return selected_access_failure(call, failure),
+    };
+    let output = if bytes.is_empty() {
+        Vec::new()
+    } else {
+        match per_complete(&bytes) {
+            Ok(output) => output,
+            Err(()) => return selected_per_error(call, args),
+        }
+    };
+    call.return_binary(args, output)
+        .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_per_error<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_built(args, &[], |builder| {
+        let error = builder.atom("error".parse().expect("static error atom"))?;
+        let code = builder.small(PER_ASN1_ERROR_CODE)?;
+        let result = builder.tuple(&[error, code])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_terminal_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Build(RegionSetTermBuildRejection::Allocation) => {
+            ExceptionSpec::SystemLimit
+        }
+        NativeCallInstallRejection::Build(_)
+        | NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant => ExceptionSpec::RustPanic,
+    };
+    call.raise(exception)
+        .expect("a rejected prepublication build leaves the exception terminal available")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_access_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: BifArgAccessRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
+            ExceptionSpec::SystemLimit
+        }
+        BifArgAccessRejection::OutOfRange { .. }
+        | BifArgAccessRejection::Resident(_)
+        | BifArgAccessRejection::Projection(_)
+        | BifArgAccessRejection::BackendInvariant => ExceptionSpec::RustPanic,
+    };
+    call.raise(exception)
+        .expect("a rejected lexical projection leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
@@ -524,7 +634,7 @@ fn per_complete(input: &[u8]) -> Result<Vec<u8>, ()> {
     Ok(w.finish())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::ReprOwned;

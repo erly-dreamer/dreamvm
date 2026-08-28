@@ -13,6 +13,14 @@
 //! tuple, etc.) cannot be flattened; OTP returns `badarg` in that case, which
 //! the caller surfaces.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    TermRef, TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge,
+    TermRefWalkEvent, TermRefWalkVisit,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::RegionSetTermProjectionRejection;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 
 /// Flatten an `iolist()`/`binary()` term into a contiguous byte vector.
@@ -20,6 +28,7 @@ use dreamvm_term::{ReprView, Term};
 /// Returns `None` when the term is not iolist-flattenable, mirroring
 /// `enif_inspect_iolist_as_binary` returning false (the NIF then yields
 /// `badarg`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn flatten_iolist(term: &Term) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match term.view() {
@@ -35,8 +44,133 @@ pub(crate) fn flatten_iolist(term: &Term) -> Option<Vec<u8>> {
     }
 }
 
+/// Why selected lexical iolist projection failed.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedIolistFailure {
+    /// The resident value is not an iolist.
+    Invalid,
+    /// The selected resident graph rejected a semantic projection.
+    Projection(RegionSetTermProjectionRejection),
+    /// Host scratch could not reserve the flattened bytes.
+    Allocation,
+}
+
+/// Flatten one selected lexical iolist without retaining a resident handle.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn flatten_iolist_ref(term: TermRef<'_>) -> Result<Vec<u8>, SelectedIolistFailure> {
+    let mut out = Vec::new();
+    let mut failure = None;
+    let visit = term
+        .walk_selected(|event| {
+            if failure.is_some() {
+                return TermRefWalkControl::Stop;
+            }
+            let TermRefWalkEvent::Enter { edge, value } = event else {
+                return TermRefWalkControl::Skip;
+            };
+            match value.as_binary_bytes() {
+                Ok(Some(bytes)) => {
+                    if out.try_reserve(bytes.len()).is_err() {
+                        failure = Some(SelectedIolistFailure::Allocation);
+                        return TermRefWalkControl::Stop;
+                    }
+                    out.extend_from_slice(&bytes);
+                    TermRefWalkControl::Skip
+                }
+                Ok(None) if value.is_nil() => TermRefWalkControl::Skip,
+                Ok(None) => {
+                    if let Some(byte) = value.as_small() {
+                        if !matches!(edge, TermRefWalkEdge::ListHead) {
+                            failure = Some(SelectedIolistFailure::Invalid);
+                            return TermRefWalkControl::Stop;
+                        }
+                        let Ok(byte) = u8::try_from(byte) else {
+                            failure = Some(SelectedIolistFailure::Invalid);
+                            return TermRefWalkControl::Stop;
+                        };
+                        if out.try_reserve(1).is_err() {
+                            failure = Some(SelectedIolistFailure::Allocation);
+                            return TermRefWalkControl::Stop;
+                        }
+                        out.push(byte);
+                        return TermRefWalkControl::Skip;
+                    }
+                    match value.with_cons(|_, _| ()) {
+                        Ok(Some(())) => {
+                            if matches!(edge, TermRefWalkEdge::Root | TermRefWalkEdge::ListHead) {
+                                match prevalidate_iolist_spine(value) {
+                                    Ok(()) => {}
+                                    Err(error) => {
+                                        failure = Some(error);
+                                        return TermRefWalkControl::Stop;
+                                    }
+                                }
+                            }
+                            TermRefWalkControl::ListCell
+                        }
+                        Ok(None) => {
+                            failure = Some(SelectedIolistFailure::Invalid);
+                            TermRefWalkControl::Stop
+                        }
+                        Err(rejection) => {
+                            failure = Some(SelectedIolistFailure::Projection(rejection));
+                            TermRefWalkControl::Stop
+                        }
+                    }
+                }
+                Err(rejection) => {
+                    failure = Some(SelectedIolistFailure::Projection(rejection));
+                    TermRefWalkControl::Stop
+                }
+            }
+        })
+        .map_err(SelectedIolistFailure::Projection)?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    match visit {
+        TermRefWalkVisit::Complete { .. } => Ok(out),
+        TermRefWalkVisit::Stopped { .. } | TermRefWalkVisit::Cycle { .. } => {
+            Err(SelectedIolistFailure::Invalid)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prevalidate_iolist_spine(term: TermRef<'_>) -> Result<(), SelectedIolistFailure> {
+    let mut tail_failure = None;
+    let visit = term
+        .visit_list(usize::MAX, |item| match item {
+            TermRefListItem::Element(_) => true,
+            TermRefListItem::ImproperTail(tail) => match tail.with_binary_bytes(|_| ()) {
+                Ok(Some(())) => true,
+                Ok(None) => {
+                    tail_failure = Some(SelectedIolistFailure::Invalid);
+                    false
+                }
+                Err(error) => {
+                    tail_failure = Some(SelectedIolistFailure::Projection(error));
+                    false
+                }
+            },
+        })
+        .map_err(SelectedIolistFailure::Projection)?;
+    if let Some(failure) = tail_failure {
+        return Err(failure);
+    }
+    match visit {
+        TermRefListVisit::Proper { .. } | TermRefListVisit::Improper { .. } => Ok(()),
+        TermRefListVisit::Stopped { .. } | TermRefListVisit::Cycle { .. } => {
+            Err(SelectedIolistFailure::Invalid)
+        }
+        TermRefListVisit::Limit { .. } => Err(SelectedIolistFailure::Allocation),
+    }
+}
+
 /// Walk an `iolist()` spine, appending element bytes. The list may be
 /// improper: a non-`Nil` tail must itself be a `binary()` or further iolist.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Option<()> {
     let mut cursor = list;
     loop {
@@ -59,6 +193,7 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Option<()> {
 
 /// Append a single `iolist()` element: a `byte()`, a `binary()`, or a nested
 /// `iolist()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn append_elem(elem: &Term, out: &mut Vec<u8>) -> Option<()> {
     match elem.view() {
         ReprView::Int(n) if (0..=255).contains(&n) => {
@@ -74,7 +209,7 @@ fn append_elem(elem: &Term, out: &mut Vec<u8>) -> Option<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
 

@@ -20,13 +20,19 @@
 
 #![allow(missing_docs)]
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::hint::black_box;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use criterion::{Criterion, criterion_group, criterion_main};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_asn1::BifTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::NativeOutcome;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{BifRef, ReprView, Term};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn list(items: Vec<Term>) -> Term {
     items
         .into_iter()
@@ -34,10 +40,12 @@ fn list(items: Vec<Term>) -> Term {
         .fold(Term::nil(), |tail, head| Term::cons(head, tail))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn primitive(bytes: Vec<u8>) -> Term {
     Term::tuple(vec![Term::int(4), Term::binary(bytes)])
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn nested(depth: usize, payload_len: usize) -> Term {
     let mut tlv = primitive(vec![0x5a; payload_len]);
     for _ in 0..depth {
@@ -46,6 +54,7 @@ fn nested(depth: usize, payload_len: usize) -> Term {
     tlv
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn wide(children: usize, payload_len: usize) -> Term {
     let children = (0..children)
         .map(|index| primitive(vec![index as u8; payload_len]))
@@ -53,6 +62,7 @@ fn wide(children: usize, payload_len: usize) -> Term {
     Term::tuple(vec![Term::int(16), list(children)])
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn production_encode(table: &BifTable, bif: BifRef, tlv: &Term) -> Term {
     match table
         .dispatch(bif, std::slice::from_ref(tlv))
@@ -63,6 +73,7 @@ fn production_encode(table: &BifTable, bif: BifRef, tlv: &Term) -> Term {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_fixture(table: &BifTable, bif: BifRef, bytes: &[u8]) -> Term {
     let input = Term::binary(bytes.to_vec());
     let decoded = match table
@@ -80,17 +91,20 @@ fn decode_fixture(table: &BifTable, bif: BifRef, bytes: &[u8]) -> Term {
 }
 
 /// Reproduction of the encoder removed by the iterative-plan change.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn former_encode(tlv: &Term) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     former_encode_into(tlv, &mut out).expect("benchmark input must be valid");
     out
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn former_dispatch(tlv: &Term) -> Term {
     let owned_arg = tlv.clone();
     Term::binary(former_encode(&owned_arg))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn former_encode_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), ()> {
     let (tag_term, value_term) = match tlv.view() {
         ReprView::Tuple(elements) if elements.len() == 2 => (&elements[0], &elements[1]),
@@ -139,6 +153,7 @@ fn former_encode_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), ()> {
     Ok(())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn collect_list(value: &Term) -> Result<Vec<Term>, ()> {
     let mut result = Vec::new();
     let mut cursor = value;
@@ -154,6 +169,7 @@ fn collect_list(value: &Term) -> Result<Vec<Term>, ()> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn former_encode_length(len: usize, out: &mut Vec<u8>) {
     if len < 128 {
         out.push(len as u8);
@@ -170,6 +186,7 @@ fn former_encode_length(len: usize, out: &mut Vec<u8>) {
     out.extend_from_slice(&bytes);
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ber_encode(c: &mut Criterion) {
     let table = BifTable::new();
     let bif = table
@@ -208,5 +225,10 @@ fn ber_encode(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 criterion_group!(benches, ber_encode);
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 criterion_main!(benches);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn main() {}

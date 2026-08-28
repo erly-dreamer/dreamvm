@@ -145,6 +145,23 @@ that same boundary. These kernel facades do not activate the selected typed
 SDK `DecodeRef` path; the public authoring adapter remains a separate complete
 consumer cut.
 
+`TermRef::visit_list` lends one list spine through a higher-ranked callback.
+Each head and an optional improper tail are valid only for their callback
+invocation, while the hidden backend retains the exact owner borrow. The walk
+is iterative, distinguishes proper completion, improper completion, caller
+stop, caller-requested limit, and exact repeated-spine cycle, and exposes no
+execution word, owner, or raw storage projection.
+
+`TermRef::walk_selected` generalizes that lexical loan to caller-selected
+tuple elements and list cells. Its closed control enum can skip a value,
+descend through one tuple element, descend through a cons head then tail, or
+stop. A heap-backed work stack and active-path coordinate set reserve before
+mutation. There is no semantic depth constant: an actual active-path repeat
+reports `Cycle`, while a shared acyclic descendant may be visited again after
+the earlier path leaves. Providers use these narrow surfaces for iolist and
+constructed-value decoding without creating an owning term tree or exposing
+resident coordinates.
+
 `NativeCall` shares the same private brand as its `BifArgs`. A synchronous
 return or resident exception is staged through its hidden backend before the
 brand ends. `NativeOutcome<'call>` carries only the resulting installation

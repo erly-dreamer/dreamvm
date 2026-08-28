@@ -31,7 +31,7 @@
 //! Returns `{TLV, RestBinary}` where `TLV = {TagUint, Value}`.
 //!
 //! On error, OTP raises `exit({error, {asn1, {Reason, Pos}}})`. `Reason` is
-//! one of `invalid_tag`, `invalid_length`, `invalid_value`, or `unknown`;
+//! `invalid_tag`, `invalid_length`, `invalid_value`, or `unknown`;
 //! `Pos` is the byte offset of the cursor when the error was detected.
 //!
 //! ## `encode_ber_tlv/1` input
@@ -40,11 +40,28 @@
 //! itself, so on malformed input it returns `{error, -1}` as a normal value,
 //! not an exception.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeCall,
+    NativeCallInstallRejection, NativeOutcome, TermRef, TermRefListVisit, TermRefWalkControl,
+    TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
+};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe, TrapCompletion,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 
 use crate::ber_document::{BerDecodeFailure, BerDocument, BerForm};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::iolist::flatten_iolist;
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
 
 // ---------------------------------------------------------------------------
 // Decode error model
@@ -61,6 +78,7 @@ use crate::iolist::flatten_iolist;
 
 /// Build the `exit({error, {asn1, {Reason, Pos}}})` exception OTP raises
 /// from a decode error.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_exit(err: BerDecodeFailure) -> Exception {
     let reason_atom = Term::atom(
         err.reason()
@@ -78,6 +96,7 @@ fn decode_exit(err: BerDecodeFailure) -> Exception {
 }
 
 /// Render a Term-free BER document into OTP's nested `{Tag, Value}` shape.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn render_document(document: &BerDocument) -> Term {
     let mut rendered = vec![None; document.nodes().len()];
     for (id, node) in document.nodes().rev() {
@@ -111,6 +130,137 @@ fn render_document(document: &BerDocument) -> Term {
         .expect("document root is rendered")
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_document<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    document: &BerDocument,
+) -> Result<dreamvm_bif_traits::NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut rendered = Vec::new();
+    rendered
+        .try_reserve_exact(document.nodes().len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    rendered.resize_with(document.nodes().len(), || None);
+    for (id, node) in document.nodes().rev() {
+        let value = match node.form() {
+            BerForm::Primitive => builder.binary(selected_copy_bytes(
+                document
+                    .content(id)
+                    .expect("document node content range is valid"),
+            )?)?,
+            BerForm::Constructed => {
+                let mut list = builder.nil()?;
+                for child in node.children().iter().rev() {
+                    let child = rendered[child.index()]
+                        .take()
+                        .expect("preorder child is rendered before its parent");
+                    list = builder.cons(child, list)?;
+                }
+                list
+            }
+        };
+        let tag = builder.small(i64::from(node.otp_tag_uint()))?;
+        rendered[id.index()] = Some(builder.tuple(&[tag, value])?);
+    }
+    Ok(rendered[document.root().index()]
+        .take()
+        .expect("document root is rendered"))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, RegionSetTermBuildRejection> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_terminal_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Build(RegionSetTermBuildRejection::Allocation) => {
+            ExceptionSpec::SystemLimit
+        }
+        NativeCallInstallRejection::Build(_)
+        | NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant => ExceptionSpec::RustPanic,
+    };
+    call.raise(exception)
+        .expect("a rejected prepublication build leaves the exception terminal available")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_access_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: BifArgAccessRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
+            ExceptionSpec::SystemLimit
+        }
+        BifArgAccessRejection::OutOfRange { .. }
+        | BifArgAccessRejection::Resident(_)
+        | BifArgAccessRejection::Projection(_)
+        | BifArgAccessRejection::BackendInvariant => ExceptionSpec::RustPanic,
+    };
+    call.raise(exception)
+        .expect("a rejected lexical projection leaves the exception terminal available")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_iolist_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: SelectedIolistFailure,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        SelectedIolistFailure::Invalid => ExceptionSpec::Badarg,
+        SelectedIolistFailure::Allocation
+        | SelectedIolistFailure::Projection(RegionSetTermProjectionRejection::Allocation) => {
+            ExceptionSpec::SystemLimit
+        }
+        SelectedIolistFailure::Projection(_) => ExceptionSpec::RustPanic,
+    };
+    call.raise(exception)
+        .expect("an iolist projection failure leaves the exception terminal available")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BerDecodeFailureRecipe(BerDecodeFailure);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for BerDecodeFailureRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let failure = self.0;
+        let position = i64::try_from(failure.position())
+            .map_err(|_| ResumeFailure::new(dreamvm_error::ResumeFailureKind::Build, false))?;
+        context.raise_term(Class::Exit, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reason = builder.atom(
+                failure
+                    .reason()
+                    .otp_atom()
+                    .parse()
+                    .expect("static ASN.1 error atom"),
+            )?;
+            let position = builder.small(position)?;
+            let reason_position = builder.tuple(&[reason, position])?;
+            let asn1 = builder.atom("asn1".parse().expect("static ASN.1 atom"))?;
+            let inner = builder.tuple(&[asn1, reason_position])?;
+            let error = builder.atom("error".parse().expect("static error atom"))?;
+            let outer = builder.tuple(&[error, inner])?;
+            builder.select_result(outer)
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public decode entrypoint
 // ---------------------------------------------------------------------------
@@ -125,10 +275,10 @@ fn render_document(document: &BerDocument) -> Term {
 /// Returns [`Err`] in two cases:
 /// - `badarg` when the argument is not an `iolist()`/`binary()`.
 /// - `exit({error, {asn1, {Reason, Pos}}})` when the input is a malformed
-///   BER TLV. `Reason` is one of `invalid_tag`, `invalid_length`,
-///   `invalid_value`, or `unknown`; `Pos` is the byte offset where decoding
-///   stopped.
+///   BER TLV. `Reason` is `invalid_tag`, `invalid_length`, `invalid_value`, or
+///   `unknown`; `Pos` is the byte offset where decoding stopped.
 #[dreamvm_bif_macro::bif(module = "asn1rt_nif", name = "decode_ber_tlv", arity = 1, cost = 10)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn decode_ber_tlv(bin_term: Term) -> Result<Term, Exception> {
     let bytes = match flatten_iolist(&bin_term) {
         Some(b) => b,
@@ -143,6 +293,41 @@ pub fn decode_ber_tlv(bin_term: Term) -> Result<Term, Exception> {
         }
         Err(e) => Err(decode_exit(e)),
     }
+}
+
+/// Selected lexical `asn1rt_nif:decode_ber_tlv/1` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "asn1rt_nif", name = "decode_ber_tlv", arity = 1, cost = 10)]
+pub fn decode_ber_tlv_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let bytes = match args.with_term_ref(0, flatten_iolist_ref) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(failure)) => return selected_iolist_failure(call, failure),
+        Err(failure) => return selected_access_failure(call, failure),
+    };
+    let document = match BerDocument::decode(bytes) {
+        Ok(document) => document,
+        Err(failure) => {
+            return NativeOutcome::TrapFuture(Box::pin(async move {
+                TrapCompletion::Resume(Box::new(BerDecodeFailureRecipe(failure)))
+            }));
+        }
+    };
+    let rest = match selected_copy_bytes(document.rest()) {
+        Ok(rest) => rest,
+        Err(failure) => {
+            return selected_terminal_failure(call, NativeCallInstallRejection::Build(failure));
+        }
+    };
+    call.return_built(args, &[], move |builder| {
+        let tlv = build_document(builder, &document)?;
+        let rest = builder.binary(rest)?;
+        let result = builder.tuple(&[tlv, rest])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
 }
 
 // ---------------------------------------------------------------------------
@@ -161,6 +346,7 @@ pub fn decode_ber_tlv(bin_term: Term) -> Result<Term, Exception> {
 /// Never returns [`Err`]. Every rejection this NIF has is a normal `{error,
 /// -1}` return value, so the `Result` exists only to fit the BIF signature.
 #[dreamvm_bif_macro::bif(module = "asn1rt_nif", name = "encode_ber_tlv", arity = 1, cost = 10)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn encode_ber_tlv(tlv_term: Term) -> Result<Term, Exception> {
     match EncodePlan::build(tlv_term) {
         Ok(plan) => Ok(Term::binary(plan.emit())),
@@ -168,7 +354,282 @@ pub fn encode_ber_tlv(tlv_term: Term) -> Result<Term, Exception> {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectedEncodeFailure {
+    Invalid,
+    Projection(RegionSetTermProjectionRejection),
+    Allocation,
+    Capacity,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedEncodeNode {
+    tag: u32,
+    content_len: usize,
+    value: SelectedPlannedValue,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedPlannedValue {
+    Primitive(Vec<u8>),
+    Constructed,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedEncodePlan {
+    nodes: Vec<SelectedEncodeNode>,
+    encoded_len: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedEncodePlan {
+    fn build(root: TermRef<'_>) -> Result<Self, SelectedEncodeFailure> {
+        let mut nodes = Vec::new();
+        let mut open = Vec::new();
+        let mut encoded_len = None;
+        let mut failure = None;
+        let visit = root
+            .walk_selected(|event| {
+                if failure.is_some() {
+                    return TermRefWalkControl::Stop;
+                }
+                match event {
+                    TermRefWalkEvent::Enter {
+                        edge: TermRefWalkEdge::Root | TermRefWalkEdge::ListHead,
+                        value,
+                    } => {
+                        let tag = match selected_tlv_tag(value) {
+                            Ok(tag) => tag,
+                            Err(error) => {
+                                failure = Some(error);
+                                return TermRefWalkControl::Stop;
+                            }
+                        };
+                        if nodes.try_reserve(1).is_err() || open.try_reserve(1).is_err() {
+                            failure = Some(SelectedEncodeFailure::Allocation);
+                            return TermRefWalkControl::Stop;
+                        }
+                        let index = nodes.len();
+                        nodes.push(SelectedEncodeNode {
+                            tag,
+                            content_len: 0,
+                            value: SelectedPlannedValue::Constructed,
+                        });
+                        open.push(index);
+                        TermRefWalkControl::TupleElement { index: 1 }
+                    }
+                    TermRefWalkEvent::Enter {
+                        edge: TermRefWalkEdge::TupleElement { index: 1 },
+                        value,
+                    } => {
+                        let Some(&node_index) = open.last() else {
+                            failure = Some(SelectedEncodeFailure::Invalid);
+                            return TermRefWalkControl::Stop;
+                        };
+                        match value.as_binary_bytes() {
+                            Ok(Some(bytes)) => {
+                                nodes[node_index].content_len = bytes.len();
+                                nodes[node_index].value = SelectedPlannedValue::Primitive(bytes);
+                                TermRefWalkControl::Skip
+                            }
+                            Ok(None) if value.is_nil() => TermRefWalkControl::Skip,
+                            Ok(None) => {
+                                let spine = match value.visit_list(usize::MAX, |_| true) {
+                                    Ok(spine) => spine,
+                                    Err(error) => {
+                                        failure = Some(SelectedEncodeFailure::Projection(error));
+                                        return TermRefWalkControl::Stop;
+                                    }
+                                };
+                                match spine {
+                                    TermRefListVisit::Proper { .. } => TermRefWalkControl::ListCell,
+                                    TermRefListVisit::Improper { .. }
+                                    | TermRefListVisit::Stopped { .. }
+                                    | TermRefListVisit::Cycle { .. } => {
+                                        failure = Some(SelectedEncodeFailure::Invalid);
+                                        TermRefWalkControl::Stop
+                                    }
+                                    TermRefListVisit::Limit { .. } => {
+                                        failure = Some(SelectedEncodeFailure::Capacity);
+                                        TermRefWalkControl::Stop
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                failure = Some(SelectedEncodeFailure::Projection(error));
+                                TermRefWalkControl::Stop
+                            }
+                        }
+                    }
+                    TermRefWalkEvent::Enter {
+                        edge: TermRefWalkEdge::ListTail,
+                        value,
+                    } if value.is_nil() => TermRefWalkControl::Skip,
+                    TermRefWalkEvent::Enter {
+                        edge: TermRefWalkEdge::ListTail,
+                        value,
+                    } => match value.with_cons(|_, _| ()) {
+                        Ok(Some(())) => TermRefWalkControl::ListCell,
+                        Ok(None) => {
+                            failure = Some(SelectedEncodeFailure::Invalid);
+                            TermRefWalkControl::Stop
+                        }
+                        Err(error) => {
+                            failure = Some(SelectedEncodeFailure::Projection(error));
+                            TermRefWalkControl::Stop
+                        }
+                    },
+                    TermRefWalkEvent::Leave {
+                        edge: TermRefWalkEdge::Root | TermRefWalkEdge::ListHead,
+                    } => {
+                        let Some(node_index) = open.pop() else {
+                            failure = Some(SelectedEncodeFailure::Invalid);
+                            return TermRefWalkControl::Stop;
+                        };
+                        let node = &nodes[node_index];
+                        let node_len = match encoded_tlv_len(node.tag, node.content_len) {
+                            Ok(length) => length,
+                            Err(()) => {
+                                failure = Some(SelectedEncodeFailure::Capacity);
+                                return TermRefWalkControl::Stop;
+                            }
+                        };
+                        if let Some(&parent_index) = open.last() {
+                            let Some(content_len) =
+                                nodes[parent_index].content_len.checked_add(node_len)
+                            else {
+                                failure = Some(SelectedEncodeFailure::Capacity);
+                                return TermRefWalkControl::Stop;
+                            };
+                            nodes[parent_index].content_len = content_len;
+                        } else {
+                            encoded_len = Some(node_len);
+                        }
+                        TermRefWalkControl::Skip
+                    }
+                    TermRefWalkEvent::Leave { .. } => TermRefWalkControl::Skip,
+                    TermRefWalkEvent::Enter { .. } => {
+                        failure = Some(SelectedEncodeFailure::Invalid);
+                        TermRefWalkControl::Stop
+                    }
+                }
+            })
+            .map_err(SelectedEncodeFailure::Projection)?;
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        match visit {
+            TermRefWalkVisit::Complete { .. } if open.is_empty() => Ok(Self {
+                nodes,
+                encoded_len: encoded_len.ok_or(SelectedEncodeFailure::Invalid)?,
+            }),
+            TermRefWalkVisit::Complete { .. } | TermRefWalkVisit::Stopped { .. } => {
+                Err(SelectedEncodeFailure::Invalid)
+            }
+            TermRefWalkVisit::Cycle { .. } => Err(SelectedEncodeFailure::Invalid),
+        }
+    }
+
+    fn emit(self) -> Result<Vec<u8>, SelectedEncodeFailure> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.encoded_len)
+            .map_err(|_| SelectedEncodeFailure::Allocation)?;
+        for node in self.nodes {
+            match node.value {
+                SelectedPlannedValue::Primitive(bytes) => {
+                    encode_tag(node.tag, 0, &mut out);
+                    encode_length(node.content_len, &mut out);
+                    out.extend_from_slice(&bytes);
+                }
+                SelectedPlannedValue::Constructed => {
+                    encode_tag(node.tag, 0x20, &mut out);
+                    encode_length(node.content_len, &mut out);
+                }
+            }
+        }
+        debug_assert_eq!(out.len(), self.encoded_len);
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tlv_tag(tlv: TermRef<'_>) -> Result<u32, SelectedEncodeFailure> {
+    let arity = tlv
+        .tuple_arity()
+        .map_err(SelectedEncodeFailure::Projection)?;
+    if arity != Some(2) {
+        return Err(SelectedEncodeFailure::Invalid);
+    }
+    tlv.with_tuple_element(0, |tag| {
+        tag.as_small()
+            .and_then(|tag| u32::try_from(tag).ok())
+            .ok_or(SelectedEncodeFailure::Invalid)
+    })
+    .map_err(SelectedEncodeFailure::Projection)?
+    .ok_or(SelectedEncodeFailure::Invalid)?
+}
+
+/// Selected lexical `asn1rt_nif:encode_ber_tlv/1` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "asn1rt_nif", name = "encode_ber_tlv", arity = 1, cost = 10)]
+pub fn encode_ber_tlv_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let plan = match args.with_term_ref(0, SelectedEncodePlan::build) {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(SelectedEncodeFailure::Invalid)) => {
+            return selected_encode_error(call, args);
+        }
+        Ok(Err(SelectedEncodeFailure::Allocation | SelectedEncodeFailure::Capacity)) => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("a lexical encode failure leaves the exception terminal available");
+        }
+        Ok(Err(SelectedEncodeFailure::Projection(
+            RegionSetTermProjectionRejection::Allocation,
+        ))) => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("a lexical encode failure leaves the exception terminal available");
+        }
+        Ok(Err(SelectedEncodeFailure::Projection(_))) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a lexical encode failure leaves the exception terminal available");
+        }
+        Err(failure) => return selected_access_failure(call, failure),
+    };
+    match plan.emit() {
+        Ok(bytes) => call
+            .return_binary(args, bytes)
+            .unwrap_or_else(|failure| selected_terminal_failure(call, failure)),
+        Err(SelectedEncodeFailure::Allocation | SelectedEncodeFailure::Capacity) => call
+            .raise(ExceptionSpec::SystemLimit)
+            .expect("encode emission has not installed a terminal"),
+        Err(SelectedEncodeFailure::Invalid | SelectedEncodeFailure::Projection(_)) => call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("validated encode emission has not installed a terminal"),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_encode_error<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_built(args, &[], |builder| {
+        let error = builder.atom("error".parse().expect("static error atom"))?;
+        let code = builder.small(-1)?;
+        let result = builder.tuple(&[error, code])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
+}
+
 /// Build the `{error, -1}` tuple the encode NIF returns on failure.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn encode_error_tuple() -> Term {
     let error_atom = Term::atom("error".parse().expect("static atom literal"));
     Term::tuple(vec![error_atom, Term::int(-1)])
@@ -178,18 +639,21 @@ fn encode_error_tuple() -> Term {
 ///
 /// Primitive payloads retain a cheap owned term handle so emission never keeps
 /// references into the caller's tree while mutating the output buffer.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct EncodeNode {
     tag: u32,
     content_len: usize,
     value: PlannedValue,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum PlannedValue {
     Primitive(Term),
     Constructed,
 }
 
 /// One heap-backed planning work item.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum PlanningFrame {
     Enter(Term),
     Accumulate { node_index: usize },
@@ -197,11 +661,13 @@ enum PlanningFrame {
 }
 
 /// A validated, sized preorder plan for one BER TLV tree.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct EncodePlan {
     nodes: Vec<EncodeNode>,
     encoded_len: usize,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl EncodePlan {
     /// Validate and size a TLV tree without recursive Rust calls.
     ///
@@ -311,6 +777,7 @@ impl EncodePlan {
 }
 
 /// Split and validate one `{TagUint, Value}` TLV header.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn split_tlv(tlv: &Term) -> Result<(u32, Term), ()> {
     let (tag_term, value_term) = match tlv.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => (&elems[0], &elems[1]),
@@ -394,7 +861,7 @@ fn encode_length(len: usize, out: &mut Vec<u8>) {
 
 /// Collect a proper Erlang list term into a `Vec<Term>`. Returns `Err(())`
 /// for an improper list (malformed encode input).
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 fn iter_list(list: &Term) -> Result<Vec<Term>, ()> {
     let mut result = Vec::new();
     let mut node = list;
@@ -412,6 +879,7 @@ fn iter_list(list: &Term) -> Result<Vec<Term>, ()> {
 }
 
 /// Build a proper Erlang list from a `Vec<Term>`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn vec_to_list(items: Vec<Term>) -> Term {
     let mut list = Term::nil();
     for item in items.into_iter().rev() {
@@ -424,7 +892,7 @@ fn vec_to_list(items: Vec<Term>) -> Term {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::ReprOwned;
@@ -757,16 +1225,14 @@ mod tests {
         assert_error_asn1_reason_pos(&reason, "invalid_length", 6);
     }
 
-    /// Recursion-bound nesting maps to OTP's `unknown` reason atom.
+    /// Recursion-bound nesting preserves OTP's exact `unknown` failure.
     ///
     /// OTP's stack-depth guard returns a bare `ASN1_ERROR` (-1), which
     /// `make_ber_error_term` maps to `unknown`. Observed against OTP 29.0.5:
-    /// 2048 nested `<<16#A0,16#80,...>>` indefinite wrappers yield
-    /// `exit({error,{asn1,{unknown,_Pos}}})`. The byte position is
-    /// implementation-defined (OTP's stack layout), so this only pins the
-    /// reason atom, not the position.
+    /// 512 or more nested `<<16#A0,16#80,...>>` indefinite wrappers yield
+    /// `exit({error,{asn1,{unknown,1025}}})` on the pinned x86_64 toolchain.
     #[test]
-    fn decode_deep_nesting_uses_unknown_reason() {
+    fn decode_deep_nesting_preserves_unknown_reason_and_position() {
         // 2048 nested indefinite-length constructed wrappers, never terminated.
         let mut bytes = Vec::with_capacity(4096);
         for _ in 0..2048 {
@@ -775,26 +1241,7 @@ mod tests {
         }
         let err = decode_ber_tlv_inner(Term::binary(bytes)).expect_err("deep nesting must error");
         let reason = exit_reason(&err);
-        // {error, {asn1, {unknown, Pos}}}
-        let outer = match reason.view() {
-            ReprView::Tuple(e) if e.len() == 2 => e,
-            other => panic!("expected {{error, _}}, got {other:?}"),
-        };
-        assert_eq!(outer[0], Term::atom("error".parse().unwrap()));
-        let asn1_tuple = match outer[1].view() {
-            ReprView::Tuple(e) if e.len() == 2 => e,
-            other => panic!("expected {{asn1, _}}, got {other:?}"),
-        };
-        assert_eq!(asn1_tuple[0], Term::atom("asn1".parse().unwrap()));
-        let reason_pos = match asn1_tuple[1].view() {
-            ReprView::Tuple(e) if e.len() == 2 => e,
-            other => panic!("expected {{Reason, Pos}}, got {other:?}"),
-        };
-        assert_eq!(
-            reason_pos[0],
-            Term::atom("unknown".parse().unwrap()),
-            "recursion-bound reason must be `unknown`, matching OTP"
-        );
+        assert_error_asn1_reason_pos(&reason, "unknown", 1025);
     }
 
     /// A tag integer above `u32::MAX` is rejected with `{error, -1}`, matching

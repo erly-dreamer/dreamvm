@@ -2133,6 +2133,102 @@ pub enum RegionSetTermProjectionRejection {
         /// Declared tuple arity.
         arity: usize,
     },
+    /// The visitor requested children that the current value does not own.
+    TraversalControlMismatch,
+}
+
+/// One lexical item lent by a bounded resident-list walk.
+#[doc(hidden)]
+pub enum RegionSetListItem<'owner> {
+    /// One proper-list spine element.
+    Element(RegionSetTermRef<'owner>),
+    /// The final non-list tail of an improper list.
+    ImproperTail(RegionSetTermRef<'owner>),
+}
+
+/// How one bounded resident-list walk ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetListVisit {
+    /// The list ended at nil.
+    Proper { elements: usize },
+    /// The list ended at a non-list tail, which was lent once.
+    Improper { elements: usize },
+    /// The visitor requested an early stop.
+    Stopped { elements: usize },
+    /// The caller-requested element bound was reached first.
+    Limit { elements: usize },
+    /// One owner-validated cons cell repeated in the same spine.
+    Cycle { elements: usize },
+}
+
+/// Structural role through which one depth-first lexical walk reached a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetTermWalkEdge {
+    /// The selected root.
+    Root,
+    /// One selected tuple element.
+    TupleElement { index: usize },
+    /// The head of one selected cons cell.
+    ListHead,
+    /// The tail of one selected cons cell.
+    ListTail,
+}
+
+/// One non-escaping event in a depth-first lexical term walk.
+#[doc(hidden)]
+pub enum RegionSetTermWalkEvent<'owner> {
+    /// A value is entering the active path.
+    Enter {
+        /// Structural role from its parent.
+        edge: RegionSetTermWalkEdge,
+        /// Value lent only for this callback invocation.
+        value: RegionSetTermRef<'owner>,
+    },
+    /// A descended value and its selected children have completed.
+    Leave {
+        /// Structural role from its parent.
+        edge: RegionSetTermWalkEdge,
+    },
+}
+
+/// Closed child-selection vocabulary for a lexical term walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetTermWalkControl {
+    /// Do not inspect children of this value.
+    Skip,
+    /// Descend into one tuple element.
+    TupleElement { index: usize },
+    /// Descend into the head and then tail of one cons cell.
+    ListCell,
+    /// Stop without inspecting another value.
+    Stop,
+}
+
+/// How one lexical depth-first walk ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetTermWalkVisit {
+    /// Every selected child completed.
+    Complete { entered: usize },
+    /// The callback stopped the walk.
+    Stopped { entered: usize },
+    /// A compound value repeated on its own active path.
+    Cycle { entered: usize },
+}
+
+#[derive(Clone, Copy)]
+enum RegionSetTermWalkFrame {
+    Enter {
+        word: ExecutionWord,
+        edge: RegionSetTermWalkEdge,
+    },
+    Leave {
+        edge: RegionSetTermWalkEdge,
+        identity: (DirectSpace, usize),
+    },
 }
 
 /// One host-owned numeric observation from a lexical resident term.
@@ -3069,6 +3165,269 @@ impl RegionSetTermRef<'_> {
                 _thread_bound: PhantomData,
             },
         )))
+    }
+
+    /// Lend one list spine sequentially without exposing a resident word.
+    ///
+    /// Every element and an optional improper tail remain inside one
+    /// higher-ranked callback invocation. The walk is iterative, retains the
+    /// exact owner borrow, detects an actual repeated cons coordinate, and
+    /// stops at `element_limit`. Returning `false` from the visitor stops
+    /// before inspecting another spine cell.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when a traversed cons cell is malformed
+    /// for the exact owner.
+    pub fn visit_list(
+        &self,
+        element_limit: usize,
+        mut visit: impl for<'child> FnMut(RegionSetListItem<'child>) -> bool,
+    ) -> Result<RegionSetListVisit, RegionSetTermProjectionRejection> {
+        let mut word = self.word;
+        let mut elements = 0usize;
+        let mut visited = HashSet::new();
+
+        loop {
+            match word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            {
+                DecodedExecutionWord::Nil => {
+                    return Ok(RegionSetListVisit::Proper { elements });
+                }
+                DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons => {
+                    if elements == element_limit {
+                        return Ok(RegionSetListVisit::Limit { elements });
+                    }
+                    let source = LiveB5Source::open(self.owner)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if kind != DirectKind::Cons {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                    visited
+                        .try_reserve(1)
+                        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                    if !visited.insert((space, start)) {
+                        return Ok(RegionSetListVisit::Cycle { elements });
+                    }
+                    let head = source
+                        .word(space, start)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let tail = source
+                        .word(space, start + 1)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    elements += 1;
+                    if !visit(RegionSetListItem::Element(RegionSetTermRef {
+                        owner: self.owner,
+                        word: head,
+                        _thread_bound: PhantomData,
+                    })) {
+                        return Ok(RegionSetListVisit::Stopped { elements });
+                    }
+                    word = tail;
+                }
+                _ => {
+                    let tail = RegionSetTermRef {
+                        owner: self.owner,
+                        word,
+                        _thread_bound: PhantomData,
+                    };
+                    if !visit(RegionSetListItem::ImproperTail(tail)) {
+                        return Ok(RegionSetListVisit::Stopped { elements });
+                    }
+                    return Ok(RegionSetListVisit::Improper { elements });
+                }
+            }
+        }
+    }
+
+    /// Walk caller-selected tuple and list edges with no semantic depth cap.
+    ///
+    /// The lower owner keeps every execution word and direct coordinate
+    /// private. `visit` receives only higher-ranked lexical values and owned
+    /// structural roles. The work stack and active-path set reserve before
+    /// mutation. A repeated owner-validated compound coordinate reports
+    /// [`RegionSetTermWalkVisit::Cycle`]; shared acyclic descendants remain
+    /// valid after their first path leaves.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed owner storage, allocation
+    /// failure, an invalid tuple ordinal, or a child directive that does not
+    /// match the current value.
+    pub fn walk_selected(
+        &self,
+        mut visit: impl for<'child> FnMut(RegionSetTermWalkEvent<'child>) -> RegionSetTermWalkControl,
+    ) -> Result<RegionSetTermWalkVisit, RegionSetTermProjectionRejection> {
+        let mut stack = Vec::new();
+        stack
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+        stack.push(RegionSetTermWalkFrame::Enter {
+            word: self.word,
+            edge: RegionSetTermWalkEdge::Root,
+        });
+        let mut active = HashSet::new();
+        let mut entered = 0usize;
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                RegionSetTermWalkFrame::Enter { word, edge } => {
+                    entered = entered
+                        .checked_add(1)
+                        .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                    let value = RegionSetTermRef {
+                        owner: self.owner,
+                        word,
+                        _thread_bound: PhantomData,
+                    };
+                    let control = visit(RegionSetTermWalkEvent::Enter { edge, value });
+                    match control {
+                        RegionSetTermWalkControl::Skip => {}
+                        RegionSetTermWalkControl::Stop => {
+                            return Ok(RegionSetTermWalkVisit::Stopped { entered });
+                        }
+                        RegionSetTermWalkControl::TupleElement { index } => {
+                            let current = RegionSetTermRef {
+                                owner: self.owner,
+                                word,
+                                _thread_bound: PhantomData,
+                            };
+                            let child = current.tuple_element_word(index)?.ok_or(
+                                RegionSetTermProjectionRejection::TraversalControlMismatch,
+                            )?;
+                            let identity = current.walk_direct_identity(DirectKind::Boxed)?;
+                            active
+                                .try_reserve(1)
+                                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                            if !active.insert(identity) {
+                                return Ok(RegionSetTermWalkVisit::Cycle { entered });
+                            }
+                            stack
+                                .try_reserve(2)
+                                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                            stack.push(RegionSetTermWalkFrame::Leave { edge, identity });
+                            stack.push(RegionSetTermWalkFrame::Enter {
+                                word: child,
+                                edge: RegionSetTermWalkEdge::TupleElement { index },
+                            });
+                        }
+                        RegionSetTermWalkControl::ListCell => {
+                            let current = RegionSetTermRef {
+                                owner: self.owner,
+                                word,
+                                _thread_bound: PhantomData,
+                            };
+                            let (head, tail) = current.cons_words()?.ok_or(
+                                RegionSetTermProjectionRejection::TraversalControlMismatch,
+                            )?;
+                            let identity = current.walk_direct_identity(DirectKind::Cons)?;
+                            active
+                                .try_reserve(1)
+                                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                            if !active.insert(identity) {
+                                return Ok(RegionSetTermWalkVisit::Cycle { entered });
+                            }
+                            stack
+                                .try_reserve(3)
+                                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                            stack.push(RegionSetTermWalkFrame::Leave { edge, identity });
+                            stack.push(RegionSetTermWalkFrame::Enter {
+                                word: tail,
+                                edge: RegionSetTermWalkEdge::ListTail,
+                            });
+                            stack.push(RegionSetTermWalkFrame::Enter {
+                                word: head,
+                                edge: RegionSetTermWalkEdge::ListHead,
+                            });
+                        }
+                    }
+                }
+                RegionSetTermWalkFrame::Leave { edge, identity } => {
+                    if !active.remove(&identity) {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                    match visit(RegionSetTermWalkEvent::Leave { edge }) {
+                        RegionSetTermWalkControl::Skip => {}
+                        RegionSetTermWalkControl::Stop => {
+                            return Ok(RegionSetTermWalkVisit::Stopped { entered });
+                        }
+                        RegionSetTermWalkControl::TupleElement { .. }
+                        | RegionSetTermWalkControl::ListCell => {
+                            return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(RegionSetTermWalkVisit::Complete { entered })
+    }
+
+    fn walk_direct_identity(
+        &self,
+        expected: DirectKind,
+    ) -> Result<(DirectSpace, usize), RegionSetTermProjectionRejection> {
+        let DecodedExecutionWord::Direct(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
+        };
+        if reference.kind() != expected {
+            return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
+        }
+        let source = LiveB5Source::open(self.owner)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let (space, start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if kind != expected {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        Ok((space, start))
+    }
+
+    fn cons_words(
+        &self,
+    ) -> Result<Option<(ExecutionWord, ExecutionWord)>, RegionSetTermProjectionRejection> {
+        let DecodedExecutionWord::Direct(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Cons {
+            return Ok(None);
+        }
+        let source = LiveB5Source::open(self.owner)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let (space, start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if kind != DirectKind::Cons {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        let head = source
+            .word(space, start)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_execution()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let tail = source
+            .word(space, start + 1)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_execution()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(Some((head, tail)))
     }
 
     /// Lend one ordinary reference identity inside this exact owner borrow.
@@ -37285,6 +37644,93 @@ mod tests {
                     })
                     .unwrap()
                     .unwrap();
+            })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn lexical_list_visit_and_selected_walk_report_an_exact_cycle() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input(6, DirectStartShape::Cons),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let first = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+            .unwrap();
+        let second = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 2, DirectKind::Cons)
+            .unwrap();
+        let third = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Cons)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 1, second)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 3, third)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(
+                DirectSpace::Young,
+                5,
+                ExecutionWord::small(99).unwrap(),
+            )
+            .unwrap();
+
+        owner
+            .with_owner_term_ref(first, |list| {
+                let mut tail = None;
+                let visit = list
+                    .visit_list(8, |item| {
+                        if let RegionSetListItem::ImproperTail(value) = item {
+                            tail = value.as_small();
+                        }
+                        true
+                    })
+                    .unwrap();
+                assert_eq!(visit, RegionSetListVisit::Improper { elements: 3 });
+                assert_eq!(tail, Some(99));
+            })
+            .unwrap();
+
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 5, first)
+            .unwrap();
+        owner
+            .with_owner_term_ref(first, |list| {
+                let mut visits = 0usize;
+                let visit = list
+                    .visit_list(usize::MAX, |item| {
+                        assert!(matches!(item, RegionSetListItem::Element(_)));
+                        visits += 1;
+                        true
+                    })
+                    .unwrap();
+                assert_eq!(visit, RegionSetListVisit::Cycle { elements: 3 });
+                assert_eq!(visits, 3);
+
+                let walk = list
+                    .walk_selected(|event| match event {
+                        RegionSetTermWalkEvent::Enter { value, .. } => {
+                            if value.with_cons(|_, _| ()).unwrap().is_some() {
+                                RegionSetTermWalkControl::ListCell
+                            } else {
+                                RegionSetTermWalkControl::Skip
+                            }
+                        }
+                        RegionSetTermWalkEvent::Leave { .. } => RegionSetTermWalkControl::Skip,
+                    })
+                    .unwrap();
+                assert_eq!(walk, RegionSetTermWalkVisit::Cycle { entered: 7 });
             })
             .unwrap();
         owner.close();

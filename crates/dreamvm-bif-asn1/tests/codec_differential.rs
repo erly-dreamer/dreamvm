@@ -22,6 +22,8 @@
 //! OTP source: `lib/asn1/c_src/asn1_erl_nif.c` (`ber_encode` line 1027,
 //! `ber_decode` line 863). Per ADR 0008.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_asn1::BifTable;
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
