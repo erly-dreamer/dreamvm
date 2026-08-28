@@ -826,19 +826,34 @@ Single-commit effects also remain rejected until one compiler/runtime
 authority supplies exact prepare, commit-receipt, post-commit, and resume
 policy. A protocol class alone does not establish the effect phase.
 
-Portable literals and select-case vectors are embedded as canonical object
-data, as are pointer-free operand vectors. The current bit-syntax command
-family has an exhaustive typed encoding too. Each canonical material data
-symbol is exported from the relocatable object so generated descriptor Rust
-can retain and reference its exact bytes. The static material decoder
-verifies the manifest identity before parsing, rejects noncanonical envelopes
-and typed payloads, and reconstructs every current material family without
-preallocating from an untrusted record count. Generated baseline-target
-projects consume the emission product and materialize exact digest-named
-objects and canonical manifests. Generated executables submit references to
-their retained descriptors before runtime startup. Each scheduler-local hook
-validates the descriptor inventory, reconciles the exact dense BIF ABI, and
-indexes candidates by raw BEAM digest.
+The current JIT accepts only the portable values that remain process-independent
+scalars: small integers, atoms, and nil. It can retain those values and scalar
+select-case vectors in the existing typed material store. Any executable
+operand, select-case key, or used record default that names a module term image
+is rejected before Cranelift context construction, object definition, or
+material publication. The JIT does not project that image through `Term`, cache
+a detached value, or borrow another runtime's literal owner. Image-bearing code
+stays interpreted until native admission receives the exact activated
+execution-word product for its module generation.
+
+`PutRecord` consults defaults only in its fresh-creation form, where `src` is
+the literal nil sentinel. A statically named field update replaces the matching
+default before admission, and the update form never reads defaults. Dynamic
+creation identities remain fail-closed when they could select a local image
+default that is not statically replaced.
+
+For the admitted scalar subset, pointer-free operand vectors and the current
+bit-syntax command family retain their exhaustive typed encodings. Each
+canonical material data symbol is exported from the relocatable object so
+generated descriptor Rust can retain and reference its exact bytes. The static
+material decoder verifies the manifest identity before parsing, rejects
+noncanonical envelopes and typed payloads, and reconstructs every admitted
+material family without preallocating from an untrusted record count.
+Generated baseline-target projects consume the emission product and materialize
+exact digest-named objects and canonical manifests. Generated executables submit
+references to their retained descriptors before runtime startup. Each
+scheduler-local hook validates the descriptor inventory, reconciles the exact
+dense BIF ABI, and indexes candidates by raw BEAM digest.
 
 That digest index is VM-neutral candidate discovery only. It neither identifies
 a code-server generation nor authorizes a runtime binding. Under ADR 0042,
@@ -857,16 +872,17 @@ external native target atomically publishes its entry with that target's exact
 `JitCodeCtx`; it remains module-independent because it shares the caller's
 call-scoped frame.
 
-Literal boxes (including literals nested in flagged operand encodings), select
-tables, operand vectors, and bit-syntax command vectors now live in a typed
-immutable materialization store owned by the exact emitted body. Generated
-code loads their runtime addresses from `JitCodeCtx` by stable first-emission
-ordinal; no allocation address appears in reusable text, and the address table
-is a runtime projection rather than a serialized Rust layout. Direct local
-text relocations remain `FuncId` edges, but every call loads the callee context
-from a parallel deterministic binding table. SCC binding groups allocate all
-contexts before resolving those links, avoiding ownership cycles; wrappers and
-shared/fused resume bodies retain the exact store they execute against.
+Admitted scalar literals, scalar select tables, operand vectors, and bit-syntax
+command vectors live in a typed immutable materialization store owned by the
+exact emitted body. Generated code loads their runtime addresses from
+`JitCodeCtx` by stable first-emission ordinal; no allocation address appears in
+reusable text, and the address table is a runtime projection rather than a
+serialized Rust layout. A module-image value never enters this store. Direct
+local text relocations remain `FuncId` edges, but every call loads the callee
+context from a parallel deterministic binding table. SCC binding groups
+allocate all contexts before resolving those links, avoiding ownership cycles;
+wrappers and shared or fused resume bodies retain the exact store they execute
+against.
 
 The additive material/local-context and helper-table extensions advance the
 shared native ABI from 1.0 through 1.2. A full 1.2 context satisfies an older
@@ -1217,8 +1233,8 @@ The lowering store and its runtime consumers form this closed inventory:
 
 | Store entry | Runtime projection and consumer |
 | --- | --- |
-| Literal | A stable `Term` address consumed by literal moves and operand decoding |
-| Cases | A `[(Term, u32)]` slice consumed by select-value and tuple-arity helpers |
+| Literal | A stable scalar `Term` address consumed by literal moves and operand decoding |
+| Cases | A scalar `[(Term, u32)]` slice consumed by select-value and tuple-arity helpers |
 | Operand encoding | A `u64` vector consumed by tuple, map, and record helpers; flagged words point at literal entries |
 | Bit-syntax commands | A `BsMatchCommand` slice consumed by the bit-syntax match helper and interpreter command runner |
 
@@ -1274,9 +1290,10 @@ fabricate a relocation.
 
 Focused tests prove byte-for-byte product determinism, canonical manifest
 encoding, every recipe family, exact internal edges in a real recursive BEAM
-fixture, exact literal and select-case data symbols from real material-bearing
-BEAMs, pointer-free operand vectors from a real mixed-material BEAM, and
-rejection of machine imports, defined but unbound targets, invalid material
+fixture, scalar literal and select-case material, rejection of valid portable
+image operands and used creation defaults before artifact publication,
+non-consumption of defaults on record updates, pointer-free operand vectors,
+and rejection of machine imports, defined but unbound targets, invalid material
 references, and nonportable terms. Cursor-based tests cover every current
 bit-syntax command field, and a real bit-syntax BEAM proves deterministic
 object and manifest identities through the production assembly seam. A

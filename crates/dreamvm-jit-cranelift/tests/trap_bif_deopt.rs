@@ -22,8 +22,8 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 
 macro_rules! lit {
-    ($term:expr) => {
-        Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+    ($value:expr) => {
+        Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small($value)))
     };
 }
 use dreamvm_jit_cranelift::{JitCompiler, JitError};
@@ -119,7 +119,7 @@ fn non_trapping_arith_bif_still_compiles() {
             fail: Label(0),
             bif: plus,
             a: Operand::Register(Register::X(0)),
-            b: lit!(dreamvm_term::Term::int(1)),
+            b: lit!(1),
             dst: Register::X(0),
         },
         Instruction::Return,

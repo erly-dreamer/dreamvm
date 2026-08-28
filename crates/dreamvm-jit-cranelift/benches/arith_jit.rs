@@ -61,7 +61,7 @@ use dreamvm_ir::{
 };
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, lattice_activations, run_or_interpret};
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{AtomIndex, BifRef, Term};
+use dreamvm_term::{BifRef, Term};
 use std::hint::black_box;
 use std::sync::Arc;
 

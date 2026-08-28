@@ -34,8 +34,8 @@ use dreamvm_jit_cranelift::{
 use dreamvm_term::{AtomIndex, ReprView, Term};
 
 macro_rules! lit {
-    ($term:expr) => {
-        Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+    ($value:expr) => {
+        Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small($value)))
     };
 }
 
@@ -59,7 +59,7 @@ fn callee_module(table: &AtomTable, value: i64) -> (DreamModule, AtomIndex, Atom
         },
         Instruction::Label { n: 2 },
         Instruction::Move {
-            src: lit!(Term::int(value)),
+            src: lit!(value),
             dst: Register::X(0),
         },
         Instruction::Return,

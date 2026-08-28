@@ -61,8 +61,18 @@ use dreamvm_term::Term;
 
 macro_rules! lit {
     ($term:expr) => {
-        Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+        Operand::Literal(Box::new(inline_module_value(&$term)))
     };
+}
+
+/// Convert the scalar values used by hand-built modules into portable IR.
+fn inline_module_value(term: &Term) -> dreamvm_ir::ModuleValue {
+    match term.view() {
+        dreamvm_term::ReprView::Int(value) => dreamvm_ir::ModuleValue::Small(value),
+        dreamvm_term::ReprView::Atom(index) => dreamvm_ir::ModuleValue::Atom(index.atom().clone()),
+        dreamvm_term::ReprView::Nil => dreamvm_ir::ModuleValue::Nil,
+        _ => panic!("a constructed IR literal must be a fixnum, an atom, or nil"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3422,7 +3432,7 @@ fn point_record_def(table: &AtomTable) -> dreamvm_ir::RecordDef {
             },
             dreamvm_ir::RecordFieldDef {
                 name: table.intern("y").expect("intern y"),
-                default: Some(dreamvm_term::OffHeapTerm::detach(&Term::int(7))),
+                default: Some(dreamvm_ir::ModuleValue::Small(7)),
             },
         ],
     }
@@ -4182,7 +4192,7 @@ fn lattice_active_self_tail_loop_with_small_int_select_header() {
                     Instruction::SelectVal {
                         src: Operand::Register(Register::X(0)),
                         fail: Label(100),
-                        cases: vec![(dreamvm_term::OffHeapTerm::detach(&Term::int(0)), Label(101))],
+                        cases: vec![(dreamvm_ir::ModuleValue::Small(0), Label(101))],
                     },
                     // Exit: X0 = Acc (X1), then tail-call finish(Acc). The Move
                     // propagates the lattice raw value; the tail call must flush.

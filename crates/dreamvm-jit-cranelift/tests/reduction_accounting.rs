@@ -37,8 +37,8 @@ use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 
 macro_rules! lit {
-    ($term:expr) => {
-        Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+    ($value:expr) => {
+        Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small($value)))
     };
 }
 
@@ -73,7 +73,7 @@ fn straight_line_leaf(
             fail: Label(0),
             bif: plus,
             a: Operand::Register(Register::X(0)),
-            b: lit!(Term::int(1)),
+            b: lit!(1),
             dst: Register::X(0),
         });
     }
@@ -257,7 +257,7 @@ fn branchy_fn(
                 fail: Label(0),
                 bif: plus,
                 a: Operand::Register(Register::X(0)),
-                b: lit!(Term::int(1)),
+                b: lit!(1),
                 dst: Register::X(0),
             });
         }
@@ -407,7 +407,7 @@ fn inlined_callee_fn(
             fail: Label(0),
             bif: plus,
             a: Operand::Register(Register::X(0)),
-            b: lit!(Term::int(1)),
+            b: lit!(1),
             dst: Register::X(0),
         });
     }
@@ -478,7 +478,7 @@ fn branchy_loop_fn(
                 fail: Label(0),
                 bif: plus,
                 a: Operand::Register(Register::X(1)),
-                b: lit!(Term::int(1)),
+                b: lit!(1),
                 dst: Register::X(1),
             });
         }
@@ -489,7 +489,7 @@ fn branchy_loop_fn(
             fail: Label(0),
             bif: minus,
             a: Operand::Register(Register::X(0)),
-            b: lit!(Term::int(1)),
+            b: lit!(1),
             dst: Register::X(0),
         });
         instrs.push(Instruction::CallOnly {
@@ -510,7 +510,7 @@ fn branchy_loop_fn(
         Instruction::IsEqExact {
             fail: Label(3),
             a: Operand::Register(Register::X(0)),
-            b: lit!(Term::int(0)),
+            b: lit!(0),
         },
         Instruction::Move {
             src: Operand::Register(Register::X(1)),
@@ -522,7 +522,7 @@ fn branchy_loop_fn(
         Instruction::IsLt {
             fail: Label(5),
             a: Operand::Register(Register::X(0)),
-            b: lit!(Term::int(threshold)),
+            b: lit!(threshold),
         },
     ];
     inc_acc(&mut instrs, long_incs);

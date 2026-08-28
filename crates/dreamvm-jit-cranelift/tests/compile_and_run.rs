@@ -48,8 +48,11 @@ use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 
 macro_rules! lit {
-    ($term:expr) => {
-        Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+    (nil) => {
+        Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Nil))
+    };
+    ($value:expr) => {
+        Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small($value)))
     };
 }
 
@@ -80,7 +83,7 @@ fn heap_check_leaf(atom_table: &AtomTable, heap_need: u32) -> (DreamModule, Atom
         },
         Instruction::Label { n: 2 },
         Instruction::Move {
-            src: lit!(Term::int(42)),
+            src: lit!(42),
             dst: Register::X(0),
         },
         Instruction::TestHeap { heap_need, live: 1 },
@@ -119,7 +122,7 @@ fn allocate_heap_leaf(atom_table: &AtomTable, heap_need: u32) -> (DreamModule, A
         },
         Instruction::Label { n: 2 },
         Instruction::Move {
-            src: lit!(Term::int(42)),
+            src: lit!(42),
             dst: Register::X(0),
         },
         Instruction::AllocateHeap {
@@ -164,7 +167,7 @@ fn allocating_then_allocate_leaf(atom_table: &AtomTable) -> (DreamModule, AtomIn
         Instruction::Label { n: 2 },
         Instruction::PutList {
             head: Operand::Register(Register::X(0)),
-            tail: lit!(Term::nil()),
+            tail: lit!(nil),
             dst: Register::X(0),
         },
         Instruction::Allocate {
@@ -239,7 +242,7 @@ fn heap_check_local_call(atom_table: &AtomTable, call_count: usize) -> (DreamMod
             live: 1,
         },
         Instruction::Move {
-            src: lit!(Term::int(99)),
+            src: lit!(99),
             dst: Register::Y(0),
         },
         Instruction::TestHeap {
@@ -1063,7 +1066,7 @@ fn recursion_segment_lattice_flushes_before_allocate_deopt() {
         Instruction::IsEqExact {
             fail: Label(3),
             a: Operand::Register(Register::X(0)),
-            b: lit!(Term::int(0)),
+            b: lit!(0),
         },
         Instruction::Return,
         Instruction::Label { n: 3 },
@@ -1072,7 +1075,7 @@ fn recursion_segment_lattice_flushes_before_allocate_deopt() {
             live: 1,
             bif: minus,
             a: Operand::Register(Register::X(0)),
-            b: lit!(Term::int(1)),
+            b: lit!(1),
             dst: Register::X(1),
         },
         // The JIT scratch Y stack has 256 slots, so this forces
@@ -1519,7 +1522,7 @@ fn is_eq_exact_with_y_reg_operand_deopts() {
         Instruction::IsEqExact {
             fail: Label(0),
             a: Operand::Register(Register::Y(0)),
-            b: lit!(Term::int(42)),
+            b: lit!(42),
         },
         Instruction::Return,
     ];
@@ -1731,7 +1734,7 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
             Instruction::IsGe {
                 fail: Label(0),
                 a: Operand::Register(Register::Y(0)),
-                b: lit!(Term::int(0)),
+                b: lit!(0),
             },
             Instruction::Return,
         ];
@@ -1771,7 +1774,7 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
             Instruction::Label { n: 4 },
             Instruction::IsLt {
                 fail: Label(0),
-                a: lit!(Term::int(0)),
+                a: lit!(0),
                 b: Operand::Register(Register::Y(0)),
             },
             Instruction::Return,
@@ -2082,68 +2085,108 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
 ///
 /// Expected result: 99 (fail path -- Int(1) does not =:= Float(1.0)).
 ///
-/// Without `unsafe-jit`: JIT compiles; execution falls back to interpreter
-/// (same result). With `unsafe-jit`: runs JIT'd native code.
+/// The float case remains image-backed after lowering, so the JIT must reject
+/// it before code publication and `run_or_interpret` must preserve the exact
+/// comparison through interpreter fallback.
 #[test]
 fn select_val_float_key_does_not_match_int_scrutinee() {
     let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
-    let module_atom = atom_table.intern("sv_float_test").expect("intern module");
-    let func_atom = atom_table.intern("sv_float_fn").expect("intern func");
+    let mut module_repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
+        .expect("parse fixture for a real module shell");
+    module_repr.source_identity = dreamvm_loader::BeamSourceIdentity::Synthetic;
+    module_repr.exports.clear();
+    module_repr.imports.clear();
+    module_repr.locals.clear();
+    module_repr.functions.truncate(1);
+    let function = module_repr
+        .functions
+        .first_mut()
+        .expect("arith fixture has a function");
+    function.arity = 1;
+    function.entry = 2;
+    let function_name = function.name.clone();
+    let module_name = module_repr.name.clone();
+    let float = dreamvm_etf::dream_to_etf(&Term::float(1.0))
+        .expect("Float(1.0) has a portable ETF representation");
+    let opcode = |name: &'static str, num: u8, arity: u8| dreamvm_loader::Opcode {
+        num,
+        name,
+        arity,
+        deprecated: false,
+    };
+    let instruction = |op, args| dreamvm_loader::Instruction {
+        op,
+        args,
+        location: None,
+    };
 
     // Labels:
     //   1: function entry (FuncInfo)
     //   2: function body (select_val)
-    //   3: L_match -- case matched Float(1.0) -- should NOT be reached
+    //   3: L_match, case matched Float(1.0), should NOT be reached
     //   4: L_fail  -- no case matched -- should be reached
-    let instrs = vec![
-        Instruction::Label { n: 1 },
-        Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
-            arity: 1,
-        },
-        Instruction::Label { n: 2 },
-        Instruction::SelectVal {
-            src: Operand::Register(Register::X(0)),
-            fail: Label(4),
-            cases: vec![(
-                dreamvm_term::OffHeapTerm::detach(&Term::float(1.0)),
-                Label(3),
-            )],
-        },
-        Instruction::Label { n: 3 },
-        // Reached only if Int(1) matched Float(1.0) -- wrong; result 42 flags the bug.
-        Instruction::Move {
-            src: lit!(Term::int(42)),
-            dst: Register::X(0),
-        },
-        Instruction::Return,
-        Instruction::Label { n: 4 },
-        // Reached when no case matched -- correct =:= behaviour; result 99.
-        Instruction::Move {
-            src: lit!(Term::int(99)),
-            dst: Register::X(0),
-        },
-        Instruction::Return,
+    function.instructions = vec![
+        instruction(opcode("label", 1, 1), vec![dreamvm_loader::Operand::U(1)]),
+        instruction(
+            opcode("func_info", 2, 3),
+            vec![
+                dreamvm_loader::Operand::Atom(Some(module_name)),
+                dreamvm_loader::Operand::Atom(Some(function_name.clone())),
+                dreamvm_loader::Operand::U(1),
+            ],
+        ),
+        instruction(opcode("label", 1, 1), vec![dreamvm_loader::Operand::U(2)]),
+        instruction(
+            opcode("select_val", 59, 3),
+            vec![
+                dreamvm_loader::Operand::XReg(0),
+                dreamvm_loader::Operand::Label(4),
+                dreamvm_loader::Operand::List(vec![
+                    dreamvm_loader::Operand::Literal {
+                        index: dreamvm_loader::LiteralIndex::new(0),
+                        value: float.clone(),
+                    },
+                    dreamvm_loader::Operand::Label(3),
+                ]),
+            ],
+        ),
+        instruction(opcode("label", 1, 1), vec![dreamvm_loader::Operand::U(3)]),
+        instruction(
+            opcode("move", 64, 2),
+            vec![
+                dreamvm_loader::Operand::Integer(42),
+                dreamvm_loader::Operand::XReg(0),
+            ],
+        ),
+        instruction(opcode("return", 19, 0), Vec::new()),
+        instruction(opcode("label", 1, 1), vec![dreamvm_loader::Operand::U(4)]),
+        instruction(
+            opcode("move", 64, 2),
+            vec![
+                dreamvm_loader::Operand::Integer(99),
+                dreamvm_loader::Operand::XReg(0),
+            ],
+        ),
+        instruction(opcode("return", 19, 0), Vec::new()),
     ];
+    module_repr.literal_image = dreamvm_loader::PortableModuleLiteralImage::new(vec![float]);
+    let module = lower(&module_repr, bif_table.as_ref()).expect("lower float select_val");
+    let func_atom = atom_table
+        .intern(&function_name.to_string())
+        .expect("intern fixture function");
 
-    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-    label_offsets.insert(Label(1), 0);
-    label_offsets.insert(Label(2), 2);
-    label_offsets.insert(Label(3), 4);
-    label_offsets.insert(Label(4), 7);
-
-    let module = DreamModule::with_defaults(
-        module_atom,
-        vec![FunctionIr {
-            name: func_atom.clone(),
-            arity: 1,
-            // Entry is the label AFTER FuncInfo (BEAM convention): Label(2).
-            entry: Label(2),
-        }],
-        instrs,
-        label_offsets,
+    let case = module
+        .instructions
+        .iter()
+        .find_map(|instruction| match instruction {
+            Instruction::SelectVal { cases, .. } => cases.first(),
+            _ => None,
+        })
+        .expect("lowered select_val retains its case");
+    assert!(
+        matches!(case.0, dreamvm_ir::ModuleValue::Image(_)),
+        "Float(1.0) must remain image-backed instead of becoming Small(1)"
     );
 
     let args = [Term::int(1)];
@@ -2162,6 +2205,13 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
     // JIT path.
     let mut cache = JitCache::new();
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+
+    assert!(matches!(
+        compiler.compile_function(&module, func_atom.clone(), 1),
+        Err(JitError::UnsupportedOpcode {
+            name: "ModuleValue-Image"
+        })
+    ));
 
     let jit_result = run_or_interpret(
         &mut cache,
@@ -2327,7 +2377,7 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
             },
             Instruction::Label { n: 2 },
             Instruction::Move {
-                src: lit!(Term::int(1)),
+                src: lit!(1),
                 dst: Register::X(0),
             },
             Instruction::Return,

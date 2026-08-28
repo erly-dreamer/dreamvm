@@ -28,8 +28,8 @@ use dreamvm_jit_cranelift::{DispatchTable, ExtTargetView, ExtView, JitCompiler, 
 use dreamvm_term::{AtomIndex, ReprView, Term};
 
 macro_rules! lit {
-    ($term:expr) => {
-        Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+    ($value:expr) => {
+        Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small($value)))
     };
 }
 
@@ -46,7 +46,7 @@ fn callee_module(table: &AtomTable) -> (DreamModule, AtomIndex, AtomIndex) {
         },
         Instruction::Label { n: 2 },
         Instruction::Move {
-            src: lit!(Term::int(42)),
+            src: lit!(42),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -255,7 +255,7 @@ fn mixed_caller_module(
             live: 2,
             bif: plus,
             a: Operand::Register(Register::X(0)),
-            b: lit!(Term::int(1)),
+            b: lit!(1),
             dst: Register::X(0),
         },
         Instruction::Return,

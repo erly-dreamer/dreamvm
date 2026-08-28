@@ -130,8 +130,8 @@ use dreamvm_interp::{
 #[cfg(feature = "test-observability")]
 use dreamvm_ir::CompilerExecutionIr;
 use dreamvm_ir::{
-    BsMatchCommand, BsStartMode, DreamModule, FunctionIr, Instruction, Label, Operand, OperandRole,
-    Register, TypeFactKind,
+    BsMatchCommand, BsStartMode, DreamModule, FunctionIr, Instruction, Label, ModuleValue, Operand,
+    OperandRole, Register, TypeFactKind,
 };
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_term::LegacyOwningTermAbi;
@@ -6994,6 +6994,11 @@ impl State {
         self.materials.pin_literal(t)
     }
 
+    /// Pin one portable scalar after whole-body admission has excluded images.
+    fn pin_module_value(&mut self, value: &ModuleValue) -> MaterialRef {
+        self.pin_literal(inline_module_value(value))
+    }
+
     fn pin_cases(&mut self, cases: Vec<(Term, u32)>) -> MaterialRef {
         self.materials.pin_cases(cases)
     }
@@ -7012,6 +7017,199 @@ impl State {
         let (material, len) = self.materials.pin_bs_commands(commands);
         (material, len as u64)
     }
+}
+
+/// Project only the process-independent scalar subset used by existing JIT
+/// material helpers. A module image needs an activated execution-word owner,
+/// so admission rejects it before code generation reaches this seam.
+fn inline_module_value(value: &ModuleValue) -> Term {
+    match value {
+        ModuleValue::Small(value) => Term::int(*value),
+        ModuleValue::Atom(atom) => Term::atom(atom.clone()),
+        ModuleValue::Nil => Term::nil(),
+        ModuleValue::Image(_) => {
+            unreachable!("module image values are rejected before JIT code generation")
+        }
+    }
+}
+
+fn operand_has_module_image(operand: &Operand) -> bool {
+    matches!(operand, Operand::Literal(value) if matches!(**value, ModuleValue::Image(_)))
+}
+
+/// Detect image-backed values in every instruction family the current JIT can
+/// admit. Families outside this inventory already fail closed as unsupported.
+fn admitted_instruction_has_module_image(instruction: &Instruction) -> bool {
+    let operand = |operand: &Operand| operand_has_module_image(operand);
+    let operands = |operands: &[Operand]| operands.iter().any(&operand);
+    match instruction {
+        Instruction::Move { src, .. }
+        | Instruction::IsInteger { src, .. }
+        | Instruction::IsAtom { src, .. }
+        | Instruction::IsPid { src, .. }
+        | Instruction::IsList { src, .. }
+        | Instruction::IsNil { src, .. }
+        | Instruction::IsNonemptyList { src, .. }
+        | Instruction::IsTuple { src, .. }
+        | Instruction::IsMap { src, .. }
+        | Instruction::IsFloat { src, .. }
+        | Instruction::IsNumber { src, .. }
+        | Instruction::IsBinary { src, .. }
+        | Instruction::IsReference { src, .. }
+        | Instruction::IsPort { src, .. }
+        | Instruction::IsFunction { src, .. }
+        | Instruction::IsBoolean { src, .. }
+        | Instruction::IsBitstring { src, .. }
+        | Instruction::TestArity { src, .. }
+        | Instruction::IsTaggedTuple { src, .. }
+        | Instruction::GetTupleElement { src, .. }
+        | Instruction::GetHd { src, .. }
+        | Instruction::GetTl { src, .. }
+        | Instruction::GetList { src, .. }
+        | Instruction::IsAnyNativeRecord { src, .. }
+        | Instruction::SelectTupleArity { src, .. }
+        | Instruction::BsStartMatch3 { src, .. }
+        | Instruction::BsStartMatch4 { src, .. } => operand(src),
+        Instruction::IsEqExact { a, b, .. }
+        | Instruction::IsGe { a, b, .. }
+        | Instruction::IsLt { a, b, .. }
+        | Instruction::GcBif2 { a, b, .. }
+        | Instruction::Bif2 { a, b, .. } => operand(a) || operand(b),
+        Instruction::GcBif1 { a, .. } | Instruction::Bif1 { a, .. } => operand(a),
+        Instruction::GcBif3 { a, b, c, .. } | Instruction::Bif3 { a, b, c, .. } => {
+            operand(a) || operand(b) || operand(c)
+        }
+        Instruction::IsFunction2 { src, arity, .. } => operand(src) || operand(arity),
+        Instruction::PutList { head, tail, .. } => operand(head) || operand(tail),
+        Instruction::PutTuple { elements, .. } => operands(elements),
+        Instruction::IsNativeRecord {
+            rec, module, name, ..
+        } => operand(rec) || operand(module) || operand(name),
+        Instruction::GetRecordElements { rec, elements, .. } => {
+            operand(rec) || elements.iter().any(|(field, _)| operand(field))
+        }
+        Instruction::IsRecordAccessible { rec, scope, .. } => operand(rec) || operand(scope),
+        Instruction::GetRecordField { rec, id, field, .. } => {
+            operand(rec) || operand(id) || operand(field)
+        }
+        Instruction::PutRecord {
+            id, src, updates, ..
+        } => {
+            operand(id)
+                || operand(src)
+                || updates
+                    .iter()
+                    .any(|(field, value)| operand(field) || operand(value))
+        }
+        Instruction::GetMapElements { src, pairs, .. } => {
+            operand(src) || pairs.iter().any(|(key, _)| operand(key))
+        }
+        Instruction::HasMapFields { src, keys, .. } => operand(src) || operands(keys),
+        Instruction::PutMapAssoc { src, pairs, .. }
+        | Instruction::PutMapExact { src, pairs, .. } => {
+            operand(src)
+                || pairs
+                    .iter()
+                    .any(|(key, value)| operand(key) || operand(value))
+        }
+        Instruction::SelectVal { src, cases, .. } => {
+            operand(src)
+                || cases
+                    .iter()
+                    .any(|(value, _)| matches!(value, ModuleValue::Image(_)))
+        }
+        Instruction::BsMatch { ctx, .. } | Instruction::BsGetPosition { ctx, .. } => operand(ctx),
+        Instruction::BsGetBinary2 { ms, size, .. }
+        | Instruction::BsGetInteger2 { ms, size, .. }
+        | Instruction::BsGetFloat2 { ms, size, .. }
+        | Instruction::BsSkipBits2 { ms, size, .. } => operand(ms) || operand(size),
+        Instruction::BsSetPosition { ctx, pos } => operand(ctx) || operand(pos),
+        _ => false,
+    }
+}
+
+fn record_has_used_module_image_default(
+    module: &DreamModule,
+    record: &dreamvm_ir::RecordDef,
+    updates: &[(Operand, Operand)],
+) -> bool {
+    record.fields.iter().any(|field| {
+        let has_image_default = matches!(field.default.as_ref(), Some(ModuleValue::Image(_)));
+        let statically_overridden = updates.iter().any(|(name, _)| {
+            matches!(
+                name,
+                Operand::Literal(value)
+                    if matches!(
+                        value.as_ref(),
+                        ModuleValue::Atom(name)
+                            if module.atom(field.name) == Some(name)
+                    )
+            )
+        });
+        has_image_default && !statically_overridden
+    })
+}
+
+fn put_record_uses_module_image_default(
+    module: &DreamModule,
+    id: &Operand,
+    src: &Operand,
+    updates: &[(Operand, Operand)],
+) -> bool {
+    if !matches!(src, Operand::Literal(value) if value.as_ref() == &ModuleValue::Nil) {
+        return false;
+    }
+
+    match id {
+        Operand::Literal(value) => match value.as_ref() {
+            ModuleValue::Atom(name) => module
+                .records
+                .iter()
+                .find(|record| module.atom(record.name) == Some(name))
+                .is_some_and(|record| {
+                    record_has_used_module_image_default(module, record, updates)
+                }),
+            ModuleValue::Small(_) | ModuleValue::Nil | ModuleValue::Image(_) => false,
+        },
+        // A dynamic creation id can select any local record. Reject when an
+        // image default is not provably replaced by a statically named update.
+        Operand::Register(_) => module
+            .records
+            .iter()
+            .any(|record| record_has_used_module_image_default(module, record, updates)),
+    }
+}
+
+fn body_has_module_image(module: &DreamModule, instructions: &[Instruction]) -> bool {
+    if instructions
+        .iter()
+        .any(admitted_instruction_has_module_image)
+    {
+        return true;
+    }
+    instructions.iter().any(|instruction| {
+        matches!(
+            instruction,
+            Instruction::PutRecord {
+                id,
+                src,
+                updates,
+                ..
+            } if put_record_uses_module_image_default(module, id, src, updates)
+        )
+    })
+}
+
+fn reject_body_module_images(
+    module: &DreamModule,
+    instructions: &[Instruction],
+) -> Result<(), JitError> {
+    if body_has_module_image(module, instructions) {
+        return Err(JitError::UnsupportedOpcode {
+            name: "ModuleValue-Image",
+        });
+    }
+    Ok(())
 }
 
 /// LIT_FLAG: high bit set means the u64 is a pointer to a `Term`.
@@ -7171,7 +7369,7 @@ fn encode_cmp_operand(state: &mut State, op: &Operand) -> MaterialOperand {
             // somehow reached; the function should have been rejected earlier.
             MaterialOperand::literal(state.pin_literal(Term::nil()))
         }
-        Operand::Literal(t) => MaterialOperand::literal(state.pin_literal(t.as_term().clone())),
+        Operand::Literal(value) => MaterialOperand::literal(state.pin_module_value(value)),
     }
 }
 
@@ -7179,7 +7377,7 @@ fn encode_process_operand(state: &mut State, op: &Operand) -> MaterialOperand {
     match op {
         Operand::Register(Register::X(i)) => MaterialOperand::immediate(*i as u64),
         Operand::Register(Register::Y(i)) => MaterialOperand::immediate(Y_REG_FLAG | u64::from(*i)),
-        Operand::Literal(t) => MaterialOperand::literal(state.pin_literal(t.as_term().clone())),
+        Operand::Literal(value) => MaterialOperand::literal(state.pin_module_value(value)),
     }
 }
 
@@ -8252,6 +8450,7 @@ fn lower_body(
     process_mode: bool,
     mut diagnostics: Option<&mut DiagnosticLoweringCapture>,
 ) -> Result<(State, Context), JitError> {
+    reject_body_module_images(module, instrs)?;
     let diagnostic_entry_ip = source_ips.and_then(|ips| ips.first()).copied();
     let diagnostic_yield_ip = instrs.iter().enumerate().find_map(|(index, instr)| {
         matches!(
@@ -9379,8 +9578,8 @@ fn static_counters_add_tail_window(
     else {
         return None;
     };
-    if incr.as_int() != Some(1)
-        || index.as_int() != Some(1)
+    if incr.as_small() != Some(1)
+        || index.as_small() != Some(1)
         || !is_static_counters_add_call_ext(instrs.get(idx)?)
     {
         return None;
@@ -9408,7 +9607,7 @@ fn static_counters_add_tail_window(
         return None;
     };
     (fail.0 == 0
-        && one.as_int() == Some(1)
+        && one.as_small() == Some(1)
         && matches!(bif_table.int_fast_op(*bif), Some(IntFastOp::Sub)))
     .then_some(StaticCountersAddTailWindow {
         iteration_y: 0,
@@ -9481,7 +9680,7 @@ fn static_append_nil_rhs_window(
         return None;
     };
 
-    if src_x != dst_x || !rhs.is_nil() || !is_static_append_call_ext(append) {
+    if src_x != dst_x || !matches!(**rhs, ModuleValue::Nil) || !is_static_append_call_ext(append) {
         return None;
     }
 
@@ -9709,7 +9908,7 @@ fn list_filter_rem_ne_zero_plan(
                 a: Operand::Register(Register::X(3)),
                 b: Operand::Literal(zero),
             },
-        ) if zero == &Term::int(0)
+        ) if zero.as_small() == Some(0)
             && *rem_fail == *ne_fail
             && matches!(bif_table.int_fast_op(*bif), Some(IntFastOp::Rem)) =>
         {
@@ -10546,7 +10745,7 @@ fn typed_hot_move_admitted(src: &Operand, dst: Register) -> bool {
             true
         }
         (Operand::Register(Register::X(0)), Register::Y(0)) => true,
-        (Operand::Literal(t), Register::X(0) | Register::X(1)) => t.as_int().is_some(),
+        (Operand::Literal(t), Register::X(0) | Register::X(1)) => t.as_small().is_some(),
         _ => false,
     }
 }
@@ -11944,7 +12143,7 @@ fn emit_instrs(
                                     set_lattice_x_with_lower(&mut lattice, d, v, lower);
                                 })
                             }
-                            Operand::Literal(t) => t.as_int().map(|n| {
+                            Operand::Literal(t) => t.as_small().map(|n| {
                                 let v = builder.ins().iconst(I64, n);
                                 set_lattice_x_with_lower(&mut lattice, d, v, Some(n));
                             }),
@@ -11991,7 +12190,7 @@ fn emit_instrs(
                             continue;
                         }
                         if let Operand::Literal(t) = src
-                            && let Some(n) = t.as_int()
+                            && let Some(n) = t.as_small()
                         {
                             let raw = builder.ins().iconst(I64, n);
                             set_lattice_y_with_lower(&mut lattice, d, raw, Some(n));
@@ -12700,7 +12899,7 @@ fn emit_instrs(
                     }
                     Operand::Literal(t) => {
                         // Compile-time known type: skip the runtime check.
-                        if t.is_integer() {
+                        if matches!(**t, ModuleValue::Small(_)) {
                             block_terminated = false;
                         } else {
                             builder.ins().jump(fail_block, &[]);
@@ -13842,12 +14041,11 @@ fn emit_instrs(
                 let src_e = encode_cmp_operand(state, src);
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let av = builder.ins().iconst(I64, *arity as i64);
-                let tag_e = encode_cmp_operand(
-                    state,
-                    &Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
-                        tag.clone(),
-                    ))),
-                );
+                let tag = module
+                    .atom(*tag)
+                    .expect("tagged-tuple atom locus belongs to the module image")
+                    .clone();
+                let tag_e = MaterialOperand::literal(state.pin_literal(Term::atom(tag)));
                 let tv = emit_material_operand(builder, ctx_ptr, tag_e);
                 let ret = call_helper!(
                     builder,
@@ -13957,7 +14155,7 @@ fn emit_instrs(
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let case_pairs: Vec<(Term, u32)> = cases
                     .iter()
-                    .map(|(t, l)| (t.as_term().clone(), l.0))
+                    .map(|(value, label)| (inline_module_value(value), label.0))
                     .collect();
                 let cases_len = case_pairs.len();
                 let cptr = state.pin_cases(case_pairs);
@@ -16814,8 +17012,8 @@ fn emit_move(
                 zero
             );
         }
-        (Operand::Literal(t), Register::X(d)) => {
-            let ptr = state.pin_literal(t.as_term().clone());
+        (Operand::Literal(value), Register::X(d)) => {
+            let ptr = state.pin_module_value(value);
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, d as i64);
             call_helper!(
@@ -16829,8 +17027,8 @@ fn emit_move(
                 zero
             );
         }
-        (Operand::Literal(t), Register::Y(d)) => {
-            let ptr = state.pin_literal(t.as_term().clone());
+        (Operand::Literal(value), Register::Y(d)) => {
+            let ptr = state.pin_module_value(value);
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, d as i64);
             call_helper!(
@@ -17294,7 +17492,7 @@ fn leaf_lattice_move_eligible(src: &Operand, dst: Register) -> bool {
     matches!(dst, Register::X(_))
         && match src {
             Operand::Register(Register::X(_)) => true,
-            Operand::Literal(t) => t.as_int().is_some(),
+            Operand::Literal(t) => t.as_small().is_some(),
             _ => false,
         }
 }
@@ -17501,7 +17699,7 @@ fn lattice_transfer(
                 Operand::Register(Register::Y(j)) if facts.y.contains(&(*j as usize)) => {
                     facts.x.insert(i);
                 }
-                Operand::Literal(t) if t.as_int().is_some() => {
+                Operand::Literal(t) if t.as_small().is_some() => {
                     facts.x.insert(i);
                 }
                 _ => {
@@ -17521,7 +17719,7 @@ fn lattice_transfer(
                 Operand::Register(Register::Y(j)) if facts.y.contains(&(*j as usize)) => {
                     facts.y.insert(i);
                 }
-                Operand::Literal(t) if t.as_int().is_some() => {
+                Operand::Literal(t) if t.as_small().is_some() => {
                     facts.y.insert(i);
                 }
                 _ => {
@@ -17837,7 +18035,7 @@ fn classify_fixnum_operand(op: &Operand) -> Option<FixnumOperand> {
     match op {
         Operand::Register(Register::X(i)) => Some(FixnumOperand::XReg(*i as usize)),
         Operand::Register(Register::Y(i)) => Some(FixnumOperand::YReg(*i as usize)),
-        Operand::Literal(t) => t.as_int().map(FixnumOperand::LitValue),
+        Operand::Literal(t) => t.as_small().map(FixnumOperand::LitValue),
     }
 }
 
@@ -18229,15 +18427,13 @@ fn fixnum_cmp_cc(op: IntFastOp) -> Option<IntCC> {
     }
 }
 
-fn small_int_select_cases(
-    cases: &[(dreamvm_term::OffHeapTerm, Label)],
-) -> Option<Vec<(i64, Label)>> {
+fn small_int_select_cases(cases: &[(ModuleValue, Label)]) -> Option<Vec<(i64, Label)>> {
     if cases.is_empty() || cases.len() > JIT_SMALL_INT_SELECT_MAX_CASES {
         return None;
     }
     cases
         .iter()
-        .map(|(case, label)| case.as_int().map(|n| (n, *label)))
+        .map(|(case, label)| case.as_small().map(|n| (n, *label)))
         .collect()
 }
 
@@ -18607,8 +18803,8 @@ fn materialize_two(
             );
             1022
         }
-        Operand::Literal(t) => {
-            let ptr = state.pin_literal(t.as_term().clone());
+        Operand::Literal(value) => {
+            let ptr = state.pin_module_value(value);
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, 1022i64);
             call_helper!(
@@ -18643,8 +18839,8 @@ fn materialize_two(
             );
             1021
         }
-        Operand::Literal(t) => {
-            let ptr = state.pin_literal(t.as_term().clone());
+        Operand::Literal(value) => {
+            let ptr = state.pin_module_value(value);
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, 1021i64);
             call_helper!(
@@ -18690,8 +18886,8 @@ fn materialize_one(
             );
             1022
         }
-        Operand::Literal(t) => {
-            let ptr = state.pin_literal(t.as_term().clone());
+        Operand::Literal(value) => {
+            let ptr = state.pin_module_value(value);
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, 1022i64);
             call_helper!(
@@ -22029,13 +22225,18 @@ mod tests {
         }
     }
 
-    fn lit(term: Term) -> dreamvm_term::OffHeapTerm {
-        dreamvm_term::OffHeapTerm::detach(&term)
+    fn lit(value: i64) -> Box<ModuleValue> {
+        Box::new(ModuleValue::Small(value))
     }
 
-    fn atom_lit(name: &str) -> dreamvm_term::OffHeapTerm {
-        let atom = name.parse::<erly_symbols::Atom>().expect("valid atom");
-        lit(Term::atom_indexed(AtomIndex::pack(atom, 1, 0)))
+    fn nil_lit() -> Box<ModuleValue> {
+        Box::new(ModuleValue::Nil)
+    }
+
+    fn atom_lit(name: &str) -> Box<ModuleValue> {
+        Box::new(ModuleValue::Atom(
+            name.parse::<erly_symbols::Atom>().expect("valid atom"),
+        ))
     }
 
     fn atom_index(name: &str) -> AtomIndex {
@@ -24894,7 +25095,7 @@ mod tests {
     }
 
     #[test]
-    fn real_literal_materials_are_embedded_and_manifested_deterministically() {
+    fn portable_image_literal_rejects_static_artifact_before_publication() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("bignum_literal", &bif_table);
         let key = persistent_test_key(module.metadata.source_identity);
@@ -24903,45 +25104,212 @@ mod tests {
         let plan =
             ArtifactConsumerPlan::from_plan(&graph).expect("literal plan must project exactly");
 
-        let first = emit_artifact_module_product(&plan, &module, &bif_table)
-            .expect("literal-bearing product must emit");
-        let second = emit_artifact_module_product(&plan, &module, &bif_table)
-            .expect("repeated literal-bearing product must emit");
-        assert_eq!(first, second);
+        assert!(matches!(
+            emit_artifact_module_product(&plan, &module, &bif_table),
+            Err(JitError::UnsupportedOpcode {
+                name: "ModuleValue-Image"
+            })
+        ));
+    }
 
-        let file = object::File::parse(first.object.as_slice()).expect("finished object");
-        let mut material_count = 0;
-        for definition in first.manifest.definitions() {
-            for (ordinal, material) in definition.materials().iter().enumerate() {
-                material_count += 1;
-                assert_eq!(material.kind(), ArtifactMaterialKind::LiteralEtf);
-                let symbol_name = material.linker_name(
-                    first.manifest.artifact(),
-                    definition.identity(),
-                    u32::try_from(ordinal).expect("material ordinal"),
-                );
-                let symbol = file
-                    .symbol_by_name(&symbol_name)
-                    .expect("manifested material symbol");
-                assert!(symbol.is_global());
-                assert_eq!(symbol.scope(), SymbolScope::Dynamic);
-                let section = file
-                    .section_by_index(symbol.section_index().expect("material section"))
-                    .expect("material section");
-                let offset =
-                    usize::try_from(symbol.address() - section.address()).expect("material offset");
-                let size = usize::try_from(symbol.size()).expect("material size");
-                let bytes = &section.data().expect("material section bytes")[offset..offset + size];
-                material
-                    .validate_bytes(bytes)
-                    .expect("manifest identity must cover exact object bytes");
-            }
-        }
-        assert!(material_count > 0);
-        first
-            .manifest
-            .validate_object(&first.object)
-            .expect("literal product object identity");
+    #[test]
+    fn portable_image_select_case_is_rejected_by_body_admission() {
+        let module = lowered_fixture_module("bignum_literal", &BifTable::new());
+        let index = module
+            .literal_image
+            .indices()
+            .next()
+            .expect("bignum fixture has a portable image entry");
+        let instruction = Instruction::SelectVal {
+            src: Operand::Register(Register::X(0)),
+            fail: Label(1),
+            cases: vec![(ModuleValue::Image(index), Label(2))],
+        };
+
+        assert!(body_has_module_image(&module, &[instruction]));
+    }
+
+    #[test]
+    fn portable_image_tagged_tuple_source_is_rejected_before_lowering() {
+        let module = lowered_fixture_module("bignum_literal", &BifTable::new());
+        let index = module
+            .literal_image
+            .indices()
+            .next()
+            .expect("bignum fixture has a portable image entry");
+        let instruction = Instruction::IsTaggedTuple {
+            fail: Label(1),
+            src: Operand::Literal(Box::new(ModuleValue::Image(index))),
+            arity: 2,
+            tag: module.name,
+        };
+
+        assert!(matches!(
+            reject_body_module_images(&module, &[instruction]),
+            Err(JitError::UnsupportedOpcode {
+                name: "ModuleValue-Image"
+            })
+        ));
+    }
+
+    #[test]
+    fn portable_image_record_default_is_rejected_when_constructed() {
+        let mut module = lowered_fixture_module("bignum_literal", &BifTable::new());
+        let index = module
+            .literal_image
+            .indices()
+            .next()
+            .expect("bignum fixture has a portable image entry");
+        module.records.push(dreamvm_ir::RecordDef {
+            name: module.name,
+            is_exported: false,
+            fields: vec![dreamvm_ir::RecordFieldDef {
+                name: module.name,
+                default: Some(ModuleValue::Image(index)),
+            }],
+        });
+        let instruction = Instruction::PutRecord {
+            fail: Label::NO_FAIL,
+            id: Operand::Literal(Box::new(ModuleValue::Atom(module.module_name().clone()))),
+            src: Operand::Literal(Box::new(ModuleValue::Nil)),
+            dst: Register::X(0),
+            live: 0,
+            updates: Vec::new(),
+        };
+
+        assert!(body_has_module_image(&module, &[instruction]));
+    }
+
+    #[test]
+    fn portable_image_record_default_is_not_consulted_by_update() {
+        let mut module = lowered_fixture_module("bignum_literal", &BifTable::new());
+        let index = module
+            .literal_image
+            .indices()
+            .next()
+            .expect("bignum fixture has a portable image entry");
+        module.records.push(dreamvm_ir::RecordDef {
+            name: module.name,
+            is_exported: false,
+            fields: vec![dreamvm_ir::RecordFieldDef {
+                name: module.name,
+                default: Some(ModuleValue::Image(index)),
+            }],
+        });
+        let instruction = Instruction::PutRecord {
+            fail: Label::NO_FAIL,
+            id: Operand::Literal(Box::new(ModuleValue::Atom(module.module_name().clone()))),
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(1),
+            live: 1,
+            updates: Vec::new(),
+        };
+
+        assert!(!body_has_module_image(&module, &[instruction]));
+    }
+
+    #[test]
+    fn portable_image_record_default_is_not_used_when_statically_overridden() {
+        let mut module = lowered_fixture_module("bignum_literal", &BifTable::new());
+        let index = module
+            .literal_image
+            .indices()
+            .next()
+            .expect("bignum fixture has a portable image entry");
+        let record_name = module.module_name().clone();
+        module.records.push(dreamvm_ir::RecordDef {
+            name: module.name,
+            is_exported: false,
+            fields: vec![dreamvm_ir::RecordFieldDef {
+                name: module.name,
+                default: Some(ModuleValue::Image(index)),
+            }],
+        });
+        let instruction = Instruction::PutRecord {
+            fail: Label::NO_FAIL,
+            id: Operand::Literal(Box::new(ModuleValue::Atom(record_name.clone()))),
+            src: Operand::Literal(Box::new(ModuleValue::Nil)),
+            dst: Register::X(0),
+            live: 0,
+            updates: vec![(
+                Operand::Literal(Box::new(ModuleValue::Atom(record_name))),
+                Operand::Literal(Box::new(ModuleValue::Small(7))),
+            )],
+        };
+
+        assert!(!body_has_module_image(&module, &[instruction]));
+    }
+
+    #[test]
+    fn unrelated_portable_image_record_default_does_not_reject_creation() {
+        let mut module = lowered_fixture_module("bignum_literal", &BifTable::new());
+        let index = module
+            .literal_image
+            .indices()
+            .next()
+            .expect("bignum fixture has a portable image entry");
+        let unrelated_name = module
+            .functions
+            .first()
+            .expect("bignum fixture has a function")
+            .name;
+        assert_ne!(module.name, unrelated_name);
+        module.records.extend([
+            dreamvm_ir::RecordDef {
+                name: module.name,
+                is_exported: false,
+                fields: vec![dreamvm_ir::RecordFieldDef {
+                    name: module.name,
+                    default: Some(ModuleValue::Small(1)),
+                }],
+            },
+            dreamvm_ir::RecordDef {
+                name: unrelated_name,
+                is_exported: false,
+                fields: vec![dreamvm_ir::RecordFieldDef {
+                    name: unrelated_name,
+                    default: Some(ModuleValue::Image(index)),
+                }],
+            },
+        ]);
+        let instruction = Instruction::PutRecord {
+            fail: Label::NO_FAIL,
+            id: Operand::Literal(Box::new(ModuleValue::Atom(module.module_name().clone()))),
+            src: Operand::Literal(Box::new(ModuleValue::Nil)),
+            dst: Register::X(0),
+            live: 0,
+            updates: Vec::new(),
+        };
+
+        assert!(!body_has_module_image(&module, &[instruction]));
+    }
+
+    #[test]
+    fn portable_image_record_default_rejects_dynamic_creation_id() {
+        let mut module = lowered_fixture_module("bignum_literal", &BifTable::new());
+        let index = module
+            .literal_image
+            .indices()
+            .next()
+            .expect("bignum fixture has a portable image entry");
+        module.records.push(dreamvm_ir::RecordDef {
+            name: module.name,
+            is_exported: false,
+            fields: vec![dreamvm_ir::RecordFieldDef {
+                name: module.name,
+                default: Some(ModuleValue::Image(index)),
+            }],
+        });
+        let instruction = Instruction::PutRecord {
+            fail: Label::NO_FAIL,
+            id: Operand::Register(Register::X(0)),
+            src: Operand::Literal(Box::new(ModuleValue::Nil)),
+            dst: Register::X(1),
+            live: 1,
+            updates: Vec::new(),
+        };
+
+        assert!(body_has_module_image(&module, &[instruction]));
     }
 
     #[test]
@@ -25988,7 +26356,7 @@ mod tests {
             },
             Instruction::Label { n: 2 },
             Instruction::Move {
-                src: Operand::Literal(lit(Term::int(value))),
+                src: Operand::Literal(lit(value)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -26143,7 +26511,7 @@ mod tests {
         instructions.extend([
             Instruction::PutList {
                 head: Operand::Register(Register::X(0)),
-                tail: Operand::Literal(lit(Term::nil())),
+                tail: Operand::Literal(nil_lit()),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -26550,7 +26918,7 @@ mod tests {
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(lit(Term::nil())),
+                src: Operand::Literal(nil_lit()),
                 dst: Register::X(1),
             },
             Instruction::CallExt {
@@ -26590,7 +26958,7 @@ mod tests {
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(lit(Term::nil())),
+                src: Operand::Literal(nil_lit()),
                 dst: Register::X(1),
             },
             Instruction::CallExt {
@@ -26728,7 +27096,7 @@ mod tests {
             Instruction::IsLt {
                 fail: Label(100),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(lit(Term::int(1))),
+                b: Operand::Literal(lit(1)),
             },
             Instruction::Move {
                 src: Operand::Literal(atom_lit("done")),
@@ -26741,7 +27109,7 @@ mod tests {
                 live: 2,
                 bif: test_bif(&bif_table, "-"),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(lit(Term::int(1))),
+                b: Operand::Literal(lit(1)),
                 dst: Register::X(0),
             },
             Instruction::GcBif2 {
@@ -26749,7 +27117,7 @@ mod tests {
                 live: 2,
                 bif: test_bif(&bif_table, "+"),
                 a: Operand::Register(Register::X(1)),
-                b: Operand::Literal(lit(Term::int(1))),
+                b: Operand::Literal(lit(1)),
                 dst: Register::X(1),
             },
             Instruction::CallOnly {
@@ -26773,7 +27141,7 @@ mod tests {
             Instruction::IsLt {
                 fail: Label(100),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(lit(Term::int(1))),
+                b: Operand::Literal(lit(1)),
             },
             Instruction::Return,
             Instruction::Label { n: 100 },
@@ -26786,7 +27154,7 @@ mod tests {
                 live: 2,
                 bif: test_bif(&bif_table, "-"),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(lit(Term::int(1))),
+                b: Operand::Literal(lit(1)),
                 dst: Register::X(0),
             },
             Instruction::CallOnly {
@@ -26819,7 +27187,7 @@ mod tests {
                 live: 2,
                 bif: test_bif(&bif_table, "-"),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(lit(Term::int(1))),
+                b: Operand::Literal(lit(1)),
                 dst: Register::X(0),
             },
             Instruction::CallOnly {
