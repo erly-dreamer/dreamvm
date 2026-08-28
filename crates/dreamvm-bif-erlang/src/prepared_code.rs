@@ -142,8 +142,8 @@ impl PreparedCodeRegistry {
     /// Panics if `entries`' `Mutex` is poisoned, i.e. a prior holder of the
     /// lock panicked while holding it. Also panics (as an internal invariant
     /// violation, not a reachable input error) if a handle already confirmed
-    /// present via `contains_key` disappears before the subsequent `remove`
-    /// -- impossible under the single `entries` lock held for the whole call.
+    /// present via `contains_key` disappears before the subsequent `remove`.
+    /// The single `entries` lock held for the whole call makes that impossible.
     pub fn claim_many(self: &Arc<Self>, handles: &[Ref]) -> Option<PreparedCodeBatchClaim> {
         let mut entries = self
             .entries

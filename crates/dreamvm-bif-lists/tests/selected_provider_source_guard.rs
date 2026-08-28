@@ -151,7 +151,9 @@ fn selected_maps_keeps_only_the_higher_order_table() {
         "pub static BIF_REGISTRY",
         "pub struct BifTable",
     ] {
-        let offset = dispatch.find(legacy).expect("legacy maps declaration exists");
+        let offset = dispatch
+            .find(legacy)
+            .expect("legacy maps declaration exists");
         assert!(
             dispatch[..offset].ends_with(&format!("{selector}\n")),
             "legacy maps declaration lacks the selected exclusion: {legacy}"

@@ -250,12 +250,6 @@ pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub use process::PreparedSpawnParent;
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub use process::ResidentIoReply;
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub use process::SelectedPendingSystemTask;
 pub use process::{
     AliasMonitorMode, CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver,
     FiberPark, GcInfoSnapshot, GcRequest, MonitorNodesOpts, NodeTypeOpt, OutgoingMonitorTarget,
@@ -285,6 +279,9 @@ pub use process::{
 };
 #[doc(hidden)]
 pub use process::{ProcessHeapObservation, ProcessRareState};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use process::{ResidentIoReply, SelectedPendingSystemTask};
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use process_bif::{
     ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedProcessBifEffect,
