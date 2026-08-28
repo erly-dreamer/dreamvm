@@ -691,6 +691,23 @@ pub enum RunResult {
     HaltRequested(i32),
 }
 
+/// Scalar view of one selected process-exit trace mailbox message.
+///
+/// This test-only observation keeps resident execution words and heap
+/// authority inside the scheduler. Integration tests use it to prove that a
+/// real BEAM terminal published the exact process-tracer event.
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedExitTraceObservation {
+    /// PID named by the trace message.
+    pub tracee: dreamvm_term::Pid,
+    /// Atom exit reason when the observed reason is an atom.
+    pub reason_atom: Option<String>,
+    /// Wall-clock timestamp tuple for a `trace_ts` event.
+    pub timestamp: Option<[i64; 3]>,
+}
+
 /// Scalar observation carried by [`RunResult::ProcessCapacityWait`].
 ///
 /// It contains no process or coordinator authority. The owning scheduler uses
@@ -1578,6 +1595,8 @@ impl Scheduler {
         let native_resource_scheduler =
             native_resource_domain.attach_scheduler(true, Arc::clone(&io.sched_inbox_notify));
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        kernel.set_vm_registries(Arc::clone(&env.vm_registries));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
 
         let code_service = Arc::new(crate::code_service::SchedulerCodeService::new(
@@ -1752,6 +1771,8 @@ impl Scheduler {
         let mut kernel = ProcessKernel::from_state(atom_table, state, (id.get() - 1) as usize);
         let runtime_helper_pid = kernel.admit_runtime_helper();
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        kernel.set_vm_registries(Arc::clone(&env.vm_registries));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
         let io = SchedulerIo::new(
             io_accounting,
@@ -1781,8 +1802,7 @@ impl Scheduler {
             Arc::clone(&io.sched_inbox_notify),
         );
         let process_capacity_notifies = Arc::from([Arc::clone(&io.sched_inbox_notify)]);
-        let process_capacity_notified_epoch =
-            Arc::clone(&self.process_capacity_notified_epoch);
+        let process_capacity_notified_epoch = Arc::clone(&self.process_capacity_notified_epoch);
         kernel.activate_embedded_shutdown_authority();
         let sched = Self {
             kernel,
@@ -3607,6 +3627,17 @@ impl Scheduler {
         inspect: impl for<'scope> FnOnce(&'scope dreamvm_process::Process) -> R,
     ) -> Option<R> {
         self.kernel.with_resident(pid, inspect)
+    }
+
+    /// Project selected process-exit trace messages without exporting terms.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_selected_exit_trace_observations(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Vec<SelectedExitTraceObservation> {
+        self.claim_test_resident_home();
+        self.kernel.selected_exit_trace_observations(pid)
     }
 
     /// Mutate non-scheduling process state for an integration test.
@@ -6456,10 +6487,7 @@ mod tests {
             }
         }
 
-        let set = SchedulerSet::build(
-            make_scheduler_with_atom_table(AtomTable::default()),
-            2,
-        );
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
         let mut schedulers = set.into_schedulers();
         let mut waiter = schedulers.remove(0);
         let mut reaper = schedulers.remove(0);
@@ -6471,8 +6499,9 @@ mod tests {
             .expect("the failed-host fixture reserves one process seat");
         let full = (waiter.test_resident_count() + reaper.test_resident_count()) as u32;
         waiter.set_max_processes(full);
-        waiter.on_load_terminal_effects.push_back(
-            crate::task::OnLoadCoordinatorTerminalEffect {
+        waiter
+            .on_load_terminal_effects
+            .push_back(crate::task::OnLoadCoordinatorTerminalEffect {
                 destination: crate::task::OnLoadCoordinatorDestination::CodeService {
                     operation: 13,
                 },
@@ -6481,8 +6510,7 @@ mod tests {
                 phase: dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
                 outcome: crate::task::OnLoadCoordinatorTerminalOutcome::Terminated,
                 retry_after_capacity_epoch: None,
-            },
-        );
+            });
 
         let wait = match waiter.run_one() {
             RunResult::ProcessCapacityWait(wait) => wait,

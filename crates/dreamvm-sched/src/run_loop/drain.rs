@@ -517,20 +517,17 @@ impl Scheduler {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.drain_taskless_process_work(&pid);
             #[cfg(feature = "term-heap-kernel-migration")]
-            self.drain_taskless_process_work_with_service(
-                &pid,
-                may_service_selected_tasks,
-            );
+            self.drain_taskless_process_work_with_service(&pid, may_service_selected_tasks);
             let _ = self.route_fiber_trap_wake(&pid);
             #[cfg(feature = "term-heap-kernel-migration")]
             return !may_service_selected_tasks
                 || !self
-                .kernel
-                .with_resident(
-                    pid,
-                    dreamvm_process::Process::has_pending_selected_system_tasks,
-                )
-                .unwrap_or(false);
+                    .kernel
+                    .with_resident(
+                        pid,
+                        dreamvm_process::Process::has_pending_selected_system_tasks,
+                    )
+                    .unwrap_or(false);
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             return true;
         }

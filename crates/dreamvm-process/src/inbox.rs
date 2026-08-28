@@ -564,6 +564,169 @@ pub struct ResidentSystemTaskReplyRecipe {
     result: bool,
 }
 
+/// Destination-built process-exit trace message.
+///
+/// The exact selected owner-exit reason remains an immutable named owner until
+/// the tracer scheduler installs `{trace, Tracee, exit, Reason}` (or its
+/// timestamped `trace_ts` form) in the tracer's process heap. The recipe never
+/// carries a raw source-heap word.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "an exit-trace recipe must prepare, stage, or retire"]
+pub struct ResidentExitTraceRecipe {
+    reason: OwnedTerm,
+    tracee: dreamvm_term::Pid,
+    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for ResidentExitTraceRecipe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResidentExitTraceRecipe")
+            .field("tracee", &self.tracee)
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failure to prebuild one selected process-exit trace recipe.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentExitTraceRecipeFailure {
+    reason: OwnedTerm,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentExitTracePlanPreparationFailure {
+    Retry(ResidentExitTraceRecipe),
+    Fatal(ResidentExitTraceRecipe),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentExitTracePublicationPreparationFailure {
+    Retry(ResidentExitTraceRecipe),
+    Fatal(ResidentExitTraceRecipe),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentExitTraceRecipeFailure {
+    /// Recover the exact unconsumed trace reason.
+    #[doc(hidden)]
+    pub fn into_reason(self) -> OwnedTerm {
+        self.reason
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentExitTraceRecipe {
+    /// Bind one exact selected reason to its destination-built exit event.
+    #[doc(hidden)]
+    pub fn new(
+        reason: OwnedTerm,
+        tracee: dreamvm_term::Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            reason,
+            tracee,
+            timestamp,
+        }
+    }
+
+    fn into_reason(self) -> OwnedTerm {
+        self.reason
+    }
+
+    fn into_prepared_parts(
+        self,
+    ) -> Result<
+        (
+            Vec<OwnedTerm>,
+            PreparedTermBuildPlan,
+            dreamvm_term::Pid,
+            dreamvm_trace::message::TraceTimestampSnapshot,
+        ),
+        ResidentExitTracePlanPreparationFailure,
+    > {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let tracee = self.tracee.clone();
+        let timestamp = self.timestamp;
+        let plan_tracee = tracee.clone();
+        let plan = match PreparedTermBuildPlan::build(1, move |builder, roots| {
+            let tag = builder.atom(erly_symbols::Atom::known(
+                if matches!(timestamp, TraceTimestampSnapshot::None) {
+                    "trace"
+                } else {
+                    "trace_ts"
+                },
+            ))?;
+            let tracee = builder.pid(plan_tracee)?;
+            let exit = builder.atom(erly_symbols::Atom::known("exit"))?;
+            let reason = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let event = match timestamp {
+                TraceTimestampSnapshot::None => builder.tuple(&[tag, tracee, exit, reason])?,
+                TraceTimestampSnapshot::Now {
+                    mega_seconds,
+                    seconds,
+                    microseconds,
+                } => {
+                    let mega_seconds = builder.signed_integer(mega_seconds)?;
+                    let seconds = builder.signed_integer(seconds)?;
+                    let microseconds = builder.signed_integer(microseconds)?;
+                    let timestamp = builder.tuple(&[mega_seconds, seconds, microseconds])?;
+                    builder.tuple(&[tag, tracee, exit, reason, timestamp])?
+                }
+                TraceTimestampSnapshot::Monotonic(time) => {
+                    let timestamp = builder.signed_integer(time)?;
+                    builder.tuple(&[tag, tracee, exit, reason, timestamp])?
+                }
+                TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
+                    let time = builder.signed_integer(time)?;
+                    let unique = builder.signed_integer(unique)?;
+                    let timestamp = builder.tuple(&[time, unique])?;
+                    builder.tuple(&[tag, tracee, exit, reason, timestamp])?
+                }
+            };
+            builder.select_result(event)
+        }) {
+            Ok(plan) => plan,
+            Err(RegionSetTermBuildRejection::Allocation) => {
+                return Err(ResidentExitTracePlanPreparationFailure::Retry(self));
+            }
+            Err(_) => return Err(ResidentExitTracePlanPreparationFailure::Fatal(self)),
+        };
+        let mut reasons = Vec::new();
+        if reasons.try_reserve_exact(1).is_err() {
+            return Err(ResidentExitTracePlanPreparationFailure::Retry(self));
+        }
+        reasons.push(self.reason);
+        Ok((reasons, plan, tracee, timestamp))
+    }
+
+    fn from_prepared_parts(
+        reason: Vec<OwnedTerm>,
+        tracee: dreamvm_term::Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        let mut reasons = reason.into_iter();
+        let reason = reasons
+            .next()
+            .expect("one exit trace retains one selected reason");
+        debug_assert!(reasons.next().is_none());
+        Self {
+            reason,
+            tracee,
+            timestamp,
+        }
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl std::fmt::Debug for ResidentSystemTaskReplyRecipe {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1988,6 +2151,31 @@ pub struct PrevalidatedResidentSystemTaskReplyPublication {
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// Credit-validated destination build for one selected process-exit trace.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prevalidated exit trace must install or retire"]
+pub struct PrevalidatedResidentExitTracePublication {
+    reservation: InboxMessageInsertionReservation,
+    reason: Option<Vec<OwnedTerm>>,
+    plan: Option<PreparedTermBuildPlan>,
+    tracee: dreamvm_term::Pid,
+    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    output: ExecutionWord,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for PrevalidatedResidentExitTracePublication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PrevalidatedResidentExitTracePublication")
+            .field("tracee", &self.tracee)
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl std::fmt::Debug for PrevalidatedResidentSystemTaskReplyPublication {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2212,6 +2400,8 @@ pub enum PrevalidatedResidentStagedPublication {
     Identity(PrevalidatedResidentSignalPublication),
     /// Destination-built system-task reply message.
     SystemTaskReply(PrevalidatedResidentSystemTaskReplyPublication),
+    /// Destination-built selected process-exit trace message.
+    ExitTrace(PrevalidatedResidentExitTracePublication),
     /// Destination-prevalidated request retaining its exact false reply.
     SystemTaskRequest {
         publication: PrevalidatedResidentSignalPublication,
@@ -2265,12 +2455,21 @@ pub enum ResidentInboxPublicationInstallFailure<InventoryError> {
         /// Original destination-build recipe.
         recipe: ResidentSystemTaskReplyRecipe,
     },
+    /// No source entered transit; restore this exact exit trace at front.
+    RetryExitTrace {
+        /// Exact temporary blocker.
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        /// Original destination-build recipe.
+        recipe: ResidentExitTraceRecipe,
+    },
     /// The message source or term domain was permanently invalid.
     MessagePreparation,
     /// The signal source, arity, atom, or term domain was permanently invalid.
     SignalPreparation,
     /// The system-task reply source or term build was permanently invalid.
     SystemTaskReplyPreparation,
+    /// The exit-trace source or term build was permanently invalid.
+    ExitTracePreparation,
     /// The prepared source rejected after entering its one-way transit.
     Install(RegionSetFragmentInstallFailure),
 }
@@ -2376,6 +2575,28 @@ fn restore_prevalidated_system_task_reply(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn restore_prevalidated_exit_trace(
+    publication: PrevalidatedResidentExitTracePublication,
+) -> ResidentExitTraceRecipe {
+    let PrevalidatedResidentExitTracePublication {
+        reservation,
+        reason,
+        plan,
+        tracee,
+        timestamp,
+        output: _,
+        _thread_bound: _,
+    } = publication;
+    drop(reservation);
+    drop(plan.expect("an uninstalled exit trace retains its semantic plan"));
+    ResidentExitTraceRecipe::from_prepared_parts(
+        reason.expect("an uninstalled exit trace retains its selected reason"),
+        tracee,
+        timestamp,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 impl PrevalidatedResidentStagedPublication {
     /// Recover the exact uninstalled producer entry.
     #[doc(hidden)]
@@ -2419,6 +2640,9 @@ impl PrevalidatedResidentStagedPublication {
             Self::SystemTaskReply(publication) => StagedEntry::ResidentSystemTaskReply(
                 restore_prevalidated_system_task_reply(publication),
             ),
+            Self::ExitTrace(publication) => {
+                StagedEntry::ResidentExitTrace(restore_prevalidated_exit_trace(publication))
+            }
             Self::SystemTaskRequest {
                 publication,
                 failure,
@@ -2582,6 +2806,98 @@ impl PrevalidatedResidentSystemTaskReplyPublication {
                 | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
             ) => {
                 return Err(ResidentInboxPublicationInstallFailure::SystemTaskReplyPreparation);
+            }
+        };
+        let commit = installer
+            .install()
+            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+        built.publish_into(&mut output);
+        let InboxMessageInsertionReservation {
+            mut credit,
+            token,
+            priority,
+            root_count,
+        } = reservation;
+        debug_assert_eq!(root_count, 1);
+        debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
+        credit.reservation.arm_postcommit();
+        Ok(SchedulerResidentInboxPostcommitPublication {
+            kind: SchedulerResidentInboxPostcommitKind::Message {
+                credit,
+                entry: InboxEntry::Message {
+                    term: output,
+                    token: ResidentInboxMsgToken::Undefined,
+                },
+                priority,
+            },
+            retirement_incident,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrevalidatedResidentExitTracePublication {
+    /// Build and install one exit event under the tracer's complete inventory.
+    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
+        self,
+        heap: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        atoms: &dreamvm_atom_table::AtomTable,
+        admit: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        SchedulerResidentInboxPostcommitPublication,
+        ResidentInboxPublicationInstallFailure<InventoryError>,
+    > {
+        let Self {
+            reservation,
+            mut reason,
+            mut plan,
+            tracee,
+            timestamp,
+            mut output,
+            _thread_bound: _,
+        } = self;
+        let installer = match heap.prepare_guarded_owned_term_term_build(
+            lease,
+            &mut reason,
+            &mut plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            admit,
+        ) {
+            Ok(installer) => installer,
+            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
+                drop(reservation);
+                return Err(ResidentInboxPublicationInstallFailure::RetryExitTrace {
+                    failure: ResidentInboxPublicationRetry::Inventory(failure),
+                    recipe: ResidentExitTraceRecipe::from_prepared_parts(
+                        reason.expect("inventory rejection retains the trace reason"),
+                        tracee,
+                        timestamp,
+                    ),
+                });
+            }
+            Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
+            ) => {
+                drop(reservation);
+                return Err(ResidentInboxPublicationInstallFailure::RetryExitTrace {
+                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                    recipe: ResidentExitTraceRecipe::from_prepared_parts(
+                        reason.expect("scratch rejection retains the trace reason"),
+                        tracee,
+                        timestamp,
+                    ),
+                });
+            }
+            Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(_)
+                | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
+            ) => {
+                return Err(ResidentInboxPublicationInstallFailure::ExitTracePreparation);
             }
         };
         let commit = installer
@@ -3068,6 +3384,9 @@ pub enum StagedEntry {
     /// One destination-built system-task reply message.
     #[cfg(feature = "term-heap-kernel-migration")]
     ResidentSystemTaskReply(ResidentSystemTaskReplyRecipe),
+    /// One destination-built selected process-exit trace message.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResidentExitTrace(ResidentExitTraceRecipe),
     /// One selected request and its allocation-complete false reply.
     ///
     /// The fallback remains paired with the admitted stable entry until the
@@ -3337,6 +3656,10 @@ impl StagedEntry {
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::ResidentSystemTaskReply(recipe) => {
                 let _: &ResidentSystemTaskReplyRecipe = recipe;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ResidentExitTrace(recipe) => {
+                let _: &ResidentExitTraceRecipe = recipe;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::ResidentSystemTaskRequest { signal, failure } => {
@@ -4127,6 +4450,60 @@ pub struct PreparedResidentSystemTaskReplyBatch {
     batch: PreparedOwnedBatch<StagedEntry>,
 }
 
+/// One allocation-complete exit-trace entry awaiting its stable producer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentExitTraceBatch {
+    entry: Option<StagedEntry>,
+    batch: PreparedOwnedBatch<StagedEntry>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentExitTraceBatch {
+    /// Prepare one destination-built exit trace without touching its tracer.
+    #[doc(hidden)]
+    pub fn try_new(
+        reason: OwnedTerm,
+        tracee: dreamvm_term::Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Result<Self, ResidentExitTraceRecipeFailure> {
+        let recipe = ResidentExitTraceRecipe::new(reason, tracee, timestamp);
+        let batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => {
+                let reason = recipe.into_reason();
+                return Err(ResidentExitTraceRecipeFailure { reason });
+            }
+        };
+        Ok(Self {
+            entry: Some(StagedEntry::ResidentExitTrace(recipe)),
+            batch,
+        })
+    }
+
+    pub(crate) fn owns_selected_owner_exit_reason(&self) -> bool {
+        matches!(self.entry, Some(StagedEntry::ResidentExitTrace(_)))
+    }
+
+    pub(crate) fn replace_selected_owner_exit_reason(&mut self, reason: OwnedTerm) {
+        let Some(StagedEntry::ResidentExitTrace(recipe)) = self.entry.as_mut() else {
+            unreachable!("one prepared exit trace retains one reason recipe")
+        };
+        drop(core::mem::replace(&mut recipe.reason, reason));
+    }
+
+    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+        let Some(entry) = self.entry.take() else {
+            return Err(self);
+        };
+        if let Err(entry) = self.batch.try_push_prepared(entry) {
+            self.entry = Some(entry);
+            return Err(self);
+        }
+        Ok(self.batch)
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSystemTaskReplyBatch {
     /// Prepare one destination-built reply without touching its requester.
@@ -4702,7 +5079,9 @@ impl<'producer> GuardedResidentStagedDrain<'producer> {
         let entry = self.drain.as_mut()?.next()?;
         let is_message = matches!(
             entry,
-            StagedEntry::ResidentMessage(_) | StagedEntry::ResidentSystemTaskReply(_)
+            StagedEntry::ResidentMessage(_)
+                | StagedEntry::ResidentSystemTaskReply(_)
+                | StagedEntry::ResidentExitTrace(_)
         );
         Some(GuardedResidentStagedFront {
             drain: self,
@@ -4990,6 +5369,35 @@ impl InboxProducer {
     pub(crate) fn begin_prepared_system_task_reply_commit(
         &self,
         prepared: PreparedResidentSystemTaskReplyBatch,
+    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
+        let batch = match prepared.try_into_batch() {
+            Ok(batch) => batch,
+            Err(prepared) => {
+                drop(prepared);
+                return None;
+            }
+        };
+        let guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Relaxed) {
+            drop(guard);
+            drop(batch);
+            return None;
+        }
+        Some(PreparedResidentSystemTaskReplyCommit {
+            producer: self,
+            staged: Some(guard),
+            batch: Some(batch),
+        })
+    }
+
+    /// Admit one allocation-complete exit trace with its paired wake.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn begin_prepared_exit_trace_commit(
+        &self,
+        prepared: PreparedResidentExitTraceBatch,
     ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
         let batch = match prepared.try_into_batch() {
             Ok(batch) => batch,
@@ -5733,6 +6141,67 @@ impl Inbox {
         })
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_resident_exit_trace_publication(
+        &mut self,
+        placeholder: ExecutionWord,
+        recipe: ResidentExitTraceRecipe,
+    ) -> Result<
+        PrevalidatedResidentExitTracePublication,
+        ResidentExitTracePublicationPreparationFailure,
+    > {
+        let output = placeholder;
+        let reservation =
+            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
+                Ok(reservation) => reservation,
+                Err(
+                    InboxMessageInsertionReservationRejection::Allocation(_)
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::Busy,
+                    ),
+                ) => {
+                    return Err(ResidentExitTracePublicationPreparationFailure::Retry(
+                        recipe,
+                    ));
+                }
+                Err(
+                    InboxMessageInsertionReservationRejection::RootArity
+                    | InboxMessageInsertionReservationRejection::CounterOverflow
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::EpochExhausted,
+                    ),
+                ) => {
+                    return Err(ResidentExitTracePublicationPreparationFailure::Fatal(
+                        recipe,
+                    ));
+                }
+            };
+        let (reason, plan, tracee, timestamp) = match recipe.into_prepared_parts() {
+            Ok(parts) => parts,
+            Err(ResidentExitTracePlanPreparationFailure::Retry(recipe)) => {
+                drop(reservation);
+                return Err(ResidentExitTracePublicationPreparationFailure::Retry(
+                    recipe,
+                ));
+            }
+            Err(ResidentExitTracePlanPreparationFailure::Fatal(recipe)) => {
+                drop(reservation);
+                return Err(ResidentExitTracePublicationPreparationFailure::Fatal(
+                    recipe,
+                ));
+            }
+        };
+        Ok(PrevalidatedResidentExitTracePublication {
+            reservation,
+            reason: Some(reason),
+            plan: Some(plan),
+            tracee,
+            timestamp,
+            output,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+
     /// Reserve the exact signal-lane slot and counter transition for one
     /// resident signal, including a zero-root scalar signal.
     ///
@@ -5898,6 +6367,21 @@ impl Inbox {
                     ResidentSystemTaskReplyPublicationPreparationFailure::Fatal(recipe) => {
                         ResidentStagedPublicationPreparationFailure::Fatal(
                             StagedEntry::ResidentSystemTaskReply(recipe),
+                        )
+                    }
+                }),
+            StagedEntry::ResidentExitTrace(recipe) => self
+                .prepare_resident_exit_trace_publication(placeholder, recipe)
+                .map(PrevalidatedResidentStagedPublication::ExitTrace)
+                .map_err(|failure| match failure {
+                    ResidentExitTracePublicationPreparationFailure::Retry(recipe) => {
+                        ResidentStagedPublicationPreparationFailure::Retry(
+                            StagedEntry::ResidentExitTrace(recipe),
+                        )
+                    }
+                    ResidentExitTracePublicationPreparationFailure::Fatal(recipe) => {
+                        ResidentStagedPublicationPreparationFailure::Fatal(
+                            StagedEntry::ResidentExitTrace(recipe),
                         )
                     }
                 }),
@@ -9432,6 +9916,43 @@ mod migration_tests {
         (tag.as_str().to_owned(), request_id, result)
     }
 
+    fn exit_trace_batch(
+        reason: &'static str,
+        tracee: dreamvm_term::Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> PreparedResidentExitTraceBatch {
+        PreparedResidentExitTraceBatch::try_new(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known(reason)),
+            tracee,
+            timestamp,
+        )
+        .unwrap_or_else(|_| panic!("the fixed trace carrier preallocates"))
+    }
+
+    fn exit_trace_parts(
+        entry: StagedEntry,
+    ) -> (
+        String,
+        dreamvm_term::Pid,
+        dreamvm_trace::message::TraceTimestampSnapshot,
+    ) {
+        let StagedEntry::ResidentExitTrace(recipe) = entry else {
+            panic!("the fixture stages only exit traces")
+        };
+        let (mut reasons, _plan, tracee, timestamp) = match recipe.into_prepared_parts() {
+            Ok(parts) => parts,
+            Err(_) => panic!("the fixed exit-trace plan prepares"),
+        };
+        let reason = reasons
+            .pop()
+            .expect("one exit trace retains one reason")
+            .as_portable_atom()
+            .expect("the fixture reason is portable")
+            .as_str()
+            .to_owned();
+        (reason, tracee, timestamp)
+    }
+
     #[test]
     fn prepared_system_task_replies_preserve_exact_shape_and_fifo() {
         let inbox = Inbox::new();
@@ -9478,6 +9999,222 @@ mod migration_tests {
                     true,
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn prepared_exit_traces_preserve_reason_timestamp_and_fifo() {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let first = domain.mint_pid(31, 0).expect("fixture tracee");
+        let second = domain.mint_pid(32, 0).expect("fixture tracee");
+        producer
+            .begin_prepared_exit_trace_commit(exit_trace_batch(
+                "first_reason",
+                first.clone(),
+                TraceTimestampSnapshot::None,
+            ))
+            .expect("the open producer admits the first trace")
+            .commit();
+        producer
+            .begin_prepared_exit_trace_commit(exit_trace_batch(
+                "second_reason",
+                second.clone(),
+                TraceTimestampSnapshot::StrictMonotonic {
+                    time: 41,
+                    unique: 42,
+                },
+            ))
+            .expect("the open producer admits the second trace")
+            .commit();
+
+        let observed: Vec<_> = inbox
+            .take_staged()
+            .into_iter()
+            .map(exit_trace_parts)
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                (
+                    "first_reason".to_owned(),
+                    first,
+                    TraceTimestampSnapshot::None,
+                ),
+                (
+                    "second_reason".to_owned(),
+                    second,
+                    TraceTimestampSnapshot::StrictMonotonic {
+                        time: 41,
+                        unique: 42,
+                    },
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn selected_exit_trace_builds_the_exact_timestamped_mailbox_message() {
+        use core::convert::Infallible;
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let (_term_owner, lease) = runtime_owner
+            .claim_term_domain_owner()
+            .expect("the fixture claims one term domain");
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease)
+            .expect("the matching lease builds one process heap");
+        let tracee = domain.mint_pid(34, 0).expect("fixture tracee");
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        producer
+            .begin_prepared_exit_trace_commit(exit_trace_batch(
+                "trace_reason",
+                tracee.clone(),
+                TraceTimestampSnapshot::Now {
+                    mega_seconds: 1,
+                    seconds: 2,
+                    microseconds: 3,
+                },
+            ))
+            .expect("the open producer admits the trace")
+            .commit();
+
+        let placeholder = heap.with_term_scope(|scope| scope.nil());
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one trace is staged");
+        let ResidentStagedFrontPreparation::Prepared(mut guarded) =
+            inbox.prepare_selected_guarded_staged_publication(placeholder, front)
+        else {
+            panic!("the fresh destination prevalidates the trace")
+        };
+        let PrevalidatedResidentStagedPublication::ExitTrace(publication) =
+            guarded.take_publication()
+        else {
+            panic!("the staged trace prepares one destination-built publication")
+        };
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        let postcommit = heap.with_term_scope(|mut scope| {
+            publication
+                .install_for_scheduler_terminal(&mut scope, &lease, &atoms, |_admission| {
+                    Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0))
+                })
+                .expect("the empty destination inventory installs the trace")
+        });
+        guarded.commit();
+        drop(drain);
+        assert!(
+            !inbox
+                .prepare_scheduler_resident_inbox_postcommit(postcommit)
+                .publish()
+        );
+
+        let mut message = None;
+        let roots = inbox.visit_roots_mut(|role, word| {
+            if role == InboxRootKind::Message {
+                assert!(message.replace(*word).is_none());
+            }
+        });
+        roots.retain();
+        let message = message.expect("the exit trace publishes one mailbox message");
+        heap.with_term_scope(|mut scope| {
+            scope
+                .with_term_ref(message, |event| {
+                    assert_eq!(event.tuple_arity().unwrap(), Some(5));
+                    event
+                        .with_tuple_element(0, |tag| {
+                            assert_eq!(tag.as_atom().unwrap().unwrap().as_str(), "trace_ts");
+                        })
+                        .unwrap()
+                        .unwrap();
+                    event
+                        .with_tuple_element(1, |observed| {
+                            assert_eq!(
+                                observed.with_pid(Clone::clone).unwrap(),
+                                Some(tracee.clone())
+                            );
+                        })
+                        .unwrap()
+                        .unwrap();
+                    event
+                        .with_tuple_element(2, |kind| {
+                            assert_eq!(kind.as_atom().unwrap().unwrap().as_str(), "exit");
+                        })
+                        .unwrap()
+                        .unwrap();
+                    event
+                        .with_tuple_element(3, |reason| {
+                            assert_eq!(reason.as_atom().unwrap().unwrap().as_str(), "trace_reason");
+                        })
+                        .unwrap()
+                        .unwrap();
+                    event
+                        .with_tuple_element(4, |timestamp| {
+                            assert_eq!(timestamp.tuple_arity().unwrap(), Some(3));
+                            for (index, expected) in [1, 2, 3].into_iter().enumerate() {
+                                timestamp
+                                    .with_tuple_element(index, |value| {
+                                        assert_eq!(value.as_small(), Some(expected));
+                                    })
+                                    .unwrap()
+                                    .unwrap();
+                            }
+                        })
+                        .unwrap()
+                        .unwrap();
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn exit_trace_busy_retry_restores_the_exact_fifo_front() {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let tracee = domain.mint_pid(33, 0).expect("fixture tracee");
+        producer
+            .begin_prepared_exit_trace_commit(exit_trace_batch(
+                "retry_reason",
+                tracee.clone(),
+                TraceTimestampSnapshot::Monotonic(44),
+            ))
+            .expect("the open producer admits the trace")
+            .commit();
+        let held = inbox
+            .publication_identity
+            .reserve()
+            .expect("hold the sole destination epoch");
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one trace is staged");
+        let ResidentStagedFrontPreparation::Retry(front) =
+            inbox.prepare_selected_guarded_staged_publication(nil_word(), front)
+        else {
+            panic!("a busy destination is retryable")
+        };
+        drop(front);
+        drop(drain);
+        drop(held);
+
+        assert_eq!(
+            exit_trace_parts(
+                inbox
+                    .take_staged()
+                    .into_iter()
+                    .next()
+                    .expect("retry restores the trace")
+            ),
+            (
+                "retry_reason".to_owned(),
+                tracee,
+                TraceTimestampSnapshot::Monotonic(44),
+            )
         );
     }
 

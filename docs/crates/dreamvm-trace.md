@@ -82,6 +82,10 @@ Three modules, all pure (no per-VM container, no I/O):
   - `timestamp_term(ts_type)`: builds the NOW `{MS,S,US}` 3-tuple, the
     monotonic bare integer, or the strict-monotonic `{Time, Unique}` 2-tuple
     (OTP `write_timestamp`).
+  - `snapshot_timestamp(ts_type)`: samples the same forms into a
+    heap-independent scalar value. Selected owner exit freezes this snapshot
+    while the tracee is resident and lets the tracer's heap build the final
+    event.
   - `finish_trace_message(elems, ts_type)`: the single chokepoint every emit
     helper routes through: appends the timestamp and flips the head atom
     `trace` -> `trace_ts` when a timestamp flag is set (matching the default
@@ -115,9 +119,10 @@ The per-VM-container-coupled glue stays in `dreamvm-bif-erlang` (L6):
 That boundary is what pins this crate at **layer 5**: its only workspace
 dependency is `dreamvm-term` (L4) (plus `erly-symbols`), so it sits below every
 trace consumer (`dreamvm-bif-erlang` L6, `dreamvm-interp` L7, `dreamvm-sched`
-L7) without a cycle. Crucially, `dreamvm-process` does NOT depend on this crate:
-it stores the trace-flag word as a bare `u32` and never consumes the constants,
-so moving `trace_flags.rs` out left `dreamvm-process` with no new edge.
+L7) without a cycle. `dreamvm-process` also points down to this crate for the
+heap-independent selected exit timestamp snapshot. It still stores the PCB
+trace-flag word as a bare `u32`; flag interpretation and VM route selection
+remain outside the process layer.
 
 ### DAG justification
 
@@ -125,18 +130,18 @@ so moving `trace_flags.rs` out left `dreamvm-process` with no new edge.
 dreamvm-term (L4)
    ^
 dreamvm-trace (L5)  <-- only edge: dreamvm-term + erly-symbols
-   ^         ^         ^
-bif-erlang  interp   sched
-  (L6)       (L7)     (L7)
+   ^         ^         ^       ^
+bif-erlang  process  interp   sched
+  (L6)       (L6)    (L7)     (L7)
 ```
 
-All three consumer edges point downward (L6/L7 -> L5). `dreamvm-trace` has no
+All four consumer edges point downward (L6/L7 -> L5). `dreamvm-trace` has no
 upward edge and no same-layer edge, so it adds nothing to the same-layer DAG
 check. `cargo xtask check-layers` is green.
 
 ## Why this is a separate crate
 
-The flag types, match-spec storage, and timestamp builders are used by three
+The flag types, match-spec storage, and timestamp builders are used by four
 crates across two layers. A layer-5 home keeps those dependencies pointed
 downward and keeps VM registries and BIF dispatch out of the shared model.
 

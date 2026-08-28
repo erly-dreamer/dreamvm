@@ -8,9 +8,9 @@ use dreamvm_term::Pid as DreamPid;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 
-use crate::{CrossSchedSignal, Scheduler};
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::RunResult;
+use crate::{CrossSchedSignal, Scheduler};
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 type SchedulerExitValue = Term;
@@ -481,6 +481,12 @@ impl Scheduler {
                 .reason()
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
+        let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.kernel
+                .commit_prepared_selected_exit_trace(&mut prepared)
+        }))
+        .and_then(|result| result);
+        prepared.retain_preclose_panic(trace);
         let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if !preserve_transient_route {
                 if let Some(key) = self.apply_result_route_key(&pid) {
@@ -556,6 +562,12 @@ impl Scheduler {
                 .reason()
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
+        let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.kernel
+                .commit_prepared_selected_exit_trace(&mut prepared)
+        }))
+        .and_then(|result| result);
+        prepared.retain_preclose_panic(trace);
         let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if !preserve_transient_route {
                 if let Some(key) = self.apply_result_route_key(&pid) {
@@ -626,8 +638,7 @@ impl Scheduler {
             };
             match work {
                 crate::process_kernel::PendingSelectedOwnerExitDrive::Prepared(prepared) => {
-                    active_completion =
-                        self.finish_prepared_selected_process_immediately(prepared);
+                    active_completion = self.finish_prepared_selected_process_immediately(prepared);
                 }
                 crate::process_kernel::PendingSelectedOwnerExitDrive::Contained(prepared) => {
                     active_completion =

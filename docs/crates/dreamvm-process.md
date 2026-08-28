@@ -757,6 +757,16 @@ reply-silent, while a genuinely foreign target is rejected at the BIF
 boundary as OTP requires. Native rooted destination inventory and the
 remaining selected send producers remain outside this cut.
 
+Selected owner exit also snapshots one process-tracer route and timestamp
+while the tracee PCB is live. An abnormal reason fanout names the trace as a
+distinct owner alongside the external and relationship roles; scalar reasons
+use their exact portable owner. The tracer destination builds
+`{trace, Tracee, exit, Reason}` or its timestamped `trace_ts` form in its own
+heap, stages it as a message-counted stable-producer entry, and retains the
+exact recipe across temporary inventory or storage rejection. Preselection
+and deferred reason replacement rewrite this same trace owner before any
+publication.
+
 The selected process types do not complete every publisher. Direct, exit,
 distribution, timer, socket, native-inbox, and remaining raw
 `ResidentOwner` routes must each join the same holder law before the feature is

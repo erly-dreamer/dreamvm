@@ -554,6 +554,84 @@ struct ParsedTraceFlags {
     module_tracer: Option<(Atom, Term)>,
 }
 
+/// Selected process-exit trace route frozen before owner-exit preparation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum SelectedExitTraceSnapshot {
+    /// `TRACE_PROCS` is disabled, the process tracer is self, or no process
+    /// tracer is installed.
+    None,
+    /// One supported process-mailbox trace destination.
+    Process(dreamvm_process::SelectedExitTraceRequest),
+    /// A custom `erl_tracer` module has route priority but no selected adapter.
+    UnsupportedModule,
+    /// An IP tracer port has route priority but no selected adapter.
+    UnsupportedIp,
+}
+
+/// Resolve and snapshot one selected exit trace against an explicit VM.
+///
+/// Module and IP routes retain OTP's priority over the PCB process tracer.
+/// They are returned loudly as unsupported rather than silently falling
+/// through to a lower-priority mailbox route.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn snapshot_selected_exit_trace(
+    vm: &crate::vm_registries::VmRegistries,
+    tracee: &DreamPid,
+    effective_flags: u32,
+    tracer: Option<DreamPid>,
+) -> SelectedExitTraceSnapshot {
+    if effective_flags & dreamvm_trace::flags::TRACE_PROCS == 0 {
+        return SelectedExitTraceSnapshot::None;
+    }
+    if vm
+        .module_tracers
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(tracee)
+    {
+        return SelectedExitTraceSnapshot::UnsupportedModule;
+    }
+    if vm
+        .port_tracers
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(tracee)
+    {
+        return SelectedExitTraceSnapshot::UnsupportedIp;
+    }
+    let Some(tracer) = tracer else {
+        return SelectedExitTraceSnapshot::None;
+    };
+    if tracer == *tracee {
+        return SelectedExitTraceSnapshot::None;
+    }
+    SelectedExitTraceSnapshot::Process(dreamvm_process::SelectedExitTraceRequest::new(
+        tracer,
+        dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(effective_flags)),
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn reject_unsupported_selected_trace_target(
+    parsed: &ParsedTraceFlags,
+    how: bool,
+) -> Result<(), Exception> {
+    if how && (parsed.port_tracer.is_some() || parsed.module_tracer.is_some()) {
+        return Err(Exception::notsup());
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn reject_unsupported_selected_trace_target(
+    _parsed: &ParsedTraceFlags,
+    _how: bool,
+) -> Result<(), Exception> {
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Port-tracer association (IP-tracer port path)
 // ---------------------------------------------------------------------------
@@ -1282,6 +1360,7 @@ pub fn bif_erts_internal_trace_3(
     };
 
     let parsed = parse_flag_list(&flag_list)?;
+    reject_unsupported_selected_trace_target(&parsed, how_bool)?;
     local_pid_key(caller, table)?;
 
     if let Some(port) = &parsed.port_tracer {
@@ -1336,6 +1415,7 @@ pub fn bif_erts_internal_trace_4(
     };
 
     let parsed = parse_flag_list(&flag_list)?;
+    reject_unsupported_selected_trace_target(&parsed, how_bool)?;
     local_pid_key(caller, table)?;
 
     if let Some(port) = &parsed.port_tracer {
@@ -2952,6 +3032,7 @@ pub fn bif_erlang_trace_3(
         _ => return Err(Exception::badarg_no_interner()),
     };
     let parsed = parse_flag_list(&flag_list)?;
+    reject_unsupported_selected_trace_target(&parsed, how_bool)?;
     if let Some(port) = &parsed.port_tracer {
         record_port_tracer(&pid_port_spec, port, how_bool);
     }
@@ -6518,6 +6599,56 @@ mod tests {
         let parsed = parse_flag_list(&fl).unwrap();
         assert!(parsed.flags & TRACE_SEND != 0);
         assert!(parsed.flags & TRACE_RECEIVE != 0);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_exit_snapshot_preserves_route_priority_and_self_suppression() {
+        use crate::vm_registries::ModuleTracer;
+        use dreamvm_term::OffHeapTerm;
+        use erly_symbols::{Atom as SymAtom, Port as SymPort};
+
+        let guard = VmGuard::new();
+        let tracee = guard.pid(10);
+        let tracer = guard.pid(11);
+        let flags = dreamvm_trace::flags::TRACE_PROCS | dreamvm_trace::flags::TRACE_TS_MONOTONIC;
+        assert!(matches!(
+            snapshot_selected_exit_trace(guard.registries(), &tracee, flags, Some(tracer.clone())),
+            SelectedExitTraceSnapshot::Process(_)
+        ));
+
+        let node = SymAtom::from_utf8(b"nonode@nohost").unwrap();
+        guard.registries().port_tracers.write().unwrap().insert(
+            tracee.clone(),
+            dreamvm_term::Port::external(SymPort::new(node, 7, 0)),
+        );
+        assert!(matches!(
+            snapshot_selected_exit_trace(guard.registries(), &tracee, flags, Some(tracer.clone())),
+            SelectedExitTraceSnapshot::UnsupportedIp
+        ));
+
+        guard.registries().module_tracers.write().unwrap().insert(
+            tracee.clone(),
+            ModuleTracer {
+                module: SymAtom::from_utf8(b"selected_trace_test").unwrap(),
+                state: OffHeapTerm::detach(&atom("state")),
+            },
+        );
+        assert!(matches!(
+            snapshot_selected_exit_trace(guard.registries(), &tracee, flags, Some(tracer)),
+            SelectedExitTraceSnapshot::UnsupportedModule
+        ));
+
+        guard.registries().module_tracers.write().unwrap().clear();
+        guard.registries().port_tracers.write().unwrap().clear();
+        assert!(matches!(
+            snapshot_selected_exit_trace(guard.registries(), &tracee, flags, Some(tracee.clone())),
+            SelectedExitTraceSnapshot::None
+        ));
+        assert!(matches!(
+            snapshot_selected_exit_trace(guard.registries(), &tracee, 0, Some(tracee)),
+            SelectedExitTraceSnapshot::None
+        ));
     }
 
     /// A `{tracer, Port}` option parses into `port_tracer` (the IP-tracer port

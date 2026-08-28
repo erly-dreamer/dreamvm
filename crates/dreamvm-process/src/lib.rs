@@ -204,11 +204,12 @@ pub use inbox::{
 pub use inbox::{
     OwnedSeqTraceToken, PreparedResidentInboxPublication, PreparedResidentSignalPublication,
     PreparedSchedulerResidentInboxPostcommitPublication, PrevalidatedResidentInboxPublication,
-    PrevalidatedResidentSignalPublication, ResidentInboxPublicationCreditRejection,
-    ResidentInboxPublicationInstallFailure, ResidentInboxPublicationPreparationError,
-    ResidentInboxPublicationReservationRejection, ResidentSignalPublicationPreparationError,
-    ResidentSignalPublicationRecipe, ResidentSignalRecipeRejection, ResidentStagedMessage,
-    ResidentStagedSignal, ResidentSystemTaskReplyRecipe, ResidentSystemTaskReplyRecipeFailure,
+    PrevalidatedResidentSignalPublication, ResidentExitTraceRecipe, ResidentExitTraceRecipeFailure,
+    ResidentInboxPublicationCreditRejection, ResidentInboxPublicationInstallFailure,
+    ResidentInboxPublicationPreparationError, ResidentInboxPublicationReservationRejection,
+    ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
+    ResidentSignalRecipeRejection, ResidentStagedMessage, ResidentStagedSignal,
+    ResidentSystemTaskReplyRecipe, ResidentSystemTaskReplyRecipeFailure,
     SchedulerResidentInboxPostcommitPublication,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -386,9 +387,10 @@ pub use table::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use table::{
-    PreparedResidentDeliveryRoute, PreparedResidentSignalDelivery,
-    PreparedResidentSystemTaskReplyFailure, PreparedSelectedOwnerExit,
-    SelectedOwnerExitDetachRequest, SelectedOwnerExitDetachedTerms, SelectedOwnerExitPrepareError,
+    PreparedResidentDeliveryRoute, PreparedResidentExitTraceFailure,
+    PreparedResidentSignalDelivery, PreparedResidentSystemTaskReplyFailure,
+    PreparedSelectedOwnerExit, SelectedExitTraceRequest, SelectedOwnerExitDetachRequest,
+    SelectedOwnerExitDetachedTerms, SelectedOwnerExitPrepareError,
     SelectedOwnerExitReasonReplacementFailure, SelectedOwnerExitSupplementalRoles,
     SelectedRustHostAttachmentReason, SelectedRustHostCallbackReason, SelectedStartupCloseReason,
     commit_prepared_resident_signal_delivery, commit_prepared_selected_owner_exit_lifecycle,

@@ -731,6 +731,75 @@ impl Drop for ResidentDropProbe {
     }
 }
 
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+fn selected_exit_trace_observation(
+    event: dreamvm_term::RegionSetTermRef<'_>,
+) -> Option<crate::SelectedExitTraceObservation> {
+    let arity = event.tuple_arity().ok().flatten()?;
+    if arity != 4 && arity != 5 {
+        return None;
+    }
+    let tag = event
+        .with_tuple_element(0, |tag| tag.as_atom().ok().flatten())
+        .ok()
+        .flatten()
+        .flatten()?;
+    if tag.as_str() != if arity == 5 { "trace_ts" } else { "trace" } {
+        return None;
+    }
+    let kind = event
+        .with_tuple_element(2, |kind| kind.as_atom().ok().flatten())
+        .ok()
+        .flatten()
+        .flatten()?;
+    if kind.as_str() != "exit" {
+        return None;
+    }
+    let tracee = event
+        .with_tuple_element(1, |tracee| tracee.with_pid(Clone::clone).ok().flatten())
+        .ok()
+        .flatten()
+        .flatten()?;
+    let reason_atom = event
+        .with_tuple_element(3, |reason| {
+            reason
+                .as_atom()
+                .ok()
+                .flatten()
+                .map(|atom| atom.as_str().to_owned())
+        })
+        .ok()
+        .flatten()
+        .flatten();
+    let timestamp = (arity == 5)
+        .then(|| {
+            event
+                .with_tuple_element(4, |timestamp| {
+                    if timestamp.tuple_arity().ok().flatten() != Some(3) {
+                        return None;
+                    }
+                    let mut parts = [0_i64; 3];
+                    for (index, part) in parts.iter_mut().enumerate() {
+                        *part = timestamp
+                            .with_tuple_element(index, |value| value.as_small())
+                            .ok()
+                            .flatten()
+                            .flatten()?;
+                    }
+                    Some(parts)
+                })
+                .ok()
+                .flatten()
+                .flatten()
+        })
+        .flatten();
+    Some(crate::SelectedExitTraceObservation {
+        tracee,
+        reason_atom,
+        timestamp,
+    })
+}
+
 impl ResidentBody {
     fn heap_observation(&self) -> dreamvm_process::ProcessHeapObservation {
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -741,6 +810,29 @@ impl ResidentBody {
         {
             dreamvm_process::ProcessHeapObservation::from_heap(&self.process.heap)
         }
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    fn selected_exit_trace_observations(&mut self) -> Vec<crate::SelectedExitTraceObservation> {
+        let mut message_words = Vec::new();
+        let roots = self.process.inbox.visit_roots_mut(|role, word| {
+            if role == dreamvm_process::InboxRootKind::Message {
+                message_words.push(*word);
+            }
+        });
+        roots.retain();
+
+        self.heap.with_term_scope(|mut scope| {
+            message_words
+                .into_iter()
+                .filter_map(|word| {
+                    scope
+                        .with_term_ref(word, selected_exit_trace_observation)
+                        .ok()
+                        .flatten()
+                })
+                .collect()
+        })
     }
 
     fn set_fullsweep_after(&mut self, value: u32) -> u32 {
@@ -2726,6 +2818,20 @@ impl ResidentStore {
             return Ok(None);
         };
         Ok(Some(self.resident_body(address).heap_observation()))
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) fn selected_exit_trace_observations(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<Vec<crate::SelectedExitTraceObservation>, ResidentSeatError> {
+        self.with_resident_body_disposed(pid, |body| {
+            (
+                body.selected_exit_trace_observations(),
+                PeerDisposition::Restore,
+            )
+        })
+        .map(Option::unwrap_or_default)
     }
 
     /// Update one parked resident's full-sweep policy and exact heap together.

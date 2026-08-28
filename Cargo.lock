@@ -2379,6 +2379,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-timer",
+ "dreamvm-trace",
  "erly-symbols",
  "inventory",
  "loom",

@@ -1305,6 +1305,15 @@ is:
 - A `Suspended` resident with no interpreter task keeps the pre-existing
   taskless owner-thread drain.
 
+Selected process-exit tracing is prepared before close and committed before
+apply/eval cleanup, port and resource teardown, relationship retirement, and
+physical PID close. Ordinary and contained exits use the same prepared
+process-tracer delivery. The scheduler retains the tracee's exact VM registry
+authority and snapshots the route and timestamp once, so retries cannot
+retarget an event or resample time. Process tracer publication is the current
+supported route; module and IP trace enablement is explicitly rejected at the
+BIF boundary until their owned transports migrate.
+
 OTP authority: `erl_process.c` `schedule()` treats `ERTS_PSFLG_ACTIVE_SYS`
 as overriding `ERTS_PSFLG_SUSPENDED`, so a suspended process is still picked
 for `RUNNING_SYS`, runs `erts_proc_sig_handle_incoming` and

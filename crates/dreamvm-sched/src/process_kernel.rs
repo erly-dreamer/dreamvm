@@ -4146,6 +4146,8 @@ struct PreparedResidentTerminal {
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     active_status_replacement: Option<ExitStatusReason>,
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    exit_trace: Option<dreamvm_process::SelectedExitTraceRequest>,
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     selected_prefix_drained: bool,
 }
 
@@ -4176,6 +4178,51 @@ impl ActiveSelectedExitReason {
         } else {
             Self::Abnormal(reason)
         }
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn snapshot_selected_exit_trace(
+    vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    process: &dreamvm_process::Process,
+) -> (
+    Option<dreamvm_process::SelectedExitTraceRequest>,
+    Option<crate::host_attachment::HostPanic>,
+) {
+    let effective_flags = process.flags.effective_trace_flags();
+    if effective_flags & dreamvm_trace::flags::TRACE_PROCS == 0 {
+        return (None, None);
+    }
+    let Some(vm) = vm else {
+        return (
+            None,
+            Some(Box::new(
+                "selected exit trace lacks its explicit VM registry authority",
+            )),
+        );
+    };
+    match dreamvm_bif_erlang::trace::snapshot_selected_exit_trace(
+        vm,
+        &process.pid,
+        effective_flags,
+        process.flags.tracer.clone(),
+    ) {
+        dreamvm_bif_erlang::trace::SelectedExitTraceSnapshot::None => (None, None),
+        dreamvm_bif_erlang::trace::SelectedExitTraceSnapshot::Process(request) => {
+            (Some(request), None)
+        }
+        dreamvm_bif_erlang::trace::SelectedExitTraceSnapshot::UnsupportedModule => (
+            None,
+            Some(Box::new(
+                "selected process exit reached an unsupported module tracer",
+            )),
+        ),
+        dreamvm_bif_erlang::trace::SelectedExitTraceSnapshot::UnsupportedIp => (
+            None,
+            Some(Box::new(
+                "selected process exit reached an unsupported IP tracer",
+            )),
+        ),
     }
 }
 
@@ -4513,6 +4560,13 @@ fn install_and_publish_running_resident_inbox<'roots>(
                 retained_zero_roots = Some(zero_roots);
                 Ok(roots)
             }),
+        PrevalidatedResidentStagedPublication::ExitTrace(publication) => publication
+            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
+                let inventory = inventory.admit(admission)?;
+                let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                retained_zero_roots = Some(zero_roots);
+                Ok(roots)
+            }),
         PrevalidatedResidentStagedPublication::SystemTaskRequest { .. } => {
             unreachable!("the selected request fallback separates before installation")
         }
@@ -4545,9 +4599,13 @@ fn recover_running_resident_inbox_front(
         ResidentInboxPublicationInstallFailure::RetrySystemTaskReply { recipe, .. } => {
             Ok(StagedEntry::ResidentSystemTaskReply(recipe))
         }
+        ResidentInboxPublicationInstallFailure::RetryExitTrace { recipe, .. } => {
+            Ok(StagedEntry::ResidentExitTrace(recipe))
+        }
         ResidentInboxPublicationInstallFailure::MessagePreparation
         | ResidentInboxPublicationInstallFailure::SignalPreparation
         | ResidentInboxPublicationInstallFailure::SystemTaskReplyPreparation
+        | ResidentInboxPublicationInstallFailure::ExitTracePreparation
         | ResidentInboxPublicationInstallFailure::Install(_) => Err(()),
     }
 }
@@ -5067,6 +5125,7 @@ fn prepare_selected_owner_exit_close_on_lease(
     halted: bool,
     reason: &ExitReason,
     supplemental: dreamvm_process::SelectedOwnerExitSupplementalRoles,
+    exit_trace: &mut Option<dreamvm_process::SelectedExitTraceRequest>,
     preselection_replacement: &mut Option<OwnedTerm>,
     preselection_status: Option<ExitStatusReason>,
     post_close: &mut Option<SelectedOwnerExitPostClose>,
@@ -5096,6 +5155,7 @@ fn prepare_selected_owner_exit_close_on_lease(
             reason,
             directory,
             supplemental,
+            exit_trace,
             preselection_replacement,
             preselection_status,
             |term_lease, request| {
@@ -5774,6 +5834,7 @@ fn advance_claimed_selected_owner_exit(
                     *halted,
                     reason,
                     supplemental,
+                    &mut prepared.exit_trace,
                     &mut prepared.active_reason_replacement,
                     status,
                     post_close,
@@ -5804,6 +5865,7 @@ fn advance_claimed_selected_owner_exit(
                     selected.halted,
                     &selected.reason,
                     supplemental,
+                    &mut selected.prepared.exit_trace,
                     &mut no_replacement,
                     None,
                     post_close,
@@ -5836,6 +5898,7 @@ fn advance_claimed_selected_owner_exit(
                     selected.halted,
                     &selected.reason,
                     supplemental,
+                    &mut selected.prepared.exit_trace,
                     reason,
                     Some(ExitStatusReason { is_normal: false }),
                     post_close,
@@ -6178,6 +6241,10 @@ impl PreparedSelectedResidentTerminal {
         self.owner_exit.take_external_reason()
     }
 
+    fn take_exit_trace(&mut self) -> Option<dreamvm_process::PreparedResidentSignalDelivery> {
+        self.owner_exit.take_exit_trace()
+    }
+
     pub(crate) fn take_active_completion(
         &mut self,
     ) -> Option<crate::run_loop::PendingActiveBeamCompletion> {
@@ -6508,6 +6575,8 @@ fn prepare_resident_terminal(
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         active_status_replacement: None,
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        exit_trace: None,
+        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         selected_prefix_drained: true,
     })
 }
@@ -6572,6 +6641,8 @@ fn prepare_active_resident_terminal(
         active_reason_replacement: None,
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         active_status_replacement: None,
+        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        exit_trace: None,
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         selected_prefix_drained: true,
     })
@@ -7279,6 +7350,8 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     hosts: &'scope mut HostAttachmentStore,
     fibers: &'scope mut NativeFiberRegistry,
     resource_owners: &'scope ResourceOwnerRegistry,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    vm_registries: Option<&'scope dreamvm_bif_erlang::VmRegistries>,
     terminal: &'scope mut Option<PreparedBeamTerminal>,
 }
 
@@ -7574,6 +7647,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             hosts,
             fibers,
             resource_owners: _,
+            vm_registries: _,
             terminal: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
@@ -7629,6 +7703,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             hosts,
             fibers,
             resource_owners: _,
+            vm_registries: _,
             terminal: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
@@ -9362,6 +9437,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             prepare_active_resident_terminal(resident, self.hosts, self.fibers)?
         };
+        let (exit_trace, trace_incident) =
+            snapshot_selected_exit_trace(self.vm_registries, self.process());
+        prepared.exit_trace = exit_trace;
+        prepared.holder_drop_panic = trace_incident;
         let (reason, replacement, status_replacement) = match reason {
             ActiveSelectedExitReason::Normal => (ExitReason::Normal, None, None),
             ActiveSelectedExitReason::Abnormal(reason) => (
@@ -9950,6 +10029,9 @@ pub struct ProcessKernel {
     /// accounting object before the kernel is driven.
     #[cfg(feature = "beam")]
     gc_accounting: Arc<dreamvm_gc::GcAccounting>,
+    /// Exact VM trace registries used by selected terminal route snapshots.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    vm_registries: Option<Arc<dreamvm_bif_erlang::VmRegistries>>,
 }
 
 #[cfg(feature = "beam")]
@@ -10198,6 +10280,8 @@ impl ProcessKernel {
             resource_owner_registry,
             #[cfg(feature = "beam")]
                 gc_accounting: _,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            vm_registries,
         } = self;
         residents.claim_current_thread()?;
         let Some(mut lease) = residents.dequeue()? else {
@@ -10226,6 +10310,8 @@ impl ProcessKernel {
                         hosts: host_attachments,
                         fibers,
                         resource_owners: resource_owner_registry,
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        vm_registries: vm_registries.as_deref(),
                         terminal: &mut terminal,
                     },
                 })
@@ -10555,6 +10641,8 @@ impl ProcessKernel {
             residents,
             host_attachments,
             fibers,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            vm_registries,
             ..
         } = self;
         let seat = residents
@@ -11462,6 +11550,8 @@ impl ProcessKernel {
             resource_owner_registry: Arc::new(ResourceOwnerRegistry::new(identity_domain)),
             #[cfg(feature = "beam")]
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            vm_registries: None,
         }
     }
 
@@ -11494,6 +11584,12 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn set_gc_accounting(&mut self, accounting: Arc<dreamvm_gc::GcAccounting>) {
         self.gc_accounting = accounting;
+    }
+
+    /// Install the VM registries used by selected exit-trace classification.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn set_vm_registries(&mut self, registries: Arc<dreamvm_bif_erlang::VmRegistries>) {
+        self.vm_registries = Some(registries);
     }
 
     /// Use the owner registry shared by every scheduler in this VM.
@@ -11600,6 +11696,8 @@ impl ProcessKernel {
             residents,
             host_attachments,
             fibers,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            vm_registries,
             ..
         } = self;
         residents
@@ -11635,6 +11733,15 @@ impl ProcessKernel {
         #[cfg(feature = "term-heap-kernel-migration")]
         if prepared.holder_drop_panic.is_none() {
             prepared.holder_drop_panic = preclose_panic;
+        }
+        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        {
+            let (exit_trace, trace_incident) =
+                snapshot_selected_exit_trace(vm_registries.as_deref(), lease.process());
+            prepared.exit_trace = exit_trace;
+            if prepared.holder_drop_panic.is_none() {
+                prepared.holder_drop_panic = trace_incident;
+            }
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _ = preclose_panic;
@@ -12923,6 +13030,27 @@ impl ProcessKernel {
                 PendingSelectedOwnerExitDrive::Contained(claim.commit_override_containment()),
             ),
         }
+    }
+
+    /// Publish the selected exit trace while the tracee is still resident.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_prepared_selected_exit_trace(
+        &mut self,
+        selected: &mut PreparedSelectedResidentTerminal,
+    ) -> std::thread::Result<()> {
+        let Some(delivery) = selected.take_exit_trace() else {
+            return Ok(());
+        };
+        let Self {
+            state, residents, ..
+        } = self;
+        let mut context = ResidentCallbackContext {
+            state,
+            residents: ResidentAccess::Unleased(residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
+            .map(|_| ())
     }
 
     /// Physically close one structurally failed prepared selected terminal.
@@ -17451,6 +17579,16 @@ impl ProcessKernel {
         read: impl FnOnce(&dreamvm_process::Process) -> R,
     ) -> Option<R> {
         self.residents.with_resident(pid, read).ok().flatten()
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) fn selected_exit_trace_observations(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Vec<crate::SelectedExitTraceObservation> {
+        self.residents
+            .selected_exit_trace_observations(pid)
+            .unwrap_or_default()
     }
 
     /// Whether one selected stable-producer entry awaits this resident.

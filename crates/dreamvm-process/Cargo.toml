@@ -40,6 +40,9 @@ dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-timer = { path = "../dreamvm-timer" }
+# Pure scalar trace-timestamp snapshots used by the selected owner-exit
+# destination recipe. The process layer never imports raw trace `Term`s.
+dreamvm-trace = { path = "../dreamvm-trace" }
 # ExportLookup trait for the per-Scheduler export-registry hook that
 # `erlang:function_exported/3` queries via &mut ProcessTable.
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }

@@ -45,7 +45,7 @@ fn trace_monotonic_ns() -> i64 {
 ///
 /// OTP analog: the NOW case of `write_timestamp` builds `TUPLE3(ms, s, us)`
 /// from the CPU time source.
-fn trace_now_triple() -> Term {
+fn trace_now_values() -> (i64, i64, i64) {
     use std::time::{SystemTime, UNIX_EPOCH};
     let us = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -55,7 +55,53 @@ fn trace_now_triple() -> Term {
     let rest = us % 1_000_000_000_000;
     let secs = rest / 1_000_000;
     let micros = rest % 1_000_000;
-    Term::tuple(vec![Term::int(mega), Term::int(secs), Term::int(micros)])
+    (mega, secs, micros)
+}
+
+/// Heap-independent timestamp sampled for one selected trace event.
+///
+/// The selected process-exit path snapshots this value while the tracee PCB is
+/// still live, then lets the tracer destination build the final message in its
+/// own heap. No raw [`Term`] crosses that ownership boundary.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TraceTimestampSnapshot {
+    /// No timestamp flag was active.
+    None,
+    /// Wall-clock `{MegaSecs, Secs, MicroSecs}` timestamp.
+    Now {
+        /// Complete millions-of-seconds groups.
+        mega_seconds: i64,
+        /// Seconds within the current group.
+        seconds: i64,
+        /// Microseconds within the current second.
+        microseconds: i64,
+    },
+    /// Native monotonic time.
+    Monotonic(i64),
+    /// Native monotonic time paired with the process-wide unique sequence.
+    StrictMonotonic { time: i64, unique: i64 },
+}
+
+/// Snapshot one timestamp form without constructing a VM term.
+#[doc(hidden)]
+pub fn snapshot_timestamp(ts_type: u32) -> TraceTimestampSnapshot {
+    match ts_type {
+        flags::TRACE_TS_NOW => {
+            let (mega_seconds, seconds, microseconds) = trace_now_values();
+            TraceTimestampSnapshot::Now {
+                mega_seconds,
+                seconds,
+                microseconds,
+            }
+        }
+        flags::TRACE_TS_MONOTONIC => TraceTimestampSnapshot::Monotonic(trace_monotonic_ns()),
+        flags::TRACE_TS_STRICT_MONOTONIC => TraceTimestampSnapshot::StrictMonotonic {
+            time: trace_monotonic_ns(),
+            unique: STRICT_MONO_UNIQUE.fetch_add(1, Ordering::Relaxed) as i64,
+        },
+        _ => TraceTimestampSnapshot::None,
+    }
 }
 
 /// Build the timestamp term for a given timestamp-type bit, or `None` when
@@ -66,15 +112,21 @@ fn trace_now_triple() -> Term {
 ///   - [`flags::TRACE_TS_MONOTONIC`]         -> `MonotonicTime` integer
 ///   - [`flags::TRACE_TS_STRICT_MONOTONIC`]  -> `{MonotonicTime, Unique}`
 pub fn timestamp_term(ts_type: u32) -> Option<Term> {
-    match ts_type {
-        flags::TRACE_TS_NOW => Some(trace_now_triple()),
-        flags::TRACE_TS_MONOTONIC => Some(Term::int(trace_monotonic_ns())),
-        flags::TRACE_TS_STRICT_MONOTONIC => {
-            let mono = trace_monotonic_ns();
-            let unique = STRICT_MONO_UNIQUE.fetch_add(1, Ordering::Relaxed) as i64;
-            Some(Term::tuple(vec![Term::int(mono), Term::int(unique)]))
+    match snapshot_timestamp(ts_type) {
+        TraceTimestampSnapshot::None => None,
+        TraceTimestampSnapshot::Now {
+            mega_seconds,
+            seconds,
+            microseconds,
+        } => Some(Term::tuple(vec![
+            Term::int(mega_seconds),
+            Term::int(seconds),
+            Term::int(microseconds),
+        ])),
+        TraceTimestampSnapshot::Monotonic(time) => Some(Term::int(time)),
+        TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
+            Some(Term::tuple(vec![Term::int(time), Term::int(unique)]))
         }
-        _ => None,
     }
 }
 
@@ -106,6 +158,39 @@ pub fn finish_trace_message(mut elems: Vec<Term>, ts_type: u32) -> Term {
         elems.push(ts);
     }
     Term::tuple(elems)
+}
+
+#[cfg(test)]
+mod selected_timestamp_tests {
+    use super::{TraceTimestampSnapshot, snapshot_timestamp};
+    use crate::flags;
+
+    #[test]
+    fn selected_snapshot_preserves_each_timestamp_shape() {
+        assert_eq!(snapshot_timestamp(0), TraceTimestampSnapshot::None);
+        assert!(matches!(
+            snapshot_timestamp(flags::TRACE_TS_NOW),
+            TraceTimestampSnapshot::Now {
+                seconds: 0..=999_999,
+                microseconds: 0..=999_999,
+                ..
+            }
+        ));
+        assert!(matches!(
+            snapshot_timestamp(flags::TRACE_TS_MONOTONIC),
+            TraceTimestampSnapshot::Monotonic(_)
+        ));
+        let first = snapshot_timestamp(flags::TRACE_TS_STRICT_MONOTONIC);
+        let second = snapshot_timestamp(flags::TRACE_TS_STRICT_MONOTONIC);
+        let (
+            TraceTimestampSnapshot::StrictMonotonic { unique: first, .. },
+            TraceTimestampSnapshot::StrictMonotonic { unique: second, .. },
+        ) = (first, second)
+        else {
+            panic!("strict monotonic snapshots retain the two-part shape")
+        };
+        assert_eq!(second, first + 1);
+    }
 }
 
 /// The decision a trace match-spec yields for one traced call: whether to emit
