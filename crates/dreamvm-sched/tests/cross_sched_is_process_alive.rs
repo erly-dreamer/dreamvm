@@ -1,19 +1,16 @@
-//! Cross-scheduler `erlang:is_process_alive/1` liveness (multi-scheduler K-A
-//! chunk 5f query-BIF follow-up).
+//! Cross-scheduler direct liveness observation.
 //!
-//! # The bug this guards
+//! # The direct-observation contract this guards
 //!
-//! `erlang:is_process_alive(Pid)` answers a node-wide question: does this pid
+//! `ResidentOps::is_alive_observed` answers a node-wide question: does this pid
 //! name a process that exists and has not exited? Before the shared live-set
-//! projection, the BIF read only the caller's owner-local residents. At N=1
-//! every live pid is present locally. At N>1 each scheduler owns a distinct
-//! Store:
+//! projection, it read only the caller's owner-local residents. At N=1 every
+//! live pid is present locally. At N>1 each scheduler owns a distinct Store:
 //!
 //! - Process P is homed on scheduler 1, so its `Process` record lives in
 //!   scheduler 1's Store.
-//! - A process on scheduler 0 calls `is_process_alive(P)` -> `is_alive_observed`
-//!   reads scheduler 0's Store, finds nothing, returns `false` for a GENUINELY
-//!   LIVE process.
+//! - Scheduler 0 calls `is_alive_observed(P)`, reads scheduler 0's Store, finds
+//!   nothing, and returns `false` for a genuinely live process.
 //!
 //! Concrete victim: OTP's `logger_h_common:log/2` asserts
 //! `true = is_process_alive(OlpPid)` on EVERY log event. At the N=CPU default the
@@ -21,22 +18,26 @@
 //! `{badmatch,false}`, the handler removes itself (`removed_failing_handler`),
 //! and logging dies mid-stream under load.
 //!
-//! Unlike a pid send (which routes cross-scheduler via the home encoding),
-//! `is_process_alive` is a synchronous QUERY -- it needs a boolean answer in the
-//! BIF body. The fix adds a node-global live-pid SET (insert at spawn, remove at
-//! exit) shared into every sibling exactly like the node-global name registry /
-//! alias table; fixed scheduler residence does not change that lifecycle.
-//! `is_alive_observed` consults it for a pid absent from the caller's Store. At
-//! N=1 every pid is self-owned and present, so the set arm is never taken and
-//! the answer is byte-identical.
+//! The direct observer therefore uses a node-global live-pid set, inserted at
+//! spawn and removed at exit, shared into every sibling like the node-global
+//! name registry and alias table. Fixed scheduler residence does not change
+//! that lifecycle. `is_alive_observed` consults it for a pid absent from the
+//! caller's Store. At N=1 every pid is self-owned and present, so the set arm
+//! is never taken and the answer is byte-identical.
+//!
+//! The selected `erlang:is_process_alive/1` BIF deliberately does not use this
+//! projection for a non-self PID. It follows OTP's ordered target request and
+//! caller-ingress reply protocol. These tests retain the direct observer used
+//! by native and compatibility surfaces without weakening that selected
+//! ordering boundary.
 //!
 //! # Why these tests are deterministic
 //!
 //! `two_scheds()` builds two real `Scheduler`s over one shared live set via
 //! `SchedulerSet::build_with_home_of`. A pid live in scheduler 1's Store
-//! must read alive from scheduler 0's `is_alive_observed` immediately -- it is a
-//! shared structure, no slot draining needed. The N=1/2/4 sweep proves the answer
-//! is identical at every scheduler count.
+//! must read alive from scheduler 0's `is_alive_observed` immediately because
+//! it is a shared structure and needs no slot draining. The N=1/2/4 sweep
+//! proves the answer is identical at every scheduler count.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -138,10 +139,9 @@ fn n_scheds(n: usize) -> (Vec<Scheduler>, Placement) {
 // the core repro: a live process on a sibling reads alive from another scheduler
 // ---------------------------------------------------------------------------
 
-/// A process P spawned on scheduler 1 must read ALIVE from an
-/// `is_process_alive(P)` issued on scheduler 0. Pre-fix the per-scheduler
-/// `processes` split makes scheduler 0's `is_alive_observed` return `false` for
-/// the live P.
+/// A process P spawned on scheduler 1 must read alive through the direct
+/// observer on scheduler 0. Before the shared projection, the per-scheduler
+/// `processes` split made scheduler 0 return `false` for the live P.
 #[test]
 fn sibling_owned_process_reads_alive_from_other_scheduler() {
     let (mut scheds, placement) = n_scheds(2);
@@ -159,18 +159,18 @@ fn sibling_owned_process_reads_alive_from_other_scheduler() {
         "the owning scheduler must see its own live process as alive"
     );
 
-    // The SIBLING scheduler (scheduler 0) must also see it alive -- this is the
-    // bug: pre-fix the bare per-scheduler read returns false here.
+    // The sibling scheduler must also see it alive. Before the shared
+    // projection, the bare per-scheduler read returned false here.
     assert!(
         scheds[SCHED_0].test_with_resident_ops(|residents| residents.is_alive_observed(&p)),
-        "a live process homed on scheduler 1 must read alive from an \
-         is_process_alive query on scheduler 0 (the node-global live set must be \
+        "a live process homed on scheduler 1 must read alive from the \
+         direct observer on scheduler 0 (the node-global live set must be \
          shared, not per-scheduler)"
     );
 }
 
-/// After P exits, a cross-scheduler `is_process_alive(P)` must read `false`:
-/// the exit reap removes the pid from the shared live set.
+/// After P exits, a cross-scheduler direct observation must read `false`: the
+/// exit reap removes the pid from the shared live set.
 #[test]
 fn sibling_owned_process_reads_dead_after_exit() {
     let (mut scheds, placement) = n_scheds(2);
@@ -193,7 +193,7 @@ fn sibling_owned_process_reads_dead_after_exit() {
     // The sibling must now observe it dead.
     assert!(
         !scheds[SCHED_0].test_with_resident_ops(|residents| residents.is_alive_observed(&p)),
-        "after P exits, a cross-scheduler is_process_alive must read false \
+        "after P exits, a cross-scheduler direct observer must read false \
          (the exit reap clears the shared live set)"
     );
 }

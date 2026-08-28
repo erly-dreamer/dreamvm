@@ -164,7 +164,8 @@ pub use cross_sched::{
 #[doc(hidden)]
 pub use cross_sched::{
     InetAsyncResult, OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload,
-    OwnedSeqTraceToken, SocketRegistryAction, SocketSelectEvent,
+    OwnedSeqTraceToken, ProcessLivenessAck, ProcessLivenessReplyFence, ProcessLivenessWait,
+    SocketRegistryAction, SocketSelectEvent,
 };
 #[doc(hidden)]
 pub use cross_sched::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch, PreparedSendCommit};

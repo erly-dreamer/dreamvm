@@ -30,12 +30,25 @@ use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome as SelectedNativeOut
 
 use crate::ResidentOps;
 
-/// One root-bearing post-call effect selected by a lexical process BIF.
+/// Result of the purpose-specific selected process-liveness query.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub enum ProcessBifLiveness {
+    /// The target is the current process and therefore live by construction.
+    Alive,
+    /// The PID names another node, which `is_process_alive/1` rejects.
+    Remote,
+    /// The caller must park until the target drains the ordered barrier.
+    Await(dreamvm_resources::ProcessLivenessWait),
+    /// The call-scoped post-call effect slot was unavailable.
+    Dispatch,
+}
+
+/// One purpose-bound post-call effect selected by a lexical process BIF.
 ///
-/// The body records only scalar identity and the lexical argument containing
-/// the request tuple. After panic and terminal validation, the scheduler owns
-/// the exact running inventory and detaches tuple element 1 into immutable
-/// transport ownership before publishing the effect.
+/// After panic and terminal validation, the scheduler prepares every
+/// destination carrier before publication. A root-bearing effect also records
+/// the lexical argument whose role must be detached under the exact running
+/// inventory.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum SelectedProcessBifEffect {
@@ -49,6 +62,15 @@ pub enum SelectedProcessBifEffect {
         kind: crate::SystemTaskKind,
         /// Lexical argument containing `{Tag, RequestId, Payload}`.
         request_argument: usize,
+    },
+    /// Queue one ordered liveness request or deliver its immediate false reply.
+    ProcessLiveness {
+        /// Local process whose signal queue orders the observation.
+        target: Pid,
+        /// Current process that receives the rootless reply signal.
+        requester: Pid,
+        /// One-shot reply authority retained until caller-ingress completion.
+        ack: dreamvm_resources::ProcessLivenessAck,
     },
 }
 
@@ -124,6 +146,39 @@ impl<'resident> ProcessBifContext<'resident> {
     #[must_use]
     pub fn is_local_pid(&self, pid: &Pid) -> bool {
         pid.local_parts(self.residents.identity_domain()).is_some()
+    }
+
+    /// Query one canonical PID with OTP's signal-order liveness barrier.
+    ///
+    /// This is deliberately the only ordered liveness operation exposed by the
+    /// selected context beyond current identity and node name. It carries no
+    /// term, heap, or distribution authority.
+    pub fn process_liveness(&mut self, target: &Pid) -> ProcessBifLiveness {
+        if target
+            .local_parts(self.residents.identity_domain())
+            .is_none()
+            && !self.residents.is_local_node(&target.node_atom())
+        {
+            return ProcessBifLiveness::Remote;
+        }
+        let Some(requester) = self.residents.current_pid().cloned() else {
+            return ProcessBifLiveness::Dispatch;
+        };
+        if target.local_parts(self.residents.identity_domain())
+            == requester.local_parts(self.residents.identity_domain())
+        {
+            return ProcessBifLiveness::Alive;
+        }
+        if self.effect.is_some() {
+            return ProcessBifLiveness::Dispatch;
+        }
+        let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        self.effect = Some(SelectedProcessBifEffect::ProcessLiveness {
+            target: target.clone(),
+            requester,
+            ack,
+        });
+        ProcessBifLiveness::Await(wait)
     }
 
     /// Stage one validated system-task effect for post-call settlement.

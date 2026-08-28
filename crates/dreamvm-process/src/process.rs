@@ -5104,6 +5104,12 @@ impl Process {
         self.inbox.prepare_selected_exit_system_tasks()
     }
 
+    /// Preflight the exact queued ordered-liveness request count.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_exit_process_liveness_count(&self) -> usize {
+        self.inbox.prepare_selected_exit_process_liveness_count()
+    }
+
     /// Commit the exact preflighted queued relationship suffix.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -5121,6 +5127,17 @@ impl Process {
         prepared: &[crate::inbox::SelectedQueuedExitSystemTask],
     ) {
         self.inbox.commit_selected_exit_system_tasks(prepared);
+    }
+
+    /// Move the exact queued liveness requests into default-false replies.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_selected_exit_process_liveness(
+        &mut self,
+        expected: usize,
+        replies: &mut Vec<crate::PreparedResidentSignalDelivery>,
+    ) {
+        self.inbox
+            .commit_selected_exit_process_liveness(expected, replies);
     }
 
     /// Reserve and validate one selected stable-producer front.

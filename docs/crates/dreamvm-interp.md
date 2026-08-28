@@ -784,6 +784,17 @@ so a compiled busy loop is as killable as an interpreted one, still delivers
 the exit a linked `trap_exit` parent is owed, and still answers a
 `garbage_collect/1` system task aimed at it.
 
+The selected interpreter accepts a system-task signal by moving its opaque
+request root into process pending state. It never projects the identifier to a
+legacy `Term`. The scheduler later detaches the identifier under the complete
+running or parked inventory and builds the reply in the requester heap.
+
+Selected process-liveness requests are rootless but retain the same ordered
+signal law. Draining the target request marks and publishes a prepared reply;
+it does not complete the querying future directly. Draining that reply from
+the caller's own ingress completes the future and publishes only the pending
+trap nomination, so unrelated wakes cannot resume the call.
+
 `NativeOutcome::AwaitMailbox` follows the same rule. The watched references,
 deadline, current module, and resume offset travel together until a matching
 reply, timeout, or exit becomes observable.

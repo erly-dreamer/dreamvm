@@ -3078,6 +3078,18 @@ pub struct PreparedResidentSignalDelivery {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSignalDelivery {
+    /// Select the live result on one prepared liveness reply.
+    #[doc(hidden)]
+    pub fn mark_process_liveness_alive(&mut self) {
+        let PreparedResidentDeliveryBatch::Signal(batch) = &mut self.batch else {
+            unreachable!("a prepared liveness reply retains one identity signal")
+        };
+        batch.mark_process_liveness_alive();
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 impl std::fmt::Debug for PreparedResidentSignalDelivery {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -3104,6 +3116,40 @@ impl PreparedResidentSystemTaskReplyFailure {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentDeliveryRoute {
+    /// Bind one default-false liveness reply to this stable caller route.
+    #[doc(hidden)]
+    pub fn prepare_process_liveness_reply(
+        self,
+        ack: dreamvm_resources::ProcessLivenessAck,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::ProcessLivenessReply {
+                fence: ack.into_reply_fence(),
+            },
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
+    /// Bind one ordered liveness request to this stable target route.
+    #[doc(hidden)]
+    pub fn prepare_process_liveness_request(
+        self,
+        reply: PreparedResidentSignalDelivery,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::IsProcessAlive { reply },
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Bind one resident system-task signal to this stable route.
     #[doc(hidden)]
     pub fn prepare_system_task(
@@ -3184,6 +3230,7 @@ struct SelectedOwnerExitSnapshot {
     queued_relationships: Vec<crate::inbox::SelectedQueuedExitRelationship>,
     system_tasks: Vec<SelectedOwnerExitSystemTask>,
     queued_system_tasks: Vec<crate::inbox::SelectedQueuedExitSystemTask>,
+    queued_process_liveness_count: usize,
     pending_system_gc_count: usize,
     pending_system_code_check_count: usize,
 }
@@ -3208,6 +3255,7 @@ struct SelectedOwnerExitDetached {
     dist_link_exit_batch: PreparedOwnedBatch<PendingDistLinkExit>,
     dist_demonitors: PreparedOwnedBatch<PendingDistDemonitor>,
     system_task_failures: Vec<PreparedResidentSignalDelivery>,
+    process_liveness_failures: Vec<PreparedResidentSignalDelivery>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3406,6 +3454,7 @@ pub struct PreparedSelectedOwnerExit {
     dist_busy_ports: Vec<DreamPort>,
     fiber_apply_cancel: PreparedOwnedBatch<Pid>,
     system_task_failures: Vec<PreparedResidentSignalDelivery>,
+    process_liveness_failures: Vec<PreparedResidentSignalDelivery>,
     lifecycle: Option<PreparedSelectedOwnerExitLifecycle>,
 }
 
@@ -3415,6 +3464,7 @@ struct PreparedSelectedOwnerExitLifecycle {
     trace: Option<PreparedResidentSeqTraceExit>,
     queued_relationships: Vec<crate::inbox::SelectedQueuedExitRelationship>,
     queued_system_tasks: Vec<crate::inbox::SelectedQueuedExitSystemTask>,
+    queued_process_liveness_count: usize,
     pending_system_gc_count: usize,
     pending_system_code_check_count: usize,
 }
@@ -3722,6 +3772,8 @@ pub fn prepare_selected_owner_exit<DetachError>(
         .with_resident(&exact_pid, |process| {
             let queued_relationships = process.prepare_selected_exit_relationships()?;
             let queued_system_tasks = process.prepare_selected_exit_system_tasks()?;
+            let queued_process_liveness_count =
+                process.prepare_selected_exit_process_liveness_count();
             let pending_system_gc_count = process
                 .rare_opt()
                 .map_or(0, |rare| rare.pending_system_gc.len());
@@ -3831,6 +3883,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 queued_relationships,
                 system_tasks,
                 queued_system_tasks,
+                queued_process_liveness_count,
                 pending_system_gc_count,
                 pending_system_code_check_count,
             })
@@ -4236,6 +4289,10 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 system_task_routes.next().is_none(),
                 "every system task consumes one prepared route"
             );
+            let mut process_liveness_failures = Vec::new();
+            process_liveness_failures
+                .try_reserve_exact(snapshot.queued_process_liveness_count)
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
             let trace_metadata = trace_parts.as_ref().map(|(_, metadata)| metadata.clone());
             let mut external_reason = kind.portable();
             let mut startup_close_reason = if supplemental.startup_close {
@@ -4415,6 +4472,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 dist_link_exit_batch,
                 dist_demonitors,
                 system_task_failures,
+                process_liveness_failures,
             };
             if let Some(replacement) = preselection_replacement.take() {
                 if let Err(failure) = replace_selected_owner_exit_reason_owners(
@@ -4473,11 +4531,13 @@ pub fn prepare_selected_owner_exit<DetachError>(
         dist_busy_ports: snapshot.dist_busy_ports,
         fiber_apply_cancel,
         system_task_failures: detached.system_task_failures,
+        process_liveness_failures: detached.process_liveness_failures,
         lifecycle: Some(PreparedSelectedOwnerExitLifecycle {
             status_reason,
             trace: snapshot.trace,
             queued_relationships: snapshot.queued_relationships,
             queued_system_tasks: snapshot.queued_system_tasks,
+            queued_process_liveness_count: snapshot.queued_process_liveness_count,
             pending_system_gc_count: snapshot.pending_system_gc_count,
             pending_system_code_check_count: snapshot.pending_system_code_check_count,
         }),
@@ -4497,12 +4557,21 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
     owner: &mut impl ResidentOwner,
     prepared: &mut PreparedSelectedOwnerExit,
 ) {
-    let lifecycle = prepared
-        .lifecycle
+    let PreparedSelectedOwnerExit {
+        pid,
+        process_liveness_failures,
+        lifecycle: lifecycle_slot,
+        ..
+    } = prepared;
+    let lifecycle = lifecycle_slot
         .as_mut()
         .expect("one prepared owner exit commits lifecycle once");
     owner
-        .with_resident_mut(&prepared.pid, |process| {
+        .with_resident_mut(pid, |process| {
+            process.commit_selected_exit_process_liveness(
+                lifecycle.queued_process_liveness_count,
+                process_liveness_failures,
+            );
             process.commit_selected_exit_system_tasks(&lifecycle.queued_system_tasks);
             let observed_pending_gc = process
                 .rare_opt()
@@ -4542,7 +4611,7 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
             process.transition_to_exiting(lifecycle.status_reason.clone());
         })
         .expect("the selected resident remains seated until lifecycle commit");
-    prepared.lifecycle = None;
+    *lifecycle_slot = None;
 }
 
 /// Publish one fully prepared selected owner-exit relationship transaction.
@@ -4585,9 +4654,17 @@ pub fn commit_selected_owner_exit(
         dist_busy_ports,
         fiber_apply_cancel,
         system_task_failures,
+        process_liveness_failures,
         lifecycle: _,
     } = prepared;
 
+    let mut incident = None;
+    for failure in process_liveness_failures {
+        let published = commit_prepared_resident_signal_delivery(owner, failure);
+        if incident.is_none() {
+            incident = published.err();
+        }
+    }
     let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cleanup_prepared_selected_owner_exit_metadata(
             owner,
@@ -4600,10 +4677,12 @@ pub fn commit_selected_owner_exit(
             &mut dist_demonitors,
         )
     }));
-    let mut incident = match cleanup {
-        Ok(Ok(())) => None,
-        Ok(Err(incident)) | Err(incident) => Some(incident),
-    };
+    if incident.is_none() {
+        incident = match cleanup {
+            Ok(Ok(())) => None,
+            Ok(Err(incident)) | Err(incident) => Some(incident),
+        };
+    }
 
     for failure in system_task_failures {
         let published = commit_prepared_resident_signal_delivery(owner, failure);
@@ -4916,6 +4995,22 @@ fn commit_selected_owner_exit_publication(
         Ok(commit) => commit,
         Err(signal) => {
             drop(wake);
+            let signal = match signal.retire_process_liveness_request() {
+                Ok(retired) => {
+                    let (reply, source_drop) = retired.into_parts();
+                    let mut first = source_drop.err();
+                    if let Err(incident) = commit_prepared_resident_signal_delivery(owner, reply)
+                        && first.is_none()
+                    {
+                        first = Some(incident);
+                    }
+                    return match first {
+                        Some(first) => Err(first),
+                        None => Ok(false),
+                    };
+                }
+                Err(signal) => signal,
+            };
             let retired = match signal.retire_system_task_request() {
                 Ok(retired) => retired,
                 Err(signal) => {

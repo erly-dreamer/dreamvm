@@ -6572,11 +6572,39 @@ mod suspended_signal_service_tests {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn poll_liveness(
-        wait: &mut dreamvm_resources::ProcessLivenessWait,
-    ) -> std::task::Poll<bool> {
+    fn poll_liveness(wait: &mut dreamvm_resources::ProcessLivenessWait) -> std::task::Poll<bool> {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         std::future::Future::poll(std::pin::Pin::new(wait), &mut context)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn stage_liveness_request(
+        sched: &mut Scheduler,
+        requester: &DreamPid,
+        target: &DreamPid,
+    ) -> dreamvm_resources::ProcessLivenessWait {
+        let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        let reply = sched
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(requester)
+            .expect("the requester route prepares")
+            .expect("the requester remains live")
+            .prepare_process_liveness_reply(ack)
+            .expect("the rootless reply prepares");
+        let request = sched
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(target)
+            .expect("the target route prepares")
+            .expect("the target remains live")
+            .prepare_process_liveness_request(reply)
+            .expect("the rootless request prepares");
+        let accepted = sched.kernel.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, request)
+        });
+        assert!(accepted.expect("request publication does not unwind"));
+        wait
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -6584,15 +6612,14 @@ mod suspended_signal_service_tests {
     fn trap_waiting_liveness_barrier_drains_without_resuming_trap() {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "alive_trap_target");
-        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        let requester = sched.test_admit_resident(SpawnOpts::default());
         sched
             .test_with_resident_mut_preserving_membership(&target, |process| {
                 process.status = ProcessStatus::TrapWaiting;
                 process.pending_trap = Some(Box::pin(std::future::pending()));
-                process.push_signal(Signal::IsProcessAlive { ack });
             })
             .expect("target is resident");
-        sched.wake_for_signal(target.clone());
+        let mut wait = stage_liveness_request(&mut sched, &requester, &target);
 
         sched.drain_resident_signal_wakeups();
 
@@ -6611,19 +6638,14 @@ mod suspended_signal_service_tests {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "alive_suspended_target");
         let suspender = sched.test_admit_resident(SpawnOpts::default());
+        let requester = sched.test_admit_resident(SpawnOpts::default());
         assert_eq!(
             sched.test_with_resident_ops(|residents| {
                 residents.suspend_target(&suspender, &target)
             }),
             1
         );
-        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
-        sched
-            .test_with_resident_mut_preserving_membership(&target, |process| {
-                process.push_signal(Signal::IsProcessAlive { ack });
-            })
-            .expect("target is resident");
-        sched.wake_for_signal(target.clone());
+        let mut wait = stage_liveness_request(&mut sched, &requester, &target);
 
         sched.drain_resident_signal_wakeups();
 
@@ -6637,7 +6659,7 @@ mod suspended_signal_service_tests {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "alive_fatal_target");
         let from = sched.test_admit_resident(SpawnOpts::default());
-        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        let requester = sched.test_admit_resident(SpawnOpts::default());
         sched
             .test_with_resident_mut_preserving_membership(&target, |process| {
                 process.status = ProcessStatus::TrapWaiting;
@@ -6650,10 +6672,9 @@ mod suspended_signal_service_tests {
                     trace_token: None,
                     priority: false,
                 });
-                process.push_signal(Signal::IsProcessAlive { ack });
             })
             .expect("target is resident");
-        sched.wake_for_signal(target.clone());
+        let mut wait = stage_liveness_request(&mut sched, &requester, &target);
 
         sched.drain_resident_signal_wakeups();
 
@@ -6666,14 +6687,13 @@ mod suspended_signal_service_tests {
     fn hibernated_liveness_barrier_is_served_off_lane() {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "alive_hibernated_target");
-        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        let requester = sched.test_admit_resident(SpawnOpts::default());
         sched
             .test_with_resident_mut_preserving_membership(&target, |process| {
                 process.status = ProcessStatus::Hibernated;
-                process.push_signal(Signal::IsProcessAlive { ack });
             })
             .expect("target is resident");
-        sched.wake_for_signal(target.clone());
+        let mut wait = stage_liveness_request(&mut sched, &requester, &target);
 
         sched.drain_resident_signal_wakeups();
 

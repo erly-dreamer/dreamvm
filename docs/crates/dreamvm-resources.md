@@ -614,6 +614,12 @@ and native protocol carriers keep their existing shapes until their complete
 producer and consumer boundaries change. The channel and single ordered
 `InboxProducer` spine are unchanged.
 
+The selected process-liveness channel separates request ownership from reply
+completion. `ProcessLivenessAck` can only become a default-false
+`ProcessLivenessReplyFence`; the target may mark that fence alive, but only the
+caller-ingress fold consumes it. Dropping either unique carrier settles false,
+which keeps target retirement and caller teardown from stranding a waiter.
+
 Monitor transport carries semantic identity separately from residency. A
 registered-name setup carries its optional name to the target owner, and a
 monitor DOWN carries either `Pid` or `Name { name, node }`. Neither record can

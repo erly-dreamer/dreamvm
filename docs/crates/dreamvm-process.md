@@ -1176,6 +1176,16 @@ timeouts, and garbage-collection roots explicit.
 Registered names, aliases, and liveness are shared across scheduler
 `ProcessState` owners in one VM.
 
+The selected `is_process_alive/1` barrier is a two-way signal protocol. Its
+post-call effect prepares the caller's default-false reply before it publishes
+the target request. A surviving target marks that reply true and admits it
+through the caller's stable producer. The caller-side signal fold alone
+settles the parked BIF and nominates its trap continuation. Target owner exit
+removes the exact queued request census and publishes the unchanged false
+replies before cleanup and relationship close; fatal stable-ingress retirement
+uses the same fallback. No direct process-table observation answers a
+non-self query.
+
 `NameRegistry` maintains both name-to-target and target-to-name mappings so the
 one-name-per-live-target rule is checked and exit cleanup can remove the reverse
 entry. A registered target may be a process or a port. Process registration

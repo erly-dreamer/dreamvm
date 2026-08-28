@@ -392,14 +392,26 @@ pub enum Signal {
         kind: SystemTaskKind,
     },
 
-    /// Ordered liveness barrier for selected `erlang:is_process_alive/1`.
+    /// Ordered liveness request for selected `erlang:is_process_alive/1`.
     ///
-    /// Draining this rootless acknowledgement after every older signal proves
-    /// that the target survived the prefix observed by the caller.
+    /// Draining this rootless request after every older signal proves that the
+    /// target survived the prefix observed by the caller. The request retains
+    /// its prebuilt caller route and defaults to `false` until the target marks
+    /// it alive immediately before stable reply publication.
     #[cfg(feature = "term-heap-kernel-migration")]
     IsProcessAlive {
-        /// Unique waiter completion. Dropping it reports target death.
-        ack: dreamvm_resources::ProcessLivenessAck,
+        /// Allocation-complete stable reply retained until target service.
+        reply: crate::PreparedResidentSignalDelivery,
+    },
+
+    /// Caller-owned completion of one selected ordered liveness request.
+    ///
+    /// This signal is admitted through the requester's stable producer. Its
+    /// fold is the only live protocol path that completes the waiting future.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ProcessLivenessReply {
+        /// Unique reply terminal carrying the selected Boolean result.
+        fence: dreamvm_resources::ProcessLivenessReplyFence,
     },
 
     /// An alias-tagged message signal (`AliasRef ! Msg`, the OTP 24+
@@ -559,8 +571,12 @@ impl Signal {
                 let _: &SystemTaskKind = kind;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::IsProcessAlive { ack } => {
-                let _: &dreamvm_resources::ProcessLivenessAck = ack;
+            Self::IsProcessAlive { reply } => {
+                let _: &crate::PreparedResidentSignalDelivery = reply;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ProcessLivenessReply { fence } => {
+                let _: &dreamvm_resources::ProcessLivenessReplyFence = fence;
             }
             Self::AliasMsg {
                 alias,
@@ -628,6 +644,7 @@ impl Signal {
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
             | Self::IsProcessAlive { .. }
+            | Self::ProcessLivenessReply { .. }
             | Self::DeferredMessage { .. } => {}
         }
     }
@@ -683,6 +700,7 @@ impl Signal {
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
             | Self::IsProcessAlive { .. }
+            | Self::ProcessLivenessReply { .. }
             | Self::DeferredMessage { .. } => {}
         }
     }

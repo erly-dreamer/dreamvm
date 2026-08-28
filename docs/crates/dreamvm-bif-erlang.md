@@ -121,6 +121,14 @@ and receives the ordinary `false` fallback. OTP accepts a foreign requester
 but performs no distributed reply, so that destination is intentionally
 reply-silent.
 
+Selected `erlang:is_process_alive/1` returns `true` synchronously only for the
+exact current process. Every other local PID selects a post-call effect and
+parks the caller. The scheduler publishes an ordered request to the target,
+then the target publishes a rootless reply through the caller's stable ingress.
+Only the caller-side reply fold completes the trap. A stale or exiting target
+uses that same route with the default `false` result, while a genuinely remote
+PID raises `badarg`.
+
 Selected async routes whose worker already returns one complete `OwnedTerm`
 use `dreamvm-error`'s consuming owned-return adapter. The shared
 `owned_trap_reply` seam is the first consumer. Destination-specific geometry,

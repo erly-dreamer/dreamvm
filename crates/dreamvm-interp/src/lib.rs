@@ -41345,6 +41345,20 @@ fn drain_signals_inner(
                 // run at the next slot's target-owned serve point.
                 DrainOutcome::Discard
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::IsProcessAlive { reply } => {
+                if let Err(incident) = ctx.resident_ops.publish_process_liveness_reply(reply, true)
+                {
+                    std::panic::resume_unwind(incident);
+                }
+                DrainOutcome::Discard
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::ProcessLivenessReply { fence } => {
+                fence.complete();
+                let _ = ctx.resident_ops.publish_pending_trap(caller_erl_pid);
+                DrainOutcome::Discard
+            }
             Signal::DeferredMessage { id } => {
                 let step = ctx
                     .resident_ops

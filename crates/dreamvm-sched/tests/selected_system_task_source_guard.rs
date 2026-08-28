@@ -68,8 +68,9 @@ fn selected_system_task_bif_preserves_otp_pid_classification() {
 fn selected_system_task_effect_detaches_only_after_return_validation() {
     let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
     let prepare = declaration_body(&kernel, "fn prepare_running_selected_process_bif_effect(");
+    let compact_prepare = prepare.split_whitespace().collect::<String>();
     assert!(prepare.contains("detach_resident_stateless_bif_tuple_element"));
-    assert!(prepare.contains("request_argument,\n                        1,"));
+    assert!(compact_prepare.contains("request_argument,1,"));
     assert!(prepare.contains("prepare_system_task_reply(request_id, &kind, false)"));
     assert!(prepare.contains("prepare_system_task(roles, requester, kind, failure_reply.take())"));
 
@@ -235,4 +236,78 @@ fn selected_service_retry_is_preallocated_exact_and_post_ingress() {
         .find("self.drain_pending_resident_services();")
         .expect("due service drain");
     assert!(wake_at < service_at);
+}
+
+#[test]
+fn selected_process_liveness_uses_two_way_stable_ingress() {
+    let bif = source("crates/dreamvm-bif-erlang/src/process.rs");
+    let body = declaration_body(&bif, "fn bif_is_process_alive_selected");
+    assert!(body.contains("ProcessBifLiveness::Await(wait)"));
+    assert!(body.contains("NativeOutcome::TrapFuture"));
+    assert!(body.contains("TrapCompletion::Resume"));
+    assert!(body.contains("ProcessBifLiveness::Remote"));
+    assert!(!body.contains("ProcessBifLiveness::Dead"));
+
+    let process_bif = source("crates/dreamvm-process/src/process_bif.rs");
+    let select = declaration_body(&process_bif, "pub fn process_liveness(");
+    assert!(select.contains("SelectedProcessBifEffect::ProcessLiveness"));
+    assert!(select.contains("ProcessLivenessAck::channel()"));
+    for rejected in [
+        "ordered_process_liveness",
+        "write_process",
+        "queue_wakeups",
+        "ResolvedPidRouteState::Moving",
+    ] {
+        assert!(!select.contains(rejected), "forbidden shortcut: {rejected}");
+    }
+
+    let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
+    let prepare = declaration_body(&kernel, "fn prepare_running_selected_process_bif_effect(");
+    let reply_at = prepare
+        .find("prepare_process_liveness_reply(ack)")
+        .expect("the caller reply prepares");
+    let request_at = prepare
+        .find("prepare_process_liveness_request(reply)")
+        .expect("the target request prepares");
+    assert!(reply_at < request_at);
+    let taskless = declaration_body(&kernel, "fn drain_native_process_signals_with_service(");
+    assert!(taskless.contains("Signal::IsProcessAlive { mut reply }"));
+    assert!(taskless.contains("reply.mark_process_liveness_alive()"));
+    assert!(taskless.contains("Signal::ProcessLivenessReply { fence }"));
+    assert!(taskless.contains("fence.complete()"));
+    assert!(taskless.contains("publish_pending_trap(pid)"));
+    assert!(!taskless.contains("Signal::IsProcessAlive { ack }"));
+
+    let interp = source("crates/dreamvm-interp/src/lib.rs");
+    let drain = declaration_body(&interp, "fn drain_signals_inner(");
+    assert!(drain.contains("publish_process_liveness_reply(reply, true)"));
+    assert!(drain.contains("Signal::ProcessLivenessReply { fence }"));
+    assert!(drain.contains("fence.complete()"));
+    assert!(drain.contains("publish_pending_trap(caller_erl_pid)"));
+    assert!(!drain.contains("Signal::IsProcessAlive { ack }"));
+
+    let table = source("crates/dreamvm-process/src/table.rs");
+    let lifecycle = declaration_body(
+        &table,
+        "pub fn commit_prepared_selected_owner_exit_lifecycle(",
+    );
+    assert!(lifecycle.contains("commit_selected_exit_process_liveness"));
+    let commit = declaration_body(&table, "pub fn commit_selected_owner_exit(");
+    let liveness_at = commit
+        .find("for failure in process_liveness_failures")
+        .expect("owner exit publishes default-false replies");
+    let cleanup_at = commit
+        .find("cleanup_prepared_selected_owner_exit_metadata")
+        .expect("owner exit retains cleanup");
+    let relationship_at = commit
+        .find("for publication in publications")
+        .expect("owner exit retains relationship publication");
+    assert!(liveness_at < cleanup_at);
+    assert!(liveness_at < relationship_at);
+
+    let inbox = source("crates/dreamvm-process/src/inbox.rs");
+    let retire = declaration_body(&inbox, "pub fn retire_selected_process_liveness_request(");
+    assert!(retire.contains("&self"));
+    assert!(retire.contains("return Err(self)"));
+    assert!(!retire.contains("Box::new"));
 }

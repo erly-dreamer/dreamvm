@@ -57,7 +57,8 @@ use dreamvm_process::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
-    ProcessBifContext, ProcessBifIndex, SelectedProcessBifFn, SelectedProcessBifRegistration,
+    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedProcessBifFn,
+    SelectedProcessBifRegistration,
 };
 #[cfg(test)]
 use dreamvm_process::{ProcessTable, Signal};
@@ -2468,16 +2469,14 @@ fn bif_spawn_monitor_3(
 /// Same for processes whose signal queue carries an unprocessed exit
 /// signal.
 ///
-/// DREAM has no trap-and-sync primitive at this BIF layer, so
-/// `ProcessTable::is_alive_observed` pre-computes the post-drain answer:
-/// a process in `ProcessStatus::Exiting(_)` is not-alive, and -- matching
-/// OTP's signal-order discipline -- a process that is still nominally
-/// runnable but carries an unprocessed *fatal* exit signal in its queue
-/// (the `ERTS_PSFLG_SIG_Q` trap-out branch of `is_process_alive_1`) also
-/// reports `false`, because draining that queued exit kills it before the
-/// alive-request would be answered. This closes the race where an observer
-/// running synchronously after a linked parent exits would otherwise see a
-/// stale-`true` for a process about to die from the parent's link-exit.
+/// The default heap boundary uses `ProcessTable::is_alive_observed` to
+/// pre-compute the post-drain answer for an exiting process or a queued fatal
+/// exit. The selected resident boundary instead inserts a rootless liveness
+/// acknowledgement into the target's ordinary signal FIFO and parks the
+/// caller. The target returns `true` only when that barrier drains after every
+/// older signal; exit or queue retirement drops the acknowledgement and
+/// returns `false`. This preserves OTP's signal-order trap without replaying
+/// the BIF body or carrying a process-local term across the wait.
 ///
 /// An EXTERNAL pid raises `badarg`, with one exception. `is_process_alive_1`
 /// falls through its internal-pid branch to
@@ -2503,6 +2502,7 @@ fn bif_spawn_monitor_3(
 /// (`is_process_alive_1`).
 pub const IS_PROCESS_ALIVE_COST: u32 = 1;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "is_process_alive",
@@ -2537,6 +2537,61 @@ fn bif_is_process_alive(
     Ok(Term::atom(
         erly_symbols::Atom::from_utf8(atom_name.as_bytes()).expect("static atom"),
     ))
+}
+
+/// Selected lexical `erlang:is_process_alive/1` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "is_process_alive",
+    arity = 1,
+    cost = IS_PROCESS_ALIVE_COST,
+    wants_process = true
+)]
+fn bif_is_process_alive_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let target = match args.with_term_ref(0, |target| target.with_pid(Clone::clone)) {
+        Ok(Ok(Some(target))) => target,
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a non-pid leaves the exception terminal available");
+        }
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected PID projection leaves the terminal available");
+        }
+    };
+
+    match process.process_liveness(&target) {
+        ProcessBifLiveness::Alive => call.return_bool(args, true).unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected boolean build leaves the terminal available")
+        }),
+        ProcessBifLiveness::Remote => call
+            .raise(ExceptionSpec::Badarg)
+            .expect("a remote PID leaves the exception terminal available"),
+        ProcessBifLiveness::Dispatch => call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("a rejected liveness effect leaves the exception terminal available"),
+        ProcessBifLiveness::Await(wait) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+                let alive = wait.await;
+                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(
+                    move |builder| {
+                        let value =
+                            builder.atom(Atom::known(if alive { "true" } else { "false" }))?;
+                        builder.select_result(value)
+                    },
+                ))
+            }))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

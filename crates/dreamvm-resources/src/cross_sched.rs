@@ -1435,6 +1435,176 @@ impl CrossSchedSignal {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Default)]
+struct ProcessLivenessState {
+    result: Option<bool>,
+    waker: Option<std::task::Waker>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn settle_process_liveness(
+    state: &std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>,
+    result: bool,
+) -> Option<std::task::Waker> {
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.result.is_some() {
+        return None;
+    }
+    state.result = Some(result);
+    state.waker.take()
+}
+
+/// Unique producer for one ordered process-liveness answer.
+///
+/// The request carrier cannot complete the caller directly. It must first be
+/// converted into a [`ProcessLivenessReplyFence`], which is admitted through
+/// the requester's stable ingress before completion. Dropping either unique
+/// half fails closed so retirement cannot strand a caller.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub struct ProcessLivenessAck {
+    state: std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>,
+    armed: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessLivenessAck {
+    /// Create one unique completion producer and its caller-side wait.
+    #[must_use]
+    pub fn channel() -> (Self, ProcessLivenessWait) {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(ProcessLivenessState::default()));
+        (
+            Self {
+                state: std::sync::Arc::clone(&state),
+                armed: true,
+            },
+            ProcessLivenessWait { state },
+        )
+    }
+
+    /// Convert the accepted request into its stable-ingress reply fence.
+    #[must_use]
+    pub fn into_reply_fence(mut self) -> ProcessLivenessReplyFence {
+        self.armed = false;
+        ProcessLivenessReplyFence {
+            state: std::sync::Arc::clone(&self.state),
+            result: false,
+            armed: true,
+        }
+    }
+}
+
+/// Unique caller-ingress terminal for one ordered liveness reply.
+///
+/// The fence is born with the dead-target result. A target that survives the
+/// request prefix marks it alive before publishing this fence through the
+/// requester's stable producer. Only the requester-side signal fold calls
+/// [`Self::complete`].
+#[cfg(feature = "term-heap-kernel-migration")]
+pub struct ProcessLivenessReplyFence {
+    state: std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>,
+    result: bool,
+    armed: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessLivenessReplyFence {
+    /// Select the live-target result before stable reply publication.
+    pub fn mark_alive(&mut self) {
+        self.result = true;
+    }
+
+    /// Complete the caller wait after the reply reaches caller-owned ingress.
+    pub fn complete(mut self) {
+        self.armed = false;
+        let wake = settle_process_liveness(&self.state, self.result);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for ProcessLivenessReplyFence {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let wake = settle_process_liveness(&self.state, false);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for ProcessLivenessReplyFence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProcessLivenessReplyFence")
+            .field("result", &self.result)
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for ProcessLivenessAck {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let wake = settle_process_liveness(&self.state, false);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for ProcessLivenessAck {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProcessLivenessAck")
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Caller-side future for one ordered process-liveness answer.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub struct ProcessLivenessWait {
+    state: std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::future::Future for ProcessLivenessWait {
+    type Output = bool;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(result) = state.result {
+            return std::task::Poll::Ready(result);
+        }
+        if state
+            .waker
+            .as_ref()
+            .is_none_or(|registered| !registered.will_wake(context.waker()))
+        {
+            state.waker = Some(context.waker().clone());
+        }
+        std::task::Poll::Pending
+    }
+}
+
 /// Layer-neutral payload for a cross-scheduler process system task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CrossSchedSystemTask {
@@ -2960,6 +3130,71 @@ impl<T> Drop for Receiver<T> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn poll_liveness(wait: &mut ProcessLivenessWait) -> std::task::Poll<bool> {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        std::future::Future::poll(std::pin::Pin::new(wait), &mut context)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn process_liveness_reply_completes_only_after_fence() {
+        let (ack, mut wait) = ProcessLivenessAck::channel();
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Pending);
+        let mut reply = ack.into_reply_fence();
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Pending);
+        reply.mark_alive();
+        reply.complete();
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn process_liveness_ack_drop_fails_closed() {
+        let (ack, mut wait) = ProcessLivenessAck::channel();
+        drop(ack);
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(false));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn process_liveness_reply_drop_fails_closed() {
+        let (ack, mut wait) = ProcessLivenessAck::channel();
+        let mut reply = ack.into_reply_fence();
+        reply.mark_alive();
+        drop(reply);
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(false));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn process_liveness_settlement_wakes_once() {
+        struct CountWake(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for CountWake {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+
+            fn wake_by_ref(self: &std::sync::Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let (ack, mut wait) = ProcessLivenessAck::channel();
+        let counter = std::sync::Arc::new(CountWake(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(std::sync::Arc::clone(&counter));
+        let mut context = std::task::Context::from_waker(&waker);
+        assert_eq!(
+            std::future::Future::poll(std::pin::Pin::new(&mut wait), &mut context),
+            std::task::Poll::Pending
+        );
+        let mut reply = ack.into_reply_fence();
+        reply.mark_alive();
+        reply.complete();
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
+    }
 
     #[test]
     fn cross_scheduler_activity_tracks_sources_independently() {

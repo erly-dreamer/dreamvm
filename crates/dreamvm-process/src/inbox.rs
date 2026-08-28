@@ -3092,6 +3092,28 @@ pub struct RetiredSelectedSystemTaskRequest {
     source_drop: std::thread::Result<()>,
 }
 
+/// One selected liveness request retired before target-inbox installation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct RetiredSelectedProcessLivenessRequest {
+    reply: crate::PreparedResidentSignalDelivery,
+    source_drop: std::thread::Result<()>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl RetiredSelectedProcessLivenessRequest {
+    /// Consume the default-false reply and contained source-drop result.
+    #[doc(hidden)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        crate::PreparedResidentSignalDelivery,
+        std::thread::Result<()>,
+    ) {
+        (self.reply, self.source_drop)
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl RetiredSelectedSystemTaskRequest {
     /// Consume the false-reply authority and contained source-drop result.
@@ -3269,6 +3291,31 @@ impl StagedEntry {
             }
             entry => Err(entry),
         }
+    }
+
+    /// Retire an admitted liveness request and recover its false reply.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retire_selected_process_liveness_request(
+        self,
+    ) -> Result<RetiredSelectedProcessLivenessRequest, Self> {
+        if !matches!(
+            &self,
+            StagedEntry::Signal(signal)
+                if matches!(&signal.0, StagedSignalKind::IsProcessAlive { .. })
+        ) {
+            return Err(self);
+        }
+        let StagedEntry::Signal(signal) = self else {
+            unreachable!("liveness retirement preclassified one signal entry")
+        };
+        let StagedSignalKind::IsProcessAlive { reply } = signal.0 else {
+            unreachable!("liveness retirement preclassified its exact variant")
+        };
+        Ok(RetiredSelectedProcessLivenessRequest {
+            reply,
+            source_drop: Ok(()),
+        })
     }
 
     fn assert_detached_root_contract(&self) {
@@ -3573,7 +3620,11 @@ enum StagedSignalKind {
     Resident(ResidentSignalPublicationRecipe),
     #[cfg(feature = "term-heap-kernel-migration")]
     IsProcessAlive {
-        ack: dreamvm_resources::ProcessLivenessAck,
+        reply: crate::PreparedResidentSignalDelivery,
+    },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ProcessLivenessReply {
+        fence: dreamvm_resources::ProcessLivenessReplyFence,
     },
     DeferredMessage {
         id: u64,
@@ -3663,8 +3714,12 @@ impl StagedSignalKind {
                 let _: &ResidentSignalPublicationRecipe = recipe;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::IsProcessAlive { ack } => {
-                let _: &dreamvm_resources::ProcessLivenessAck = ack;
+            Self::IsProcessAlive { reply } => {
+                let _: &crate::PreparedResidentSignalDelivery = reply;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ProcessLivenessReply { fence } => {
+                let _: &dreamvm_resources::ProcessLivenessReplyFence = fence;
             }
             Self::DeferredMessage { id } => {
                 let _: &u64 = id;
@@ -3709,8 +3764,11 @@ impl StagedSignal {
     pub fn into_resident_signal(self) -> ResidentStagedSignal {
         match self.0 {
             StagedSignalKind::Resident(recipe) => ResidentStagedSignal::Recipe(recipe),
-            StagedSignalKind::IsProcessAlive { ack } => {
-                ResidentStagedSignal::Identity(Signal::IsProcessAlive { ack })
+            StagedSignalKind::IsProcessAlive { reply } => {
+                ResidentStagedSignal::Identity(Signal::IsProcessAlive { reply })
+            }
+            StagedSignalKind::ProcessLivenessReply { fence } => {
+                ResidentStagedSignal::Identity(Signal::ProcessLivenessReply { fence })
             }
             StagedSignalKind::Monitor {
                 ref_id,
@@ -3767,7 +3825,10 @@ impl StagedSignal {
             Signal::SetGroupLeader { new_leader } => {
                 StagedSignalKind::SetGroupLeader { new_leader }
             }
-            Signal::IsProcessAlive { ack } => StagedSignalKind::IsProcessAlive { ack },
+            Signal::IsProcessAlive { reply } => StagedSignalKind::IsProcessAlive { reply },
+            Signal::ProcessLivenessReply { fence } => {
+                StagedSignalKind::ProcessLivenessReply { fence }
+            }
             Signal::DeferredMessage { id } => StagedSignalKind::DeferredMessage { id },
             Signal::Exit { .. }
             | Signal::PortExit { .. }
@@ -4141,6 +4202,17 @@ impl PreparedResidentSignalBatch {
         })
     }
 
+    /// Mark the unique stable liveness reply as a live-target answer.
+    pub(crate) fn mark_process_liveness_alive(&mut self) {
+        let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
+            unreachable!("a prepared liveness reply retains one identity signal")
+        };
+        let StagedSignalKind::ProcessLivenessReply { fence } = &mut signal.0 else {
+            unreachable!("a prepared liveness reply retains its exact fence")
+        };
+        fence.mark_alive();
+    }
+
     pub(crate) fn owns_selected_owner_exit_reason(&self) -> bool {
         let Some(StagedEntry::Signal(signal)) = self.entry.as_ref() else {
             unreachable!("a prepared signal batch retains one signal entry")
@@ -4191,6 +4263,22 @@ impl PreparedResidentSignalBatch {
                 })
             }
             entry => {
+                self.entry = Some(entry);
+                Err(self)
+            }
+        }
+    }
+
+    /// Retire a rejected liveness request and recover its default-false reply.
+    pub(crate) fn retire_process_liveness_request(
+        mut self,
+    ) -> Result<RetiredSelectedProcessLivenessRequest, Self> {
+        let Some(entry) = self.entry.take() else {
+            return Err(self);
+        };
+        match entry.retire_selected_process_liveness_request() {
+            Ok(retired) => Ok(retired),
+            Err(entry) => {
                 self.entry = Some(entry);
                 Err(self)
             }
@@ -4924,22 +5012,6 @@ impl InboxProducer {
             staged: Some(guard),
             batch: Some(batch),
         })
-    }
-
-    /// Stage one rootless ordered liveness barrier while owner admission is
-    /// open.
-    ///
-    /// This deliberately stays purpose-specific. Selected signal producers
-    /// otherwise require a typed detached recipe; exposing generic identity
-    /// staging here would recreate the legacy signal escape hatch.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn try_stage_process_liveness(
-        &self,
-        ack: dreamvm_resources::ProcessLivenessAck,
-    ) -> bool {
-        self.stage_detached_signal(StagedSignal::from_identity_signal(Signal::IsProcessAlive {
-            ack,
-        }))
     }
 
     /// Stage a signal for the owning process. High-priority routing (a direct
@@ -6168,6 +6240,14 @@ impl Inbox {
         Ok(prepared)
     }
 
+    /// Count queued ordered-liveness requests before owner exit mutates state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_exit_process_liveness_count(&self) -> usize {
+        self.signal_iter()
+            .filter(|signal| matches!(signal, Signal::IsProcessAlive { .. }))
+            .count()
+    }
+
     /// Remove the exact preflighted relationship suffix without allocating.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn commit_selected_exit_relationships(
@@ -6248,6 +6328,58 @@ impl Inbox {
             observed,
             expected.len(),
             "selected exit removes every queued system task exactly once"
+        );
+        self.signal_floor = self
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, InboxEntry::Signal(_)))
+            .unwrap_or(self.entries.len());
+    }
+
+    /// Remove the exact preflighted liveness requests into prepared replies.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_selected_exit_process_liveness(
+        &mut self,
+        expected: usize,
+        replies: &mut Vec<crate::PreparedResidentSignalDelivery>,
+    ) {
+        assert_eq!(
+            replies.len(),
+            0,
+            "selected exit fills one initially empty liveness reply buffer"
+        );
+        assert!(
+            replies.capacity() >= expected,
+            "selected exit preallocates the exact liveness reply capacity"
+        );
+        let mut index = 0usize;
+        while index < self.entries.len() {
+            let is_request = matches!(
+                &self.entries[index],
+                InboxEntry::Signal(signal) if matches!(&**signal, Signal::IsProcessAlive { .. })
+            );
+            if !is_request {
+                index += 1;
+                continue;
+            }
+            let InboxEntry::Signal(signal) =
+                self.entries.remove(index).expect("index remains valid")
+            else {
+                unreachable!("liveness preflight selected one signal")
+            };
+            let Signal::IsProcessAlive { reply } = *signal else {
+                unreachable!("liveness preflight selected its exact request")
+            };
+            replies.push(reply);
+            self.signal_count -= 1;
+            if index < self.save_ptr {
+                self.save_ptr -= 1;
+            }
+        }
+        assert_eq!(
+            replies.len(),
+            expected,
+            "selected exit removes every preflighted liveness request exactly once"
         );
         self.signal_floor = self
             .entries
@@ -7627,7 +7759,7 @@ impl Inbox {
         has_pending_trap_interrupt_exit_over(self.signal_iter(), trap_exit)
     }
 
-    /// Whether the ingested signal FIFO contains an ordered liveness barrier.
+    /// Whether the ingested signal FIFO contains ordered liveness work.
     ///
     /// Scheduler callers use this only after the stable producer has been
     /// ingested by its routed wake. The scan therefore observes the same FIFO
@@ -7635,9 +7767,10 @@ impl Inbox {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn has_pending_process_liveness_barrier(&self) -> bool {
         self.signal_count != 0
-            && self
-                .signal_iter()
-                .any(|signal| matches!(signal, Signal::IsProcessAlive { ack } if ack.is_pending()))
+            && self.signal_iter().any(|signal| {
+                matches!(signal, Signal::IsProcessAlive { .. })
+                    || matches!(signal, Signal::ProcessLivenessReply { .. })
+            })
     }
 
     /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`
@@ -10099,7 +10232,7 @@ mod migration_tests {
     }
 
     #[test]
-    fn stable_producer_orders_relationship_before_liveness_barrier() {
+    fn stable_producer_orders_relationship_before_liveness_reply() {
         let inbox = Inbox::new();
         let producer = inbox.producer();
         let from = dreamvm_term::VmIdentityDomain::new()
@@ -10107,7 +10240,13 @@ mod migration_tests {
             .expect("fixture pid");
         assert!(producer.stage_relationship_signal(Signal::Link { from: from.clone() }));
         let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
-        assert!(producer.try_stage_process_liveness(ack));
+        assert!(
+            producer.stage_detached_signal(StagedSignal::from_identity_signal(
+                Signal::ProcessLivenessReply {
+                    fence: ack.into_reply_fence(),
+                },
+            ))
+        );
 
         let mut staged = inbox.take_staged().into_iter();
         let Some(StagedEntry::Signal(link)) = staged.next() else {
@@ -10120,20 +10259,21 @@ mod migration_tests {
         assert_eq!(poll_liveness(&mut wait), std::task::Poll::Pending);
 
         let Some(StagedEntry::Signal(barrier)) = staged.next() else {
-            panic!("the liveness barrier keeps the second producer position")
+            panic!("the liveness reply keeps the second producer position")
         };
-        let ResidentStagedSignal::Identity(Signal::IsProcessAlive { ack }) =
+        let ResidentStagedSignal::Identity(Signal::ProcessLivenessReply { mut fence }) =
             barrier.into_resident_signal()
         else {
-            panic!("the second producer entry is the rootless barrier")
+            panic!("the second producer entry is the rootless reply")
         };
-        ack.complete(true);
+        fence.mark_alive();
+        fence.complete();
         assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
         assert!(staged.next().is_none());
     }
 
     #[test]
-    fn resident_message_is_visible_before_a_later_liveness_barrier() {
+    fn resident_message_is_visible_before_a_later_liveness_reply() {
         let mut inbox = Inbox::new();
         let message = message_postcommit(&mut inbox, 7, false);
         assert!(
@@ -10144,7 +10284,13 @@ mod migration_tests {
 
         let producer = inbox.producer();
         let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
-        assert!(producer.try_stage_process_liveness(ack));
+        assert!(
+            producer.stage_detached_signal(StagedSignal::from_identity_signal(
+                Signal::ProcessLivenessReply {
+                    fence: ack.into_reply_fence(),
+                },
+            ))
+        );
         let [entry] = inbox
             .take_staged()
             .try_into()
@@ -10152,39 +10298,70 @@ mod migration_tests {
         let StagedEntry::Signal(barrier) = entry else {
             panic!("the sole staged entry is a signal")
         };
-        let ResidentStagedSignal::Identity(Signal::IsProcessAlive { ack }) =
+        let ResidentStagedSignal::Identity(Signal::ProcessLivenessReply { fence }) =
             barrier.into_resident_signal()
         else {
             panic!("the staged entry is the rootless barrier")
         };
-        inbox.push_signal(Signal::IsProcessAlive { ack });
+        inbox.push_signal(Signal::ProcessLivenessReply { fence });
 
         assert_eq!(inbox.entry_kinds(), vec!['m', 's']);
         assert_eq!(poll_liveness(&mut wait), std::task::Poll::Pending);
-        let Some(Signal::IsProcessAlive { ack }) = inbox.next_signal() else {
-            panic!("the signal drain reaches the barrier after message visibility")
+        let Some(Signal::ProcessLivenessReply { mut fence }) = inbox.next_signal() else {
+            panic!("the signal drain reaches the reply after message visibility")
         };
-        ack.complete(true);
+        fence.mark_alive();
+        fence.complete();
         assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
     }
 
     #[test]
-    fn closed_producer_rejects_liveness_without_stranding_waiter() {
+    fn closed_producer_rejects_liveness_reply_without_stranding_waiter() {
         let inbox = Inbox::new();
         let producer = inbox.producer();
         drop(inbox.close_and_take_staged());
         let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
-        assert!(!producer.try_stage_process_liveness(ack));
+        assert!(
+            !producer.stage_detached_signal(StagedSignal::from_identity_signal(
+                Signal::ProcessLivenessReply {
+                    fence: ack.into_reply_fence(),
+                },
+            ))
+        );
         assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(false));
     }
 
     #[test]
-    fn settled_liveness_barrier_is_inert_owner_work() {
+    fn pending_liveness_reply_is_owner_work() {
         let mut inbox = Inbox::new();
-        let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
-        wait.fail_closed();
-        inbox.push_signal(Signal::IsProcessAlive { ack });
-        assert!(!inbox.has_pending_process_liveness_barrier());
+        let (ack, _wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        inbox.push_signal(Signal::ProcessLivenessReply {
+            fence: ack.into_reply_fence(),
+        });
+        assert!(inbox.has_pending_process_liveness_barrier());
+    }
+
+    #[test]
+    fn non_liveness_retirement_preserves_the_exact_staged_signal() {
+        let from = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(7, 0)
+            .expect("fixture pid");
+        let entry =
+            StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(Signal::Link {
+                from: from.clone(),
+            })));
+
+        let entry = match entry.retire_selected_process_liveness_request() {
+            Ok(_) => panic!("a relationship signal is not a liveness request"),
+            Err(entry) => entry,
+        };
+        let StagedEntry::Signal(signal) = entry else {
+            panic!("rejected retirement returns the original signal entry")
+        };
+        assert!(matches!(
+            signal.into_resident_signal(),
+            ResidentStagedSignal::Identity(Signal::Link { from: actual }) if actual == from
+        ));
     }
 
     #[test]

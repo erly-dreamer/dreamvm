@@ -574,7 +574,7 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct PreparedSelectedSystemTaskEffect {
+struct PreparedSelectedProcessBifEffect {
     request: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     failure_reply: Option<dreamvm_process::PreparedResidentSignalDelivery>,
 }
@@ -730,6 +730,8 @@ impl ResidentCallbackContext<'_, '_> {
                 sweep_self_mailbox: Self::sweep_self_mailbox,
                 push_pending_introspect: Self::push_pending_introspect,
                 publish_pending_trap: Self::publish_pending_trap,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                publish_process_liveness_reply: Self::publish_process_liveness_reply,
                 insert_monitor_tag: Self::insert_monitor_tag,
                 take_monitor_tag: Self::take_monitor_tag,
                 take_monitor_tag_of: Self::take_monitor_tag_of,
@@ -1275,6 +1277,18 @@ impl ResidentCallbackContext<'_, '_> {
         };
         self.residents.commit_pending(prepared);
         true
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_process_liveness_reply(
+        &mut self,
+        mut reply: dreamvm_process::PreparedResidentSignalDelivery,
+        alive: bool,
+    ) -> std::thread::Result<bool> {
+        if alive {
+            reply.mark_process_liveness_alive();
+        }
+        dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
     }
 
     fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
@@ -4339,7 +4353,7 @@ fn contain_failed_resident_staged_front(
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-fn commit_contained_system_task_failures(
+fn commit_contained_staged_failures(
     owner: &mut impl dreamvm_process::ResidentOwner,
     containment: &mut ResidentRootlessStagedFatalContainment,
 ) -> std::thread::Result<()> {
@@ -4350,6 +4364,21 @@ fn commit_contained_system_task_failures(
         retain_first_panic(result, &mut first);
     }
     for entry in std::mem::take(&mut containment.retired) {
+        let entry = match entry.retire_selected_process_liveness_request() {
+            Ok(retired) => {
+                let (delivery, source_drop) = retired.into_parts();
+                let mut result = source_drop;
+                if let Err(incident) =
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                    && result.is_ok()
+                {
+                    result = Err(incident);
+                }
+                retain_first_panic(result, &mut first);
+                continue;
+            }
+            Err(entry) => entry,
+        };
         match entry.retire_selected_system_task_request() {
             Ok(retired) => {
                 retain_first_panic(
@@ -8495,7 +8524,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             }?;
             if let Some(effect) = prepared_effect {
-                self.commit_prepared_selected_system_task_effect(effect);
+                self.commit_prepared_selected_process_bif_effect(effect);
             }
             Ok(())
         })();
@@ -8516,85 +8545,123 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         target: dreamvm_interp::PreparedResidentStatelessBifTarget,
         effect: dreamvm_process::SelectedProcessBifEffect,
-    ) -> Result<PreparedSelectedSystemTaskEffect, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<PreparedSelectedProcessBifEffect, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_interp::ResidentStatelessBifFailure;
 
-        let dreamvm_process::SelectedProcessBifEffect::SystemTask {
-            target: task_target,
-            requester,
-            kind,
-            request_argument,
-        } = effect;
-        let request_route = self
-            .context
-            .state
-            .prepare_resident_delivery_route(&task_target)
-            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-        let reply_route = self
-            .context
-            .state
-            .prepare_resident_delivery_route(&requester)
-            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+        match effect {
+            dreamvm_process::SelectedProcessBifEffect::SystemTask {
+                target: task_target,
+                requester,
+                kind,
+                request_argument,
+            } => {
+                let request_route = self
+                    .context
+                    .state
+                    .prepare_resident_delivery_route(&task_target)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                let reply_route = self
+                    .context
+                    .state
+                    .prepare_resident_delivery_route(&requester)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
 
-        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-        let request_id = self
-            .with_running_root_inventory(
-                task,
-                x_extent,
-                y_extent,
-                root_plan,
-                |term_lease, inventory| {
-                    let detached = task.interp.detach_resident_stateless_bif_tuple_element(
-                        target,
-                        heap_scope,
-                        term_lease,
-                        request_argument,
-                        1,
-                    );
-                    drop(inventory);
-                    detached
-                },
-            )
-            .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let request_id = self
+                    .with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            let detached = task.interp.detach_resident_stateless_bif_tuple_element(
+                                target,
+                                heap_scope,
+                                term_lease,
+                                request_argument,
+                                1,
+                            );
+                            drop(inventory);
+                            detached
+                        },
+                    )
+                    .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
 
-        let request_id_for_request = request_route.as_ref().map(|_| request_id.clone());
-        let mut failure_reply = match reply_route {
-            Some(route) => Some(
-                route
-                    .prepare_system_task_reply(request_id, &kind, false)
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
-            ),
-            None => None,
-        };
-        let request = match (request_route, request_id_for_request) {
-            (Some(route), Some(request_id)) => {
-                let mut roles = dreamvm_term::OwnedTermCohort::reserve_exact_storage(1)
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                roles.push(request_id);
-                let roles = dreamvm_term::OwnedTermCohort::from_preallocated(roles)
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                Some(
-                    route
-                        .prepare_system_task(roles, requester, kind, failure_reply.take())
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
-                )
+                let request_id_for_request = request_route.as_ref().map(|_| request_id.clone());
+                let mut failure_reply = match reply_route {
+                    Some(route) => Some(
+                        route
+                            .prepare_system_task_reply(request_id, &kind, false)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                    ),
+                    None => None,
+                };
+                let request = match (request_route, request_id_for_request) {
+                    (Some(route), Some(request_id)) => {
+                        let mut roles = dreamvm_term::OwnedTermCohort::reserve_exact_storage(1)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        roles.push(request_id);
+                        let roles = dreamvm_term::OwnedTermCohort::from_preallocated(roles)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        Some(
+                            route
+                                .prepare_system_task(roles, requester, kind, failure_reply.take())
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                        )
+                    }
+                    (None, None) => None,
+                    _ => return Err(ResidentStatelessBifFailure::TerminalInstall),
+                };
+                Ok(PreparedSelectedProcessBifEffect {
+                    request,
+                    failure_reply,
+                })
             }
-            (None, None) => None,
-            _ => return Err(ResidentStatelessBifFailure::TerminalInstall),
-        };
-        Ok(PreparedSelectedSystemTaskEffect {
-            request,
-            failure_reply,
-        })
+            dreamvm_process::SelectedProcessBifEffect::ProcessLiveness {
+                target,
+                requester,
+                ack,
+            } => {
+                let reply_route = self
+                    .context
+                    .state
+                    .prepare_resident_delivery_route(&requester)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let reply = reply_route
+                    .prepare_process_liveness_reply(ack)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let request_route = self
+                    .context
+                    .state
+                    .prepare_resident_delivery_route(&target)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                match request_route {
+                    Some(route) => Ok(PreparedSelectedProcessBifEffect {
+                        request: Some(
+                            route
+                                .prepare_process_liveness_request(reply)
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                        ),
+                        failure_reply: None,
+                    }),
+                    None => Ok(PreparedSelectedProcessBifEffect {
+                        request: None,
+                        failure_reply: Some(reply),
+                    }),
+                }
+            }
+        }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn commit_prepared_selected_system_task_effect(
+    fn commit_prepared_selected_process_bif_effect(
         &mut self,
-        effect: PreparedSelectedSystemTaskEffect,
+        effect: PreparedSelectedProcessBifEffect,
     ) {
-        let PreparedSelectedSystemTaskEffect {
+        let PreparedSelectedProcessBifEffect {
             request,
             failure_reply,
         } = effect;
@@ -9326,7 +9393,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut drain = self.drain_current_selected_staging(task, heap_scope);
         let failure = match &mut drain {
             ActiveSelectedStagingDrain::Fatal(containment) => Some(
-                commit_contained_system_task_failures(&mut self.context, containment),
+                commit_contained_staged_failures(&mut self.context, containment),
             ),
             ActiveSelectedStagingDrain::Drained { .. }
             | ActiveSelectedStagingDrain::Parked { .. } => None,
@@ -12264,7 +12331,7 @@ impl ProcessKernel {
                     ResidentStagedDrainOutcome::Fatal(mut fatal),
                 ) => {
                     retain_first_panic(
-                        commit_contained_system_task_failures(self, &mut fatal),
+                        commit_contained_staged_failures(self, &mut fatal),
                         &mut selected.prepared.holder_drop_panic,
                     );
                     selected.replace_reason(fatal.reason);
@@ -12626,7 +12693,7 @@ impl ProcessKernel {
             }
             ResidentStagedDrainOutcome::Missing => return None,
             ResidentStagedDrainOutcome::Fatal(mut fatal) => {
-                let incident = commit_contained_system_task_failures(self, &mut fatal);
+                let incident = commit_contained_staged_failures(self, &mut fatal);
                 Some((fatal.reason, incident))
             }
         };
@@ -13022,7 +13089,7 @@ impl ProcessKernel {
         pid: &DreamPid,
         mut fatal: ResidentRootlessStagedFatalContainment,
     ) {
-        let preclose_panic = commit_contained_system_task_failures(self, &mut fatal).err();
+        let preclose_panic = commit_contained_staged_failures(self, &mut fatal).err();
         let selected = self.select_resident_exit_with_mode(
             pid,
             fatal.reason,
@@ -15910,7 +15977,20 @@ impl ProcessKernel {
                     self.serve_taskless_system_task(pid, requester, request_id, kind);
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
-                Signal::IsProcessAlive { ack } => ack.complete(true),
+                Signal::IsProcessAlive { mut reply } => {
+                    reply.mark_process_liveness_alive();
+                    if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                        &mut self.context,
+                        reply,
+                    ) {
+                        std::panic::resume_unwind(incident);
+                    }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Signal::ProcessLivenessReply { fence } => {
+                    fence.complete();
+                    let _ = self.publish_pending_trap(pid);
+                }
                 _ => {}
             }
         }

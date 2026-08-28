@@ -309,6 +309,11 @@ declare_resident_semantic_callbacks! {
         ) -> (usize, usize);
         fn push_pending_introspect(pid: &Pid, request: crate::PendingIntrospect) -> bool;
         fn publish_pending_trap(pid: &Pid) -> bool;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        fn publish_process_liveness_reply(
+            reply: crate::PreparedResidentSignalDelivery,
+            alive: bool
+        ) -> std::thread::Result<bool>;
         fn insert_monitor_tag(monitor_ref: DreamRef, tag: OffHeapTerm) -> ();
         fn take_monitor_tag(monitor_ref: &DreamRef) -> Option<OffHeapTerm>;
         fn take_monitor_tag_of(
@@ -1233,6 +1238,18 @@ impl ResidentSemanticBackend for ProcessTable {
         }
         ProcessTable::publish_pending_trap(self, pid);
         true
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_process_liveness_reply(
+        &mut self,
+        mut reply: crate::PreparedResidentSignalDelivery,
+        alive: bool,
+    ) -> std::thread::Result<bool> {
+        if alive {
+            reply.mark_process_liveness_alive();
+        }
+        crate::commit_prepared_resident_signal_delivery(self, reply)
     }
 
     fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
@@ -3100,6 +3117,17 @@ impl<'a> ResidentOps<'a> {
     /// this call.
     pub fn publish_pending_trap(&mut self, pid: &Pid) -> bool {
         self.backend.publish_pending_trap(pid)
+    }
+
+    /// Publish one ordered process-liveness reply through caller ingress.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_process_liveness_reply(
+        &mut self,
+        reply: crate::PreparedResidentSignalDelivery,
+        alive: bool,
+    ) -> std::thread::Result<bool> {
+        self.backend.publish_process_liveness_reply(reply, alive)
     }
 
     /// Deliver an introspection result to its exact requester transport.

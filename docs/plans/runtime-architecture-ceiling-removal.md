@@ -53,7 +53,7 @@ compatibility backend. Comparison and rollback use repository history.
 | Native code lifetime | ADR 0050 selects one `NativeCodeService` per VM as the sole bounded P3 artifact-store and P4 binding-directory authority. The code server retains generation lifecycle and each exact module/literal owner, while activations and continuations own binding leases. P3 and P4 proof work may precede C1 and C3 while unreachable. Production follows both cutovers and the initial C5 packet; later AOT enters through the same service. | ADRs 0042 and 0044 close the product, ownership, and binding contract. P1, P2, and the bounded P3 store are inactive and production-unreachable. One opaque owner is rooted per exact VM, with separate stores and accounting across VMs. The code-server generation-record and seal half of P4 is implemented and unreachable from native code. The P4 binding directory remains absent. Current default-on `LegacyPerHookBindingV1` and `LegacyOwningAbi12` remain executable until 5b. | Slice 5b first creates an interpreter-only era with a rejection-only legacy tag. Close P4 without opening production. After C1, completed C3, and minimum C5, prove the exact scheduled local-call surface under consumed `RunLease` and switch it on default-off. Route every other form to the interpreter and delete residual legacy lifetime scaffolding. |
 | Evidence | Structural counters are the loaded-host feedback loop. Real fixtures, the independent interpreter, pinned OTP, Loom, fault injection, and density packets close correctness and representation gates. | The selected lower term, ProcessHeap, root, resident, and RunLease authorities now compose. No integrated packet yet spans every holder, default collector, statepoint, producer, literal activation, and binding authority. | Run focused checks and `just gate` per coherent commit, workspace nextest after each production switch, then one final integrated preflight. Continuation begins by recording the first new quiet-host baseline. |
 
-Two pre-existing pinned-OTP differences are immediate blockers to claiming
+One pre-existing pinned-OTP difference is an immediate blocker to claiming
 multi-scheduler BEAM completeness:
 
 - `erlang:trace_delivered/1` currently sends its marker directly to the caller.
@@ -67,15 +67,12 @@ multi-scheduler BEAM completeness:
   scheduler and post-slot delivery lane, and cover `all` across the VM before
   publishing the marker. Preserve OTP's `badarg` for a tracee other than `all`
   or a current or former same-node pid.
-- Sibling `is_process_alive` currently reads only the VM-wide live set. A
-  same-owner observation can inspect queued fatal exits, but the sibling path
-  can report `true` after a fatal signal is queued and before the owner drains
-  it. Pinned OTP 29 `erts_proc_sig_send_is_alive_request` queues the request
-  behind earlier target signals and sends `{Ref, Boolean}` back to the
-  requester, using an immediate `false` reply only when the target cannot
-  accept the request. Add the equivalent owner-routed request and reply,
-  preserving that ordering and the existing internal-pid and ordinary-ref
-  validation.
+
+The selected boundary closes the former sibling `is_process_alive` blocker.
+Every non-self local query now publishes an owner-routed request behind the
+target's older signals and returns through caller-owned stable ingress. Target
+exit and fatal ingress retirement preserve the prepared default-false reply;
+only the caller reply fold completes the parked BIF.
 
 The execution-word decision tightens the transitional contract described by
 the term migration design. An unmigrated family may retain an old payload only
