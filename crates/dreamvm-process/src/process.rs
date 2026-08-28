@@ -5573,17 +5573,6 @@ impl Process {
         }
     }
 
-    /// Park one exact selected owner-exit reason in the process root census.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn install_pending_owner_exit_reason(&mut self, reason: ExitReason) {
-        assert!(
-            self.pending_owner_exit_reason.is_none(),
-            "one resident parks at most one selected owner-exit reason"
-        );
-        self.pending_owner_exit_reason = Some(reason);
-    }
-
     /// Restore a reason withdrawn by the armed scheduler retry claim.
     ///
     /// The claim validates the empty slot before it withdraws either half and
