@@ -18,9 +18,10 @@ ResidentMailboxValue
 ```
 
 On the supported 64-bit target, the value is 16 bytes with 8-byte alignment.
-Nested in the real common message shape with the current 16-byte `MsgToken`
-and the outer message-or-signal variant, the complete entry is 32 bytes with
-8-byte alignment. That equals the current production `InboxEntry` control.
+Nested in the historical common message shape with its 16-byte `MsgToken`
+and outer message-or-signal variant, the complete entry was 32 bytes with
+8-byte alignment. That equaled the production `InboxEntry` control at the
+time of the tournament.
 Both arms are inline, require zero per-message allocations and `Arc`
 operations, and have zero pointer indirections from the queue entry to the
 usable `ExecutionWord` or opaque attached root.
@@ -33,13 +34,13 @@ The historical candidate bounds are:
 - zero pointer indirections from the queue entry to either usable arm; and
 - zero per-message placement allocations and `Arc` operations.
 
-This is 5c layout evidence, not a selected physical schema or production
-cutover. The candidate types exist only in a migration-feature integration
-test. Production `InboxEntry`, mailbox behavior, GC roots, Fragment authority,
-and public APIs are unchanged. The attached handle has no constructor or
-projection. Only Slice 5c may select and open attachment after its complete
-trace, quiescence, receiver-exit, retirement, reuse, current-main layout, and
-density proofs pass.
+This is 5c historical layout evidence, not a selected physical schema or
+production cutover. The candidate and token types exist only in a
+migration-feature integration test. The test no longer treats the current
+root-bearing resident inbox entry as the old control. The attached handle has
+no constructor or projection. Only Slice 5c may select and open attachment
+after its complete trace, quiescence, receiver-exit, retirement, reuse,
+current-main layout, and density proofs pass.
 
 ## Exact nonowning attached-root locator
 
@@ -118,7 +119,7 @@ storage, all of which are separate owners.
 
 | Candidate and arm | 10,000 entries | 100,000 entries | 1,000,000-entry deep backlog |
 | --- | ---: | ---: | ---: |
-| Current 32-byte `InboxEntry` control | 320,000 | 3,200,000 | 32,000,000 |
+| Historical 32-byte `InboxEntry` control | 320,000 | 3,200,000 | 32,000,000 |
 | Direct closed enum, either arm | 320,000 | 3,200,000 | 32,000,000 |
 | Fused entry, either arm | 320,000 | 3,200,000 | 32,000,000 |
 | Attached-arm box, heap arm | 320,000 | 3,200,000 | 32,000,000 |
@@ -195,8 +196,10 @@ cargo test -p dreamvm-term --no-default-features \
   -- --exact --nocapture
 ```
 
-Both packets are load-independent structural measurements. A Rust or target
-change that cannot reproduce the historical 16-byte value, 32-byte entry, and
+Both packets are load-independent structural measurements. The candidate
+packet uses local historical token and control models; it does not re-export
+or reconstruct the retired production `MsgToken`. A Rust or target change
+that cannot reproduce the historical 16-byte value, 32-byte entry, and
 zero-indirection bounds invalidates this evidence. Slice 5b does not depend on
 the two-arm result. Attachment construction and schema selection remain
 blocked until Slice 5c reruns current-main layout and closes its lifecycle and

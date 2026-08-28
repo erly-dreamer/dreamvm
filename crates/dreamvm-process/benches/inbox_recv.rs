@@ -22,25 +22,40 @@
 //!                   resets to 0 and the next scan re-walks from the head.
 //!
 //! Run with `--features unsafe-arena` to measure the shipped (flip-ON) path.
+//!
+//! This benchmark is intentionally default-only. The selected mailbox owns
+//! `ExecutionWord` roots and resolves them through the scheduler's exact
+//! process term scope. It has no standalone `Term` predicate or `MsgToken`
+//! envelope API, so compiling this legacy harness there would measure a
+//! fabricated authority rather than the selected receive path.
 
 #![allow(missing_docs)]
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::hint::black_box;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_mailbox::RecvResult;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::Inbox;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::MsgToken;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const QUEUE_SIZES: &[usize] = &[10, 100, 1000];
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn int_term(n: i64) -> Term {
     Term::int(n)
 }
 
 /// `size - 1` non-matching messages followed by a sentinel (-1) at the tail.
 /// The timed region performs the full scan to the tail.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_back_match(size: usize) -> Inbox {
     let mut inbox = Inbox::new();
     for i in 0..(size as i64 - 1) {
@@ -51,6 +66,7 @@ fn build_back_match(size: usize) -> Inbox {
 }
 
 /// A single matching message at the front.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_front_match() -> Inbox {
     let mut inbox = Inbox::new();
     inbox.push_message(int_term(1), MsgToken::Undefined);
@@ -58,6 +74,7 @@ fn build_front_match() -> Inbox {
 }
 
 /// The interleaved workload: 5 non-matches then a sentinel, repeated 10 times.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_interleaved() -> Inbox {
     let mut inbox = Inbox::new();
     for round in 0..10_i64 {
@@ -69,6 +86,7 @@ fn build_interleaved() -> Inbox {
     inbox
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bench_front_match(c: &mut Criterion) {
     let mut group = c.benchmark_group("inbox_recv");
 
@@ -86,6 +104,7 @@ fn bench_front_match(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bench_back_match(c: &mut Criterion) {
     let mut group = c.benchmark_group("inbox_recv");
 
@@ -114,6 +133,7 @@ fn bench_back_match(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bench_interleaved(c: &mut Criterion) {
     let mut group = c.benchmark_group("inbox_recv");
 
@@ -141,10 +161,15 @@ fn bench_interleaved(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 criterion_group!(
     benches,
     bench_front_match,
     bench_back_match,
     bench_interleaved
 );
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 criterion_main!(benches);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn main() {}

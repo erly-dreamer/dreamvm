@@ -12,13 +12,23 @@
 //! cost once per subscriber.
 //!
 //! Run with `--features unsafe-arena` to measure the shipped (flip-ON) path.
+//!
+//! This benchmark is intentionally default-only. Its measured envelope is the
+//! retired `Term` plus optional `MsgToken` mailbox node. The selected path
+//! publishes `ExecutionWord` roots through a scheduler-owned heap transaction
+//! and has no equivalent standalone `Process::push_with_token` operation.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::hint::black_box;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{Process, SpawnOpts};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{Term, VmIdentityDomain};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn make_process(domain: &VmIdentityDomain, seq: u32) -> Process {
     let pid = domain
         .mint_pid(seq + 1, 0)
@@ -28,12 +38,14 @@ fn make_process(domain: &VmIdentityDomain, seq: u32) -> Process {
 
 /// Fan-out: one publish term, N receiver mailboxes, push the term to each.
 /// Mirrors `pg:get_members` -> N `!` deliveries off a single broadcast.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn fanout_push(procs: &mut [Process], term: &Term) {
     for p in procs.iter_mut() {
         p.push_with_token(term.clone(), None);
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bench_envelope(c: &mut Criterion) {
     let mut group = c.benchmark_group("send_envelope");
 
@@ -64,5 +76,10 @@ fn bench_envelope(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 criterion_group!(benches, bench_envelope);
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 criterion_main!(benches);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn main() {}

@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use dreamvm_process::{Inbox, MsgToken, Signal, StagedEntry};
+use dreamvm_process::Signal;
 use dreamvm_term::{ExecutionWord, LocalFragmentManifest, RootId};
 
 const TEN_THOUSAND: usize = 10_000;
@@ -22,6 +22,21 @@ const BACKLOG_DEPTHS: [usize; 3] = [TEN_THOUSAND, ONE_HUNDRED_THOUSAND, DEEP_BAC
 const ACCEPTED_ATTACHED_ROOT_BYTES: usize = 16;
 const ACCEPTED_RESIDENT_VALUE_BYTES: usize = 16;
 const MAX_ACCEPTED_COMMON_ENTRY_BYTES: usize = 32;
+const HISTORICAL_CONTROL_ENTRY_BYTES: usize = 32;
+
+/// Test-only model of the retired three-state token carrier measured by this
+/// historical layout packet.
+///
+/// Production selected inboxes use the resident root-bearing token owned by
+/// `Inbox`. Keeping this scalar model local preserves the original candidate
+/// measurement without reviving a public `MsgToken` compatibility surface.
+enum HistoricalMsgToken {
+    Undefined,
+    Nil,
+    Token(Box<HistoricalSeqTraceToken>),
+}
+
+struct HistoricalSeqTraceToken;
 
 /// Exact nonwrapping attachment generation needed to reject a stale slot root.
 ///
@@ -55,7 +70,7 @@ enum DirectResidentValue {
 enum DirectNestedInboxEntry {
     Message {
         value: DirectResidentValue,
-        token: MsgToken,
+        token: HistoricalMsgToken,
     },
     Signal(Box<Signal>),
 }
@@ -67,11 +82,11 @@ enum DirectNestedInboxEntry {
 enum FusedInboxEntry {
     HeapMessage {
         value: ExecutionWord,
-        token: MsgToken,
+        token: HistoricalMsgToken,
     },
     AttachedFragmentMessage {
         value: AttachedFragmentRoot,
-        token: MsgToken,
+        token: HistoricalMsgToken,
     },
     Signal(Box<Signal>),
 }
@@ -85,7 +100,7 @@ enum AttachedBoxedResidentValue {
 enum AttachedBoxedInboxEntry {
     Message {
         value: AttachedBoxedResidentValue,
-        token: MsgToken,
+        token: HistoricalMsgToken,
     },
     Signal(Box<Signal>),
 }
@@ -94,7 +109,7 @@ enum AttachedBoxedInboxEntry {
 enum WholeBoxedInboxEntry {
     Message {
         value: Box<DirectResidentValue>,
-        token: MsgToken,
+        token: HistoricalMsgToken,
     },
     Signal(Box<Signal>),
 }
@@ -103,7 +118,7 @@ enum WholeBoxedInboxEntry {
 enum WholeArcInboxEntry {
     Message {
         value: Arc<DirectResidentValue>,
-        token: MsgToken,
+        token: HistoricalMsgToken,
     },
     Signal(Box<Signal>),
 }
@@ -195,12 +210,11 @@ fn queue_layout<T>(candidate: CandidateLayout, depth: usize) -> QueueLayout {
     }
 }
 
-fn current_control_queue_layout(depth: usize) -> QueueLayout {
-    let entry_bytes = Inbox::resident_entry_layout().0;
+fn historical_control_queue_layout(depth: usize) -> QueueLayout {
     let queue = VecDeque::<[u8; 1]>::with_capacity(depth);
     let actual_capacity = queue.capacity();
     let queue_backing_requested_bytes = actual_capacity
-        .checked_mul(entry_bytes)
+        .checked_mul(HISTORICAL_CONTROL_ENTRY_BYTES)
         .expect("control queue backing byte accounting fits usize");
     QueueLayout {
         requested_depth: depth,
@@ -310,20 +324,15 @@ fn pinned_toolchain_resident_mailbox_layout_fails_loudly_on_drift() {
     assert_eq!(size_of::<AttachedBoxedResidentValue>(), 16);
     assert_eq!(align_of::<AttachedBoxedResidentValue>(), 8);
 
-    assert_eq!(size_of::<MsgToken>(), 16);
-    assert_eq!(align_of::<MsgToken>(), 8);
-    let (resident_entry_bytes, resident_entry_alignment) = Inbox::resident_entry_layout();
-    assert_eq!(resident_entry_bytes, 24);
-    assert_eq!(resident_entry_alignment, 8);
-    assert_eq!(size_of::<StagedEntry>(), 32);
-    assert_eq!(align_of::<StagedEntry>(), 8);
-
+    assert_eq!(size_of::<HistoricalMsgToken>(), 16);
+    assert_eq!(align_of::<HistoricalMsgToken>(), 8);
+    let historical_entry_bytes = HISTORICAL_CONTROL_ENTRY_BYTES;
     let layouts = candidate_layouts();
     assert!(
         layouts[0].entry_bytes <= MAX_ACCEPTED_COMMON_ENTRY_BYTES,
         "the selected complete common entry exceeded its accepted bound"
     );
-    assert_eq!(layouts[0].entry_bytes, resident_entry_bytes);
+    assert_eq!(layouts[0].entry_bytes, historical_entry_bytes);
     assert_eq!(layouts[1].entry_bytes, 32);
     assert_eq!(layouts[2].entry_bytes, 32);
     assert_eq!(layouts[3].entry_bytes, 24);
@@ -338,12 +347,11 @@ fn pinned_toolchain_resident_mailbox_layout_fails_loudly_on_drift() {
     assert_eq!(align_of::<ArcBackingLowerBound<DirectResidentValue>>(), 8);
 
     println!(
-        "resident-mailbox-layout-v1 control_entry={} staged_entry={} token={} \
+        "resident-mailbox-layout-v1 control_entry={} token={} \
          execution_word={} attached_root={} direct_value={} manifest={} \
          existing_root_id={} arc_backing_lower_bound={}",
-        resident_entry_bytes,
-        size_of::<StagedEntry>(),
-        size_of::<MsgToken>(),
+        historical_entry_bytes,
+        size_of::<HistoricalMsgToken>(),
         size_of::<ExecutionWord>(),
         size_of::<AttachedFragmentRoot>(),
         size_of::<DirectResidentValue>(),
@@ -374,9 +382,8 @@ fn pinned_toolchain_resident_mailbox_layout_fails_loudly_on_drift() {
 #[test]
 fn resident_mailbox_backlog_accounting_uses_actual_vecdeque_capacity() {
     let layouts = candidate_layouts();
-    let resident_entry_bytes = Inbox::resident_entry_layout().0;
     for depth in BACKLOG_DEPTHS {
-        let control = current_control_queue_layout(depth);
+        let control = historical_control_queue_layout(depth);
         assert!(control.actual_capacity >= depth);
         assert_eq!(
             control.actual_capacity, depth,
@@ -384,10 +391,10 @@ fn resident_mailbox_backlog_accounting_uses_actual_vecdeque_capacity() {
         );
         assert_eq!(
             control.queue_backing_requested_bytes,
-            control.actual_capacity * resident_entry_bytes
+            control.actual_capacity * HISTORICAL_CONTROL_ENTRY_BYTES
         );
         println!(
-            "resident-mailbox-backlog-v1 candidate=CurrentControl depth={} capacity={} \
+            "resident-mailbox-backlog-v1 candidate=HistoricalControl depth={} capacity={} \
              queue={} heap_total={} attached_total={}",
             depth,
             control.actual_capacity,
