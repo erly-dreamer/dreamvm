@@ -101,7 +101,7 @@ use super::super::persistent_map_store::{
     PreparedSemanticOperation, SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity,
     SemanticEquality, SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar,
     SemanticValue, SemanticWorkspaceScratchBudget, lexical_callable_arity, lexical_exact_f64,
-    lexical_fconv_f64, lexical_function_arity_argument, scalar_equal_with,
+    lexical_fconv_f64, lexical_function_arity_argument, lexical_is_tagged_tuple, scalar_equal_with,
     semantic_compare_prepared_operation, semantic_equal_prepared_operation,
     semantic_hash_prepared_operation,
 };
@@ -2981,6 +2981,18 @@ impl RegionSetTermRef<'_> {
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
         super::super::persistent_map_store::lexical_term_class(&source)
+            .map_err(map_live_semantic_rejection)
+    }
+
+    /// Test one tuple's exact arity and leading canonical atom.
+    pub fn is_tagged_tuple(
+        &self,
+        arity: usize,
+        tag: &AtomIndex,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_is_tagged_tuple(&source, arity, tag.atom().as_str())
             .map_err(map_live_semantic_rejection)
     }
 
@@ -36496,6 +36508,49 @@ mod tests {
                     LexicalFunctionArityArgument::Invalid
                 );
             })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn resident_tagged_tuple_projection_checks_arity_and_canonical_tag() {
+        let domain = Domain::new();
+        let tag = atom_registry::intern("selected_tagged_tuple");
+        let other = atom_registry::intern("selected_other_tag");
+        let mut young = direct_input(3, DirectStartShape::Boxed);
+        young.words[1] = ObjectStorageWord::execution(
+            ExecutionWord::atom(tag.index()).expect("canonical tag index fits"),
+        );
+        young.words[2] =
+            ObjectStorageWord::execution(ExecutionWord::small(41).expect("small value fits"));
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let tuple = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+
+        owner
+            .with_term_ref(&domain.lease, tuple, |term| {
+                assert!(term.is_tagged_tuple(2, &tag).unwrap());
+                assert!(!term.is_tagged_tuple(1, &tag).unwrap());
+                assert!(!term.is_tagged_tuple(2, &other).unwrap());
+            })
+            .unwrap();
+        owner
+            .with_term_ref(
+                &domain.lease,
+                ExecutionWord::atom(tag.index()).unwrap(),
+                |term| assert!(!term.is_tagged_tuple(2, &tag).unwrap()),
+            )
             .unwrap();
         owner.close();
     }

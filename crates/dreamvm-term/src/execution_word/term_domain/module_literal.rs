@@ -22,7 +22,7 @@ use super::super::persistent_map_store::{
     PersistentMapRejection, PersistentMapStore, PersistentSemanticForest,
     PersistentSemanticForestRoot, PreparedSemanticObject, SemanticObjectHeader, SemanticScalar,
     SemanticValue, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
-    lexical_function_arity_argument, lexical_term_class,
+    lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_term_class,
     prepare_module_literal_fragment_map_schedule,
 };
 use super::super::{
@@ -511,6 +511,16 @@ impl ActivatedModuleLiteralTermRef<'_> {
     /// Project the BEAM-visible family without exposing storage identity.
     pub fn class(&self) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
         lexical_term_class(self).map_err(map_semantic_projection_rejection)
+    }
+
+    /// Test one tuple's exact arity and leading canonical atom.
+    pub fn is_tagged_tuple(
+        &self,
+        arity: usize,
+        tag: &AtomIndex,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        lexical_is_tagged_tuple(self, arity, tag.atom().as_str())
+            .map_err(map_semantic_projection_rejection)
     }
 
     /// Project only an exact finite floating-point value.
@@ -2608,6 +2618,39 @@ mod tests {
                     LexicalFunctionArityArgument::Invalid
                 );
             })
+            .unwrap();
+    }
+
+    #[test]
+    fn activated_tagged_tuple_projection_checks_arity_and_canonical_tag() {
+        let (_runtime, _owner, lease) = term_domain();
+        let tag = Atom::known("selected_tagged_tuple");
+        let other = Atom::known("selected_other_tag");
+        let matching = EtfTerm::Tuple(vec![EtfTerm::Atom(tag.clone()), EtfTerm::SmallInteger(41)]);
+        let tag_atom = EtfTerm::Atom(tag.clone());
+        let inputs = [
+            ModuleLiteralInput::etf(&matching),
+            ModuleLiteralInput::etf(&tag_atom),
+        ];
+        let cohort = lease
+            .activate_module_literal_image(&inputs, activation_identity(), resolve_atom)
+            .unwrap();
+        let tag = atom_registry::intern_atom(&tag);
+        let other = atom_registry::intern_atom(&other);
+
+        cohort
+            .select_role(&cohort.roles()[0])
+            .unwrap()
+            .with_term_ref(|term| {
+                assert!(term.is_tagged_tuple(2, &tag).unwrap());
+                assert!(!term.is_tagged_tuple(1, &tag).unwrap());
+                assert!(!term.is_tagged_tuple(2, &other).unwrap());
+            })
+            .unwrap();
+        cohort
+            .select_role(&cohort.roles()[1])
+            .unwrap()
+            .with_term_ref(|term| assert!(!term.is_tagged_tuple(2, &tag).unwrap()))
             .unwrap();
     }
 

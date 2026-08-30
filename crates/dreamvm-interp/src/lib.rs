@@ -43569,6 +43569,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         tag: &ModuleAtomIndex,
         module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|context| context.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let tag = module.atom(*tag);
+            let passed = with_lexical_operand(
+                src,
+                self.process,
+                self.cur_module.activated_module(),
+                terms,
+                |term| {
+                    term.is_tagged_tuple(*arity as usize, tag)
+                        .map_err(|_| InterpError::MalformedLexicalOperand)
+                },
+            )?;
+            return if passed {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            } else {
+                self.record_guard_fail(fail)
+            };
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::guards::is_tagged_tuple(
             self.process,
             &self.cur_module,
@@ -43577,6 +43603,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             *arity,
             module.atom(*tag),
         )?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Ok(DispatchStep::Continue)
     }
 
@@ -50068,6 +50095,17 @@ impl LexicalOperandRef<'_> {
         match self {
             Self::Resident(term) => term.class(),
             Self::Activated(term) => term.class(),
+        }
+    }
+
+    fn is_tagged_tuple(
+        &self,
+        arity: usize,
+        tag: &AtomIndex,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        match self {
+            Self::Resident(term) => term.is_tagged_tuple(arity, tag),
+            Self::Activated(term) => term.is_tagged_tuple(arity, tag),
         }
     }
 

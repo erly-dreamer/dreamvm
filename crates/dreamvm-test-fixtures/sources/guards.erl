@@ -38,7 +38,8 @@
     is_boolean_false/0,
     is_map_true/0,
     is_map_false/0,
-    is_port_false/0
+    is_port_false/0,
+    tagged_tuple/1
 ]).
 
 is_int(X) -> is_integer(X).
@@ -92,3 +93,10 @@ is_map_false() -> is_map(x).
 %% is not stable across compiles. The false case still exercises the is_port
 %% test opcode against a non-port term.
 is_port_false() -> is_port(x).
+
+%% The record test emits the dedicated `is_tagged_tuple` opcode. Keep the
+%% payload observable so the compiler cannot fold the match into a literal
+%% result. The runtime oracle supplies distinct arity, tag, and non-tuple
+%% failures to this single record test.
+tagged_tuple(Value) when is_record(Value, selected_tag, 2) -> element(2, Value);
+tagged_tuple(_) -> -3.

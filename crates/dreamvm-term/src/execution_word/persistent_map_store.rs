@@ -2335,6 +2335,29 @@ where
     })
 }
 
+pub(super) fn lexical_is_tagged_tuple<Source>(
+    source: &Source,
+    expected_arity: usize,
+    expected_tag: &str,
+) -> Result<bool, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    let SemanticValue::Object(object) = source.root_value()? else {
+        return Ok(false);
+    };
+    let SemanticObjectHeader::Tuple { arity } = source.object_header(object)? else {
+        return Ok(false);
+    };
+    if arity != expected_arity || arity == 0 {
+        return Ok(false);
+    }
+    Ok(matches!(
+        source.object_field_value(object, 0)?,
+        SemanticValue::Scalar(SemanticScalar::Atom(tag)) if tag == expected_tag
+    ))
+}
+
 pub(super) fn lexical_exact_f64<Source>(
     source: &Source,
 ) -> Result<Option<f64>, PersistentMapRejection>

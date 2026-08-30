@@ -386,6 +386,7 @@ pub(crate) fn is_boolean<P: SchedulingPolicy>(
 
 /// is_tagged_tuple {fail, src, arity, tag} -- tuple of the given arity whose
 /// first element is the tag atom.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn is_tagged_tuple<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,

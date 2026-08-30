@@ -754,6 +754,12 @@ therefore the first duplicate case. The scheduler publishes only the scalar
 target and immediately retries the same instruction, which performs the sole
 branch and reduction effect.
 
+Selected `is_tagged_tuple` likewise remains within one lexical operand read.
+It resolves the expected tag through the active execution owner and compares
+the tuple arity and leading canonical atom without reconstructing a `Term` or
+exporting an owner-relative child word. The instruction advances once on a
+match and otherwise takes the original guard failure branch.
+
 Fresh `put_record` construction likewise yields before writing its
 destination. The interpreter resolves the complete definition and retains its
 exact activated owner, then the scheduler imports supplied literals and

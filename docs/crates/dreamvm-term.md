@@ -236,8 +236,10 @@ referenced allocation and lease.
   `RegionSetTermRef` without exposing a raw word or owner. Its bounded
   structural-length projection preserves exact binary, tuple, and map sizes,
   caps list-spine inspection at the caller's limit, and keeps the nonzero
-  fallback for other term families. Its binary projections lend a
-  byte-aligned leased backing directly through a higher-ranked callback. An
+  fallback for other term families. The tagged-tuple predicate compares exact
+  tuple arity and the leading canonical atom within the same nonallocating
+  lexical read, without exporting the child word. Its binary projections lend
+  a byte-aligned leased backing directly through a higher-ranked callback. An
   inline value decodes into a call-local 64-byte array. Partial bitstrings,
   match contexts, nonbinary values, and unavailable windows do not invoke the
   callback. The owned whole-binary and caller-buffer window operations now
