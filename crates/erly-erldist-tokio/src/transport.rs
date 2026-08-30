@@ -328,6 +328,31 @@ impl AsyncDistState {
         connection.prepared_send_term_budget(from, target, traced, self.max_pending_writes_bytes)
     }
 
+    #[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.
+    pub(crate) fn prepared_spawn_request_term_budget(
+        &self,
+        request_id: &erly_symbols::Ref,
+        from: &erly_symbols::Pid,
+        group_leader: &erly_symbols::Pid,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> Result<usize, erly_erldist::PreparedDistSpawnRequestFailureKind> {
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(erly_erldist::PreparedDistSpawnRequestFailureKind::ConnectionClosed)?;
+        connection.prepared_spawn_request_term_budget(
+            request_id,
+            from,
+            group_leader,
+            module,
+            function,
+            arity,
+            self.max_pending_writes_bytes,
+        )
+    }
+
     pub(crate) fn install_prepared_frame(&mut self, frame: PreparedDistFrame) {
         self.prepared_write = Some(frame);
         self.messages_sent += 1;

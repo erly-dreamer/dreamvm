@@ -127,8 +127,10 @@ pub use erly_erldist::{
     DistEvent, DistMessage, EnqueueError, HandshakeIdentity, HandshakeRole, LocalAsyncAdapter,
     MonitorTarget, PeerInfo, PreencodedEtfTerm, PreencodedEtfTermRejection,
     PreencodedEtfTermRejectionKind, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure,
-    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedFrameAdmissionFailure,
-    PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure, TrafficObserver,
+    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedDistSpawnRequest,
+    PreparedDistSpawnRequestFailure, PreparedDistSpawnRequestFailureKind,
+    PreparedFrameAdmissionFailure, PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
+    TrafficObserver,
 };
 
 // `local_node_name` and the handshake entry points hand back / take a

@@ -15,7 +15,8 @@ use tokio::time;
 use erly_erldist::{
     AsyncAdapter, AtomCacheStats, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason,
     PeerInfo, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure,
-    PreparedFrameAdmissionFailure, PreparedFrameCommitFailure, TrafficObserver,
+    PreparedDistSpawnRequest, PreparedDistSpawnRequestFailure, PreparedFrameAdmissionFailure,
+    PreparedFrameCommitFailure, TrafficObserver,
 };
 use erly_symbols::NodeName;
 
@@ -238,6 +239,19 @@ where
         connection.prepare_preencoded_send(send)
     }
 
+    /// Frame one preencoded spawn request through this negotiated connection.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)] // Exact source return must not allocate on rejection.
+    pub fn prepare_preencoded_spawn_request(
+        &self,
+        request: PreparedDistSpawnRequest,
+    ) -> Result<PreparedDistFrame, PreparedDistSpawnRequestFailure> {
+        let Some(connection) = self.state.connection.as_ref() else {
+            return Err(PreparedDistSpawnRequestFailure::connection_closed(request));
+        };
+        connection.prepare_preencoded_spawn_request(request)
+    }
+
     /// Admit one complete prepared frame as the durable FIFO write head.
     ///
     /// Admission is allocation-free and source-conserving. It succeeds only
@@ -277,6 +291,29 @@ where
         traced: bool,
     ) -> Result<usize, erly_erldist::PreparedDistSendFailureKind> {
         self.state.prepared_send_term_budget(from, target, traced)
+    }
+
+    /// Compute the exact options-plus-arguments allowance for one prepared
+    /// spawn request on this live negotiated connection.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.
+    pub fn prepared_spawn_request_term_budget(
+        &self,
+        request_id: &erly_symbols::Ref,
+        from: &erly_symbols::Pid,
+        group_leader: &erly_symbols::Pid,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> Result<usize, erly_erldist::PreparedDistSpawnRequestFailureKind> {
+        self.state.prepared_spawn_request_term_budget(
+            request_id,
+            from,
+            group_leader,
+            module,
+            function,
+            arity,
+        )
     }
 
     /// Queue one OTP net-ticktime transition auxiliary tick without flushing.

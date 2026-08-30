@@ -6,7 +6,8 @@
 
 use erly_erldist::{
     Connection, DFlag, DFlags, DistEvent, DistMessage, PreencodedEtfTerm, PreparedDistSend,
-    PreparedDistSendFailureKind, PreparedDistSendTarget,
+    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedDistSpawnRequest,
+    PreparedDistSpawnRequestFailureKind, SpawnOption,
 };
 use erly_etf::{Term, encode_term};
 use erly_symbols::{Atom, Pid, Ref};
@@ -256,5 +257,146 @@ fn prepared_budget_is_exact_for_negotiated_frame_shape() {
     let frame = sender
         .prepare_preencoded_send(PreparedDistSend::new(from, target, Some(token), message))
         .expect("exact-budget send frames");
+    assert_eq!(frame.remaining_len(), 4096);
+}
+
+#[test]
+fn prepared_spawn_request_retains_segmented_options_and_arguments() {
+    let node = Atom::known("sender@host");
+    let from = pid(&node, 7);
+    let group_leader = pid(&node, 8);
+    let request_id = Ref::new(node, 1, &[41, 42]).expect("request ref");
+    let options = Term::List {
+        elements: vec![
+            Term::Atom(Atom::known("link")),
+            Term::Atom(Atom::known("monitor")),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let arguments = Term::List {
+        elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+        tail: Box::new(Term::Nil),
+    };
+    let flags = DFlags::default().set(DFlag::Spawn);
+    let sender = Connection::establish(flags, 1, 1);
+    let frame = sender
+        .prepare_preencoded_spawn_request(PreparedDistSpawnRequest::new(
+            request_id.clone(),
+            from.clone(),
+            group_leader.clone(),
+            Atom::known("worker"),
+            Atom::known("start"),
+            2,
+            preencoded(&options, Some(3)),
+            preencoded(&arguments, Some(4)),
+        ))
+        .expect("prepared spawn request frames");
+    assert!(
+        frame.chunks().count() >= 5,
+        "options and arguments stay segmented"
+    );
+
+    let mut receiver = Connection::establish(flags, 1, 1);
+    let events = receiver.feed_bytes(&frame_bytes(&frame));
+    assert_eq!(events.len(), 1);
+    let DistEvent::Message(decoded) = &events[0] else {
+        panic!("expected prepared spawn request, got {:?}", events[0]);
+    };
+    let DistMessage::SpawnRequest {
+        request_id: decoded_ref,
+        from: decoded_from,
+        group_leader: decoded_group_leader,
+        module,
+        function,
+        arity,
+        arg_list,
+        options: decoded_options,
+        trace_token,
+    } = decoded.as_ref()
+    else {
+        panic!("expected prepared spawn request, got {decoded:?}");
+    };
+    assert_eq!(decoded_ref, &request_id);
+    assert_eq!(decoded_from, &from);
+    assert_eq!(decoded_group_leader, &group_leader);
+    assert_eq!(module, &Atom::known("worker"));
+    assert_eq!(function, &Atom::known("start"));
+    assert_eq!(*arity, 2);
+    assert_eq!(arg_list, &arguments);
+    assert_eq!(
+        decoded_options.options().expect("proper options"),
+        &[SpawnOption::Link, SpawnOption::Monitor]
+    );
+    assert!(trace_token.is_none());
+}
+
+#[test]
+fn prepared_spawn_rejection_returns_the_exact_source() {
+    let node = Atom::known("sender@host");
+    let from = pid(&node, 7);
+    let group_leader = pid(&node, 8);
+    let request_id = Ref::new(node, 1, &[41]).expect("request ref");
+    let disabled_flags = DFlags::default().clear(DFlag::Spawn);
+    let disabled = Connection::establish(disabled_flags, 1, 1);
+    let failure = disabled
+        .prepare_preencoded_spawn_request(PreparedDistSpawnRequest::new(
+            request_id,
+            from,
+            group_leader,
+            Atom::known("worker"),
+            Atom::known("start"),
+            0,
+            preencoded(&Term::Nil, None),
+            preencoded(&Term::Nil, None),
+        ))
+        .expect_err("spawn capability is required");
+    let (kind, request) = failure.into_parts();
+    assert_eq!(
+        kind,
+        PreparedDistSpawnRequestFailureKind::FeatureNotNegotiated(DFlag::Spawn)
+    );
+
+    let enabled = Connection::establish(disabled_flags.set(DFlag::Spawn), 1, 1);
+    assert!(enabled.prepare_preencoded_spawn_request(request).is_ok());
+}
+
+#[test]
+fn prepared_spawn_budget_is_exact_for_segmented_control_and_payload() {
+    let node = Atom::known("sender@host");
+    let from = pid(&node, 7);
+    let group_leader = pid(&node, 8);
+    let request_id = Ref::new(node, 1, &[41]).expect("request ref");
+    let sender = Connection::establish(DFlags::default().set(DFlag::Spawn), 1, 1);
+    let budget = sender
+        .prepared_spawn_request_term_budget(
+            &request_id,
+            &from,
+            &group_leader,
+            &Atom::known("worker"),
+            &Atom::known("start"),
+            u32::MAX,
+            4096,
+        )
+        .expect("negotiated spawn request has a budget");
+    let options_len = 17;
+    let arguments_len = budget - options_len;
+    let options =
+        PreencodedEtfTerm::try_from_chunks(vec![vec![97; options_len].into_boxed_slice()])
+            .expect("non-empty options body");
+    let arguments =
+        PreencodedEtfTerm::try_from_chunks(vec![vec![97; arguments_len].into_boxed_slice()])
+            .expect("non-empty arguments body");
+    let frame = sender
+        .prepare_preencoded_spawn_request(PreparedDistSpawnRequest::new(
+            request_id,
+            from,
+            group_leader,
+            Atom::known("worker"),
+            Atom::known("start"),
+            u32::MAX,
+            options,
+            arguments,
+        ))
+        .expect("exact-budget spawn request frames");
     assert_eq!(frame.remaining_len(), 4096);
 }

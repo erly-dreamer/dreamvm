@@ -19,7 +19,10 @@ use crate::message::{
 };
 use crate::prepared::PreparedFrameOwner;
 use crate::{DFlag, DFlags, DistError, DistMessage, IdentityKind, TrafficObserver};
-use crate::{PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure};
+use crate::{
+    PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedDistSpawnRequest,
+    PreparedDistSpawnRequestFailure,
+};
 
 // ETF version magic byte.
 const ETF_VERSION: u8 = 131;
@@ -400,6 +403,20 @@ impl Connection {
         )
     }
 
+    /// Frame one spawn request whose options and arguments are already encoded.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)] // Exact source return must not allocate on rejection.
+    pub fn prepare_preencoded_spawn_request(
+        &self,
+        request: PreparedDistSpawnRequest,
+    ) -> Result<PreparedDistFrame, PreparedDistSpawnRequestFailure> {
+        crate::prepared::prepare_dist_spawn_request(
+            self.negotiated_flags,
+            Arc::clone(&self.prepared_frame_owner),
+            request,
+        )
+    }
+
     /// Compute the exact combined ETF token-plus-payload allowance for one
     /// prepared send under this negotiated connection.
     #[doc(hidden)]
@@ -415,6 +432,32 @@ impl Connection {
             from,
             target,
             traced,
+            max_frame_bytes,
+        )
+    }
+
+    /// Compute the exact combined ETF options-plus-arguments allowance for one
+    /// prepared spawn request under this negotiated connection.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.
+    pub fn prepared_spawn_request_term_budget(
+        &self,
+        request_id: &crate::Ref,
+        from: &crate::Pid,
+        group_leader: &crate::Pid,
+        module: &crate::Atom,
+        function: &crate::Atom,
+        arity: u32,
+        max_frame_bytes: usize,
+    ) -> Result<usize, crate::PreparedDistSpawnRequestFailureKind> {
+        crate::prepared::prepared_dist_spawn_request_term_budget(
+            self.negotiated_flags,
+            request_id,
+            from,
+            group_leader,
+            module,
+            function,
+            arity,
             max_frame_bytes,
         )
     }

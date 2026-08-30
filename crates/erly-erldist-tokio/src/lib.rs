@@ -132,8 +132,10 @@ pub use erly_erldist::{
     DistEvent, DistMessage, EnqueueError, HandshakeIdentity, HandshakeRole, LocalAsyncAdapter,
     MonitorTarget, NodeDownReason, PeerInfo, PreencodedEtfTerm, PreencodedEtfTermRejection,
     PreencodedEtfTermRejectionKind, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure,
-    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedFrameAdmissionFailure,
-    PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure, TrafficObserver,
+    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedDistSpawnRequest,
+    PreparedDistSpawnRequestFailure, PreparedDistSpawnRequestFailureKind,
+    PreparedFrameAdmissionFailure, PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
+    TrafficObserver,
 };
 
 // Re-export epmd types useful for configuration, plus the EPMD error

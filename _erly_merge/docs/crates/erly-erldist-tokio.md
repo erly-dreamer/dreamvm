@@ -163,6 +163,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DistConnection<S> {
     ) -> Result<PreparedDistFrame, PreparedDistSendFailure>;
 
     #[doc(hidden)]
+    pub fn prepare_preencoded_spawn_request(
+        &self,
+        request: PreparedDistSpawnRequest,
+    ) -> Result<PreparedDistFrame, PreparedDistSpawnRequestFailure>;
+
+    #[doc(hidden)]
+    pub fn prepared_spawn_request_term_budget(
+        &self,
+        request_id: &Ref,
+        from: &Pid,
+        group_leader: &Pid,
+        module: &Atom,
+        function: &Atom,
+        arity: u32,
+    ) -> Result<usize, PreparedDistSpawnRequestFailureKind>;
+
+    #[doc(hidden)]
     pub fn enqueue_prepared(
         &mut self,
         frame: PreparedDistFrame,

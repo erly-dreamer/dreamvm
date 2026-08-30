@@ -61,12 +61,15 @@ public surface and the OTP-source-cited subset each item maps to.
   acceptance, `Closed`, `UnsupportedVersion`).
 - Pass-through (`'p'`) and atom-cache (`'D'`) distribution-header
   paths.
-- Prepared send framing for runtimes that already own bounded ETF output.
-  `PreencodedEtfTerm` retains version-free chunks, `PreparedDistSend`
-  restricts the control family to process and alias message delivery, and
-  `Connection::prepare_preencoded_send` constructs an exact-connection,
-  cache-neutral frame
-  without rebuilding or flattening either term. When atom-cache headers or
+- Prepared framing for runtimes that already own bounded ETF output.
+  `PreencodedEtfTerm` retains version-free chunks. `PreparedDistSend`
+  restricts ordinary delivery to process and alias targets, while
+  `PreparedDistSpawnRequest` retains the variable options and arguments of
+  op 29 without placing either in the scalar control allocation.
+  `Connection::prepare_preencoded_send` and
+  `Connection::prepare_preencoded_spawn_request` construct exact-connection,
+  cache-neutral frames without rebuilding or flattening any term. When
+  atom-cache headers or
   fragments were negotiated, the frame carries an empty `'D'` header as OTP's
   fallback transcoder does. Otherwise it carries the ordinary `'p'` header.
   Capability, allocation, and wire-width failures return the exact source.

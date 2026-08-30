@@ -19,7 +19,9 @@ const TAG_PASSTHROUGH: u8 = b'p';
 const TAG_NEW_PID_EXT: u8 = 88;
 const TAG_NEWER_REFERENCE_EXT: u8 = 90;
 const TAG_SMALL_INTEGER_EXT: u8 = 97;
+const TAG_INTEGER_EXT: u8 = 98;
 const TAG_SMALL_TUPLE_EXT: u8 = 104;
+const TAG_SMALL_BIG_EXT: u8 = 110;
 const TAG_ATOM_UTF8_EXT: u8 = 118;
 const TAG_SMALL_ATOM_UTF8_EXT: u8 = 119;
 
@@ -259,6 +261,127 @@ pub struct PreparedDistSend {
     message: PreencodedEtfTerm,
 }
 
+/// Compute the exact combined ETF options-plus-arguments budget for one
+/// prepared spawn request under a negotiated connection and adapter limit.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.
+pub fn prepared_dist_spawn_request_term_budget(
+    flags: DFlags,
+    request_id: &Ref,
+    from: &Pid,
+    group_leader: &Pid,
+    module: &Atom,
+    function: &Atom,
+    arity: u32,
+    max_frame_bytes: usize,
+) -> Result<usize, PreparedDistSpawnRequestFailureKind> {
+    if !flags.contains(DFlag::Spawn) {
+        return Err(PreparedDistSpawnRequestFailureKind::FeatureNotNegotiated(
+            DFlag::Spawn,
+        ));
+    }
+    let has_dist_header =
+        flags.contains(DFlag::DistHdrAtomCache) || flags.contains(DFlag::Fragments);
+    let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
+    let payload_version_len = usize::from(!has_dist_header);
+    let control_len =
+        spawn_control_prefix_len_parts(request_id, from, group_leader, module, function, arity);
+    let fixed = 4usize
+        .checked_add(dist_prefix_len)
+        .and_then(|len| len.checked_add(control_len))
+        .and_then(|len| len.checked_add(payload_version_len))
+        .ok_or(PreparedDistSpawnRequestFailureKind::FrameTooLarge)?;
+    let adapter_budget = max_frame_bytes
+        .checked_sub(fixed)
+        .ok_or(PreparedDistSpawnRequestFailureKind::FrameTooLarge)?;
+    let body_budget = (u32::MAX as usize)
+        .checked_sub(dist_prefix_len + control_len + payload_version_len)
+        .ok_or(PreparedDistSpawnRequestFailureKind::FrameTooLarge)?;
+    Ok(adapter_budget.min(body_budget))
+}
+
+/// One source-conserving spawn request whose variable ETF terms are encoded.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PreparedDistSpawnRequest {
+    request_id: Ref,
+    from: Pid,
+    group_leader: Pid,
+    module: Atom,
+    function: Atom,
+    arity: u32,
+    options: PreencodedEtfTerm,
+    arguments: PreencodedEtfTerm,
+}
+
+impl PreparedDistSpawnRequest {
+    /// Construct a request without encoding or copying either variable term.
+    #[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.
+    pub fn new(
+        request_id: Ref,
+        from: Pid,
+        group_leader: Pid,
+        module: Atom,
+        function: Atom,
+        arity: u32,
+        options: PreencodedEtfTerm,
+        arguments: PreencodedEtfTerm,
+    ) -> Self {
+        Self {
+            request_id,
+            from,
+            group_leader,
+            module,
+            function,
+            arity,
+            options,
+            arguments,
+        }
+    }
+}
+
+/// Why a [`PreparedDistSpawnRequest`] could not be framed.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreparedDistSpawnRequestFailureKind {
+    /// The runtime adapter no longer owns a live negotiated connection.
+    ConnectionClosed,
+    /// The peer did not negotiate distributed spawning.
+    FeatureNotNegotiated(DFlag),
+    /// The complete distribution frame body exceeds the `u32` wire width.
+    FrameTooLarge,
+    /// The bounded scalar control-prefix allocation could not be admitted.
+    Allocation,
+}
+
+/// A failed spawn-request preparation with the exact source returned.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PreparedDistSpawnRequestFailure {
+    kind: PreparedDistSpawnRequestFailureKind,
+    request: PreparedDistSpawnRequest,
+}
+
+impl PreparedDistSpawnRequestFailure {
+    /// Return an exact source when an adapter has no live connection.
+    pub fn connection_closed(request: PreparedDistSpawnRequest) -> Self {
+        Self {
+            kind: PreparedDistSpawnRequestFailureKind::ConnectionClosed,
+            request,
+        }
+    }
+
+    /// Consume the failure into its reason and unchanged request.
+    pub fn into_parts(
+        self,
+    ) -> (
+        PreparedDistSpawnRequestFailureKind,
+        PreparedDistSpawnRequest,
+    ) {
+        (self.kind, self.request)
+    }
+}
+
 impl PreparedDistSend {
     /// Construct a prepared-send source without encoding or copying either term.
     pub fn new(
@@ -373,6 +496,7 @@ impl PreparedDistSendFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreparedFramePhase {
     Prefix,
+    ControlTail,
     TraceToken,
     PayloadVersion,
     Payload,
@@ -394,6 +518,7 @@ pub(crate) struct PreparedFrameOwner;
 pub struct PreparedDistFrame {
     owner: Arc<PreparedFrameOwner>,
     prefix: Vec<u8>,
+    control_tail: Option<PreencodedEtfTerm>,
     trace_token: Option<PreencodedEtfTerm>,
     payload_version: bool,
     message: PreencodedEtfTerm,
@@ -408,6 +533,7 @@ impl fmt::Debug for PreparedDistFrame {
         f.debug_struct("PreparedDistFrame")
             .field("phase", &self.phase)
             .field("remaining", &self.remaining)
+            .field("control_tail", &self.control_tail.is_some())
             .field("trace_token", &self.trace_token.is_some())
             .field("message_chunks", &self.message.segment_count())
             .finish()
@@ -433,6 +559,11 @@ impl PreparedDistFrame {
     pub fn front_chunk(&self) -> &[u8] {
         match self.phase {
             PreparedFramePhase::Prefix => &self.prefix[self.chunk_offset..],
+            PreparedFramePhase::ControlTail => &self
+                .control_tail
+                .as_ref()
+                .expect("control-tail phase has term")
+                .segment(self.chunk_index)[self.chunk_offset..],
             PreparedFramePhase::TraceToken => &self
                 .trace_token
                 .as_ref()
@@ -462,13 +593,33 @@ impl PreparedDistFrame {
         self.chunk_offset = 0;
         match self.phase {
             PreparedFramePhase::Prefix => {
-                self.phase = if self.trace_token.is_some() {
+                self.phase = if self.control_tail.is_some() {
+                    PreparedFramePhase::ControlTail
+                } else if self.trace_token.is_some() {
                     PreparedFramePhase::TraceToken
                 } else if self.payload_version {
                     PreparedFramePhase::PayloadVersion
                 } else {
                     PreparedFramePhase::Payload
                 };
+            }
+            PreparedFramePhase::ControlTail => {
+                self.chunk_index += 1;
+                let tail_len = self
+                    .control_tail
+                    .as_ref()
+                    .expect("control-tail phase has term")
+                    .segment_count();
+                if self.chunk_index == tail_len {
+                    self.chunk_index = 0;
+                    self.phase = if self.trace_token.is_some() {
+                        PreparedFramePhase::TraceToken
+                    } else if self.payload_version {
+                        PreparedFramePhase::PayloadVersion
+                    } else {
+                        PreparedFramePhase::Payload
+                    };
+                }
             }
             PreparedFramePhase::TraceToken => {
                 self.chunk_index += 1;
@@ -504,6 +655,12 @@ impl PreparedDistFrame {
     fn current_segment_len(&self) -> usize {
         match self.phase {
             PreparedFramePhase::Prefix => self.prefix.len(),
+            PreparedFramePhase::ControlTail => self
+                .control_tail
+                .as_ref()
+                .expect("control-tail phase has term")
+                .segment(self.chunk_index)
+                .len(),
             PreparedFramePhase::TraceToken => self
                 .trace_token
                 .as_ref()
@@ -542,7 +699,9 @@ impl<'a> Iterator for PreparedDistFrameChunks<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self.phase {
             PreparedFramePhase::Prefix => {
-                self.phase = if self.frame.trace_token.is_some() {
+                self.phase = if self.frame.control_tail.is_some() {
+                    PreparedFramePhase::ControlTail
+                } else if self.frame.trace_token.is_some() {
                     PreparedFramePhase::TraceToken
                 } else if self.frame.payload_version {
                     PreparedFramePhase::PayloadVersion
@@ -550,6 +709,27 @@ impl<'a> Iterator for PreparedDistFrameChunks<'a> {
                     PreparedFramePhase::Payload
                 };
                 Some(&self.frame.prefix[self.chunk_offset..])
+            }
+            PreparedFramePhase::ControlTail => {
+                let tail = self
+                    .frame
+                    .control_tail
+                    .as_ref()
+                    .expect("control-tail iterator phase has term");
+                let chunk = &tail.segment(self.chunk_index)[self.chunk_offset..];
+                self.chunk_index += 1;
+                self.chunk_offset = 0;
+                if self.chunk_index == tail.segment_count() {
+                    self.chunk_index = 0;
+                    self.phase = if self.frame.trace_token.is_some() {
+                        PreparedFramePhase::TraceToken
+                    } else if self.frame.payload_version {
+                        PreparedFramePhase::PayloadVersion
+                    } else {
+                        PreparedFramePhase::Payload
+                    };
+                }
+                Some(chunk)
             }
             PreparedFramePhase::TraceToken => {
                 let token = self
@@ -644,6 +824,7 @@ pub(crate) fn prepare_dist_send(
     Ok(PreparedDistFrame {
         owner,
         prefix,
+        control_tail: None,
         trace_token: send.trace_token,
         payload_version: !has_dist_header,
         message: send.message,
@@ -652,6 +833,109 @@ pub(crate) fn prepare_dist_send(
         chunk_offset: 0,
         remaining,
     })
+}
+
+#[allow(clippy::result_large_err)] // Exact source return must not allocate on rejection.
+pub(crate) fn prepare_dist_spawn_request(
+    flags: DFlags,
+    owner: Arc<PreparedFrameOwner>,
+    request: PreparedDistSpawnRequest,
+) -> Result<PreparedDistFrame, PreparedDistSpawnRequestFailure> {
+    if !flags.contains(DFlag::Spawn) {
+        return Err(PreparedDistSpawnRequestFailure {
+            kind: PreparedDistSpawnRequestFailureKind::FeatureNotNegotiated(DFlag::Spawn),
+            request,
+        });
+    }
+
+    let has_dist_header =
+        flags.contains(DFlag::DistHdrAtomCache) || flags.contains(DFlag::Fragments);
+    let control_len = spawn_control_prefix_len(&request);
+    let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
+    let payload_version_len = usize::from(!has_dist_header);
+    let Some(body_len) = dist_prefix_len
+        .checked_add(control_len)
+        .and_then(|len| len.checked_add(request.options.len()))
+        .and_then(|len| len.checked_add(payload_version_len))
+        .and_then(|len| len.checked_add(request.arguments.len()))
+        .and_then(|len| u32::try_from(len).ok())
+    else {
+        return Err(PreparedDistSpawnRequestFailure {
+            kind: PreparedDistSpawnRequestFailureKind::FrameTooLarge,
+            request,
+        });
+    };
+
+    let prefix_len = 4 + dist_prefix_len + control_len;
+    let mut prefix = Vec::new();
+    if prefix.try_reserve_exact(prefix_len).is_err() {
+        return Err(PreparedDistSpawnRequestFailure {
+            kind: PreparedDistSpawnRequestFailureKind::Allocation,
+            request,
+        });
+    }
+    prefix.extend_from_slice(&body_len.to_be_bytes());
+    if has_dist_header {
+        prefix.extend_from_slice(&[ETF_VERSION, TAG_DIST_HEADER, 0]);
+    } else {
+        prefix.extend_from_slice(&[TAG_PASSTHROUGH, ETF_VERSION]);
+    }
+    write_spawn_control_prefix(&request, &mut prefix);
+    debug_assert_eq!(prefix.len(), prefix_len);
+
+    let remaining = 4 + body_len as usize;
+    Ok(PreparedDistFrame {
+        owner,
+        prefix,
+        control_tail: Some(request.options),
+        trace_token: None,
+        payload_version: !has_dist_header,
+        message: request.arguments,
+        phase: PreparedFramePhase::Prefix,
+        chunk_index: 0,
+        chunk_offset: 0,
+        remaining,
+    })
+}
+
+fn spawn_control_prefix_len(request: &PreparedDistSpawnRequest) -> usize {
+    spawn_control_prefix_len_parts(
+        &request.request_id,
+        &request.from,
+        &request.group_leader,
+        &request.module,
+        &request.function,
+        request.arity,
+    )
+}
+
+fn spawn_control_prefix_len_parts(
+    request_id: &Ref,
+    from: &Pid,
+    group_leader: &Pid,
+    module: &Atom,
+    function: &Atom,
+    arity: u32,
+) -> usize {
+    2 + 2
+        + ref_encoded_len(request_id)
+        + pid_encoded_len(from)
+        + pid_encoded_len(group_leader)
+        + 2
+        + atom_encoded_len(module)
+        + atom_encoded_len(function)
+        + u32_encoded_len(arity)
+}
+
+fn write_spawn_control_prefix(request: &PreparedDistSpawnRequest, out: &mut Vec<u8>) {
+    out.extend_from_slice(&[TAG_SMALL_TUPLE_EXT, 6, TAG_SMALL_INTEGER_EXT, 29]);
+    write_ref(&request.request_id, out);
+    write_pid(&request.from, out);
+    write_pid(&request.group_leader, out);
+    out.extend_from_slice(&[TAG_SMALL_TUPLE_EXT, 3]);
+    write_atom(&request.module, out);
+    write_atom(&request.function, out);
+    write_u32(request.arity, out);
 }
 
 fn control_prefix_len(flags: DFlags, send: &PreparedDistSend) -> usize {
@@ -766,5 +1050,27 @@ fn write_ref(reference: &Ref, out: &mut Vec<u8>) {
     out.extend_from_slice(&reference.creation().to_be_bytes());
     for id in reference.ids() {
         out.extend_from_slice(&id.to_be_bytes());
+    }
+}
+
+fn u32_encoded_len(value: u32) -> usize {
+    if value <= u8::MAX as u32 {
+        2
+    } else if i32::try_from(value).is_ok() {
+        5
+    } else {
+        7
+    }
+}
+
+fn write_u32(value: u32, out: &mut Vec<u8>) {
+    if let Ok(value) = u8::try_from(value) {
+        out.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, value]);
+    } else if let Ok(value) = i32::try_from(value) {
+        out.push(TAG_INTEGER_EXT);
+        out.extend_from_slice(&value.to_be_bytes());
+    } else {
+        out.extend_from_slice(&[TAG_SMALL_BIG_EXT, 4, 0]);
+        out.extend_from_slice(&value.to_le_bytes());
     }
 }

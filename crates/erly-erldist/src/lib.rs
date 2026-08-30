@@ -150,7 +150,9 @@ pub use observer::TrafficObserver;
 pub use prepared::{
     PreencodedEtfTerm, PreencodedEtfTermRejection, PreencodedEtfTermRejectionKind,
     PreparedDistFrame, PreparedDistFrameChunks, PreparedDistSend, PreparedDistSendFailure,
-    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedFrameAdmissionFailure,
-    PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
+    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedDistSpawnRequest,
+    PreparedDistSpawnRequestFailure, PreparedDistSpawnRequestFailureKind,
+    PreparedFrameAdmissionFailure, PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
     WrappedPreencodedEtfTermRejection, prepared_dist_send_term_budget,
+    prepared_dist_spawn_request_term_budget,
 };
