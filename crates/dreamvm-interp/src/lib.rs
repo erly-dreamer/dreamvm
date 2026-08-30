@@ -8692,6 +8692,27 @@ impl dreamvm_error::ResumeRecipe for ModuleActivationRetryWake {
     }
 }
 
+/// Destination-scoped completion for one old-generation callable-admission
+/// retry. The wait itself owns no process term; after it resolves, the
+/// scheduler installs this recipe under the exact destination process before
+/// replaying the retained direct or higher-order call.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct CallableAdmissionRetryWake;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for CallableAdmissionRetryWake {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            let placeholder = builder.atom(erly_symbols::Atom::known("ok"))?;
+            builder.select_result(placeholder)
+        })
+    }
+}
+
 /// Opaque process half of one retained `code:load_binary/3` purge handshake.
 ///
 /// The code service retains the validated candidate and serialized operation
@@ -15426,12 +15447,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let caller = self.ho_caller_modules.last()?;
             self.dispatch_module = Some(caller.shared_execution_handle());
         }
-        Some(Box::pin(async move {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        return Some(Box::pin(async move {
             let _ = retry.wait().await;
             Ok(Term::atom(
                 erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"),
             ))
-        }))
+        }));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        return Some(Box::pin(async move {
+            let _ = retry.wait().await;
+            dreamvm_error::TrapCompletion::Resume(Box::new(CallableAdmissionRetryWake))
+        }));
     }
 
     fn restore_direct_callable_admission(&mut self) {
@@ -61404,9 +61431,10 @@ mod tests {
         (old, current, closure, activation, token)
     }
 
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     fn poll_callable_wait(
         future: &mut dreamvm_process::TrapFuture,
-    ) -> std::task::Poll<Result<Term, Exception>> {
+    ) -> std::task::Poll<dreamvm_error::TrapCompletion> {
         let waker = std::task::Waker::noop();
         std::future::Future::poll(future.as_mut(), &mut std::task::Context::from_waker(waker))
     }
@@ -61474,7 +61502,7 @@ mod tests {
             .expect("the exact pending attempt aborts");
         assert!(matches!(
             poll_callable_wait(&mut future),
-            std::task::Poll::Ready(Ok(_))
+            std::task::Poll::Ready(dreamvm_error::TrapCompletion::Resume(_))
         ));
 
         let old_scan = server
@@ -61593,7 +61621,7 @@ mod tests {
             .expect("the exact pending attempt aborts");
         assert!(matches!(
             poll_callable_wait(&mut future),
-            std::task::Poll::Ready(Ok(_))
+            std::task::Poll::Ready(dreamvm_error::TrapCompletion::Resume(_))
         ));
         let old_scan = server
             .lock()
@@ -61731,7 +61759,7 @@ mod tests {
             .expect("the exact overlapping purge completes");
         assert!(matches!(
             poll_callable_wait(&mut future),
-            std::task::Poll::Ready(Ok(_))
+            std::task::Poll::Ready(dreamvm_error::TrapCompletion::Resume(_))
         ));
 
         let mut dispatcher =
