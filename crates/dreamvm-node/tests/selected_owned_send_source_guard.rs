@@ -17,6 +17,13 @@ fn feature_body<'source>(manifest: &'source str, feature: &str) -> &'source str 
         .expect("feature body closes")
 }
 
+fn preceding_attributes<'source>(source: &'source str, item: &str) -> &'source str {
+    let item = source.find(item).expect("guard item marker");
+    let prefix = &source[..item];
+    let start = prefix.rfind("\n\n").map_or(0, |offset| offset + 2);
+    &source[start..item]
+}
+
 #[test]
 fn selected_node_closes_every_feature_split_composition_layer() {
     let node = include_str!("../Cargo.toml");
@@ -222,6 +229,10 @@ fn selected_node_has_no_direct_preencoded_transport_bypass() {
     let node = include_str!("../src/node.rs");
     assert!(!node.contains("pub async fn send_preencoded_owned("));
     assert!(!node.contains("pub async fn send_preencoded_alias_owned("));
+    assert!(
+        preceding_attributes(node, "pub async fn send_alias(")
+            .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+    );
     assert!(node.contains("pub(crate) fn prepare_selected_dist_send("));
     assert!(node.contains("pub(crate) fn commit_selected_dist_send<"));
 

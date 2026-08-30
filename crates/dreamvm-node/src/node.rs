@@ -4271,6 +4271,7 @@ impl DreamNode {
     /// does not parse as a node name, [`NodeCoordError::NoConnection`] if
     /// there is no established connection to that node, and
     /// [`NodeCoordError::Transport`] if the wire send itself fails.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_alias(
         &mut self,
         alias: DreamRef,
