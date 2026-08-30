@@ -35720,36 +35720,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(ctx) = self.proc_ctx.as_deref_mut() else {
             return Err(self.selected_module_info_badarg(arity));
         };
-        let module_raw = match ctx
-            .resident_ops
-            .exact_current_atom_registry_index(self.process.x_regs[0])
-        {
-            Ok(Some(raw)) => raw,
-            Ok(None) | Err(_) => return Err(self.selected_module_info_badarg(arity)),
-        };
-        let Some(module_name) = ctx.atom_table.by_raw_index(module_raw) else {
+        let Some(terms) = ctx.term_context else {
             return Err(self.selected_module_info_badarg(arity));
         };
-        let Ok(module_atom) = Atom::from_utf8(module_name.as_bytes()) else {
-            return Err(self.selected_module_info_badarg(arity));
-        };
-        let Some(module_index) = ctx.atom_table.by_name(&module_name) else {
+        let module_atom =
+            match with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                value.as_atom().map_err(|_| ())?.ok_or(())
+            }) {
+                Ok(atom) => atom,
+                Err(()) => return Err(self.selected_module_info_badarg(arity)),
+            };
+        let Some(module_index) = ctx.atom_table.by_name(module_atom.as_str()) else {
             return Err(self.selected_module_info_badarg(arity));
         };
         let key = if arity == 1 {
             ModuleInfoKey::All
         } else {
-            let key_raw = match ctx
-                .resident_ops
-                .exact_current_atom_registry_index(self.process.x_regs[1])
-            {
-                Ok(Some(raw)) => raw,
-                Ok(None) | Err(_) => return Err(self.selected_module_info_badarg(arity)),
-            };
-            let Some(key_name) = ctx.atom_table.by_raw_index(key_raw) else {
-                return Err(self.selected_module_info_badarg(arity));
-            };
-            match key_name.as_ref() {
+            let key_atom =
+                match with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+                    value.as_atom().map_err(|_| ())?.ok_or(())
+                }) {
+                    Ok(atom) => atom,
+                    Err(()) => return Err(self.selected_module_info_badarg(arity)),
+                };
+            match key_atom.as_str() {
                 "module" => ModuleInfoKey::Module,
                 "md5" => ModuleInfoKey::Md5,
                 "exports" => ModuleInfoKey::Exports,

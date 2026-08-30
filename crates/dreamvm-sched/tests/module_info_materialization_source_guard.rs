@@ -58,6 +58,37 @@ fn module_info_plan_pins_otp_order_and_complete_key_set() {
 }
 
 #[test]
+fn selected_module_info_admits_atoms_through_the_exact_process_term_context() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let start = interp
+        .find("fn try_intercept_selected_module_info(")
+        .expect("selected module-info dispatcher");
+    let end = interp[start..]
+        .find("\n    fn install_dynamic_apply_args(")
+        .map(|offset| start + offset)
+        .expect("end of selected module-info dispatcher");
+    let dispatcher = &interp[start..end];
+
+    assert!(dispatcher.contains("let Some(terms) = ctx.term_context"));
+    assert_eq!(
+        dispatcher.matches("with_selected_resident_term(").count(),
+        2
+    );
+    assert_eq!(dispatcher.matches("value.as_atom()").count(), 2);
+    assert!(dispatcher.contains("ctx.atom_table.by_name(module_atom.as_str())"));
+    assert!(dispatcher.contains("match key_atom.as_str()"));
+    assert!(!dispatcher.contains("resident_ops"));
+    assert!(!dispatcher.contains("exact_current_atom_registry_index"));
+    assert!(!dispatcher.contains("by_raw_index"));
+    assert!(!dispatcher.contains("Atom::from_utf8"));
+
+    assert!(dispatcher.contains(".module_table"));
+    assert!(dispatcher.contains("acquire_current_for_dispatch(&module_atom)"));
+    assert!(dispatcher.contains("ExecutionModuleOwner::activated(activated).dispatch_borrow()"));
+    assert!(dispatcher.contains("self.process.prepare_module_info("));
+}
+
+#[test]
 fn every_retrying_route_restores_pre_call_state() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
 
@@ -80,7 +111,7 @@ fn module_info_nifs_uses_the_retained_activated_generation_snapshot() {
     let activated = include_str!("../../dreamvm-code-server/src/activated_module.rs");
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
 
-    assert!(activated.contains("nifs: Vec<ActivatedNifDescriptor>"));
+    assert!(activated.contains("nifs: Box<[ActivatedNifDescriptor]>"));
     assert!(activated.contains("pub fn nif_descriptors"));
     assert!(interp.contains("owner.activated_module().nif_descriptors()"));
     assert!(interp.contains("ModuleInfoKey::Nifs => build_module_info_mfa_list"));
@@ -88,23 +119,16 @@ fn module_info_nifs_uses_the_retained_activated_generation_snapshot() {
 }
 
 #[test]
-fn transaction_failures_reenter_the_resident_exception_path() {
+fn module_info_failures_remain_typed_before_publication() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
     let kernel = include_str!("../src/process_kernel.rs");
     let run_loop = include_str!("../src/run_loop/mod.rs");
 
-    assert!(interp.contains("finish_resident_transaction_failure"));
     assert!(kernel.contains("install_running_resident_transaction_failure"));
     assert!(kernel.contains("ResidentExceptionInstallMetadata::resume_system_limit()"));
     assert!(kernel.contains("ResidentExceptionInstallMetadata::resume_emergency_nil()"));
-    assert_eq!(
-        run_loop
-            .matches("install_running_resident_transaction_failure")
-            .count(),
-        6,
-        "resident operand, SelectVal, PutRecord, module-info, exception install, and exception unwind share the terminal",
-    );
-    assert!(!run_loop.contains(
-        "break (\n                                    Err(InterpError::ModuleInfoMaterializationFailed"
-    ));
+    assert!(run_loop.contains("PendingResidentMaterialization::ModuleInfo(request)"));
+    assert!(run_loop.contains("install_running_module_info_materialization"));
+    assert!(run_loop.contains("InterpError::ModuleInfoMaterializationFailed(failure)"));
+    assert!(interp.contains("InterpError::ModuleInfoMaterializationFailed(_)"));
 }
