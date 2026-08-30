@@ -79,6 +79,12 @@ runnable process or pollable trap gives the peer read a short drain window. An
 idle scheduler keeps the full 50 ms window, capped by its nearest timer so
 earlier drive work cannot make a BEAM timeout late. Tick and dead-peer handling
 precede the bounded read in every case.
+
+The `term-heap-kernel-migration` build selects the same term authority through
+every feature-split node dependency, including the host runtime and its
+embedded VM facade. A selected node therefore cannot accidentally retain a
+default BIF dispatch table beside lexical provider registration.
+
 Both directions of the listen flag are applied. Clearing it drops the listener;
 setting it again re-binds the address the node was last told to serve. That
 re-bind takes a fresh identity incarnation, so it only proceeds while no peer

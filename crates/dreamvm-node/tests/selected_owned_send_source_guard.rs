@@ -7,6 +7,68 @@ fn between<'source>(source: &'source str, start: &str, end: &str) -> &'source st
     &tail[..end]
 }
 
+fn feature_body<'source>(manifest: &'source str, feature: &str) -> &'source str {
+    manifest
+        .split(&format!("{feature} = ["))
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing {feature} feature"))
+        .split(']')
+        .next()
+        .expect("feature body closes")
+}
+
+#[test]
+fn selected_node_closes_every_feature_split_composition_layer() {
+    let node = include_str!("../Cargo.toml");
+    assert!(node.contains(
+        "dreamvm-test = { path = \"../dreamvm-test\", default-features = false }"
+    ));
+    let node_selected = feature_body(node, "term-heap-kernel-migration");
+    for dependency in [
+        "dreamvm-bif-erlang",
+        "dreamvm-distribution",
+        "dreamvm-error",
+        "dreamvm-host-runtime",
+        "dreamvm-node-substrate",
+        "dreamvm-process",
+        "dreamvm-resources",
+        "dreamvm-sched",
+        "dreamvm-term",
+    ] {
+        assert!(
+            node_selected.contains(&format!("{dependency}/term-heap-kernel-migration")),
+            "selected node omits {dependency} feature forwarding"
+        );
+    }
+
+    let host = include_str!("../../dreamvm-host-runtime/Cargo.toml");
+    let host_selected = feature_body(host, "term-heap-kernel-migration");
+    for dependency in [
+        "dreamvm",
+        "dreamvm-bif-os-mon",
+        "dreamvm-bif-traits",
+        "dreamvm-code-server",
+        "dreamvm-distribution",
+        "dreamvm-etf",
+        "dreamvm-ets",
+        "dreamvm-fiber",
+        "dreamvm-logging",
+        "dreamvm-messaging",
+        "dreamvm-nif",
+        "dreamvm-node-substrate",
+        "dreamvm-process",
+        "dreamvm-resources",
+        "dreamvm-rust-process",
+        "dreamvm-sched",
+        "dreamvm-term",
+    ] {
+        assert!(
+            host_selected.contains(&format!("{dependency}/term-heap-kernel-migration")),
+            "selected host runtime omits {dependency} feature forwarding"
+        );
+    }
+}
+
 #[test]
 fn selected_send_retains_one_bounded_fifo_head_across_drive_calls() {
     let driver = include_str!("../src/driver.rs");

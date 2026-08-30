@@ -75,7 +75,11 @@ The optional `dreamvm` dependency has implicit defaults disabled. A composition
 root selects the facade's heap policy explicitly; enabling host-runtime's
 `beam` capability does not silently turn on the old arena. The ordinary CLI
 still selects its arena and JIT features explicitly, while the temporary safe
-term-kernel composition remains possible. See the
+term-kernel composition remains possible. Selecting
+`term-heap-kernel-migration` forwards that choice through every feature-split
+direct dependency, including the embedded `dreamvm` facade, so one host
+runtime cannot link default provider dispatch beside selected provider bodies.
+See the
 [term-heap kernel build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
 
 ## Runtime model

@@ -10,7 +10,11 @@ description = "Runtime coordination and process routing for Erlang distribution"
 default = []
 test-observability = ["dreamvm-process/test-observability"]
 term-heap-kernel-migration = [
+    "dreamvm-bif-erlang/term-heap-kernel-migration",
     "dreamvm-distribution/term-heap-kernel-migration",
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-host-runtime/term-heap-kernel-migration",
+    "dreamvm-node-substrate/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",
@@ -78,7 +82,7 @@ dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 # Hosts the OTP compiler for the custom epmd_module test. Compiler output is
 # setup here; callback dispatch and distribution behavior are the subject.
-dreamvm-test = { path = "../dreamvm-test" }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-nif = { path = "../dreamvm-nif" }
