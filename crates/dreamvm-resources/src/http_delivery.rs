@@ -40,8 +40,8 @@ use dreamvm_term::Term;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    BuiltTerm, ExecutionWord, PreparedTermBuildPlan, RegionSetTermBuildRejection, ResourceRef,
-    TermBuilder,
+    BuiltTerm, ExecutionWord, OwnedBinaryBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection,
+    ResourceRef, TermBuilder,
 };
 
 use crate::socket_delivery::SocketKind;
@@ -452,6 +452,78 @@ fn selected_http_payload<'build>(
         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
     }
     Ok(payload)
+}
+
+/// Prepare one selected active `http_bin` mailbox message.
+///
+/// Parsed bytes and the socket resource remain host-owned until this rootless
+/// plan enters the exact destination transaction. Unlike `http`, every string
+/// field is a binary, so the complete message has no incremental cons spine.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn prepare_selected_http_bin_message_plan(
+    parsed: &HttpParsed,
+    socket: &ResourceRef,
+    kind: SocketKind,
+) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+    let parsed = parsed.clone();
+    let socket = socket.clone();
+    PreparedTermBuildPlan::build(0, move |builder, roots| {
+        if !roots.is_empty() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(3)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let mut field = 0usize;
+        while let Some(bytes) = string_field(&parsed, field) {
+            fields.push(builder.binary(OwnedBinaryBytes::from_vec(bytes.to_vec()))?);
+            field = field
+                .checked_add(1)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        }
+        let payload = selected_http_payload(builder, &parsed, &fields)?;
+        let tag = selected_http_atom(
+            builder,
+            if matches!(kind, SocketKind::Ssl) {
+                "https"
+            } else {
+                "http"
+            },
+        )?;
+        let socket = builder.resource(socket)?;
+        let message = builder.tuple(&[tag, socket, payload])?;
+        builder.select_result(message)
+    })
+}
+
+/// Prepare the passive notification that immediately follows a numeric
+/// active-mode delivery when its counter reaches zero.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn prepare_selected_http_passive_plan(
+    socket: &ResourceRef,
+    kind: SocketKind,
+) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+    let socket = socket.clone();
+    PreparedTermBuildPlan::build(0, move |builder, roots| {
+        if !roots.is_empty() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let tag = selected_http_atom(
+            builder,
+            match kind {
+                SocketKind::Tcp => "tcp_passive",
+                SocketKind::Ssl => "ssl_passive",
+                SocketKind::Udp => "udp_passive",
+                SocketKind::Sctp => "sctp_passive",
+            },
+        )?;
+        let socket = builder.resource(socket)?;
+        let message = builder.tuple(&[tag, socket])?;
+        builder.select_result(message)
+    })
 }
 
 /// Selected active-HTTP owner continuation.

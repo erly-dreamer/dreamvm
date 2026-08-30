@@ -67,6 +67,32 @@ fn selected_builder_is_bounded_without_a_total_message_cap() {
 }
 
 #[test]
+fn selected_http_bin_uses_rootless_destination_builds() {
+    let http = include_str!("../../dreamvm-resources/src/http_delivery.rs");
+    let data = item(http, "pub fn prepare_selected_http_bin_message_plan(");
+    for required in [
+        "PreparedTermBuildPlan::build(0",
+        "builder.binary(OwnedBinaryBytes::from_vec",
+        "selected_http_payload",
+        "builder.resource(socket)",
+        "builder.select_result(message)",
+    ] {
+        assert!(data.contains(required), "missing http_bin law {required}");
+    }
+    for forbidden in ["Term::", "OffHeapTerm", "ExecutionWord"] {
+        assert!(
+            !data.contains(forbidden),
+            "http_bin plan regained forbidden authority {forbidden}",
+        );
+    }
+
+    let passive = item(http, "pub fn prepare_selected_http_passive_plan(");
+    assert!(passive.contains("PreparedTermBuildPlan::build(0"));
+    assert!(passive.contains("builder.resource(socket)"));
+    assert!(passive.contains("builder.select_result(message)"));
+}
+
+#[test]
 fn placeholder_and_partial_roots_survive_every_precommit_retry() {
     let process = include_str!("../../dreamvm-process/src/process.rs");
     let install = item(
@@ -162,11 +188,27 @@ fn one_service_driver_covers_beam_taskless_and_rust_host_owners() {
     let selected = ingress
         .find("install_selected_http_delivery")
         .expect("typed selected ingress is live");
+    let selected_binary = ingress
+        .find("prepare_selected_http_bin_message_plan")
+        .expect("typed selected http_bin ingress is live");
     let legacy = ingress
         .find("DeferredHttpMessageBuilder::new")
         .expect("default ingress remains available");
-    assert!(selected < legacy);
+    assert!(selected < selected_binary && selected_binary < legacy);
     assert!(ingress[..legacy].contains("term-heap-kernel-migration"));
+    let binary_ingress = &ingress[selected_binary..legacy];
+    let prepare_passive = binary_ingress
+        .find("prepare_selected_http_passive_plan")
+        .expect("the optional passive plan is prepared before publication");
+    let publish_data = binary_ingress
+        .find("publish_selected_message_build_plan(&owner, data")
+        .expect("data uses common destination publication");
+    let publish_passive = binary_ingress
+        .rfind("publish_selected_message_build_plan(&owner, passive")
+        .expect("passive uses common destination publication");
+    assert!(prepare_passive < publish_data && publish_data < publish_passive);
+    assert!(!binary_ingress.contains("message_term"));
+    assert!(!binary_ingress.contains("deliver_to_mailbox"));
 }
 
 #[test]
@@ -177,6 +219,7 @@ fn real_active_and_passive_http_oracle_remains_pinned() {
         "{packet, http}",
         "{packet, http_bin}",
         "{active, ActiveN}",
+        "http_bin_long_active_n",
         "tcp_passive",
         "lists:duplicate(1536, $x)",
         "lists:duplicate(1543, $v)",

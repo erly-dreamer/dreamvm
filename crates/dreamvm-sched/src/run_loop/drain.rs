@@ -10053,6 +10053,46 @@ impl Scheduler {
                 }
                 continue;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if let socket_delivery::SocketMessage::FramedHttp {
+                parsed,
+                binary: true,
+            } = &delivery.message
+            {
+                // `http_bin` has no unbounded cons spine, but it still enters
+                // through the same destination-owned selected publication as
+                // every other resident mailbox value. Prepare the optional
+                // passive notification before the data becomes visible, then
+                // defer the wake until the final adjacent publication.
+                let data =
+                    dreamvm_resources::http_delivery::prepare_selected_http_bin_message_plan(
+                        parsed,
+                        &delivery.socket,
+                        delivery.kind,
+                    )
+                    .expect("active http_bin data plan is allocation-complete");
+                let passive = delivery
+                    .emit_passive
+                    .then(|| {
+                        dreamvm_resources::http_delivery::prepare_selected_http_passive_plan(
+                            &delivery.socket,
+                            delivery.kind,
+                        )
+                    })
+                    .transpose()
+                    .expect("active http_bin passive plan is allocation-complete");
+                self.kernel
+                    .publish_selected_message_build_plan(&owner, data, passive.is_none())
+                    .expect("active http_bin data publishes under its destination owner");
+                if let Some(passive) = passive {
+                    self.kernel
+                        .publish_selected_message_build_plan(&owner, passive, true)
+                        .expect(
+                            "active http_bin passive notice follows its destination-owned data",
+                        );
+                }
+                continue;
+            }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             if let socket_delivery::SocketMessage::FramedHttp {
                 parsed,

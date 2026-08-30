@@ -48,7 +48,9 @@ main(_) ->
     LongReq = iolist_to_binary(["GET ", LongPath, " HTTP/1.1\r\n",
                                 "X-Long: ", LongValue, "\r\n\r\n"]),
     io:format("http_long_active_n=~w~n",
-              [collect_multi(L, Port, LongReq, 3)]),
+              [collect_multi(L, Port, http, LongReq, 3)]),
+    io:format("http_bin_long_active_n=~w~n",
+              [collect_multi(L, Port, http_bin, LongReq, 3)]),
     gen_tcp:close(L),
     halt(0).
 
@@ -77,7 +79,7 @@ recv_n(A, N, Acc) ->
     after 3000 -> lists:reverse(Acc)
     end.
 
-collect_multi(L, Port, Request, ActiveN) ->
+collect_multi(L, Port, Mode, Request, ActiveN) ->
     Parent = self(),
     spawn(fun() ->
         {ok, S} = gen_tcp:connect({127,0,0,1}, Port,
@@ -88,7 +90,7 @@ collect_multi(L, Port, Request, ActiveN) ->
         Parent ! sender_done
     end),
     {ok, A} = gen_tcp:accept(L, 3000),
-    ok = inet:setopts(A, [{packet, http}, {active, ActiveN}]),
+    ok = inet:setopts(A, [{packet, Mode}, {active, ActiveN}]),
     Events = recv_events(A, ActiveN + 1, []),
     receive sender_done -> ok after 3000 -> ok end,
     gen_tcp:close(A),
@@ -104,10 +106,13 @@ recv_events(A, N, Acc) ->
     end.
 
 summarize({http_request, Method, {abs_path, Path}, Version}) ->
-    {http_request, Method, length(Path), Version};
+    {http_request, Method, field_size(Path), Version};
 summarize({http_header, Num, Field, Reserved, Value}) ->
-    {http_header, Num, Field, length(Reserved), length(Value)};
+    {http_header, Num, Field, field_size(Reserved), field_size(Value)};
 summarize(Msg) -> Msg.
+
+field_size(Field) when is_binary(Field) -> byte_size(Field);
+field_size(Field) -> length(Field).
 "#;
 
 fn write_probe(name: &str, body: &str) -> TempFile {
@@ -166,8 +171,8 @@ fn active_http_delivery_matches_otp() {
     );
     assert_eq!(
         otp.len(),
-        5,
-        "expected 5 labelled lines from OTP, got:\n{otp_stdout}"
+        6,
+        "expected 6 labelled lines from OTP, got:\n{otp_stdout}"
     );
     assert_eq!(
         otp, dream,
