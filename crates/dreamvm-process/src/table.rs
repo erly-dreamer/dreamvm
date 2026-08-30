@@ -3430,6 +3430,50 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
+    /// Bind one allocation-complete process-monitor establishment signal.
+    ///
+    /// The caller prepares this route before the sender's monitor origin or
+    /// message becomes visible. Publication is therefore allocation-free and
+    /// the exact target route remains stable across the common send cutoff.
+    #[doc(hidden)]
+    pub fn prepare_process_monitor(
+        self,
+        ref_id: dreamvm_term::Ref,
+        by: dreamvm_term::Pid,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch =
+            crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::Monitor {
+                ref_id,
+                by,
+                registered_name: None,
+            })
+            .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
+    /// Bind one allocation-complete process-monitor teardown signal.
+    ///
+    /// Gen-call retains this batch beside its wait so timeout, reply, DOWN,
+    /// and send-abort cleanup never allocate or perform a second target read.
+    #[doc(hidden)]
+    pub fn prepare_process_demonitor(
+        self,
+        ref_id: dreamvm_term::Ref,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch =
+            crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::Demonitor {
+                ref_id,
+            })
+            .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Bind one default-false liveness reply to this stable caller route.
     #[doc(hidden)]
     pub fn prepare_process_liveness_reply(

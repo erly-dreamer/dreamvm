@@ -3503,6 +3503,13 @@ impl Scheduler {
                                         ),
                                     );
                                 }
+                                crate::task::PendingNativeFiberSendSuccess::Deliver(deliver) => {
+                                    active_kernel
+                                        .process_mut()
+                                        .set_fiber_park(dreamvm_process::FiberPark::Deliver(
+                                            deliver,
+                                        ));
+                                }
                                 crate::task::PendingNativeFiberSendSuccess::Wait { wait, park } => {
                                     assert!(
                                         task.pending_fiber_receive.replace(wait).is_none(),

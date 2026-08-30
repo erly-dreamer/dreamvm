@@ -7076,6 +7076,37 @@ impl Process {
             .try_reserve(1)
     }
 
+    /// Commit the already-reserved origin half of one selected PID monitor.
+    ///
+    /// The scheduler calls this only after the target monitor signal has won
+    /// its exact resident route admission. No allocation or target lookup is
+    /// permitted at this publication point.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_process_monitor_origin(&mut self, monitor_ref: DreamRef, target: Pid) {
+        let displaced = self
+            .rare_mut()
+            .monitors_out
+            .insert(monitor_ref, OutgoingMonitorTarget::Pid(target));
+        assert!(
+            displaced.is_none(),
+            "a fresh selected process monitor cannot displace an origin"
+        );
+    }
+
+    /// Remove one selected PID-monitor origin after its target cleanup commits.
+    ///
+    /// A missing reference is the ordinary dead-target and duplicate-cleanup
+    /// result. This terminal never materializes cold state or allocates.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_process_monitor_origin(
+        &mut self,
+        monitor_ref: &DreamRef,
+    ) -> Option<OutgoingMonitorTarget> {
+        self.rare_opt_mut()?.monitors_out.remove(monitor_ref)
+    }
+
     /// Reserve the target half of one selected process monitor.
     ///
     /// A registered-name monitor reserves both maps before its signal leaves

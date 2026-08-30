@@ -312,7 +312,6 @@ fn gen_call_monitor_and_wait_are_committed_at_the_send_publication_cutoff() {
     for required in [
         "build_running_native_send_source",
         "SelectedEncodeRecipe::try_from_borrowed",
-        "try_waiting_gen_call",
         "commit_running_selected_fiber_gen_call",
     ] {
         assert!(
@@ -325,6 +324,10 @@ fn gen_call_monitor_and_wait_are_committed_at_the_send_publication_cutoff() {
     for required in [
         "try_reserve_selected_process_monitor_origin",
         "try_reserve_selected_process_monitor_target",
+        "prepare_resident_delivery_route(&target)",
+        "prepare_process_monitor",
+        "prepare_process_demonitor",
+        "try_waiting_gen_call",
         "PendingResidentSend::native_with_completion",
     ] {
         assert!(
@@ -333,18 +336,18 @@ fn gen_call_monitor_and_wait_are_committed_at_the_send_publication_cutoff() {
         );
     }
     assert!(
-        position(prepare, "try_waiting_gen_call")
-            < position(prepare, "commit_running_selected_fiber_gen_call")
+        position(commit, "try_reserve_selected_process_monitor_origin")
+            < position(commit, "PendingResidentSend::native_with_completion")
     );
     assert!(
-        position(commit, "try_reserve_selected_process_monitor_origin")
+        position(commit, "try_waiting_gen_call")
             < position(commit, "PendingResidentSend::native_with_completion")
     );
 
     let settle = rust_item(&kernel, "fn finish_prepared_selected_send(");
     let monitor = position(
         settle,
-        "commit_selected_native_fiber_send_prepublication(&completion)",
+        "commit_selected_native_fiber_send_prepublication(&mut completion)",
     );
     let ordinary = position(settle, "for event in ordinary");
     let seq = position(settle, "if let Some(event) = seq_trace");
@@ -369,7 +372,102 @@ fn gen_call_reply_selection_precedes_trace_and_exact_removal() {
     assert!(select < trace && trace < remove && remove < resume);
     assert!(receive.contains("OwnedTermRoleSelectionRejection::Storage"));
     assert!(receive.contains("PendingResidentFiberReceive::Prepared"));
-    assert!(receive.contains("ResidentCallbackContext::demonitor"));
+    assert!(receive.contains("cleanup_selected_fiber_gen_call_monitor"));
+
+    let cleanup = rust_item(&kernel, "fn cleanup_selected_fiber_gen_call_monitor(");
+    assert!(cleanup.contains("ResidentCallbackContext::demonitor"));
+    assert!(cleanup.contains("commit_prepared_resident_signal_delivery"));
+    assert!(cleanup.contains("take_selected_process_monitor_origin"));
+}
+
+#[test]
+fn cross_home_gen_call_routes_monitor_and_cleanup_before_send_visibility() {
+    let root = workspace_root();
+    let process = read(root.join("crates/dreamvm-process/src/process.rs"));
+    let origin = rust_item(&process, "pub fn commit_selected_process_monitor_origin(");
+    assert!(origin.contains("monitors_out"));
+    assert!(origin.contains("OutgoingMonitorTarget::Pid(target)"));
+    assert!(!origin.contains("try_reserve"));
+    let take = rust_item(&process, "pub fn take_selected_process_monitor_origin(");
+    assert!(take.contains("rare_opt_mut()?"));
+    assert!(!take.contains("rare_mut()"));
+
+    let table = read(root.join("crates/dreamvm-process/src/table.rs"));
+    let monitor = rust_item(&table, "pub fn prepare_process_monitor(");
+    let demonitor = rust_item(&table, "pub fn prepare_process_demonitor(");
+    assert!(monitor.contains("Signal::Monitor"));
+    assert!(monitor.contains("PreparedResidentSignalBatch::try_identity"));
+    assert!(demonitor.contains("Signal::Demonitor"));
+    assert!(demonitor.contains("PreparedResidentSignalBatch::try_identity"));
+
+    let task = read(root.join("crates/dreamvm-sched/src/task.rs"));
+    let admission = rust_item(
+        &task,
+        "pub(crate) enum PendingResidentFiberMonitorAdmission",
+    );
+    for required in [
+        "Resident",
+        "Option<dreamvm_process::PreparedResidentSignalDelivery>",
+    ] {
+        assert!(
+            admission.contains(required),
+            "missing monitor role: {required}"
+        );
+    }
+    for forbidden in ["ExecutionWord", "Term", "ProcessTermContext", "RunLease"] {
+        assert!(
+            !admission.contains(forbidden),
+            "monitor admission retains forbidden authority: {forbidden}"
+        );
+    }
+
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let commit = rust_item(&kernel, "fn commit_running_selected_fiber_gen_call(");
+    let prepare_route = position(commit, "prepare_resident_delivery_route(&target)");
+    let prepare_monitor = position(commit, "prepare_process_monitor");
+    let prepare_demonitor = position(commit, "prepare_process_demonitor");
+    let send = position(commit, "PendingResidentSend::native_with_completion");
+    assert!(prepare_route < prepare_monitor);
+    assert!(prepare_monitor < prepare_demonitor);
+    assert!(prepare_demonitor < send);
+
+    let prepublish = rust_item(
+        &kernel,
+        "fn commit_selected_native_fiber_send_prepublication(",
+    );
+    let origin_commit = position(
+        prepublish,
+        "commit_selected_process_monitor_origin(reply_ref.clone(), target.clone())",
+    );
+    let monitor_publish = position(prepublish, "commit_prepared_resident_signal_delivery(");
+    assert!(origin_commit < monitor_publish);
+
+    let settle = rust_item(&kernel, "fn finish_prepared_selected_send(");
+    assert!(
+        position(
+            settle,
+            "commit_selected_native_fiber_send_prepublication(&mut completion)"
+        ) < position(settle, "for event in ordinary")
+    );
+    assert!(settle.contains("PendingNativeFiberSendSuccess::Deliver(deliver)"));
+
+    let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+    let ingress = rust_item(&drain, "fn apply_selected_fiber_gen_call(");
+    assert_eq!(
+        ingress
+            .matches("resident_is_alive_observed(&target)")
+            .count(),
+        3,
+        "PID, local name, and local NameOnNode accept observed local residents"
+    );
+    assert_eq!(
+        ingress
+            .matches("PendingResidentFiberGenCallTarget::Pid(target)")
+            .count(),
+        6,
+        "both current-home and cross-home local targets use the resident transaction"
+    );
+    assert!(ingress.contains("PendingResidentFiberGenCallTarget::RemoteName"));
 }
 
 #[test]

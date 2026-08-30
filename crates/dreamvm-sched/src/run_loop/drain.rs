@@ -9195,7 +9195,7 @@ impl Scheduler {
                 } else if self.kernel.resident_is_alive(&target) {
                     PendingResidentFiberGenCallTarget::Pid(target)
                 } else if self.kernel.resident_is_alive_observed(&target) {
-                    PendingResidentFiberGenCallTarget::Unsupported
+                    PendingResidentFiberGenCallTarget::Pid(target)
                 } else {
                     PendingResidentFiberGenCallTarget::Missing
                 }
@@ -9212,7 +9212,7 @@ impl Scheduler {
                     Some(RegName::Pid(target))
                         if self.kernel.resident_is_alive_observed(&target) =>
                     {
-                        PendingResidentFiberGenCallTarget::Unsupported
+                        PendingResidentFiberGenCallTarget::Pid(target)
                     }
                     _ => PendingResidentFiberGenCallTarget::Missing,
                 }
@@ -9231,7 +9231,7 @@ impl Scheduler {
                     Some(RegName::Pid(target))
                         if self.kernel.resident_is_alive_observed(&target) =>
                     {
-                        PendingResidentFiberGenCallTarget::Unsupported
+                        PendingResidentFiberGenCallTarget::Pid(target)
                     }
                     _ => PendingResidentFiberGenCallTarget::Missing,
                 }

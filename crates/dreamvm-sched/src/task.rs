@@ -86,12 +86,24 @@ pub(crate) enum PendingResidentFiberReceivePurpose {
     GenCall {
         reply_ref: dreamvm_term::Ref,
         server: dreamvm_process::FiberCallTarget,
+        monitor: PendingResidentFiberMonitorAdmission,
         reply_path: Box<[dreamvm_term::OwnedTermRolePath]>,
         down_path: Box<[dreamvm_term::OwnedTermRolePath]>,
     },
     GenCallReady {
         reply_ref: dreamvm_term::Ref,
         server: dreamvm_process::FiberCallTarget,
+        monitor: PendingResidentFiberMonitorAdmission,
+    },
+}
+
+/// Preallocated target-half authority for one selected fiber monitor.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentFiberMonitorAdmission {
+    Resident,
+    Routed {
+        monitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+        demonitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     },
 }
 
@@ -109,6 +121,7 @@ impl PendingResidentFiberReceive {
         reply_ref: dreamvm_term::Ref,
         server: dreamvm_process::FiberCallTarget,
         deadline_abs: Option<u64>,
+        monitor: PendingResidentFiberMonitorAdmission,
     ) -> Result<Self, ()> {
         fn one_path(
             path: dreamvm_term::OwnedTermRolePath,
@@ -144,6 +157,7 @@ impl PendingResidentFiberReceive {
             purpose: PendingResidentFiberReceivePurpose::GenCall {
                 reply_ref,
                 server,
+                monitor,
                 reply_path,
                 down_path,
             },
@@ -701,6 +715,7 @@ pub(crate) enum PendingResidentSendOutcome {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PendingNativeFiberSendSuccess {
     EffectDone,
+    Deliver(dreamvm_process::FiberDeliver),
     Wait {
         wait: PendingResidentFiberReceive,
         park: dreamvm_process::FiberPark,
