@@ -104,6 +104,15 @@ one detached value and returns only an opaque unpublished built result. All
 three terminals retain the admitted complete root inventory and report typed
 precommit or post-owner-swap failure rather than reopening heap authority.
 
+An off-VM channel alias has no process heap or resident root inventory. Its
+purpose-bound `ProcessHeap::build_off_vm_owned_plan` terminal therefore creates
+one temporary RegionSet, admits an exact empty root map, builds and detaches a
+zero-root semantic plan, and publishes only canonical `OwnedTerm` ownership.
+The temporary owner never escapes. The caller retains its higher-level recipe
+until success, so owner creation, plan qualification, capacity, and build
+rejection remain retryable. Detach or immutable publication follows the sole
+temporary-owner swap and is terminal rather than replayable.
+
 After a Rust-host terminal has deferred, its process heap is no longer the
 authority for a later terminal-producer panic. The purpose-bound
 `fanout_replacement_owner_exit_reason` boundary consumes that one sealed

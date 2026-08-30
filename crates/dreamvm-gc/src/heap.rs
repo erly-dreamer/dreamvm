@@ -243,6 +243,77 @@ mod guarded_owned_cohort_tests {
 }
 
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod off_vm_owned_plan_tests {
+    use core::convert::Infallible;
+
+    use dreamvm_term::{
+        PreparedTermBuildPlan, TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner,
+    };
+
+    use super::*;
+
+    fn lease() -> (VmIdentityRuntimeOwner, TermDomainOwner, SchedulerTermLease) {
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm);
+        let (owner, lease) = runtime
+            .claim_term_domain_owner()
+            .expect("one test runtime claims its term domain");
+        (runtime, owner, lease)
+    }
+
+    #[test]
+    fn zero_root_plan_publishes_only_canonical_owned_value() {
+        let (_runtime, _owner, lease) = lease();
+        let expected = dreamvm_term::atom_registry::intern("off_vm_owned_plan_ok")
+            .atom()
+            .clone();
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let result = builder.atom(expected.clone())?;
+            builder.select_result(result)
+        })
+        .expect("the zero-root atom plan is bounded");
+
+        let (owned, retirement_incident) =
+            ProcessHeap::build_off_vm_owned_plan(&lease, plan, |_| -> Result<_, Infallible> {
+                Ok(dreamvm_term::atom_registry::intern("off_vm_owned_plan_ok"))
+            })
+            .expect("the private empty owner builds and publishes once");
+
+        assert_eq!(owned.as_portable_atom(), Some(&expected));
+        assert!(!retirement_incident);
+    }
+
+    #[test]
+    fn local_root_plan_rejects_before_owner_commit() {
+        let (_runtime, _owner, lease) = lease();
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let result = builder.existing(
+                roots
+                    .get(0)
+                    .expect("the lexical plan owns its one local role"),
+            )?;
+            builder.select_result(result)
+        })
+        .expect("the lexical rooted plan is valid before destination admission");
+
+        let failure =
+            ProcessHeap::build_off_vm_owned_plan(&lease, plan, |_atom| -> Result<_, Infallible> {
+                unreachable!("the rooted rejection resolves no atoms")
+            })
+            .expect_err("an off-VM transaction cannot admit a local owner role");
+
+        assert!(matches!(
+            failure,
+            OffVmOwnedTermBuildFailure::Preparation(
+                ProcessRegionTermBuildPreparationFailure::Plan(_)
+            )
+        ));
+        assert!(!failure.is_postcommit());
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod replacement_owner_exit_fanout_tests {
     use core::num::NonZeroUsize;
 
@@ -309,7 +380,7 @@ use dreamvm_term::{
     RegionSetResidentListCell, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
     RegionSetTermRef, RegionSetTermRefRejection, SchedulerTermLease, SealedUniqueFragment,
     TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRootMap,
-    TermDomainClockRejection,
+    TermBuildRootMapRejection, TermDomainClockRejection,
 };
 
 /// Irreversible production RegionSet collection outcome.
@@ -387,6 +458,40 @@ pub enum ProcessDetachedTermBuildFailure {
     Build(RegionSetTermBuildRejection),
     /// The committed resident result could not enter detached ownership.
     Detach(RegionSetDetachedTermDetachRejection),
+}
+
+/// Why one zero-root off-VM build could not publish immutable ownership.
+///
+/// `Owner`, `RootMap`, `Preparation`, and `Build` precede the temporary owner
+/// swap, so the caller may retry from its retained semantic source. `Detach`
+/// and `Publication` follow that swap and are terminal. The temporary owner
+/// never contains caller roots or arbitrary resource hooks, and no owner,
+/// word, or root identity escapes this purpose transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum OffVmOwnedTermBuildFailure<ResolveError> {
+    /// A fresh private RegionSet owner could not be created.
+    Owner(RegionSetOwnerBuildRejection),
+    /// The exact empty root map could not be represented.
+    RootMap(TermBuildRootMapRejection),
+    /// Semantic qualification or empty-inventory preparation rejected.
+    Preparation(ProcessRegionTermBuildPreparationFailure<core::convert::Infallible, ResolveError>),
+    /// Construction rejected before the temporary owner swap.
+    Build(RegionSetTermBuildRejection),
+    /// The committed temporary result could not detach.
+    Detach(RegionSetDetachedTermDetachRejection),
+    /// The detached result could not publish immutable ownership.
+    Publication(OwnedTermPublicationRejection),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<ResolveError> OffVmOwnedTermBuildFailure<ResolveError> {
+    /// Whether retry would replay a committed temporary-owner transition.
+    #[must_use]
+    pub fn is_postcommit(&self) -> bool {
+        matches!(self, Self::Detach(_) | Self::Publication(_))
+    }
 }
 
 /// Why one recoverable owned-role build could not publish an immutable result.
@@ -4258,6 +4363,52 @@ impl Drop for ProcessHeap {
 }
 
 impl ProcessHeap {
+    /// Build one zero-root semantic plan for an off-VM selected destination.
+    ///
+    /// The temporary RegionSet and its empty root inventory remain private to
+    /// this call. Success returns only an immutable canonical owner plus the
+    /// contained retirement bit from the owner swap. The caller must retain
+    /// its higher-level semantic source until this function succeeds so every
+    /// precommit rejection can be retried without reconstructing a term.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed phase-aware rejection. A postcommit rejection must be
+    /// contained as terminal destination failure rather than retried.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn build_off_vm_owned_plan<ResolveError>(
+        lease: &SchedulerTermLease,
+        plan: PreparedTermBuildPlan,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+    ) -> Result<(OwnedTerm, bool), OffVmOwnedTermBuildFailure<ResolveError>> {
+        let mut heap =
+            Self::new_in_term_domain(lease).map_err(OffVmOwnedTermBuildFailure::Owner)?;
+        let root_map = TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+            .map_err(OffVmOwnedTermBuildFailure::RootMap)?;
+        let (detached, _objects, _words, retirement_incident) =
+            heap.with_term_scope(|mut scope| {
+                scope
+                    .prepare_term_build(lease, plan, root_map, resolve_atom, |_admission| {
+                        Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0))
+                    })
+                    .map_err(OffVmOwnedTermBuildFailure::Preparation)?
+                    .build_detached()
+                    .map_err(|failure| match failure {
+                        ProcessDetachedTermBuildFailure::Build(failure) => {
+                            OffVmOwnedTermBuildFailure::Build(failure)
+                        }
+                        ProcessDetachedTermBuildFailure::Detach(failure) => {
+                            OffVmOwnedTermBuildFailure::Detach(failure)
+                        }
+                    })
+            })?;
+        let owned = detached
+            .into_owned()
+            .map_err(OffVmOwnedTermBuildFailure::Publication)?;
+        Ok((owned, retirement_incident))
+    }
+
     /// Snapshot heap-only scalar state without exposing its owner.
     #[doc(hidden)]
     #[must_use]

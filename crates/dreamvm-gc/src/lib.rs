@@ -131,9 +131,9 @@ pub use heap::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use heap::{
-    OwnedTermFanout, OwnedTermFanoutIntoIter, ProcessBuiltTerm, ProcessBuiltTermCohort,
-    ProcessBuiltTermCohortIter, ProcessBuiltTupleProjectionRejection, ProcessDetachedIoReplyShape,
-    ProcessDetachedMessageRootBatch, ProcessDetachedTermBuildFailure,
+    OffVmOwnedTermBuildFailure, OwnedTermFanout, OwnedTermFanoutIntoIter, ProcessBuiltTerm,
+    ProcessBuiltTermCohort, ProcessBuiltTermCohortIter, ProcessBuiltTupleProjectionRejection,
+    ProcessDetachedIoReplyShape, ProcessDetachedMessageRootBatch, ProcessDetachedTermBuildFailure,
     ProcessDetachedTermDetachFailure, ProcessOwnedTermCohortDetachFailure,
     ProcessOwnedTermDetachFailure, ProcessOwnedTermFanoutDetachFailure,
     ProcessOwnedTupleElementDetachFailure, ProcessRecoverableOwnedTermBuildFailure,
