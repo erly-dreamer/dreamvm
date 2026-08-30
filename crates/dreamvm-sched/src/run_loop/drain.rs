@@ -7994,7 +7994,10 @@ impl Scheduler {
         if self
             .kernel
             .with_resident(pid, |process| {
-                matches!(process.fiber_park(), Some(FiberPark::RecvRefs))
+                matches!(
+                    process.fiber_park(),
+                    Some(FiberPark::RecvRefs | FiberPark::GenCall { .. })
+                )
             })
             .unwrap_or(false)
             && !self
@@ -8014,17 +8017,17 @@ impl Scheduler {
                     .kernel
                     .with_resident_mut(pid, dreamvm_process::Process::take_fiber_park)
                     .flatten();
-                if !matches!(parked, Some(FiberPark::RecvRefs)) {
-                    if let Err(incident) = std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| drop(resume)),
-                    ) {
+                if !matches!(
+                    parked,
+                    Some(FiberPark::RecvRefs | FiberPark::GenCall { .. })
+                ) {
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume)))
+                    {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
                     if self.take_pending_trap_for_terminal(pid) {
-                        self.finish_consumed_trap_terminal(
-                            pid,
-                            ResumeContextTerminal::Failed,
-                        );
+                        self.finish_consumed_trap_terminal(pid, ResumeContextTerminal::Failed);
                     }
                     return;
                 }
@@ -8226,100 +8229,112 @@ impl Scheduler {
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 {
-                // Reuse the mailbox-await machinery: its scan state lives on
-                // `mailbox_await`. The `{ok, Msg}` resolution wrapper is
-                // unwrapped here so the fiber's `recv_refs` verb delivers the
-                // bare reply its contract names.
-                let resolution = self.kernel.with_resident_mut(pid, |proc| {
-                    #[cfg(feature = "unsafe-arena")]
-                    // SAFETY: the parked process remains owner-held while its
-                    // mailbox-await state is resolved.
-                    let arena_guard = unsafe { proc.heap.install_arena() };
-                    let resolution = proc.resolve_mailbox_await();
-                    #[cfg(feature = "unsafe-arena")]
-                    drop(arena_guard);
-                    resolution
-                })?;
-                match resolution {
-                    Some(MailboxAwaitResolution::Matched {
-                        reply,
-                        message,
-                        token,
-                        ..
-                    }) => {
-                        self.kernel.with_resident_ops(|residents| {
-                            dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
-                                residents, &dream_pid, &message, token,
-                            );
-                        });
-                        Some(Resume::Message(unwrap_ok_reply(reply)))
+                    // Reuse the mailbox-await machinery: its scan state lives on
+                    // `mailbox_await`. The `{ok, Msg}` resolution wrapper is
+                    // unwrapped here so the fiber's `recv_refs` verb delivers the
+                    // bare reply its contract names.
+                    let resolution = self.kernel.with_resident_mut(pid, |proc| {
+                        #[cfg(feature = "unsafe-arena")]
+                        // SAFETY: the parked process remains owner-held while its
+                        // mailbox-await state is resolved.
+                        let arena_guard = unsafe { proc.heap.install_arena() };
+                        let resolution = proc.resolve_mailbox_await();
+                        #[cfg(feature = "unsafe-arena")]
+                        drop(arena_guard);
+                        resolution
+                    })?;
+                    match resolution {
+                        Some(MailboxAwaitResolution::Matched {
+                            reply,
+                            message,
+                            token,
+                            ..
+                        }) => {
+                            self.kernel.with_resident_ops(|residents| {
+                                dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
+                                    residents, &dream_pid, &message, token,
+                                );
+                            });
+                            Some(Resume::Message(unwrap_ok_reply(reply)))
+                        }
+                        Some(MailboxAwaitResolution::TimedOut { .. }) => Some(Resume::TimedOut),
+                        // StillWaiting (state re-installed by resolve) or a
+                        // self-healed empty state: re-park.
+                        _ => {
+                            self.kernel.with_resident_mut(pid, |proc| {
+                                proc.set_fiber_park(FiberPark::RecvRefs);
+                            })?;
+                            None
+                        }
                     }
-                    Some(MailboxAwaitResolution::TimedOut { .. }) => Some(Resume::TimedOut),
-                    // StillWaiting (state re-installed by resolve) or a
-                    // self-healed empty state: re-park.
-                    _ => {
-                        self.kernel.with_resident_mut(pid, |proc| {
-                            proc.set_fiber_park(FiberPark::RecvRefs);
-                        })?;
-                        None
-                    }
-                }
                 }
             }
             FiberPark::GenCall { reply_ref, server } => {
-                // Same selective reference wait as RecvRefs, but the matched
-                // term is a gen_call reply or a monitor DOWN (the poller armed
-                // the await on the single correlation ref at wire-out).
-                // Interpret it into a typed call outcome rather than delivering
-                // it bare.
-                let resolution = self.kernel.with_resident_mut(pid, |proc| {
-                    #[cfg(feature = "unsafe-arena")]
-                    // SAFETY: the parked process remains owner-held while its
-                    // mailbox-await state is resolved.
-                    let arena_guard = unsafe { proc.heap.install_arena() };
-                    let resolution = proc.resolve_mailbox_await();
-                    #[cfg(feature = "unsafe-arena")]
-                    drop(arena_guard);
-                    resolution
-                })?;
-                match resolution {
-                    Some(MailboxAwaitResolution::Matched {
-                        reply,
-                        message,
-                        token,
-                        ..
-                    }) => {
-                        self.kernel.with_resident_ops(|residents| {
-                            dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
-                                residents, &dream_pid, &message, token,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.set_fiber_park(FiberPark::GenCall { reply_ref, server });
+                    })?;
+                    None
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    // Same selective reference wait as RecvRefs, but the matched
+                    // term is a gen_call reply or a monitor DOWN (the poller armed
+                    // the await on the single correlation ref at wire-out).
+                    // Interpret it into a typed call outcome rather than delivering
+                    // it bare.
+                    let resolution = self.kernel.with_resident_mut(pid, |proc| {
+                        #[cfg(feature = "unsafe-arena")]
+                        // SAFETY: the parked process remains owner-held while its
+                        // mailbox-await state is resolved.
+                        let arena_guard = unsafe { proc.heap.install_arena() };
+                        let resolution = proc.resolve_mailbox_await();
+                        #[cfg(feature = "unsafe-arena")]
+                        drop(arena_guard);
+                        resolution
+                    })?;
+                    match resolution {
+                        Some(MailboxAwaitResolution::Matched {
+                            reply,
+                            message,
+                            token,
+                            ..
+                        }) => {
+                            self.kernel.with_resident_ops(|residents| {
+                                dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
+                                    residents, &dream_pid, &message, token,
+                                );
+                            });
+                            // OTP `gen:call` demonitors (with flush) once the reply
+                            // lands, so a long-lived calling fiber leaks no monitors
+                            // (and a racing DOWN is scrubbed). A `DOWN` match already
+                            // consumed the monitor, so the flush is a harmless no-op
+                            // there.
+                            let reply = unwrap_ok_reply(reply);
+                            let monitor_fired = is_gen_call_down(&reply);
+                            self.cleanup_fiber_gen_call_monitor(
+                                pid,
+                                &server,
+                                reply_ref,
+                                true,
+                                !monitor_fired,
                             );
-                        });
-                        // OTP `gen:call` demonitors (with flush) once the reply
-                        // lands, so a long-lived calling fiber leaks no monitors
-                        // (and a racing DOWN is scrubbed). A `DOWN` match already
-                        // consumed the monitor, so the flush is a harmless no-op
-                        // there.
-                        let reply = unwrap_ok_reply(reply);
-                        let monitor_fired = is_gen_call_down(&reply);
-                        self.cleanup_fiber_gen_call_monitor(
-                            pid,
-                            &server,
-                            reply_ref,
-                            true,
-                            !monitor_fired,
-                        );
-                        Some(gen_call_reply_outcome(reply))
-                    }
-                    Some(MailboxAwaitResolution::TimedOut { .. }) => {
-                        self.cleanup_fiber_gen_call_monitor(pid, &server, reply_ref, true, true);
-                        Some(Resume::TimedOut)
-                    }
-                    // Still waiting: re-park unchanged.
-                    _ => {
-                        self.kernel.with_resident_mut(pid, |proc| {
-                            proc.set_fiber_park(FiberPark::GenCall { reply_ref, server });
-                        })?;
-                        None
+                            Some(gen_call_reply_outcome(reply))
+                        }
+                        Some(MailboxAwaitResolution::TimedOut { .. }) => {
+                            self.cleanup_fiber_gen_call_monitor(
+                                pid, &server, reply_ref, true, true,
+                            );
+                            Some(Resume::TimedOut)
+                        }
+                        // Still waiting: re-park unchanged.
+                        _ => {
+                            self.kernel.with_resident_mut(pid, |proc| {
+                                proc.set_fiber_park(FiberPark::GenCall { reply_ref, server });
+                            })?;
+                            None
+                        }
                     }
                 }
             }
@@ -8559,26 +8574,26 @@ impl Scheduler {
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 {
-                // Arm the deadline timer (borrows the table) before the state
-                // write. On fire, `expire_timers` sets the state's `timed_out`
-                // flag, which `resolve_mailbox_await` reads on the next poll.
-                let deadline = super::absolute_deadline(now, deadline_ms);
-                let timeout_ref = deadline.and_then(|d| self.kernel.arm_await_timeout(pid, d));
-                if let Some(ms) = deadline_ms {
-                    self.schedule_timer_wake(ms);
-                }
-                self.kernel.with_resident_mut(pid, |proc| {
-                    let removals_snapshot = proc.inbox.removals();
-                    proc.mailbox_await = Some(Box::new(MailboxAwaitState {
-                        spec: MailboxAwait::new(refs, deadline_ms),
-                        watermark: 0,
-                        removals_snapshot,
-                        timed_out: false,
-                        timeout_ref,
-                    }));
-                    proc.trap_wants_mailbox = true;
-                    proc.set_fiber_park(FiberPark::RecvRefs);
-                });
+                    // Arm the deadline timer (borrows the table) before the state
+                    // write. On fire, `expire_timers` sets the state's `timed_out`
+                    // flag, which `resolve_mailbox_await` reads on the next poll.
+                    let deadline = super::absolute_deadline(now, deadline_ms);
+                    let timeout_ref = deadline.and_then(|d| self.kernel.arm_await_timeout(pid, d));
+                    if let Some(ms) = deadline_ms {
+                        self.schedule_timer_wake(ms);
+                    }
+                    self.kernel.with_resident_mut(pid, |proc| {
+                        let removals_snapshot = proc.inbox.removals();
+                        proc.mailbox_await = Some(Box::new(MailboxAwaitState {
+                            spec: MailboxAwait::new(refs, deadline_ms),
+                            watermark: 0,
+                            removals_snapshot,
+                            timed_out: false,
+                            timeout_ref,
+                        }));
+                        proc.trap_wants_mailbox = true;
+                        proc.set_fiber_park(FiberPark::RecvRefs);
+                    });
                 }
             }
             Desire::SelfPid => {
@@ -8832,7 +8847,12 @@ impl Scheduler {
                 server,
                 req,
                 deadline_ms,
-            } => self.apply_fiber_gen_call(pid, server, req, deadline_ms),
+            } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.apply_selected_fiber_gen_call(pid, server, req, deadline_ms);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                self.apply_fiber_gen_call(pid, server, req, deadline_ms);
+            }
             Desire::ResolveGenCall {
                 module,
                 name,
@@ -9098,6 +9118,7 @@ impl Scheduler {
     /// A server that cannot be monitored parks [`FiberDeliver::CallNoProc`]
     /// (resumes `CallFailed(noproc)`), never a hang. The reply / `DOWN` / deadline
     /// resolve through [`Self::resolve_fiber_wake`]'s `GenCall` arm.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_fiber_gen_call(
         &mut self,
         pid: &DreamPid,
@@ -9147,6 +9168,106 @@ impl Scheduler {
                 server,
             });
         });
+    }
+
+    /// Admit one selected local gen-call without exposing a mailbox or term
+    /// authority outside the active BEAM-fiber transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_selected_fiber_gen_call(
+        &mut self,
+        pid: &DreamPid,
+        server: dreamvm_messaging::Dest,
+        req: dreamvm_nif::SelectedEncodeRecipe,
+        deadline_ms: Option<u64>,
+    ) {
+        use crate::task::{
+            PendingResidentFiberGenCall, PendingResidentFiberGenCallTarget,
+            PendingResidentMaterialization,
+        };
+
+        let target = match server {
+            dreamvm_messaging::Dest::Pid(target) => {
+                if target
+                    .local_parts(self.kernel.state().identity_domain())
+                    .is_none()
+                {
+                    PendingResidentFiberGenCallTarget::Unsupported
+                } else if self.kernel.resident_is_alive(&target) {
+                    PendingResidentFiberGenCallTarget::Pid(target)
+                } else if self.kernel.resident_is_alive_observed(&target) {
+                    PendingResidentFiberGenCallTarget::Unsupported
+                } else {
+                    PendingResidentFiberGenCallTarget::Missing
+                }
+            }
+            dreamvm_messaging::Dest::Name(name) => {
+                match self
+                    .kernel
+                    .services
+                    .whereis_name(&AtomIndex::pack(name, 0, 0))
+                {
+                    Some(RegName::Pid(target)) if self.kernel.resident_is_alive(&target) => {
+                        PendingResidentFiberGenCallTarget::Pid(target)
+                    }
+                    Some(RegName::Pid(target))
+                        if self.kernel.resident_is_alive_observed(&target) =>
+                    {
+                        PendingResidentFiberGenCallTarget::Unsupported
+                    }
+                    _ => PendingResidentFiberGenCallTarget::Missing,
+                }
+            }
+            dreamvm_messaging::Dest::NameOnNode(name, node)
+                if self.kernel.services.is_local_node(node.atom()) =>
+            {
+                match self
+                    .kernel
+                    .services
+                    .whereis_name(&AtomIndex::pack(name, 0, 0))
+                {
+                    Some(RegName::Pid(target)) if self.kernel.resident_is_alive(&target) => {
+                        PendingResidentFiberGenCallTarget::Pid(target)
+                    }
+                    Some(RegName::Pid(target))
+                        if self.kernel.resident_is_alive_observed(&target) =>
+                    {
+                        PendingResidentFiberGenCallTarget::Unsupported
+                    }
+                    _ => PendingResidentFiberGenCallTarget::Missing,
+                }
+            }
+            dreamvm_messaging::Dest::NameOnNode(name, node) => {
+                PendingResidentFiberGenCallTarget::RemoteName { name, node }
+            }
+            dreamvm_messaging::Dest::Alias(_)
+            | dreamvm_messaging::Dest::Global(_)
+            | dreamvm_messaging::Dest::Via(_, _) => PendingResidentFiberGenCallTarget::Unsupported,
+        };
+        let reply_ref = self.kernel.state().mint_ref();
+        let deadline_abs = super::absolute_deadline(dreamvm_timer::now_ms(), deadline_ms);
+        if let Some(delay_ms) = deadline_ms {
+            self.schedule_timer_wake(delay_ms);
+        }
+        let pending = PendingResidentFiberGenCall::new(target, req, reply_ref, deadline_abs);
+        let installed = self.kernel.with_beam_task_mut(pid, |task| {
+            assert!(
+                task.pending_resident_materialization.is_none(),
+                "one parked fiber retains at most one gen-call transaction"
+            );
+            task.pending_resident_materialization =
+                Some(PendingResidentMaterialization::FiberGenCall(pending));
+        });
+        if installed.is_none() {
+            return;
+        }
+        self.kernel.with_resident_mut(pid, |process| {
+            process.status = ProcessStatus::Runnable;
+        });
+        let fiber = self
+            .kernel
+            .resident_pid(pid)
+            .expect("an admitted selected gen-call retains its fiber resident");
+        self.kernel.queue_wakeup(fiber);
     }
 
     /// The `multi_call` scatter: one gen_call wire-out per server, all watched

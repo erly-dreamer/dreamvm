@@ -123,6 +123,7 @@ impl Drop for ProcessCapacityReleaseWakeGuard {
 enum PendingResidentMaterializationAttempt {
     Installed,
     NativeFiber(crate::task::PendingNativeFiberSendSuccess),
+    FiberDeliver(dreamvm_process::FiberDeliver),
     ExceptionFrom(crate::task::CompletedResidentExceptionFromSequence),
     Retry(PendingResidentMaterialization),
     Fatal(InterpError),
@@ -3343,6 +3344,34 @@ impl Scheduler {
                                 }
                             }
                         }
+                        PendingResidentMaterialization::FiberGenCall(pending) => {
+                            match active_kernel.prepare_running_selected_fiber_gen_call(
+                                task,
+                                &mut heap_scope,
+                                pending,
+                            ) {
+                                crate::process_kernel::RunningResidentFiberGenCallSettlement::Send(
+                                    pending,
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::Send(pending),
+                                ),
+                                crate::process_kernel::RunningResidentFiberGenCallSettlement::Retry(
+                                    pending,
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::FiberGenCall(pending),
+                                ),
+                                crate::process_kernel::RunningResidentFiberGenCallSettlement::Failed(
+                                    deliver,
+                                ) => PendingResidentMaterializationAttempt::FiberDeliver(deliver),
+                                crate::process_kernel::RunningResidentFiberGenCallSettlement::Fatal => {
+                                    PendingResidentMaterializationAttempt::Fatal(
+                                        InterpError::SelectedSendFailed(
+                                            dreamvm_interp::SelectedSendFailure::Detach,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
                         PendingResidentMaterialization::Send(pending) => {
                             match active_kernel.settle_running_selected_send(
                                 task,
@@ -3453,7 +3482,34 @@ impl Scheduler {
                                         ),
                                     );
                                 }
+                                crate::task::PendingNativeFiberSendSuccess::Wait { wait, park } => {
+                                    assert!(
+                                        task.pending_fiber_receive.replace(wait).is_none(),
+                                        "one native fiber owns one selected receive wait"
+                                    );
+                                    active_kernel.process_mut().trap_wants_mailbox = true;
+                                    active_kernel.process_mut().set_fiber_park(park);
+                                }
                             }
+                            active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
+                            active_kernel.with_resident_ops(&mut heap_scope, |residents| {
+                                residents.publish_pending_trap(&erl_pid);
+                            });
+                            selected_native_fiber_wait = true;
+                            break (
+                                Err(InterpError::Yielded {
+                                    resume_ip: task.interp.ip,
+                                }),
+                                std::mem::take(slot.wakeups_scratch),
+                                std::mem::take(slot.signal_wakeups_scratch),
+                                std::mem::take(slot.deleted_modules_scratch),
+                                resume_start.map(|_| operand_materialization_elapsed),
+                            );
+                        }
+                        PendingResidentMaterializationAttempt::FiberDeliver(deliver) => {
+                            active_kernel
+                                .process_mut()
+                                .set_fiber_park(dreamvm_process::FiberPark::Deliver(deliver));
                             active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
                             active_kernel.with_resident_ops(&mut heap_scope, |residents| {
                                 residents.publish_pending_trap(&erl_pid);

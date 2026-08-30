@@ -256,6 +256,20 @@ enum RunningNativeEncodeBuild {
     Fatal,
 }
 
+/// One prepublication selected fiber gen-call preparation pass.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningResidentFiberGenCallSettlement {
+    /// The monitor and deadline are installed and the exact common send owns
+    /// the continuation.
+    Send(crate::task::PendingResidentSend),
+    /// No semantic mutation occurred and the exact source must retry.
+    Retry(crate::task::PendingResidentFiberGenCall),
+    /// The destination was not monitorable before any send became visible.
+    Failed(dreamvm_process::FiberDeliver),
+    /// Source preparation or containment failed before a send became visible.
+    Fatal,
+}
+
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl RunningNativeEncodeBuild {
     fn retry(
@@ -9835,6 +9849,248 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Prepare one local selected fiber gen-call through the common send.
+    ///
+    /// Request construction, reply-shape storage, monitor maps, and the
+    /// deadline are admitted before the monitor becomes visible. The common
+    /// send then retains the exact wait continuation through destination,
+    /// trace, and payload retries, and installs it only after payload commit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_running_selected_fiber_gen_call(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        pending: crate::task::PendingResidentFiberGenCall,
+    ) -> RunningResidentFiberGenCallSettlement {
+        use crate::task::{
+            PendingNativeResidentSendSource, PendingResidentFiberGenCall,
+            PendingResidentFiberGenCallSource, PendingResidentFiberGenCallTarget,
+            PendingResidentFiberReceive,
+        };
+        use dreamvm_process::{FiberCallTarget, FiberDeliver};
+
+        let (target, source, reply_ref, deadline_abs) = pending.into_parts();
+        let target = match target {
+            PendingResidentFiberGenCallTarget::Pid(target) => target,
+            PendingResidentFiberGenCallTarget::Missing => {
+                if let Some(incident) = retire_selected_send_values(source) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return RunningResidentFiberGenCallSettlement::Fatal;
+                }
+                return RunningResidentFiberGenCallSettlement::Failed(FiberDeliver::CallNoProc);
+            }
+            PendingResidentFiberGenCallTarget::Unsupported
+            | PendingResidentFiberGenCallTarget::RemoteName { .. } => {
+                if let Some(incident) = retire_selected_send_values(source) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return RunningResidentFiberGenCallSettlement::Fatal;
+                }
+                return RunningResidentFiberGenCallSettlement::Failed(FiberDeliver::CallUnroutable);
+            }
+        };
+        if target.local_parts(self.identity_domain()).is_none()
+            || !ResidentCallbackContext::is_alive(&self.context, &target)
+        {
+            if let Some(incident) = retire_selected_send_values(source) {
+                crate::host_attachment::retire_panic_contained(incident);
+                return RunningResidentFiberGenCallSettlement::Fatal;
+            }
+            return RunningResidentFiberGenCallSettlement::Failed(FiberDeliver::CallNoProc);
+        }
+
+        let source = match source {
+            PendingResidentFiberGenCallSource::Request(source) => {
+                match self.build_running_native_send_source(task, heap_scope, source) {
+                    RunningNativeEncodeBuild::Ready {
+                        source,
+                        retirement_incident: false,
+                    } => source,
+                    RunningNativeEncodeBuild::Ready {
+                        source,
+                        retirement_incident: true,
+                    } => {
+                        if let Some(incident) = retire_selected_send_values(source) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        return RunningResidentFiberGenCallSettlement::Fatal;
+                    }
+                    RunningNativeEncodeBuild::Retry(source) => {
+                        return RunningResidentFiberGenCallSettlement::Retry(
+                            PendingResidentFiberGenCall::from_parts(
+                                PendingResidentFiberGenCallTarget::Pid(target),
+                                PendingResidentFiberGenCallSource::Request(source),
+                                reply_ref,
+                                deadline_abs,
+                            ),
+                        );
+                    }
+                    RunningNativeEncodeBuild::Fatal => {
+                        return RunningResidentFiberGenCallSettlement::Fatal;
+                    }
+                }
+            }
+            PendingResidentFiberGenCallSource::Envelope(envelope) => {
+                let wait = match PendingResidentFiberReceive::try_waiting_gen_call(
+                    reply_ref.clone(),
+                    FiberCallTarget::Pid(target.clone()),
+                    deadline_abs,
+                ) {
+                    Ok(wait) => wait,
+                    Err(()) => {
+                        return RunningResidentFiberGenCallSettlement::Retry(
+                            PendingResidentFiberGenCall::from_parts(
+                                PendingResidentFiberGenCallTarget::Pid(target),
+                                PendingResidentFiberGenCallSource::Envelope(envelope),
+                                reply_ref,
+                                deadline_abs,
+                            ),
+                        );
+                    }
+                };
+                return self.commit_running_selected_fiber_gen_call(
+                    target,
+                    reply_ref,
+                    deadline_abs,
+                    envelope,
+                    wait,
+                );
+            }
+        };
+
+        let caller = self.process().pid.clone();
+        let encoded = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&(
+            erly_symbols::Atom::known("$gen_call"),
+            (caller, reply_ref.clone()),
+            &source,
+        ));
+        let envelope = match encoded {
+            Ok(envelope) => envelope,
+            Err(failure) => {
+                let (roles, rejection, incident) = failure.into_parts();
+                let retirement_incident = retire_selected_send_values(roles);
+                let had_incident = incident.is_some();
+                let had_retirement_incident = retirement_incident.is_some();
+                if let Some(incident) = incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                if let Some(incident) = retirement_incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                if rejection.is_some_and(|rejection| {
+                    matches!(rejection, dreamvm_nif::SelectedEncodeRejection::Storage)
+                }) && !had_incident
+                    && !had_retirement_incident
+                {
+                    return RunningResidentFiberGenCallSettlement::Retry(
+                        PendingResidentFiberGenCall::from_parts(
+                            PendingResidentFiberGenCallTarget::Pid(target),
+                            PendingResidentFiberGenCallSource::Request(
+                                PendingNativeResidentSendSource::Owned(source),
+                            ),
+                            reply_ref,
+                            deadline_abs,
+                        ),
+                    );
+                }
+                if let Some(incident) = retire_selected_send_values(source) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return RunningResidentFiberGenCallSettlement::Fatal;
+            }
+        };
+        if let Some(incident) = retire_selected_send_values(source) {
+            crate::host_attachment::retire_panic_contained(incident);
+            if let Some(later) = retire_selected_send_values(envelope) {
+                crate::host_attachment::retire_panic_contained(later);
+            }
+            return RunningResidentFiberGenCallSettlement::Fatal;
+        }
+        let wait = match PendingResidentFiberReceive::try_waiting_gen_call(
+            reply_ref.clone(),
+            FiberCallTarget::Pid(target.clone()),
+            deadline_abs,
+        ) {
+            Ok(wait) => wait,
+            Err(()) => {
+                return RunningResidentFiberGenCallSettlement::Retry(
+                    PendingResidentFiberGenCall::from_parts(
+                        PendingResidentFiberGenCallTarget::Pid(target),
+                        PendingResidentFiberGenCallSource::Envelope(envelope),
+                        reply_ref,
+                        deadline_abs,
+                    ),
+                );
+            }
+        };
+        self.commit_running_selected_fiber_gen_call(target, reply_ref, deadline_abs, envelope, wait)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_running_selected_fiber_gen_call(
+        &mut self,
+        target: DreamPid,
+        reply_ref: DreamRef,
+        deadline_abs: Option<u64>,
+        envelope: dreamvm_nif::SelectedEncodeRecipe,
+        wait: crate::task::PendingResidentFiberReceive,
+    ) -> RunningResidentFiberGenCallSettlement {
+        use crate::task::{
+            PendingNativeFiberSendContinuation, PendingResidentFiberGenCall,
+            PendingResidentFiberGenCallSource, PendingResidentFiberGenCallTarget,
+            PendingResidentSend,
+        };
+        use dreamvm_process::{FiberCallTarget, FiberDeliver, FiberPark};
+
+        if self
+            .process_mut()
+            .try_reserve_selected_process_monitor_origin()
+            .is_err()
+        {
+            return RunningResidentFiberGenCallSettlement::Retry(
+                PendingResidentFiberGenCall::from_parts(
+                    PendingResidentFiberGenCallTarget::Pid(target),
+                    PendingResidentFiberGenCallSource::Envelope(envelope),
+                    reply_ref,
+                    deadline_abs,
+                ),
+            );
+        }
+        let target_reservation = self.context.write_process(&target, |process| {
+            process.map(|process| process.try_reserve_selected_process_monitor_target(false))
+        });
+        match target_reservation {
+            Some(Ok(())) => {}
+            Some(Err(_)) => {
+                return RunningResidentFiberGenCallSettlement::Retry(
+                    PendingResidentFiberGenCall::from_parts(
+                        PendingResidentFiberGenCallTarget::Pid(target),
+                        PendingResidentFiberGenCallSource::Envelope(envelope),
+                        reply_ref,
+                        deadline_abs,
+                    ),
+                );
+            }
+            None => {
+                if let Some(incident) = retire_selected_send_values(envelope) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return RunningResidentFiberGenCallSettlement::Fatal;
+                }
+                return RunningResidentFiberGenCallSettlement::Failed(FiberDeliver::CallNoProc);
+            }
+        }
+
+        let server = FiberCallTarget::Pid(target.clone());
+        let park = FiberPark::GenCall {
+            reply_ref: reply_ref.clone(),
+            server,
+        };
+        RunningResidentFiberGenCallSettlement::Send(PendingResidentSend::native_with_completion(
+            target,
+            envelope,
+            PendingNativeFiberSendContinuation::GenCall { wait, park },
+        ))
+    }
+
     /// Resolve and reserve one selected send destination before source build.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_send_destination(
@@ -10971,7 +11227,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let provider_generation = match self.vm_registries.as_deref() {
             Some(vm) => dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm),
             None => {
-                let failure = Self::abort_selected_send_completion(
+                let failure = self.abort_selected_send_completion(
                     task,
                     &completion,
                     Failure::ProgramGeneration,
@@ -10981,7 +11237,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         if provider_generation != expected_provider_generation {
             let failure =
-                Self::abort_selected_send_completion(task, &completion, Failure::ProgramGeneration);
+                self.abort_selected_send_completion(task, &completion, Failure::ProgramGeneration);
             return RunningResidentSendSettlement::Fatal(failure);
         }
         if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
@@ -10989,7 +11245,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .interp
                 .validate_selected_send_provider(request, provider_generation)
         {
-            let failure = Self::abort_selected_send_completion(task, &completion, failure);
+            let failure = self.abort_selected_send_completion(task, &completion, failure);
+            return RunningResidentSendSettlement::Fatal(failure);
+        }
+        if let Err(failure) = self.commit_selected_native_fiber_send_prepublication(&completion) {
             return RunningResidentSendSettlement::Fatal(failure);
         }
 
@@ -11007,7 +11266,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ) {
                 crate::host_attachment::retire_panic_contained(incident);
                 let failure =
-                    Self::abort_selected_send_completion(task, &completion, Failure::Publication);
+                    self.abort_selected_send_completion(task, &completion, Failure::Publication);
                 return RunningResidentSendSettlement::Fatal(failure);
             }
         }
@@ -11027,7 +11286,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             {
                 crate::host_attachment::retire_panic_contained(incident);
                 let failure =
-                    Self::abort_selected_send_completion(task, &completion, Failure::Publication);
+                    self.abort_selected_send_completion(task, &completion, Failure::Publication);
                 return RunningResidentSendSettlement::Fatal(failure);
             }
         }
@@ -11038,7 +11297,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     delivery,
                 ) {
                     crate::host_attachment::retire_panic_contained(incident);
-                    let failure = Self::abort_selected_send_completion(
+                    let failure = self.abort_selected_send_completion(
                         task,
                         &completion,
                         Failure::Publication,
@@ -11081,6 +11340,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     crate::task::PendingNativeFiberSendContinuation::EffectDone => {
                         crate::task::PendingNativeFiberSendSuccess::EffectDone
                     }
+                    crate::task::PendingNativeFiberSendContinuation::GenCall { wait, park } => {
+                        crate::task::PendingNativeFiberSendSuccess::Wait { wait, park }
+                    }
                 };
                 RunningResidentSendSettlement::Installed(
                     crate::task::PendingResidentSendOutcome::NativeFiber(outcome),
@@ -11095,7 +11357,65 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_selected_native_fiber_send_prepublication(
+        &mut self,
+        completion: &crate::task::PendingResidentSendCompletion,
+    ) -> Result<(), dreamvm_interp::SelectedSendFailure> {
+        use crate::task::{
+            PendingNativeFiberSendContinuation, PendingResidentFiberReceive,
+            PendingResidentFiberReceivePurpose, PendingResidentSendCompletion,
+        };
+        use dreamvm_interp::SelectedSendFailure as Failure;
+
+        let PendingResidentSendCompletion::NativeFiber(
+            PendingNativeFiberSendContinuation::GenCall { wait, .. },
+        ) = completion
+        else {
+            return Ok(());
+        };
+        let PendingResidentFiberReceive::Waiting {
+            deadline_abs,
+            purpose:
+                PendingResidentFiberReceivePurpose::GenCall {
+                    reply_ref, server, ..
+                },
+            ..
+        } = wait
+        else {
+            return Err(Failure::StaleRequest);
+        };
+        let observer = self.process().pid.clone();
+        if let Some(deadline) = deadline_abs {
+            let timer = dreamvm_process::ResidentOwner::arm_fiber_wake(
+                &mut self.context,
+                &observer,
+                *deadline,
+            );
+            if timer.is_none() {
+                return Err(Failure::StaleRequest);
+            }
+        }
+        let target = server.monitor_pid();
+        if ResidentCallbackContext::monitor(
+            &mut self.context,
+            &observer,
+            &target,
+            reply_ref.clone(),
+            None,
+        )
+        .is_none()
+        {
+            if let Some(timer) = self.process_mut().take_fiber_wake_timer() {
+                self.context.state.cancel_receive_timer_ref(&timer);
+            }
+            return Err(Failure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn abort_selected_send_completion(
+        &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         completion: &crate::task::PendingResidentSendCompletion,
         failure: dreamvm_interp::SelectedSendFailure,
@@ -11106,7 +11426,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .abort_selected_send(request)
                 .err()
                 .unwrap_or(failure),
-            crate::task::PendingResidentSendCompletion::NativeFiber(_) => failure,
+            crate::task::PendingResidentSendCompletion::NativeFiber(completion) => {
+                if let crate::task::PendingNativeFiberSendContinuation::GenCall { wait, .. } =
+                    completion
+                    && let crate::task::PendingResidentFiberReceive::Waiting {
+                        purpose:
+                            crate::task::PendingResidentFiberReceivePurpose::GenCall {
+                                reply_ref,
+                                server,
+                                ..
+                            },
+                        ..
+                    } = wait
+                {
+                    if let Some(timer) = self.process_mut().take_fiber_wake_timer() {
+                        self.context.state.cancel_receive_timer_ref(&timer);
+                    }
+                    let observer = self.process().pid.clone();
+                    let target = server.monitor_pid();
+                    let _ = ResidentCallbackContext::demonitor(
+                        &mut self.context,
+                        &observer,
+                        &target,
+                        &dreamvm_process::MonitorRef(reply_ref.clone()),
+                        true,
+                    );
+                }
+                failure
+            }
             crate::task::PendingResidentSendCompletion::RustHost => failure,
         }
     }
@@ -11288,7 +11635,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) -> SelectedFiberReceiveDrive {
         use crate::task::{
             PendingFiberReceiveMessage, PendingFiberReceiveResume, PendingResidentFiberReceive,
-            PendingResidentReceiveTrace,
+            PendingResidentFiberReceivePurpose, PendingResidentReceiveTrace,
         };
         use dreamvm_process::ResidentFiberReceivePreparation as Preparation;
 
@@ -11296,18 +11643,37 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return SelectedFiberReceiveDrive::Absent;
         };
         let pid = self.process().pid.clone();
-        let (removal, message, trace, watched_index, kind) = match pending {
+        let (removal, message, trace, watched_index, kind, purpose) = match pending {
             PendingResidentFiberReceive::Ready { resume } => {
                 self.complete_receive_removal_service();
                 return SelectedFiberReceiveDrive::Ready { resume };
             }
-            PendingResidentFiberReceive::Waiting { refs, deadline_abs } => {
+            PendingResidentFiberReceive::Waiting {
+                refs,
+                deadline_abs,
+                purpose,
+            } => {
                 if deadline_abs.is_some_and(|deadline| now_ms >= deadline) {
                     let timer = self.process_mut().take_fiber_wake_timer();
                     if let Some(timer) = timer {
                         self.with_resident_ops(heap_scope, |residents| {
                             residents.cancel_receive_timer_ref(&timer);
                         });
+                    }
+                    if let PendingResidentFiberReceivePurpose::GenCall {
+                        reply_ref, server, ..
+                    }
+                    | PendingResidentFiberReceivePurpose::GenCallReady { reply_ref, server } =
+                        &purpose
+                    {
+                        let target = server.monitor_pid();
+                        let _ = ResidentCallbackContext::demonitor(
+                            &mut self.context,
+                            &pid,
+                            &target,
+                            &dreamvm_process::MonitorRef(reply_ref.clone()),
+                            true,
+                        );
                     }
                     self.process_mut().trap_wants_mailbox = false;
                     task.pending_fiber_receive = Some(PendingResidentFiberReceive::Ready {
@@ -11342,8 +11708,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(Err(
                         dreamvm_process::ResidentFiberReceivePreparationFailure::ColdState(_),
                     )) => {
-                        task.pending_fiber_receive =
-                            Some(PendingResidentFiberReceive::Waiting { refs, deadline_abs });
+                        task.pending_fiber_receive = Some(PendingResidentFiberReceive::Waiting {
+                            refs,
+                            deadline_abs,
+                            purpose,
+                        });
                         return SelectedFiberReceiveDrive::Retry { attempt: 1 };
                     }
                     Ok(Err(
@@ -11359,14 +11728,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 match prepared {
                     Preparation::Empty => {
-                        task.pending_fiber_receive =
-                            Some(PendingResidentFiberReceive::Waiting { refs, deadline_abs });
+                        task.pending_fiber_receive = Some(PendingResidentFiberReceive::Waiting {
+                            refs,
+                            deadline_abs,
+                            purpose,
+                        });
                         self.complete_receive_removal_service();
                         return SelectedFiberReceiveDrive::Parked;
                     }
                     Preparation::Advanced => {
-                        task.pending_fiber_receive =
-                            Some(PendingResidentFiberReceive::Waiting { refs, deadline_abs });
+                        task.pending_fiber_receive = Some(PendingResidentFiberReceive::Waiting {
+                            refs,
+                            deadline_abs,
+                            purpose,
+                        });
                         return SelectedFiberReceiveDrive::Retry { attempt: 0 };
                     }
                     Preparation::Matched {
@@ -11391,7 +11766,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 PendingResidentReceiveTrace::new(tracer, recipe)
                             })
                         });
-                        (removal, message, trace, watched_index, kind)
+                        (removal, message, trace, watched_index, kind, purpose)
                     }
                 }
             }
@@ -11401,7 +11776,101 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 trace,
                 watched_index,
                 kind,
-            } => (removal, message, trace, watched_index, kind),
+                purpose,
+            } => (removal, message, trace, watched_index, kind, purpose),
+        };
+
+        let (message, purpose) = match purpose {
+            PendingResidentFiberReceivePurpose::Message => {
+                (message, PendingResidentFiberReceivePurpose::Message)
+            }
+            PendingResidentFiberReceivePurpose::GenCallReady { reply_ref, server } => (
+                message,
+                PendingResidentFiberReceivePurpose::GenCallReady { reply_ref, server },
+            ),
+            PendingResidentFiberReceivePurpose::GenCall {
+                reply_ref,
+                server,
+                reply_path,
+                down_path,
+            } => {
+                if watched_index != 0 {
+                    self.complete_receive_removal_service();
+                    return SelectedFiberReceiveDrive::Fatal { incident: None };
+                }
+                if kind == dreamvm_process::ResidentFiberReceiveMatchKind::Other {
+                    (
+                        message,
+                        PendingResidentFiberReceivePurpose::GenCallReady { reply_ref, server },
+                    )
+                } else {
+                    let (selected_path, other_path, selecting_reply) = match kind {
+                        dreamvm_process::ResidentFiberReceiveMatchKind::Reply => {
+                            (reply_path, down_path, true)
+                        }
+                        dreamvm_process::ResidentFiberReceiveMatchKind::Down => {
+                            (down_path, reply_path, false)
+                        }
+                        dreamvm_process::ResidentFiberReceiveMatchKind::Other => unreachable!(),
+                    };
+                    let source = message.into_inner();
+                    match source.select_same_backing_roles(selected_path) {
+                        Ok(selection) => {
+                            let mut roles = selection.into_roles();
+                            let selected = roles
+                                .pop()
+                                .expect("one gen-call path selects one exact payload role");
+                            debug_assert!(roles.is_empty());
+                            (
+                                PendingFiberReceiveMessage::new(selected),
+                                PendingResidentFiberReceivePurpose::GenCallReady {
+                                    reply_ref,
+                                    server,
+                                },
+                            )
+                        }
+                        Err(failure)
+                            if failure.rejection
+                                == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+                        {
+                            let purpose = if selecting_reply {
+                                PendingResidentFiberReceivePurpose::GenCall {
+                                    reply_ref,
+                                    server,
+                                    reply_path: failure.paths,
+                                    down_path: other_path,
+                                }
+                            } else {
+                                PendingResidentFiberReceivePurpose::GenCall {
+                                    reply_ref,
+                                    server,
+                                    reply_path: other_path,
+                                    down_path: failure.paths,
+                                }
+                            };
+                            task.pending_fiber_receive =
+                                Some(PendingResidentFiberReceive::Prepared {
+                                    removal,
+                                    message: PendingFiberReceiveMessage::new(failure.source),
+                                    trace,
+                                    watched_index,
+                                    kind,
+                                    purpose,
+                                });
+                            return SelectedFiberReceiveDrive::Retry { attempt: 1 };
+                        }
+                        Err(failure) => {
+                            let incident =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    drop(failure)
+                                }))
+                                .err();
+                            self.complete_receive_removal_service();
+                            return SelectedFiberReceiveDrive::Fatal { incident };
+                        }
+                    }
+                }
+            }
         };
 
         let mut publication_incident = None;
@@ -11421,6 +11890,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         trace: Some(PendingResidentReceiveTrace::new(tracer, recipe)),
                         watched_index,
                         kind,
+                        purpose,
                     });
                     return SelectedFiberReceiveDrive::Retry { attempt: 1 };
                 }
@@ -11438,6 +11908,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             )),
                             watched_index,
                             kind,
+                            purpose,
                         });
                         return SelectedFiberReceiveDrive::Retry { attempt: 1 };
                     }
@@ -11457,12 +11928,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         });
         self.process_mut().trap_wants_mailbox = false;
-        let resume = match kind {
-            dreamvm_process::ResidentFiberReceiveMatchKind::Reply
-            | dreamvm_process::ResidentFiberReceiveMatchKind::Down
-            | dreamvm_process::ResidentFiberReceiveMatchKind::Other => {
-                let _ = watched_index;
-                Resume::Message(message.into_inner())
+        let resume = match purpose {
+            PendingResidentFiberReceivePurpose::Message => Resume::Message(message.into_inner()),
+            PendingResidentFiberReceivePurpose::GenCallReady { reply_ref, server } => {
+                let target = server.monitor_pid();
+                let _ = ResidentCallbackContext::demonitor(
+                    &mut self.context,
+                    &pid,
+                    &target,
+                    &dreamvm_process::MonitorRef(reply_ref),
+                    true,
+                );
+                match kind {
+                    dreamvm_process::ResidentFiberReceiveMatchKind::Reply => {
+                        Resume::Message(message.into_inner())
+                    }
+                    dreamvm_process::ResidentFiberReceiveMatchKind::Down => {
+                        Resume::CallFailed(message.into_inner())
+                    }
+                    dreamvm_process::ResidentFiberReceiveMatchKind::Other => {
+                        Resume::Message(message.into_inner())
+                    }
+                }
+            }
+            PendingResidentFiberReceivePurpose::GenCall { .. } => {
+                unreachable!("a gen-call payload is selected before trace publication")
             }
         };
         task.pending_fiber_receive = Some(PendingResidentFiberReceive::Ready {
@@ -26999,8 +27489,9 @@ impl ProcessKernel {
                 if !resident.process().flags.is_fiber || task.pending_fiber_receive.is_some() {
                     return false;
                 }
-                task.pending_fiber_receive =
-                    Some(crate::task::PendingResidentFiberReceive::Waiting { refs, deadline_abs });
+                task.pending_fiber_receive = Some(
+                    crate::task::PendingResidentFiberReceive::waiting_message(refs, deadline_abs),
+                );
                 resident.process_mut().trap_wants_mailbox = true;
                 resident
                     .process_mut()

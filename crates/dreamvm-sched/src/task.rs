@@ -45,6 +45,7 @@ pub(crate) enum PendingResidentMaterialization {
     StatelessBif(ResidentStatelessBifRequest),
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(SelectedCallTraceEmissionRequest),
+    FiberGenCall(PendingResidentFiberGenCall),
     Send(PendingResidentSend),
     ReceiveRemoval(PendingResidentReceiveRemoval),
     ExceptionFrom(PendingResidentExceptionFromSequence),
@@ -61,6 +62,7 @@ pub(crate) enum PendingResidentFiberReceive {
     Waiting {
         refs: Vec<dreamvm_term::Ref>,
         deadline_abs: Option<u64>,
+        purpose: PendingResidentFiberReceivePurpose,
     },
     Prepared {
         removal: dreamvm_process::PreparedResidentFiberReceiveRemoval,
@@ -68,10 +70,83 @@ pub(crate) enum PendingResidentFiberReceive {
         trace: Option<PendingResidentReceiveTrace>,
         watched_index: usize,
         kind: dreamvm_process::ResidentFiberReceiveMatchKind,
+        purpose: PendingResidentFiberReceivePurpose,
     },
     Ready {
         resume: PendingFiberReceiveResume,
     },
+}
+
+/// Scalar receive semantics retained beside one selected fiber wait.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentFiberReceivePurpose {
+    Message,
+    GenCall {
+        reply_ref: dreamvm_term::Ref,
+        server: dreamvm_process::FiberCallTarget,
+        reply_path: Box<[dreamvm_term::OwnedTermRolePath]>,
+        down_path: Box<[dreamvm_term::OwnedTermRolePath]>,
+    },
+    GenCallReady {
+        reply_ref: dreamvm_term::Ref,
+        server: dreamvm_process::FiberCallTarget,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentFiberReceive {
+    pub(crate) fn waiting_message(refs: Vec<dreamvm_term::Ref>, deadline_abs: Option<u64>) -> Self {
+        Self::Waiting {
+            refs,
+            deadline_abs,
+            purpose: PendingResidentFiberReceivePurpose::Message,
+        }
+    }
+
+    pub(crate) fn try_waiting_gen_call(
+        reply_ref: dreamvm_term::Ref,
+        server: dreamvm_process::FiberCallTarget,
+        deadline_abs: Option<u64>,
+    ) -> Result<Self, ()> {
+        fn one_path(
+            path: dreamvm_term::OwnedTermRolePath,
+        ) -> Result<Box<[dreamvm_term::OwnedTermRolePath]>, ()> {
+            let mut paths = Vec::new();
+            paths.try_reserve_exact(1).map_err(|_| ())?;
+            if paths.capacity() != 1 {
+                return Err(());
+            }
+            paths.push(path);
+            Ok(paths.into_boxed_slice())
+        }
+
+        let mut refs = Vec::new();
+        refs.try_reserve_exact(1).map_err(|_| ())?;
+        if refs.capacity() != 1 {
+            return Err(());
+        }
+        refs.push(reply_ref.clone());
+        let reply_path = one_path(
+            dreamvm_term::OwnedTermRolePath::root()
+                .tuple_field(1)
+                .map_err(|_| ())?,
+        )?;
+        let down_path = one_path(
+            dreamvm_term::OwnedTermRolePath::root()
+                .tuple_field(4)
+                .map_err(|_| ())?,
+        )?;
+        Ok(Self::Waiting {
+            refs,
+            deadline_abs,
+            purpose: PendingResidentFiberReceivePurpose::GenCall {
+                reply_ref,
+                server,
+                reply_path,
+                down_path,
+            },
+        })
+    }
 }
 
 /// Contained immutable application message held behind receive publication.
@@ -125,6 +200,107 @@ impl Drop for PendingFiberReceiveResume {
         if let Err(incident) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.0.take())))
         {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+/// A selected fiber gen-call target before any monitor or timer is visible.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentFiberGenCallTarget {
+    Pid(Pid),
+    Missing,
+    Unsupported,
+    RemoteName {
+        name: erly_symbols::Atom,
+        node: erly_symbols::NodeName,
+    },
+}
+
+/// Source progression for one selected fiber gen-call envelope.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentFiberGenCallSource {
+    Request(PendingNativeResidentSendSource),
+    Envelope(dreamvm_nif::SelectedEncodeRecipe),
+}
+
+/// Move-only pre-send gen-call transaction.
+///
+/// Request construction and envelope sealing may retry before the monitor,
+/// deadline, or common send becomes visible. The holder contains every owned
+/// source and retires it under containment if process exit destroys the Task.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentFiberGenCall {
+    target: Option<PendingResidentFiberGenCallTarget>,
+    source: Option<PendingResidentFiberGenCallSource>,
+    reply_ref: Option<dreamvm_term::Ref>,
+    deadline_abs: Option<u64>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentFiberGenCall {
+    pub(crate) fn new(
+        target: PendingResidentFiberGenCallTarget,
+        request: dreamvm_nif::SelectedEncodeRecipe,
+        reply_ref: dreamvm_term::Ref,
+        deadline_abs: Option<u64>,
+    ) -> Self {
+        Self {
+            target: Some(target),
+            source: Some(PendingResidentFiberGenCallSource::Request(
+                PendingNativeResidentSendSource::Encode(request),
+            )),
+            reply_ref: Some(reply_ref),
+            deadline_abs,
+        }
+    }
+
+    pub(crate) fn from_parts(
+        target: PendingResidentFiberGenCallTarget,
+        source: PendingResidentFiberGenCallSource,
+        reply_ref: dreamvm_term::Ref,
+        deadline_abs: Option<u64>,
+    ) -> Self {
+        Self {
+            target: Some(target),
+            source: Some(source),
+            reply_ref: Some(reply_ref),
+            deadline_abs,
+        }
+    }
+
+    pub(crate) fn into_parts(
+        mut self,
+    ) -> (
+        PendingResidentFiberGenCallTarget,
+        PendingResidentFiberGenCallSource,
+        dreamvm_term::Ref,
+        Option<u64>,
+    ) {
+        let source = self
+            .source
+            .take()
+            .expect("a pending fiber gen-call retains its exact source");
+        let target = self
+            .target
+            .take()
+            .expect("a pending fiber gen-call retains its exact target");
+        let reply_ref = self
+            .reply_ref
+            .take()
+            .expect("a pending fiber gen-call retains its exact reference");
+        (target, source, reply_ref, self.deadline_abs)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingResidentFiberGenCall {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.source.take());
+            drop(self.target.take());
+            drop(self.reply_ref.take());
+        })) {
             crate::host_attachment::retire_panic_contained(incident);
         }
     }
@@ -322,21 +498,22 @@ pub(crate) enum PendingResidentSend {
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PendingResidentSend {
     pub(crate) fn native(target: Pid, recipe: dreamvm_nif::SelectedEncodeRecipe) -> Self {
+        Self::native_with_completion(
+            target,
+            recipe,
+            PendingNativeFiberSendContinuation::EffectDone,
+        )
+    }
+
+    pub(crate) fn native_with_completion(
+        target: Pid,
+        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        completion: PendingNativeFiberSendContinuation,
+    ) -> Self {
         Self::NativeUnprepared {
             target: PendingResidentSendTarget::Pid(target),
             source: PendingNativeResidentSendSource::Encode(recipe),
-            completion: PendingNativeFiberSendContinuation::EffectDone,
-        }
-    }
-
-    /// Start one destination-neutral native reply send.
-    pub(crate) fn native_reply(
-        target: dreamvm_messaging::runtime::ReplyTarget,
-        recipe: dreamvm_nif::SelectedEncodeRecipe,
-    ) -> Self {
-        Self::NativeUnprepared {
-            target: target.into(),
-            source: PendingNativeResidentSendSource::Encode(recipe),
+            completion,
         }
     }
 
@@ -504,6 +681,10 @@ pub(crate) enum PendingResidentSendCompletion {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PendingNativeFiberSendContinuation {
     EffectDone,
+    GenCall {
+        wait: PendingResidentFiberReceive,
+        park: dreamvm_process::FiberPark,
+    },
 }
 
 /// Body-order continuation selected after one send terminal commits.
@@ -516,9 +697,12 @@ pub(crate) enum PendingResidentSendOutcome {
 
 /// Postcommit native-fiber outcome installed exactly once by the scheduler.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PendingNativeFiberSendSuccess {
     EffectDone,
+    Wait {
+        wait: PendingResidentFiberReceive,
+        park: dreamvm_process::FiberPark,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]

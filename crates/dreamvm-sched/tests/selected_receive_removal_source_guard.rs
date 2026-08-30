@@ -260,6 +260,119 @@ fn real_beam_fixture_pins_receive_trace_and_body_once() {
 }
 
 #[test]
+fn selected_gen_call_uses_one_owned_transaction_and_no_legacy_wait() {
+    let root = workspace_root();
+    let task = read(root.join("crates/dreamvm-sched/src/task.rs"));
+    let holder = rust_item(&task, "pub(crate) struct PendingResidentFiberGenCall");
+    for required in [
+        "PendingResidentFiberGenCallTarget",
+        "PendingResidentFiberGenCallSource",
+        "dreamvm_term::Ref",
+        "deadline_abs: Option<u64>",
+    ] {
+        assert!(
+            holder.contains(required),
+            "missing gen-call holder law: {required}"
+        );
+    }
+    for forbidden in ["ExecutionWord", "Term", "OffHeapTerm", "ProcessTermContext"] {
+        assert!(
+            !holder.contains(forbidden),
+            "gen-call holder regained forbidden authority: {forbidden}"
+        );
+    }
+    assert!(task.contains("impl Drop for PendingResidentFiberGenCall"));
+    assert!(!task.contains("pub(crate) fn native_reply("));
+
+    let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+    let selected = rust_item(&drain, "fn apply_selected_fiber_gen_call(");
+    assert!(selected.contains("PendingResidentMaterialization::FiberGenCall"));
+    assert!(selected.contains("PendingResidentFiberGenCall::new"));
+    for forbidden in [
+        "MailboxAwaitState",
+        "OffHeapTerm",
+        "Term::",
+        "wire_out_gen_call",
+    ] {
+        assert!(
+            !selected.contains(forbidden),
+            "selected gen-call ingress uses legacy authority: {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn gen_call_monitor_and_wait_are_committed_at_the_send_publication_cutoff() {
+    let root = workspace_root();
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let prepare = rust_item(
+        &kernel,
+        "pub(crate) fn prepare_running_selected_fiber_gen_call(",
+    );
+    for required in [
+        "build_running_native_send_source",
+        "SelectedEncodeRecipe::try_from_borrowed",
+        "try_waiting_gen_call",
+        "commit_running_selected_fiber_gen_call",
+    ] {
+        assert!(
+            prepare.contains(required),
+            "missing gen-call preparation step: {required}"
+        );
+    }
+
+    let commit = rust_item(&kernel, "fn commit_running_selected_fiber_gen_call(");
+    for required in [
+        "try_reserve_selected_process_monitor_origin",
+        "try_reserve_selected_process_monitor_target",
+        "PendingResidentSend::native_with_completion",
+    ] {
+        assert!(
+            commit.contains(required),
+            "missing gen-call commit step: {required}"
+        );
+    }
+    assert!(
+        position(prepare, "try_waiting_gen_call")
+            < position(prepare, "commit_running_selected_fiber_gen_call")
+    );
+    assert!(
+        position(commit, "try_reserve_selected_process_monitor_origin")
+            < position(commit, "PendingResidentSend::native_with_completion")
+    );
+
+    let settle = rust_item(&kernel, "fn finish_prepared_selected_send(");
+    let monitor = position(
+        settle,
+        "commit_selected_native_fiber_send_prepublication(&completion)",
+    );
+    let ordinary = position(settle, "for event in ordinary");
+    let seq = position(settle, "if let Some(event) = seq_trace");
+    let payload = position(settle, "match payload");
+    let wait = position(settle, "PendingNativeFiberSendSuccess::Wait { wait, park }");
+    assert!(monitor < ordinary && ordinary < seq && seq < payload && payload < wait);
+    assert!(settle.contains("abort_selected_send_completion"));
+}
+
+#[test]
+fn gen_call_reply_selection_precedes_trace_and_exact_removal() {
+    let root = workspace_root();
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let receive = rust_item(&kernel, "pub(crate) fn drive_selected_fiber_receive(");
+    let select = position(receive, "select_same_backing_roles(selected_path)");
+    let trace = position(receive, "prepare_resident_delivery_route(&tracer)");
+    let remove = position(
+        receive,
+        "commit_exact_current_fiber_receive_removal(&pid, removal)",
+    );
+    let resume = position(receive, "Resume::CallFailed(message.into_inner())");
+    assert!(select < trace && trace < remove && remove < resume);
+    assert!(receive.contains("OwnedTermRoleSelectionRejection::Storage"));
+    assert!(receive.contains("PendingResidentFiberReceive::Prepared"));
+    assert!(receive.contains("ResidentCallbackContext::demonitor"));
+}
+
+#[test]
 fn fiber_receive_uses_one_complete_inventory_and_rootless_retry_holder() {
     let root = workspace_root();
     let inventory = read(root.join("crates/dreamvm-sched/src/root_inventory.rs"));
