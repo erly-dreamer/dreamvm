@@ -44029,6 +44029,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// that an exception branches to instead of raising. Both travel with the
     /// park so the resume trampoline reproduces the opcode's own non-yielding
     /// completion arms rather than the call-return convention.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn bif_opcode_yielding_step(
         &mut self,
         continuation: Box<dyn dreamvm_error::YieldingBifContinuation>,

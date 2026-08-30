@@ -63,6 +63,28 @@ fn selected_scheduler_is_the_only_yielding_resume_authority() {
 }
 
 #[test]
+fn selected_bif_opcodes_never_reach_the_legacy_yielding_terminal() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let selected = section(
+        interp,
+        "fn dispatch_resident_stateless_opcode(",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    #[allow(clippy::too_many_arguments)]\n    fn op_gc_bif2(",
+    );
+
+    assert!(selected.contains("prepare_resident_stateless_bif_operands("));
+    assert!(selected.contains("finish_resident_stateless_bif_replay()"));
+    assert!(!selected.contains("bif_opcode_yielding_step"));
+    assert!(interp.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn bif_opcode_yielding_step("
+    ));
+    assert_eq!(
+        interp.matches("self.bif_opcode_yielding_step(").count(),
+        6,
+        "every legacy caller remains in one of the default-only BIF opcode bodies"
+    );
+}
+
+#[test]
 fn scoped_binary_bridge_reaches_the_installed_resident_root() {
     let error = include_str!("../../dreamvm-error/src/lib.rs");
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
