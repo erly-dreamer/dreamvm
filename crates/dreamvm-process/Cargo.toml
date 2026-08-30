@@ -30,6 +30,7 @@ term-heap-kernel-migration = [
     "dreamvm-gc/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-term/term-heap-kernel-migration",
+    "dreamvm-timer/term-heap-kernel-migration",
     "dreamvm-trace/term-heap-kernel-migration",
 ]
 

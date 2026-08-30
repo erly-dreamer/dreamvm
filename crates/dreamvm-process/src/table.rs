@@ -2491,6 +2491,7 @@ impl PendingWorkIndex {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct PreparedNativeTimer {
     dest: OffHeapTerm,
     msg: OffHeapTerm,
@@ -2498,6 +2499,7 @@ struct PreparedNativeTimer {
     kind: dreamvm_timer::DeliveryKind,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl PreparedNativeTimer {
     fn assert_detached_root_contract(&self) {
         let Self {
@@ -2621,6 +2623,7 @@ pub struct ProcessState {
     /// These stay off the timer wheel until the arm future queues its commit
     /// immediately before returning the ref. Its drop guard removes an
     /// abandoned preparation through the ordinary cancel operation.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     prepared_native_timers: HashMap<DreamRef, PreparedNativeTimer>,
 
     /// One VM-local PID allocation, `+P`, generation, and publication root.
@@ -6598,6 +6601,7 @@ impl ProcessState {
         let timers = TimerWheel::new_in_domain(identity_domain.clone());
         let dist_port_suspends = PortRegistryMap::new(identity_domain.clone());
         Self {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             prepared_native_timers: HashMap::new(),
             pid_directory,
             identity_domain: identity_domain.clone(),
@@ -8516,13 +8520,51 @@ impl ProcessState {
         &self.timers
     }
 
+    /// Mint one selected timer reference before its payload build begins.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn reserve_selected_timer_ref(&self) -> DreamRef {
+        self.timers.reserve_selected_ref()
+    }
+
+    /// Reserve the exact host storage for one selected timer insertion.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn reserve_selected_timer_insertion(&mut self) -> Result<(), ()> {
+        self.timers.reserve_selected_insertion()
+    }
+
+    /// Commit one fully built selected timer without further allocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_timer(
+        &mut self,
+        timer_ref: DreamRef,
+        deadline: u64,
+        destination: dreamvm_timer::SelectedTimerDestination,
+        payload: OwnedTerm,
+        kind: dreamvm_timer::DeliveryKind,
+    ) -> Result<(), (DreamRef, dreamvm_timer::SelectedTimerDestination, OwnedTerm)> {
+        self.timers
+            .commit_selected(timer_ref, deadline, destination, payload, kind)
+    }
+
     /// Remove and return every scheduler-local timer due at `now`.
     ///
     /// This operation owns only detached timer-wheel state. The concrete
     /// scheduler applies each fired record through its exact resident store.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn take_expired_timers(&mut self, now: u64) -> Vec<dreamvm_timer::FiredTimer> {
         self.timers.expire(now)
+    }
+
+    /// Remove the exact next due selected timer without overtaking a later
+    /// deadline or equal-deadline insertion.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_next_expired_timer(&mut self, now: u64) -> Option<dreamvm_timer::FiredTimer> {
+        self.timers.take_next_expired(now)
     }
 
     /// Arm one payload-free scheduler-owned deadline against a resident.
@@ -8553,12 +8595,20 @@ impl ProcessState {
             ),
             "a resident deadline carries no payload and delivers no message"
         );
-        self.timers.start_abs(
-            deadline,
-            OffHeapTerm::detach(&Term::pid(resident.clone())),
-            OffHeapTerm::detach(&Term::nil()),
-            kind,
-        )
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.timers.start_abs(
+                deadline,
+                OffHeapTerm::detach(&Term::pid(resident.clone())),
+                OffHeapTerm::detach(&Term::nil()),
+                kind,
+            )
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.timers
+                .start_selected_resident_deadline(deadline, resident.clone(), kind)
+        }
     }
 
     /// Wrap one fired timer payload as `{timeout, Ref, Msg}`.
@@ -8596,6 +8646,7 @@ impl ProcessState {
         self.message_observation.record_receive_timer_arm();
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn validate_native_timer_destination(&self, dest: &Term) -> Result<(), SendError> {
         match dest.view() {
             ReprView::Pid(pid) if pid.local_parts(&self.identity_domain).is_some() => Ok(()),
@@ -8634,6 +8685,7 @@ impl ProcessState {
     /// term that is neither a local pid nor an atom, so the caller can raise
     /// `badarg`.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn arm_native_timer(
         &mut self,
         dest: &Term,
@@ -8673,6 +8725,7 @@ impl ProcessState {
     /// term that is neither a local pid nor an atom, so the caller can raise
     /// `badarg`.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn arm_native_timer_abs(
         &mut self,
         dest: &Term,
@@ -8714,6 +8767,7 @@ impl ProcessState {
     /// from the wheel), collapsed into the same opaque `SendError` rather
     /// than widening this function's error type for that one case.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn arm_native_timer_with_ref(
         &mut self,
         timer_ref: DreamRef,
@@ -8746,6 +8800,7 @@ impl ProcessState {
     /// transfer. [`Self::commit_prepared_native_timer`] publishes it only after
     /// the caller resumes and is ready to return the ref.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn prepare_native_timer_with_ref(
         &mut self,
         timer_ref: DreamRef,
@@ -8777,6 +8832,7 @@ impl ProcessState {
 
     /// Publish a prepared async timer to the live wheel.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn commit_prepared_native_timer(&mut self, timer_ref: &DreamRef) -> bool {
         if timer_ref.local_parts(&self.identity_domain).is_none() {
             return false;
@@ -8803,6 +8859,7 @@ impl ProcessState {
         timer_ref.local_parts(&self.identity_domain)?;
         let now = dreamvm_timer::now_ms();
         if cancel {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             if let Some(prepared) = self.prepared_native_timers.remove(timer_ref) {
                 return Some(prepared.deadline.saturating_sub(now));
             }
@@ -10653,6 +10710,7 @@ impl ProcessState {
     #[doc(hidden)]
     pub fn gc_root_authorities(&self) -> ProcessStateRootAuthorities {
         let Self {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             prepared_native_timers,
             pid_directory,
             identity_domain,
@@ -10703,6 +10761,7 @@ impl ProcessState {
             #[cfg(feature = "term-heap-kernel-migration")]
             _standalone_identity_runtime_owner,
         } = self;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &HashMap<DreamRef, PreparedNativeTimer> = prepared_native_timers;
         let _: &Arc<PidDirectory> = pid_directory;
         let _: &VmIdentityDomain = identity_domain;
@@ -10789,6 +10848,7 @@ impl ProcessState {
         let _: fn(&PendingDistSpawnReply) = PendingDistSpawnReply::assert_detached_root_contract;
         let _: fn(&DistSpawnCleanupState) = DistSpawnCleanupState::assert_detached_root_contract;
         let _: fn(&DistSpawnReplyState) = DistSpawnReplyState::assert_detached_root_contract;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: fn(&PreparedNativeTimer) = PreparedNativeTimer::assert_detached_root_contract;
         let _: fn(&PidDirectory) = PidDirectory::assert_detached_root_contract;
         let _: fn(&AtomTable) = AtomTable::assert_gc_field_contract;
@@ -16933,6 +16993,7 @@ impl ProcessTable {
         timer_ref.local_parts(&self.identity_domain)?;
         let now = dreamvm_timer::now_ms();
         if cancel {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             if let Some(prepared) = self.prepared_native_timers.remove(timer_ref) {
                 return Some(prepared.deadline.saturating_sub(now));
             }

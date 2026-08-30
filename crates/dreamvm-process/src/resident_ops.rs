@@ -382,6 +382,7 @@ declare_resident_semantic_callbacks! {
         ) -> Option<OffHeapTerm>;
         fn remove_monitor_tag(monitor_ref: &DreamRef) -> ();
         fn subscribe_signal(pid: Pid, signal: &str) -> ();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn arm_native_timer(
             destination: &Term,
             delay_ms: u64,
@@ -409,6 +410,7 @@ declare_resident_semantic_callbacks! {
         fn queue_dist_exit(pending: PendingDistExit) -> ();
         fn queue_dist_relationship_noproc(pending: PendingDistRelationshipNoproc) -> ();
         fn access_local_timer(timer_ref: &DreamRef, now: u64, cancel: bool) -> Option<u64>;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn start_timer(
             now: u64,
             delay: u64,
@@ -416,6 +418,7 @@ declare_resident_semantic_callbacks! {
             message: OffHeapTerm,
             delivery: dreamvm_timer::DeliveryKind
         ) -> DreamRef;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn start_timer_abs(
             deadline: u64,
             destination: OffHeapTerm,
@@ -1413,6 +1416,7 @@ impl ResidentSemanticBackend for ProcessTable {
         ProcessTable::subscribe_signal(self, pid, signal);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn arm_native_timer(
         &mut self,
         destination: &Term,
@@ -1518,6 +1522,7 @@ impl ResidentSemanticBackend for ProcessTable {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn start_timer(
         &mut self,
         now: u64,
@@ -1529,6 +1534,7 @@ impl ResidentSemanticBackend for ProcessTable {
         ProcessTable::timers_mut(self).start(now, delay, destination, message, delivery)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn start_timer_abs(
         &mut self,
         deadline: u64,
@@ -5467,6 +5473,7 @@ impl<'a> ResidentOps<'a> {
     ///
     /// Returns [`SendError`] when the destination cannot be represented by
     /// the scheduler-local timer delivery path.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn arm_native_timer(
         &mut self,
         destination: &Term,
@@ -5880,6 +5887,7 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Arm one relative scheduler-local timer.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn start_timer(
         &mut self,
         now: u64,
@@ -5893,6 +5901,7 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Arm one absolute scheduler-local timer.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn start_timer_abs(
         &mut self,
         deadline: u64,

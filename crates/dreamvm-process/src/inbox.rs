@@ -882,6 +882,28 @@ pub(crate) enum ResidentStagedSeqTrace {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentStagedMessage {
+    /// Retain one selected timer payload for ordinary mailbox publication.
+    ///
+    /// Timer delivery preserves the destination process's current sequential
+    /// trace token. The returned recipe therefore owns exactly one canonical
+    /// payload and carries no sender-side label or token mutation.
+    #[doc(hidden)]
+    pub fn try_from_selected_timer_payload(
+        payload: dreamvm_term::OwnedTerm,
+    ) -> Result<Self, dreamvm_term::OwnedTerm> {
+        let mut source = Vec::new();
+        if source.try_reserve_exact(1).is_err() {
+            return Err(payload);
+        }
+        source.push(payload);
+        match Self::from_owned_source(source, ResidentStagedSeqTrace::Preserve, false) {
+            Ok(message) => Ok(message),
+            Err(mut source) => Err(source
+                .pop()
+                .expect("the selected timer source retains exactly one payload")),
+        }
+    }
+
     /// Couple one source-detached payload batch to its exact scalar token state.
     ///
     /// # Panics
