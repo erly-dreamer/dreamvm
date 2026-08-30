@@ -54,6 +54,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::ProcessTable;
 use erly_erldist_tls_tokio::{
     TlsAcceptOptions, bind as tls_bind, bind_without_epmd as tls_bind_without_epmd,
@@ -63,7 +64,9 @@ use erly_erldist_tokio::{
 };
 use erly_symbols::NodeName;
 
-use crate::client::{PeerConnection, default_dflags, poll_peer};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::client::poll_peer;
+use crate::client::{PeerConnection, default_dflags};
 use crate::error::DistError;
 use crate::tls_config::DistTlsConfig;
 use crate::transport::{DistListenerHandle, DistTransport};
@@ -577,6 +580,7 @@ impl DistServer {
     /// Returns `Err` on the first peer whose poll or routing raised a typed
     /// transport error. A peer close is reported through the poll outcome, not
     /// as `Err`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn poll_all(&mut self, proc_table: &mut ProcessTable) -> Result<usize, DistError> {
         let mut routed = 0usize;
         let mut closed_nodes: Vec<NodeName> = Vec::new();

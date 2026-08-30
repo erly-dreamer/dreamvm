@@ -11,9 +11,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::ProcessTable;
 use dreamvm_process::{
     DistMonitorTarget, DistSpawnLinkOutcome, DistSpawnReplyAction, OffVmRemoteChannelTarget,
-    ProcessTable,
 };
 // `DreamDistEvent` = the DREAM-internal event type from `dreamvm-resources`.
 // `DistEvent` from `erly_erldist_tokio` is the wire-level event (Message / Closed / Tick).
@@ -50,9 +51,9 @@ use crate::dist_link_table::{
 };
 use crate::dist_out_queue::DistOutQueue;
 use crate::error::DistError;
-use crate::router::{
-    apply_events_to_table, collect_dist_events_for_recipient, validate_peer_bound_control_source,
-};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::router::apply_events_to_table;
+use crate::router::{collect_dist_events_for_recipient, validate_peer_bound_control_source};
 use crate::term_conv::dream_to_etf;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::term_conv::owned_to_etf;
@@ -274,6 +275,7 @@ pub struct PollOutcome {
 /// other than a clean close (broken pipe, malformed frame, ETF decode error
 /// that is not an atom-cap overflow). A closed or bad-frame connection
 /// returns `Ok(None)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) async fn poll_peer(
     peer: &mut PeerConnection,
     proc_table: &mut ProcessTable,
@@ -474,6 +476,7 @@ impl PeerConnection {
     /// Returning `true` tells the owner to drop this connection. The registry
     /// keeps the peer quarantined until applying the node-down event retires all
     /// retained cleanup for it, so no relationship is silently forgotten.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn quarantine_cleanup_overflow(
         &self,
         proc_table: &mut ProcessTable,
@@ -764,6 +767,7 @@ impl PeerConnection {
     /// reason other than a clean close, or an identity/control-field error
     /// while applying a routed event). A peer close is reported as
     /// `Ok(None)`, not `Err`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn poll(
         &mut self,
         proc_table: &mut ProcessTable,
@@ -903,6 +907,7 @@ impl PeerConnection {
     /// reason other than a typed clean close, or if the gather phase raised a
     /// non-close error. A peer close surfaces as `Ok` with
     /// [`PollOutcome::closed`] set rather than as `Err`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn route_events(
         &mut self,
         events: Vec<DistEvent>,
@@ -3393,6 +3398,7 @@ impl DistClient {
     /// the remaining connections in this cycle are left unpolled when that
     /// happens. A peer closing cleanly is not an error: it is removed from
     /// the registry and excluded from the routed count.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn poll_all(&mut self, proc_table: &mut ProcessTable) -> Result<usize, DistError> {
         let mut routed = 0usize;
         let mut closed_nodes: Vec<NodeName> = Vec::new();

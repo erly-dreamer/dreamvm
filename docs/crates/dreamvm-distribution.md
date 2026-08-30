@@ -95,8 +95,8 @@ retain the same typed identity.
 ### Message routing
 
 The router decodes distribution control messages into `DistEvent` values or,
-for the older direct path, applies them to a supplied `ProcessTable`. Supported
-traffic includes:
+in the default runtime, applies them through the older direct `ProcessTable`
+path. Supported traffic includes:
 
 - sends to pids, registered names, and aliases;
 - links, unlink acknowledgements, exits, monitors, demonitoring, and `DOWN`;
@@ -122,6 +122,17 @@ cleanup quarantine. When the bounded registry cannot retain a new abandoned
 relationship, the driver reports the connection closed and applies node-down
 cleanup to the supplied process table. Its owner must drop the connection on
 that close result, just as for EOF or a bad frame.
+
+The selected runtime has one scheduler-facing ingress. Ordinary `SEND`,
+`SEND_SENDER`, `REG_SEND`, `ALIAS_SEND`, and message-form alternative-action
+signals compile the structurally validated ETF payload into a bounded,
+immutable destination recipe. A carried sequence token is decoded into typed
+scalar metadata plus a separately compiled label recipe. Neither carrier owns
+a process heap or stores `Term`, `OffHeapTerm`, or an execution word. The
+scheduler consumes one durable inbox head at a time and materializes both
+recipes only under the exact destination inventory. The standalone
+`ProcessTable` polling and apply APIs are absent from this selected
+composition, so there is no second message-delivery authority.
 
 `dreamvm-distribution` records the wire-side halves of links and monitors so a
 node coordinator can send the correct reverse signal when a local process

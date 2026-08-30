@@ -106,9 +106,9 @@ pub use dist_link_table::{
 pub use dist_out_queue::{DEFAULT_DIST_BUF_BUSY_LIMIT, DistOutQueue, DistOutQueueShared};
 pub use dreamvm_process::DistSpawnReplyAction;
 pub use error::DistError;
-pub use router::{
-    ApplyOutcome, apply_events_to_table, collect_dist_events, collect_dist_events_for_recipient,
-};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use router::{ApplyOutcome, apply_events_to_table};
+pub use router::{collect_dist_events, collect_dist_events_for_recipient};
 pub use server::DistServer;
 pub use tls_config::{DistTlsConfig, PeerVerifyMode};
 pub use transport::{DistListenerHandle, DistTransport};

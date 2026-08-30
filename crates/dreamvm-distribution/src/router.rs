@@ -14,14 +14,20 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_atom_table::AtomTableError;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::SeqTraceToken;
 use dreamvm_process::{
     DistSpawnOutcome, DistSpawnReplyAction, DistSpawnReplyInput, DistSpawnReplyResult, ExitReason,
     MonitorNodesOpts, MonitorObject, OutgoingMonitorTarget, PendingDistRelationshipNoproc,
-    ProcessTable, RegName, SeqTraceToken, signal_queue::Signal,
+    ProcessTable, RegName, signal_queue::Signal,
 };
 use dreamvm_resources::{
     DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::{OwnedMessageEnvelope, SelectedEtfSeqTraceToken, StagedToken};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 
 #[inline]
@@ -219,6 +225,134 @@ fn decode_inbound_payload(
     domain: &dreamvm_term::VmIdentityDomain,
 ) -> Result<Option<Term>, DistError> {
     etf_to_dream_checked(payload, atom_table, domain)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const SELECTED_INBOUND_MAX_TERMS: usize = 65_536;
+#[cfg(feature = "term-heap-kernel-migration")]
+const SELECTED_INBOUND_MAX_SCALAR_BYTES: usize = 32 * 1024 * 1024;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn compile_selected_etf_recipe(
+    source: &erly_etf::Term,
+    atom_table: &Arc<AtomTable>,
+    domain: &dreamvm_term::VmIdentityDomain,
+) -> Result<Option<dreamvm_etf::SelectedEtfTermBuildRecipe>, DistError> {
+    use dreamvm_atom_table::AtomTableError;
+    use dreamvm_etf::{
+        SelectedEtfTermBuildLimits, SelectedEtfTermBuildRecipe, SelectedEtfTermBuildRecipeFailure,
+    };
+
+    let recipe = match SelectedEtfTermBuildRecipe::from_structurally_validated(
+        source,
+        domain,
+        SelectedEtfTermBuildLimits::new(
+            SELECTED_INBOUND_MAX_TERMS,
+            SELECTED_INBOUND_MAX_SCALAR_BYTES,
+        ),
+    ) {
+        Ok(recipe) => recipe,
+        Err(SelectedEtfTermBuildRecipeFailure::Capacity)
+        | Err(SelectedEtfTermBuildRecipeFailure::LocalIdentity(_)) => return Ok(None),
+        Err(SelectedEtfTermBuildRecipeFailure::Identity(error)) => return Err(error.into()),
+    };
+    let admission = recipe.try_for_each_atom(|atom| atom_table.intern(atom.as_str()).map(|_| ()));
+    match admission {
+        Ok(()) => Ok(Some(recipe)),
+        Err(AtomTableError::CapExceeded { .. })
+        | Err(AtomTableError::ProcessCapacityExceeded { .. }) => {
+            Err(DistError::AtomCapExceeded { cap: 0 })
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn etf_i64(term: &erly_etf::Term) -> Option<i64> {
+    match term {
+        erly_etf::Term::SmallInteger(value) => Some(i64::from(*value)),
+        erly_etf::Term::Integer(value) => Some(i64::from(*value)),
+        erly_etf::Term::BigInt(value) => {
+            let mut magnitude = 0_u64;
+            for digit in value.digits.iter().rev().copied() {
+                magnitude = magnitude.checked_mul(256)?.checked_add(u64::from(digit))?;
+            }
+            match value.sign {
+                erly_etf::Sign::Positive => i64::try_from(magnitude).ok(),
+                erly_etf::Sign::Negative if magnitude == (1_u64 << 63) => Some(i64::MIN),
+                erly_etf::Sign::Negative => i64::try_from(magnitude).ok()?.checked_neg(),
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_selected_trace_token(
+    token: Option<&erly_etf::Term>,
+    atom_table: &Arc<AtomTable>,
+    domain: &dreamvm_term::VmIdentityDomain,
+) -> Result<StagedToken, DistError> {
+    let Some(erly_etf::Term::Tuple(fields)) = token else {
+        return Ok(StagedToken::Reset);
+    };
+    if fields.len() != 5 {
+        return Ok(StagedToken::Reset);
+    }
+    let Some(label) = compile_selected_etf_recipe(&fields[1], atom_table, domain)? else {
+        return Ok(StagedToken::Reset);
+    };
+    let sender = match &fields[3] {
+        erly_etf::Term::Pid(pid) => {
+            match atom_table.intern(pid.node().as_str()) {
+                Ok(_) => {}
+                Err(AtomTableError::CapExceeded { .. })
+                | Err(AtomTableError::ProcessCapacityExceeded { .. }) => {
+                    return Err(DistError::AtomCapExceeded { cap: 0 });
+                }
+                Err(_) => return Ok(StagedToken::Reset),
+            }
+            Some(domain.classify_pid(pid.clone(), None)?)
+        }
+        _ => None,
+    };
+    let (Some(flags), Some(serial_curr), Some(serial_prev)) = (
+        etf_i64(&fields[0]),
+        etf_i64(&fields[2]),
+        etf_i64(&fields[4]),
+    ) else {
+        return Ok(StagedToken::Reset);
+    };
+    let timestamp = flags & 0x38;
+    Ok(StagedToken::InstallEtf(SelectedEtfSeqTraceToken::new(
+        Arc::new(label),
+        serial_prev,
+        serial_curr,
+        flags & 0x01 != 0,
+        flags & 0x02 != 0,
+        flags & 0x04 != 0,
+        timestamp == 0x08,
+        timestamp == 0x20,
+        timestamp == 0x10,
+        sender,
+    )))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn compile_selected_message(
+    payload: &erly_etf::Term,
+    trace_token: Option<&erly_etf::Term>,
+    atom_table: &Arc<AtomTable>,
+    domain: &dreamvm_term::VmIdentityDomain,
+    priority: bool,
+) -> Result<Option<OwnedMessageEnvelope>, DistError> {
+    let token = decode_selected_trace_token(trace_token, atom_table, domain)?;
+    let Some(payload) = compile_selected_etf_recipe(payload, atom_table, domain)? else {
+        return Ok(None);
+    };
+    Ok(Some(OwnedMessageEnvelope::from_etf_recipe(
+        payload, token, priority,
+    )))
 }
 
 fn decode_optional_trace_token(
@@ -629,18 +763,39 @@ pub fn collect_dist_events_for_recipient(
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: drop silently
             };
-            let token_term =
-                decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
-            match decode_inbound_payload(message, atom_table, identity_domain)? {
-                Some(dream_msg) => {
-                    inbox.push(DistEvent::Send {
-                        to: normalized_to,
-                        msg: transfer_term(dream_msg),
-                        trace_token: token_term.map(transfer_term),
-                    });
-                    Ok(true)
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let Some(message) = compile_selected_message(
+                    message,
+                    trace_token.as_ref(),
+                    atom_table,
+                    identity_domain,
+                    false,
+                )?
+                else {
+                    return Ok(false);
+                };
+                inbox.push(DistEvent::Send {
+                    to: normalized_to,
+                    message,
+                });
+                Ok(true)
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let token_term =
+                    decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
+                match decode_inbound_payload(message, atom_table, identity_domain)? {
+                    Some(dream_msg) => {
+                        inbox.push(DistEvent::Send {
+                            to: normalized_to,
+                            msg: transfer_term(dream_msg),
+                            trace_token: token_term.map(transfer_term),
+                        });
+                        Ok(true)
+                    }
+                    None => Ok(false),
                 }
-                None => Ok(false),
             }
         }
 
@@ -663,18 +818,39 @@ pub fn collect_dist_events_for_recipient(
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: drop silently
             };
-            let token_term =
-                decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
-            match decode_inbound_payload(message, atom_table, identity_domain)? {
-                Some(dream_msg) => {
-                    inbox.push(DistEvent::Send {
-                        to: normalized_to,
-                        msg: transfer_term(dream_msg),
-                        trace_token: token_term.map(transfer_term),
-                    });
-                    Ok(true)
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let Some(message) = compile_selected_message(
+                    message,
+                    trace_token.as_ref(),
+                    atom_table,
+                    identity_domain,
+                    false,
+                )?
+                else {
+                    return Ok(false);
+                };
+                inbox.push(DistEvent::Send {
+                    to: normalized_to,
+                    message,
+                });
+                Ok(true)
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let token_term =
+                    decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
+                match decode_inbound_payload(message, atom_table, identity_domain)? {
+                    Some(dream_msg) => {
+                        inbox.push(DistEvent::Send {
+                            to: normalized_to,
+                            msg: transfer_term(dream_msg),
+                            trace_token: token_term.map(transfer_term),
+                        });
+                        Ok(true)
+                    }
+                    None => Ok(false),
                 }
-                None => Ok(false),
             }
         }
 
@@ -714,26 +890,50 @@ pub fn collect_dist_events_for_recipient(
             //
             // OTP reference: `dist.c case DOP_REG_SEND_TT` (op 16):
             // `token = tuple[5]`, then passed to `erts_queue_dist_message`.
-            let token_term =
-                decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
-            match decode_inbound_payload(message, atom_table, identity_domain) {
-                Ok(Some(dream_msg)) => {
-                    inbox.push(DistEvent::RegSend {
-                        to_name: to_name.as_str().to_owned(),
-                        msg: transfer_term(dream_msg),
-                        trace_token: token_term.map(transfer_term),
-                    });
-                    Ok(true)
-                }
-                Ok(None) => Ok(false),
-                Err(e) => {
-                    if matches!(
-                        e,
-                        DistError::AtomCapExceeded { .. } | DistError::IdentityClassification(_)
-                    ) {
-                        return Err(e);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                match compile_selected_message(
+                    message,
+                    trace_token.as_ref(),
+                    atom_table,
+                    identity_domain,
+                    false,
+                ) {
+                    Ok(Some(message)) => {
+                        inbox.push(DistEvent::RegSend {
+                            to_name: to_name.as_str().to_owned(),
+                            message,
+                        });
+                        Ok(true)
                     }
-                    Ok(false)
+                    Ok(None) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let token_term =
+                    decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
+                match decode_inbound_payload(message, atom_table, identity_domain) {
+                    Ok(Some(dream_msg)) => {
+                        inbox.push(DistEvent::RegSend {
+                            to_name: to_name.as_str().to_owned(),
+                            msg: transfer_term(dream_msg),
+                            trace_token: token_term.map(transfer_term),
+                        });
+                        Ok(true)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(e) => {
+                        if matches!(
+                            e,
+                            DistError::AtomCapExceeded { .. }
+                                | DistError::IdentityClassification(_)
+                        ) {
+                            return Err(e);
+                        }
+                        Ok(false)
+                    }
                 }
             }
         }
@@ -1151,32 +1351,49 @@ pub fn collect_dist_events_for_recipient(
             // carries none and OTP substitutes `NIL`. Decode before the payload
             // so a malformed token surfaces the same way a malformed payload
             // does.
-            let token_term =
-                decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
-            match decode_inbound_payload(message, atom_table, identity_domain) {
-                Ok(Some(dream_msg)) => {
-                    inbox.push(DistEvent::AliasSend {
-                        // Normalize the wire alias ref to the creation-0 key the
-                        // alias was registered under in `alias_table`.
-                        alias: admitted_local_ref(alias.clone(), identity_domain)?,
-                        msg: transfer_term(dream_msg),
-                        // Legacy DOP_ALIAS_SEND (op 33/34) has no priority form on
-                        // the wire: always ordinary. A priority alias-send arrives
-                        // as DOP_ALTACT_SIG_SEND (op 37) instead.
-                        priority: false,
-                        trace_token: token_term.map(transfer_term),
-                    });
-                    Ok(true)
-                }
-                Ok(None) => Ok(false),
-                Err(e) => {
-                    if matches!(
-                        e,
-                        DistError::AtomCapExceeded { .. } | DistError::IdentityClassification(_)
-                    ) {
-                        return Err(e);
+            let alias = admitted_local_ref(alias.clone(), identity_domain)?;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                match compile_selected_message(
+                    message,
+                    trace_token.as_ref(),
+                    atom_table,
+                    identity_domain,
+                    false,
+                ) {
+                    Ok(Some(message)) => {
+                        inbox.push(DistEvent::AliasSend { alias, message });
+                        Ok(true)
                     }
-                    Ok(false)
+                    Ok(None) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let token_term =
+                    decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
+                match decode_inbound_payload(message, atom_table, identity_domain) {
+                    Ok(Some(dream_msg)) => {
+                        inbox.push(DistEvent::AliasSend {
+                            alias,
+                            msg: transfer_term(dream_msg),
+                            priority: false,
+                            trace_token: token_term.map(transfer_term),
+                        });
+                        Ok(true)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(e) => {
+                        if matches!(
+                            e,
+                            DistError::AtomCapExceeded { .. }
+                                | DistError::IdentityClassification(_)
+                        ) {
+                            return Err(e);
+                        }
+                        Ok(false)
+                    }
                 }
             }
         }
@@ -1372,21 +1589,42 @@ pub fn collect_dist_events_for_recipient(
                     // AltactSigSend carries a token in `trace_token` when
                     // `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` (0x02) is set. Decode it
                     // and forward in `DistEvent::Send::trace_token`.
-                    let token_term = decode_optional_trace_token(
-                        altact_trace_token.as_ref(),
-                        atom_table,
-                        identity_domain,
-                    )?;
-                    match decode_inbound_payload(payload, atom_table, identity_domain)? {
-                        Some(dream_msg) => {
-                            inbox.push(DistEvent::Send {
-                                to: normalized_to,
-                                msg: transfer_term(dream_msg),
-                                trace_token: token_term.map(transfer_term),
-                            });
-                            Ok(true)
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        let Some(message) = compile_selected_message(
+                            payload,
+                            altact_trace_token.as_ref(),
+                            atom_table,
+                            identity_domain,
+                            *prio,
+                        )?
+                        else {
+                            return Ok(false);
+                        };
+                        inbox.push(DistEvent::Send {
+                            to: normalized_to,
+                            message,
+                        });
+                        Ok(true)
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        let token_term = decode_optional_trace_token(
+                            altact_trace_token.as_ref(),
+                            atom_table,
+                            identity_domain,
+                        )?;
+                        match decode_inbound_payload(payload, atom_table, identity_domain)? {
+                            Some(dream_msg) => {
+                                inbox.push(DistEvent::Send {
+                                    to: normalized_to,
+                                    msg: transfer_term(dream_msg),
+                                    trace_token: token_term.map(transfer_term),
+                                });
+                                Ok(true)
+                            }
+                            None => Ok(false),
                         }
-                        None => Ok(false),
                     }
                 }
                 (false, AltactTarget::Name(name)) => {
@@ -1398,21 +1636,42 @@ pub fn collect_dist_events_for_recipient(
                     }
                     // Forward the token when `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` (0x02)
                     // was set -- same pattern as the `DOP_REG_SEND_TT` path above.
-                    let token_term = decode_optional_trace_token(
-                        altact_trace_token.as_ref(),
-                        atom_table,
-                        identity_domain,
-                    )?;
-                    match decode_inbound_payload(payload, atom_table, identity_domain)? {
-                        Some(dream_msg) => {
-                            inbox.push(DistEvent::RegSend {
-                                to_name: name.as_str().to_owned(),
-                                msg: transfer_term(dream_msg),
-                                trace_token: token_term.map(transfer_term),
-                            });
-                            Ok(true)
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        let Some(message) = compile_selected_message(
+                            payload,
+                            altact_trace_token.as_ref(),
+                            atom_table,
+                            identity_domain,
+                            *prio,
+                        )?
+                        else {
+                            return Ok(false);
+                        };
+                        inbox.push(DistEvent::RegSend {
+                            to_name: name.as_str().to_owned(),
+                            message,
+                        });
+                        Ok(true)
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        let token_term = decode_optional_trace_token(
+                            altact_trace_token.as_ref(),
+                            atom_table,
+                            identity_domain,
+                        )?;
+                        match decode_inbound_payload(payload, atom_table, identity_domain)? {
+                            Some(dream_msg) => {
+                                inbox.push(DistEvent::RegSend {
+                                    to_name: name.as_str().to_owned(),
+                                    msg: transfer_term(dream_msg),
+                                    trace_token: token_term.map(transfer_term),
+                                });
+                                Ok(true)
+                            }
+                            None => Ok(false),
                         }
-                        None => Ok(false),
                     }
                 }
                 (false, AltactTarget::Alias(alias)) => {
@@ -1427,22 +1686,41 @@ pub fn collect_dist_events_for_recipient(
                     // does to the pid and name targets: OTP reads `token` once
                     // for the whole opcode and passes it to
                     // `erts_proc_sig_send_dist_altact_msg`.
-                    let token_term = decode_optional_trace_token(
-                        altact_trace_token.as_ref(),
-                        atom_table,
-                        identity_domain,
-                    )?;
-                    match decode_inbound_payload(payload, atom_table, identity_domain)? {
-                        Some(dream_msg) => {
-                            inbox.push(DistEvent::AliasSend {
-                                alias: admitted_local_ref(alias.clone(), identity_domain)?,
-                                msg: transfer_term(dream_msg),
-                                priority: *prio,
-                                trace_token: token_term.map(transfer_term),
-                            });
-                            Ok(true)
+                    let alias = admitted_local_ref(alias.clone(), identity_domain)?;
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        let Some(message) = compile_selected_message(
+                            payload,
+                            altact_trace_token.as_ref(),
+                            atom_table,
+                            identity_domain,
+                            *prio,
+                        )?
+                        else {
+                            return Ok(false);
+                        };
+                        inbox.push(DistEvent::AliasSend { alias, message });
+                        Ok(true)
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        let token_term = decode_optional_trace_token(
+                            altact_trace_token.as_ref(),
+                            atom_table,
+                            identity_domain,
+                        )?;
+                        match decode_inbound_payload(payload, atom_table, identity_domain)? {
+                            Some(dream_msg) => {
+                                inbox.push(DistEvent::AliasSend {
+                                    alias,
+                                    msg: transfer_term(dream_msg),
+                                    priority: *prio,
+                                    trace_token: token_term.map(transfer_term),
+                                });
+                                Ok(true)
+                            }
+                            None => Ok(false),
                         }
-                        None => Ok(false),
                     }
                 }
 
@@ -1553,6 +1831,7 @@ pub fn collect_dist_events_for_recipient(
 /// The count is what callers add to the `routed` metric: deliveries, pushed
 /// signals, replies, and monitor removals count; silent drops do not.
 #[derive(Debug, Default)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct ApplyOutcome {
     /// Reply messages that must be sent back to the peer on the same
     /// connection (`UNLINK_ID_ACK`, `MONITOR_P_EXIT noproc`).
@@ -1634,6 +1913,7 @@ pub struct ApplyOutcome {
 /// (`.unwrap()`) if that fails; `name` is a `String` (already valid UTF-8),
 /// so only OTP's 255-character atom cap could trip it, and ETF decoding
 /// already rejects an over-cap atom before the event reaches this function.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn apply_events_to_table(
     events: Vec<DistEvent>,
     table: &mut ProcessTable,
@@ -2387,6 +2667,7 @@ fn malformed_exit_reason_dream_term(atom_table: &Arc<AtomTable>) -> Term {
 /// Used by [`apply_events_to_table`] when processing [`DistEvent::Exit`]
 /// events, where the reason is stored as a `Term` (the Q5 resolution: raw
 /// `Term` in `DistEvent` avoids pulling `dreamvm-process` into layer 5).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn term_to_exit_reason(reason: Term) -> ExitReason {
     match reason.view() {
         ReprView::Atom(idx) => {
@@ -2419,6 +2700,7 @@ fn term_to_exit_reason(reason: Term) -> ExitReason {
 /// `global_name_server` shape `monitor_nodes(true, #{connection_id => true})`
 /// receives `{nodeup, Node, #{connection_id => CId}}` (no `node_type`), which
 /// `global`'s receive clause matches.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn deliver_nodeup(
     node: &str,
     connection_id: Option<u64>,
@@ -2543,6 +2825,7 @@ fn deliver_nodeup(
 // seam; grouping unrelated booleans only to shorten the signature obscures the
 // event contract.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn deliver_nodedown(
     node: &erly_symbols::NodeName,
     cause: DistInboxNodeDownCause,
@@ -2690,6 +2973,7 @@ fn deliver_nodedown(
 /// `monitor_nodes` subscriber.
 ///
 /// OTP citation: `lib/kernel/src/net_kernel.erl::send_list/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn deliver_nodedown_subscribers(
     node: &str,
     cause: DistInboxNodeDownCause,

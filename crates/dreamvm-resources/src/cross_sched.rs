@@ -86,6 +86,10 @@ pub enum StagedToken {
         #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
         #[cfg(feature = "term-heap-kernel-migration")] OwnedSeqTraceToken,
     ),
+    /// A selected inbound distribution token whose label remains a compiled
+    /// ETF recipe until the destination publication transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    InstallEtf(SelectedEtfSeqTraceToken),
 }
 
 impl StagedToken {
@@ -100,7 +104,95 @@ impl StagedToken {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &OwnedSeqTraceToken = token;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::InstallEtf(token) => {
+                let _: &SelectedEtfSeqTraceToken = token;
+            }
         }
+    }
+}
+
+/// Typed selected sequence-trace token with a compiled inbound ETF label.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub struct SelectedEtfSeqTraceToken {
+    label: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+    serial_prev: i64,
+    serial_curr: i64,
+    send: bool,
+    recv: bool,
+    print: bool,
+    timestamp: bool,
+    monotonic_timestamp: bool,
+    strict_monotonic_timestamp: bool,
+    sender: Option<Pid>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedEtfSeqTraceToken {
+    /// Seal one decoded distribution token without constructing a term owner.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn new(
+        label: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+        serial_prev: i64,
+        serial_curr: i64,
+        send: bool,
+        recv: bool,
+        print: bool,
+        timestamp: bool,
+        monotonic_timestamp: bool,
+        strict_monotonic_timestamp: bool,
+        sender: Option<Pid>,
+    ) -> Self {
+        Self {
+            label,
+            serial_prev,
+            serial_curr,
+            send,
+            recv,
+            print,
+            timestamp,
+            monotonic_timestamp,
+            strict_monotonic_timestamp,
+            sender,
+        }
+    }
+
+    /// Consume the token into its compiled label and scalar metadata.
+    #[allow(clippy::type_complexity)]
+    #[doc(hidden)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+        i64,
+        i64,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        Option<Pid>,
+    ) {
+        (
+            self.label,
+            self.serial_prev,
+            self.serial_curr,
+            self.send,
+            self.recv,
+            self.print,
+            self.timestamp,
+            self.monotonic_timestamp,
+            self.strict_monotonic_timestamp,
+            self.sender,
+        )
+    }
+
+    fn assert_recipe_contract(&self) {
+        let _: &Arc<dreamvm_etf::SelectedEtfTermBuildRecipe> = &self.label;
     }
 }
 
@@ -361,6 +453,8 @@ impl OwnedMessageBuildRecipe {
 pub enum OwnedMessagePayload {
     Owned(OwnedTerm),
     Recipe(Arc<OwnedMessageBuildRecipe>),
+    /// Structurally validated inbound ETF compiled outside the scheduler.
+    Etf(Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>),
 }
 
 /// Selected message graph and metadata retained between runtime owners.
@@ -399,6 +493,20 @@ impl OwnedMessageEnvelope {
         }
     }
 
+    /// Retain one compiled inbound ETF recipe until destination publication.
+    #[doc(hidden)]
+    pub fn from_etf_recipe(
+        recipe: dreamvm_etf::SelectedEtfTermBuildRecipe,
+        token: StagedToken,
+        priority: bool,
+    ) -> Self {
+        Self {
+            payload: OwnedMessagePayload::Etf(Arc::new(recipe)),
+            token,
+            priority,
+        }
+    }
+
     /// Borrow the immutable payload owner without projecting its storage.
     #[doc(hidden)]
     pub const fn payload(&self) -> &OwnedTerm {
@@ -406,6 +514,9 @@ impl OwnedMessageEnvelope {
             OwnedMessagePayload::Owned(payload) => payload,
             OwnedMessagePayload::Recipe(_) => {
                 panic!("recipe-backed message has no prebuilt payload")
+            }
+            OwnedMessagePayload::Etf(_) => {
+                panic!("ETF-recipe-backed message has no prebuilt payload")
             }
         }
     }
@@ -416,6 +527,9 @@ impl OwnedMessageEnvelope {
     pub fn same_publication(&self, other: &Self) -> bool {
         match (&self.payload, &other.payload) {
             (OwnedMessagePayload::Recipe(left), OwnedMessagePayload::Recipe(right)) => {
+                Arc::ptr_eq(left, right)
+            }
+            (OwnedMessagePayload::Etf(left), OwnedMessagePayload::Etf(right)) => {
                 Arc::ptr_eq(left, right)
             }
             _ => false,
@@ -457,11 +571,17 @@ impl OwnedMessageEnvelope {
             OwnedMessagePayload::Recipe(recipe) => {
                 let _: &Arc<OwnedMessageBuildRecipe> = recipe;
             }
+            OwnedMessagePayload::Etf(recipe) => {
+                let _: &Arc<dreamvm_etf::SelectedEtfTermBuildRecipe> = recipe;
+            }
         }
         let _: &StagedToken = token;
         let _: &bool = priority;
         if let StagedToken::Install(token) = token {
             token.assert_owned_root_contract();
+        }
+        if let StagedToken::InstallEtf(token) = token {
+            token.assert_recipe_contract();
         }
     }
 }

@@ -58,6 +58,14 @@ visible.
 Receiver close drains under the lock and destroys the owned drain after
 releasing it, so payload destructors cannot reenter a held channel mutex.
 
+In the selected runtime, an inbound distribution message crosses this layer as
+an immutable compiled ETF recipe rather than a `Term`, `OffHeapTerm`, or
+execution word. Its sequence-trace token keeps the compiled label and typed
+flags, serials, and sender identity beside the payload. The destination owner
+therefore remains the only authority that can materialize either graph, while
+the distribution coordinator can retain or restore the exact FIFO head without
+inventing a temporary heap owner.
+
 The source index is a scheduler-set construction invariant. A tracker has one
 cell per scheduler, and a resident owner records only into the cell matching
 its installed home. The multi-scheduler runtime creates the shared tracker. A
