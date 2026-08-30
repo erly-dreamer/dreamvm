@@ -12,6 +12,7 @@ default = []
 # coroutine body keeps its existing host-facing result ABI while the future
 # publishes only one consuming recipe across the process boundary.
 term-heap-kernel-migration = [
+    "dep:dreamvm-bif-traits",
     "dreamvm-error/term-heap-kernel-migration",
     "dreamvm-messaging/term-heap-kernel-migration",
     "dreamvm-nif/term-heap-kernel-migration",
@@ -29,6 +30,9 @@ erly-symbols = { workspace = true }
 dreamvm-term = { path = "../dreamvm-term" }
 # Layer 5 (same-layer DAG): Exception + NativeOutcome (the trap outcome type).
 dreamvm-error = { path = "../dreamvm-error" }
+# Selected stateless BIF ABI for the one-shot fiber bootstrap. The default
+# callback remains on dreamvm-error's legacy ABI.
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits", optional = true }
 # Layer 5 (same-layer DAG): the SHIPPED bounded {rust_panic, Msg} reason
 # builder (256B cap) the poll's catch_unwind arm uses.
 dreamvm-resources = { path = "../dreamvm-resources" }

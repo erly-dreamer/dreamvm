@@ -15646,6 +15646,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Self::new_with_nil(pid, scope.nil())
     }
 
+    /// Create the hidden selected fiber-bootstrap task under its process heap.
+    ///
+    /// The one-shot deposit token is an immediate and is installed directly
+    /// into `X[0]` before the process becomes observable. Neither the nil bank
+    /// nor the token word crosses this purpose terminal independently of the
+    /// returned interpreter owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn new_selected_fiber_bootstrap_in_term_scope(
+        pid: Pid,
+        scope: dreamvm_gc::ProcessTermScope<'_>,
+        token: i64,
+    ) -> Result<Self, dreamvm_term::ExecutionWordError> {
+        let nil = scope.nil();
+        let token = scope.small(token)?;
+        let mut process = Self::new_with_nil(pid, nil);
+        process.x_regs[0] = token;
+        Ok(process)
+    }
+
     fn new_with_nil(pid: Pid, nil: ProcessWord) -> Self {
         Self {
             x_regs: vec![nil.clone(); X_REG_INITIAL],

@@ -2090,6 +2090,136 @@ impl Scheduler {
             .expect("fiber direct admission publishes its retained seat")
     }
 
+    /// Admit one selected hidden fiber entry without constructing a legacy
+    /// `Term` argument vector.
+    ///
+    /// The private process and placement seat are retained first. Its exact
+    /// fresh heap scope then creates the interpreter nil bank and installs the
+    /// one immediate deposit token into `X[0]`; only the complete Task and
+    /// process publish together.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn spawn_selected_beam_fiber_entry(
+        &mut self,
+        module: Arc<ActivatedExecutionModule>,
+        function: AtomIndex,
+        token: i64,
+        opts: SpawnOpts,
+    ) -> DreamPid {
+        let scheduler_count = self.scheduler_count() as usize;
+        let mut reserved = match Self::reserve_selected_beam_fiber_process(
+            &mut self.kernel,
+            &self.env.migration_override,
+            scheduler_count,
+            module,
+            function,
+            token,
+            opts,
+        ) {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                let retired = dreamvm_fiber::take_pending_fiber(token);
+                debug_assert!(retired.is_some(), "rejected startup retains its deposited fiber");
+                panic!("fiber direct admission retains scheduler capacity: {error:?}");
+            }
+        };
+        reserved.prepare_fiber();
+        match reserved.publish(&mut self.kernel) {
+            Ok(pid) => pid,
+            Err(error) => {
+                let retired = dreamvm_fiber::take_pending_fiber(token);
+                debug_assert!(retired.is_some(), "failed publication retains its deposited fiber");
+                panic!("fiber direct admission publishes its retained seat: {error:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn reserve_selected_beam_fiber_process<'placement>(
+        kernel: &mut crate::ProcessKernel,
+        placement_directory: &'placement dreamvm_resources::cross_sched::MigrationOverride,
+        scheduler_count: usize,
+        module: Arc<ActivatedExecutionModule>,
+        function: AtomIndex,
+        token: i64,
+        opts: SpawnOpts,
+    ) -> Result<ReservedBeamProcess<'placement>, DirectSpawnError> {
+        const ARITY: u32 = 1;
+        if !module.belongs_to_vm(kernel.state().identity_domain()) {
+            return Err(DirectSpawnError::ForeignModule {
+                module: module.module().module_name().clone(),
+            });
+        }
+        let portable = module.module();
+        let module_name = module.atom(portable.name).cloned().ok_or_else(|| {
+            DirectSpawnError::ForeignModule {
+                module: portable.module_name().clone(),
+            }
+        })?;
+        let entry_ip = portable.resolve_function(function.atom(), ARITY).ok_or_else(|| {
+            DirectSpawnError::UndefinedFunction {
+                module: module_name,
+                function: function.clone(),
+                arity: ARITY,
+            }
+        })?;
+
+        let identity_domain = kernel.state().identity_domain().clone();
+        let admission_home = kernel.state().cross_sched_home();
+        #[cfg(all(test, feature = "fault-inject"))]
+        if direct_admission_failpoint(DirectAdmissionFailpoint::BeforeProcessReservation, None) {
+            return Err(DirectSpawnError::SystemLimit);
+        }
+        let mut process = kernel
+            .reserve_direct_process(opts)
+            .map_err(|_| DirectSpawnError::SystemLimit)?;
+        let pid = process.pid().clone();
+        #[cfg(all(test, feature = "fault-inject"))]
+        if direct_admission_failpoint(
+            DirectAdmissionFailpoint::AfterProcessReservation,
+            Some(&pid),
+        ) {
+            return Err(DirectSpawnError::SystemLimit);
+        }
+
+        let placement = if let Some(home) = admission_home
+            && crate::scheduler_set::home_index(&pid, &identity_domain, scheduler_count)
+                != Some(home)
+        {
+            Some(
+                placement_directory
+                    .prepare_fresh_set(&pid, home)
+                    .map_err(direct_placement_reservation_error)?,
+            )
+        } else {
+            None
+        };
+        #[cfg(all(test, feature = "fault-inject"))]
+        if direct_admission_failpoint(
+            DirectAdmissionFailpoint::AfterPlacementReservation,
+            Some(&pid),
+        ) {
+            return Err(DirectSpawnError::SystemLimit);
+        }
+
+        let interp = process
+            .with_selected_fiber_bootstrap_term_scope(|scope| {
+                ProcessImpl::<LatencyPolicy>::new_selected_fiber_bootstrap_in_term_scope(
+                    pid.clone(),
+                    scope,
+                    token,
+                )
+            })
+            .map_err(|_| DirectSpawnError::SystemLimit)?
+            .map_err(|_| DirectSpawnError::SystemLimit)?;
+        let mut interp = interp;
+        interp.ip = entry_ip;
+        Ok(ReservedBeamProcess {
+            process,
+            placement,
+            task: Task::new(pid, interp, module),
+        })
+    }
+
     fn reserve_direct_beam_process<'placement>(
         kernel: &mut crate::ProcessKernel,
         placement_directory: &'placement dreamvm_resources::cross_sched::MigrationOverride,

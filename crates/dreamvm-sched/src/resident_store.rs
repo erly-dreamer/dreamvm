@@ -5073,6 +5073,47 @@ impl<'store> RunLease<'store> {
         Ok(fiber)
     }
 
+    /// Build the selected synthetic bootstrap task under its exact pending
+    /// BEAM-fiber resident heap.
+    ///
+    /// The future must already have moved out through
+    /// [`Self::prepare_pending_beam_fiber_activation`]. The exact directory
+    /// generation and startup gate remain armed while the higher-ranked scope
+    /// initializes the task's nil bank and one immediate token argument.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn with_pending_beam_fiber_bootstrap_term_scope<R>(
+        &mut self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        expected_gate: &ChildDriveGate,
+        run: impl for<'scope> FnOnce(ProcessTermScope<'scope>) -> R,
+    ) -> Result<R, ResidentSeatError> {
+        if !self.addresses_pid(pid)
+            || self.address.directory != generation
+            || self.process().status != ProcessStatus::Created
+            || self
+                .body()
+                .startup_drive_gate
+                .as_ref()
+                .is_none_or(|current| !current.same_gate(expected_gate))
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let ResidentExecution::PendingSpawn(PendingPlan::BeamFiber { fiber, cleanup, .. }) =
+            &self.body().execution
+        else {
+            return Err(ResidentSeatError::AdmissionMismatch);
+        };
+        if fiber.is_some() || cleanup.is_some() || self.body().startup_cleanup.is_none() {
+            return Err(ResidentSeatError::AdmissionMismatch);
+        }
+        let body = self
+            .body
+            .as_deref_mut()
+            .expect("an armed lease owns its pending fiber body");
+        Ok(body.heap.with_term_scope(run))
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn commit_pending_beam_fiber_activation(
         &mut self,

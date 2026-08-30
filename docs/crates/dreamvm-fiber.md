@@ -40,6 +40,15 @@ stays `TrapWaiting` while its coroutine is alive. Completion returns through
 the ordinary bytecode `Return` path, so normal and abnormal exits use the same
 process teardown as BEAM code.
 
+In the selected term-kernel composition, the hidden bootstrap is a canonical
+`NativeCall`/`BifArgs` registration. Direct and pending-child startup each
+install the one-shot scalar token while holding the exact unpublished or
+resident process heap scope, then publish only the complete interpreter task.
+The BIF reads that token lexically and transfers the already-owned future into
+the trap holder. It does not construct or project a legacy `Term`, and a token
+that is rejected before task publication is reclaimed from the one-shot
+registry.
+
 Fiber-facing pids and references are provenance-preserving `dreamvm-term`
 identities. `self_pid`, send/call destinations, monitor references, and
 scatter/gather results keep that identity through a suspension; canonical

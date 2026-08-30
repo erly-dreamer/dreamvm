@@ -21,7 +21,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 
 use crate::future::FiberFuture;
@@ -76,6 +80,7 @@ pub fn take_pending_fiber(token: i64) -> Option<FiberFuture> {
     PENDING_FIBERS.with(|m| m.borrow_mut().remove(&token))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bootstrap_error(what: &[u8]) -> NativeOutcome {
     let atom = |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("static ascii atom"));
     NativeOutcome::Except(Exception::error(Term::tuple(vec![
@@ -95,6 +100,7 @@ fn bootstrap_error(what: &[u8]) -> NativeOutcome {
 /// A missing token or a non-integer argument is a spawn-factory wiring bug; it
 /// becomes a `{dreamvm_fiber_bootstrap, _}` process exception rather than a VM
 /// crash.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn fiber_bootstrap(args: &[Term]) -> NativeOutcome {
     let token = match args.first().map(Term::view) {
         Some(ReprView::Int(n)) => n,
@@ -106,7 +112,38 @@ pub fn fiber_bootstrap(args: &[Term]) -> NativeOutcome {
     }
 }
 
-#[cfg(test)]
+/// The selected synthetic fiber-bootstrap BIF.
+///
+/// The argument stays in the running process's lexical BIF cohort. Only its
+/// scalar deposit token crosses into the thread-local registry, and the
+/// successful terminal transfers the already-owned future directly into the
+/// scheduler trap holder. No resident word or compatibility `Term` is
+/// projected from the call.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn fiber_bootstrap<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let token = match args.with_term_ref(0, |argument| argument.as_small()) {
+        Ok(Some(token)) if args.len() == 1 => token,
+        _ => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("the bootstrap installs one reserved exception terminal");
+        }
+    };
+    match take_pending_fiber(token) {
+        Some(fiber) => NativeOutcome::TrapFuture(Box::pin(fiber)),
+        None => call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("the bootstrap installs one reserved exception terminal"),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const _: dreamvm_bif_traits::BifFn = fiber_bootstrap;
+
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use crate::channel;
@@ -166,5 +203,178 @@ mod tests {
             erly_symbols::Atom::from_utf8(b"not_a_token").expect("ascii atom"),
         )]);
         assert!(matches!(bad_shape, NativeOutcome::Except(_)));
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use super::*;
+    use crate::channel;
+    use dreamvm_bif_traits::{
+        BifArgAccessRejection, NativeCallBackend, NativeCallBrand, RegionTermRefPairVisitor,
+        RegionTermRefVisitor, TermScope, TermScopeBackend,
+    };
+    use dreamvm_term::{
+        PreparedTermBuildPlan, RegionSetFragmentInstallVHeapBase, RegionSetOwner,
+        RegionSetPinnedTerm, SchedulerTermLease, TermBuildRootMap, VmIdentityDomain,
+        VmIdentityRuntimeOwner,
+    };
+
+    struct ResidentArg {
+        owner: RegionSetOwner,
+        lease: SchedulerTermLease,
+        word: dreamvm_term::ExecutionWord,
+    }
+
+    impl TermScopeBackend for ResidentArg {
+        fn argument_count(&self) -> usize {
+            1
+        }
+
+        fn with_argument(
+            &self,
+            index: usize,
+            visitor: &mut dyn RegionTermRefVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            if index != 0 {
+                return Err(BifArgAccessRejection::OutOfRange { index, len: 1 });
+            }
+            self.owner
+                .with_term_ref(&self.lease, self.word, |value| visitor.visit(value))
+                .map_err(BifArgAccessRejection::Resident)
+        }
+
+        fn with_argument_pair(
+            &self,
+            left: usize,
+            right: usize,
+            _visitor: &mut dyn RegionTermRefPairVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            Err(BifArgAccessRejection::OutOfRange {
+                index: left.max(right),
+                len: 1,
+            })
+        }
+
+        fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
+            if index == 0 {
+                Ok(1)
+            } else {
+                Err(BifArgAccessRejection::OutOfRange { index, len: 1 })
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingCall {
+        exception: Option<ExceptionSpec>,
+    }
+
+    impl NativeCallBackend for RecordingCall {
+        fn retain_pin(&mut self, _value: RegionSetPinnedTerm) -> Option<usize> {
+            None
+        }
+
+        fn install_return_argument(&mut self, _index: usize) -> bool {
+            false
+        }
+
+        fn install_return_term(&mut self, _value: RegionSetPinnedTerm) -> bool {
+            false
+        }
+
+        fn install_return_build(
+            &mut self,
+            _arguments: &[usize],
+            _pins: &[usize],
+            _plan: PreparedTermBuildPlan,
+        ) -> bool {
+            false
+        }
+
+        fn install_exception(
+            &mut self,
+            exception: ExceptionSpec,
+            value: Option<RegionSetPinnedTerm>,
+        ) -> bool {
+            if value.is_some() || self.exception.is_some() {
+                return false;
+            }
+            self.exception = Some(exception);
+            true
+        }
+    }
+
+    fn trivial_fiber() -> FiberFuture {
+        let coroutine = crate::TestCoroutine::new(|_yielder, ()| {
+            let _ = channel::take_resume();
+            Ok(dreamvm_term::Term::atom(
+                erly_symbols::Atom::from_utf8(b"ok").expect("ascii atom"),
+            ))
+        });
+        FiberFuture::new(coroutine, "trivial".into())
+    }
+
+    fn small_arg(value: i64) -> ResidentArg {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut owner = RegionSetOwner::new_empty(&lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let value = builder.small(value)?;
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let word = owner
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        ResidentArg { owner, lease, word }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum ObservedOutcome {
+        Except,
+        TrapFuture,
+    }
+
+    fn run(argument: &ResidentArg) -> (ObservedOutcome, Option<ExceptionSpec>) {
+        let brand = NativeCallBrand::new();
+        let mut backend = RecordingCall::default();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, argument));
+        let outcome = {
+            let mut call = NativeCall::from_backend(&brand, &mut backend);
+            match fiber_bootstrap(&mut call, args) {
+                NativeOutcome::Except(_) => ObservedOutcome::Except,
+                NativeOutcome::TrapFuture(_) => ObservedOutcome::TrapFuture,
+                NativeOutcome::Return(_) | NativeOutcome::YieldingBifStart(_) => {
+                    panic!("the bootstrap returns only a trap or exception")
+                }
+            }
+        };
+        (outcome, backend.exception)
+    }
+
+    #[test]
+    fn selected_bootstrap_transfers_the_future_once() {
+        let token = deposit_pending_fiber(trivial_fiber());
+        let argument = small_arg(token);
+        let (outcome, exception) = run(&argument);
+        assert_eq!(outcome, ObservedOutcome::TrapFuture);
+        assert_eq!(exception, None);
+
+        let (again, exception) = run(&argument);
+        assert_eq!(again, ObservedOutcome::Except);
+        assert_eq!(exception, Some(ExceptionSpec::RustPanic));
     }
 }

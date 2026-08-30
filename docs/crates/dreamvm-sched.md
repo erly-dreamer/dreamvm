@@ -1639,6 +1639,14 @@ uses the ordinary trap slot and parks through explicit desires such as sleep,
 receive-any, and receive-by-ref. Fiber traps are event-driven rather than
 polled every slot. Mailbox arrival or timer expiry republishes the candidate.
 
+Selected fiber startup registers the hidden bootstrap through the canonical
+stateless BIF ABI. Direct admission installs its scalar token under the private
+process heap before publication. Pending-child activation validates the exact
+pid generation and startup gate, takes the future once, and builds the same
+task under the withdrawn resident heap before commit. A rejected commit
+reclaims the deposited token, so neither path leaves a parallel legacy
+`Term`-argument authority.
+
 Selected Fiber Eval keeps each argument as a destination-owned encode recipe
 until the running fiber's complete root inventory admits one bounded build.
 Only one argument advances per service pass. Once every argument is a canonical

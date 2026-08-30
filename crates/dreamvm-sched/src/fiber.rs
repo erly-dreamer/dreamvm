@@ -23,12 +23,14 @@ use std::sync::Arc;
 
 use dreamvm_bif_erlang::{BifFn, BifTable};
 use dreamvm_code_server::ActivatedExecutionModule;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{BifCostMetadata, BifRegistration};
 use dreamvm_interp::{LatencyPolicy, ProcessImpl};
 use dreamvm_ir::{
     DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
 };
 use dreamvm_process::{DirectoryGeneration, ProcessStatus, SpawnOpts};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 
 use crate::{EntryPoint, Scheduler, Task};
@@ -44,6 +46,7 @@ pub const FIBER_BOOT_TRAP_FN: &str = "boot_trap";
 /// `BifTable` handed to [`Scheduler::new`] (the table is consumed by
 /// construction, so this cannot be deferred).
 pub fn register_fiber_bif(bif_table: &mut BifTable) {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     bif_table.extend_entries(std::iter::once(BifRegistration::manual(
         FIBER_MODULE,
         FIBER_BOOT_TRAP_FN,
@@ -54,6 +57,26 @@ pub fn register_fiber_bif(bif_table: &mut BifTable) {
         env!("CARGO_PKG_NAME"),
         module_path!(),
     )));
+    #[cfg(feature = "term-heap-kernel-migration")]
+    bif_table.extend_entries(std::iter::once(dreamvm_bif_traits::BifRegistration {
+        module: FIBER_MODULE,
+        function: FIBER_BOOT_TRAP_FN,
+        arity: 1,
+        cost_model: dreamvm_bif_traits::BifCostModel::Constant(0),
+        func: dreamvm_fiber::fiber_bootstrap as BifFn,
+        cost_metadata: dreamvm_error::BifCostMetadata::declared(
+            dreamvm_error::DeclaredBifCostProvenance::Explicit,
+            dreamvm_error::ReductionChargeOwner::DispatchDescriptor,
+            dreamvm_error::BifSchedule::Normal,
+            dreamvm_error::NativeAuthoringSurface::DreamBif,
+            dreamvm_error::DeclaredBifCostKind::Literal,
+            Some("0"),
+        ),
+        capability: None,
+        visibility: dreamvm_error::BifVisibility::Public,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: module_path!(),
+    }));
 }
 
 /// Build the synthetic `dreamvm_fiber:boot/1` module: its one function's body
@@ -230,6 +253,7 @@ pub fn spawn_fiber_with_opts(
         .atom_table()
         .intern(FIBER_BOOT_FN)
         .expect("atom table cap: fiber boot");
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let pid = sched.spawn_beam_fiber_entry(
         module,
         EntryPoint {
@@ -241,6 +265,11 @@ pub fn spawn_fiber_with_opts(
             opts
         },
     );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let pid = sched.spawn_selected_beam_fiber_entry(module, boot_fn, token, {
+        opts.message_queue_data_off_heap = Some(true);
+        opts
+    });
     pid.local_parts(sched.vm_identity_domain())
         .expect("fiber process must belong to this VM");
     sched.track_pending_fiber_bootstrap(pid.clone(), token);
@@ -288,8 +317,31 @@ impl Scheduler {
                 }
             };
         let token = dreamvm_fiber::deposit_pending_fiber(fiber);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let mut interp = ProcessImpl::<LatencyPolicy>::new(pid.clone());
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         interp.set_args(&[Term::int(token)]);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let mut interp = match lease.with_pending_beam_fiber_bootstrap_term_scope(
+            pid,
+            generation,
+            expected_gate,
+            |scope| {
+                ProcessImpl::<LatencyPolicy>::new_selected_fiber_bootstrap_in_term_scope(
+                    pid.clone(),
+                    scope,
+                    token,
+                )
+            },
+        ) {
+            Ok(Ok(interp)) => interp,
+            Ok(Err(_)) | Err(_) => {
+                let _ = dreamvm_fiber::take_pending_fiber(token);
+                drop(directory_activation);
+                lease.finish_parked();
+                return Err(crate::ChildAdmissionError::ActivationFailed);
+            }
+        };
         interp.ip = entry_ip;
         let task = Task::new(pid.clone(), interp, module);
         if !lease.commit_pending_beam_fiber_activation(pid, generation, expected_gate, task) {

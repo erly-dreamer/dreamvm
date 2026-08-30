@@ -10184,6 +10184,26 @@ impl ReservedProcess {
         self.process.heap.with_term_scope(run)
     }
 
+    /// Build one synthetic fiber-bootstrap task under this private process.
+    ///
+    /// The process must still be unpublished, `Created`, and rootless. The
+    /// higher-ranked callback may install the immediate one-shot token into
+    /// the task it returns, but no heap scope or raw resident word can escape
+    /// independently of that execution owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_selected_fiber_bootstrap_term_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(dreamvm_gc::ProcessTermScope<'scope>) -> R,
+    ) -> Result<R, RuntimeAdmissionMismatch> {
+        let process = stored_process(&self.process);
+        if process.status != ProcessStatus::Created || process.execution_root_counts().total() != 0
+        {
+            return Err(RuntimeAdmissionMismatch);
+        }
+        Ok(self.process.heap.with_term_scope(run))
+    }
+
     /// Run the selected Fiber Eval child import under an exact empty inventory.
     ///
     /// This purpose terminal refuses any process whose resident status or root

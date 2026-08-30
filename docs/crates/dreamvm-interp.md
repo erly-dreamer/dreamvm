@@ -37,6 +37,12 @@ dispatcher, and handles its terminal outcome:
 This split is load-bearing. An opcode handler must never block a scheduler
 thread while waiting for I/O, another process, or module loading.
 
+The selected hidden fiber bootstrap has one purpose constructor in
+`ProcessImpl`. It initializes the nil register bank and scalar deposit token
+inside the exact process term scope, then returns only the complete interpreter
+owner. No standalone execution word or compatibility term crosses that
+construction boundary.
+
 The process boundary also completes `ets:internal_request_all/0`: ETS supplies
 the node-local directory snapshot, while the interpreter uses the live process
 table to mint the request reference and enqueue the exact scheduler-count

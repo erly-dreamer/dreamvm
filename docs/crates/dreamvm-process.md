@@ -776,6 +776,12 @@ import that fills the unpublished X prefix. No execution word, heap borrow, or
 generic root accessor crosses back to the scheduler. After publication, the
 ordinary process and Task inventories own the imported arguments.
 
+The hidden selected fiber bootstrap uses the same prepublication discipline
+for its single immediate token. A purpose-only `ReservedProcess` terminal
+admits the exact rootless `Created` process heap while the interpreter task and
+`X[0]` are initialized together. The terminal has one scheduler caller and
+does not expose a generic execution-word accessor or a legacy term argument.
+
 An introspection request is also an exact stable-ingress cutoff. The owner
 commits the ordered prefix through that request and drops the guarded drain, so
 its untouched suffix returns to the producer front and cannot change mailbox,
