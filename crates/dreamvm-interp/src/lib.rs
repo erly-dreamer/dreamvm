@@ -5308,6 +5308,8 @@ pub enum ResidentStatelessBifSite {
 pub enum ResidentBifTarget {
     /// Stateless lexical inventory row.
     Stateless(BifRef),
+    /// DREAM's resident `init:get_argument/1` compatibility intercept.
+    InitGetArgument,
 }
 
 /// Failure to preserve one selected stateless-BIF transaction.
@@ -5431,6 +5433,7 @@ struct ResidentStatelessBifCohort {
     tail: bool,
     owner: ExecutionModuleDispatchBorrow,
     arguments: Box<[ProcessWord]>,
+    init_get_argument: Option<InitGetArgumentAnswer>,
     result: ProcessWord,
     exception: Option<ResidentException>,
     terminal: Option<ResidentStatelessBifTerminal>,
@@ -10856,6 +10859,7 @@ fn stop_heart(ctx: &mut ProcessBifCtx<'_>) {
     deliver_heart_shutdown(&mut ctx.resident_ops, &mut ctx.wakeups, heart, parents);
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn dispatch_init<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     ctx: &mut ProcessBifCtx<'_>,
@@ -11643,6 +11647,90 @@ fn derive_otp_root_from_code_path(code_path: &dreamvm_code_server::CodePath) -> 
 /// blocks forever on `receive {init, Rep}`. We can't replicate the
 /// indefinite-block exactly, but autoload-then-undef is a more useful
 /// signal than a silent wrong `error`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InitGetArgumentAnswer {
+    Error,
+    Occurrences(Vec<Vec<String>>),
+}
+
+fn resolve_init_get_argument_answer(
+    flag_name: &str,
+    root: Option<&str>,
+    init_args: Option<&InitArgs>,
+) -> InitGetArgumentAnswer {
+    let one_value = |value: &str| {
+        InitGetArgumentAnswer::Occurrences(vec![vec![value.to_owned()]])
+    };
+
+    match flag_name {
+        "root" => {
+            return root.map_or(InitGetArgumentAnswer::Error, one_value);
+        }
+        "mode" => {
+            return init_args
+                .and_then(|args| args.get("mode"))
+                .and_then(|occurrences| occurrences.first())
+                .and_then(|occurrence| occurrence.first())
+                .map_or(InitGetArgumentAnswer::Error, |value| one_value(value));
+        }
+        "nouser" => {
+            return InitGetArgumentAnswer::Occurrences(vec![Vec::new()]);
+        }
+        "user" => {
+            if let Some(occurrences) = init_args.and_then(|args| args.get("user")) {
+                return InitGetArgumentAnswer::Occurrences(occurrences.to_vec());
+            }
+            if init_args.is_some_and(|args| args.interactive_shell) {
+                return InitGetArgumentAnswer::Error;
+            }
+            return one_value("dreamvm_user_io");
+        }
+        _ => {}
+    }
+
+    init_args
+        .and_then(|args| args.get(flag_name))
+        .map_or(InitGetArgumentAnswer::Error, |occurrences| {
+            InitGetArgumentAnswer::Occurrences(occurrences.to_vec())
+        })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl InitGetArgumentAnswer {
+    fn prepare_plan(
+        self,
+    ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let answer = match self {
+                Self::Error => builder.atom(erly_symbols::Atom::known("error"))?,
+                Self::Occurrences(occurrences) => {
+                    let mut outer = builder.nil()?;
+                    for occurrence in occurrences.iter().rev() {
+                        let mut values = builder.nil()?;
+                        for value in occurrence.iter().rev() {
+                            let mut charlist = builder.nil()?;
+                            for character in value.chars().rev() {
+                                let character = builder.small(i64::from(u32::from(character)))?;
+                                charlist = builder.cons(character, charlist)?;
+                            }
+                            values = builder.cons(charlist, values)?;
+                        }
+                        outer = builder.cons(values, outer)?;
+                    }
+                    let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                    builder.tuple(&[ok, outer])?
+                }
+            };
+            builder.select_result(answer)
+        })
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn init_get_argument_answer(
     flag: &Term,
     root: Option<&str>,
@@ -11662,134 +11750,20 @@ fn init_get_argument_answer(
         _ => return None,
     };
 
-    // Helper: shape `{ok, [[Value]]}` -- the one-sublist-of-one-value form
-    // every `init:get_argument/1` caller in OTP destructures into.
-    let ok_one_value = |value: Term| {
-        Term::tuple(vec![
-            atom("ok"),
-            Term::cons(Term::cons(value, Term::nil()), Term::nil()),
-        ])
-    };
-
-    // Helper: shape `{ok, [[]]}` -- a flag that is present but has no
-    // associated value (boolean-style flags like `-nouser`, `-noshell`).
-    let ok_empty_value = || Term::tuple(vec![atom("ok"), Term::cons(Term::nil(), Term::nil())]);
-
-    // Helper: shape `{ok, [[V1, V2, ...], [V1, V2, ...], ...]}` -- the
-    // full OTP shape for a flag that appeared one or more times on the
-    // command line. Each occurrence contributes one inner list; each
-    // inner list holds that occurrence's args as charlists.
-    //
-    // A flag with no args (e.g. `-noshell`) maps to a single inner `[]`,
-    // matching OTP's `init.erl` representation for boolean-style flags.
-    let ok_occurrences = |occurrences: &[Vec<String>]| {
-        let outer: Vec<Term> = occurrences
-            .iter()
-            .map(|values| {
-                let mut inner = Term::nil();
-                for v in values.iter().rev() {
-                    inner = Term::cons(charlist(v), inner);
+    Some(match resolve_init_get_argument_answer(&flag_name, root, init_args) {
+        InitGetArgumentAnswer::Error => atom("error"),
+        InitGetArgumentAnswer::Occurrences(occurrences) => {
+            let mut outer = Term::nil();
+            for occurrence in occurrences.iter().rev() {
+                let mut values = Term::nil();
+                for value in occurrence.iter().rev() {
+                    values = Term::cons(charlist(value), values);
                 }
-                inner
-            })
-            .collect();
-        let mut outer_term = Term::nil();
-        for inner in outer.into_iter().rev() {
-            outer_term = Term::cons(inner, outer_term);
-        }
-        Term::tuple(vec![atom("ok"), outer_term])
-    };
-
-    // Synthesised defaults: OTP-equivalent shapes for flags DREAM owns at the
-    // substrate level. `root` and `nouser` are always substrate-driven.
-    // `mode` checks init_args first so that `-mode interactive` (or `-mode
-    // minimal`) from vm.args or the trailing erl_flags is reflected faithfully;
-    // the default remains `embedded` when nothing was passed.
-    match flag_name.as_str() {
-        // {ok, [[Root]]} -- code:do_start/0:1686 badmatches this exact
-        // shape, so the value must be a charlist.
-        "root" => {
-            return match root {
-                Some(r) => Some(ok_one_value(charlist(r))),
-                None => Some(atom("error")),
-            };
-        }
-        // {ok, [["<mode>"]]} when `-mode` was passed; `error` (flag not set)
-        // otherwise -- the exact shape OTP's `init:get_argument(mode)` returns.
-        // OTP never synthesises a `mode` flag: `code:start_get_mode/0`
-        // (`lib/kernel/src/code.erl`) reads `init:get_argument(mode)`, treats a
-        // bare `["embedded"]` as embedded, and EVERYTHING ELSE -- including the
-        // `error` "not set" answer -- as `interactive`. A plain `erl` / escript
-        // boot therefore runs interactive; only an explicit `-mode embedded`
-        // (the daemon/release path, which threads it through `configure_init_args`
-        // into `init_args`) selects embedded.
-        //
-        // Synthesising `embedded` by default was a BEAM-compat divergence:
-        // `crypto:on_load/0` branches `{code:get_mode(), application:load(crypto)}`
-        // and RAISES `{on_load, "Module 'crypto' cannot be loaded in embedded
-        // mode without application 'crypto' being loaded"}` on `{embedded, ok}`
-        // (crypto.erl). With the default flipped to embedded, the first
-        // `crypto:*` call that autoloads `crypto.beam` (e.g. `crypto:start/0`,
-        // `crypto:info_lib/0`) failed on_load -> the module rolled back -> the
-        // call surfaced a spurious `undef`. Returning the OTP "not set" shape
-        // makes `code:get_mode()` report `interactive` and on_load commit.
-        "mode" => {
-            if let Some(args) = init_args
-                && let Some(occurrences) = args.get("mode")
-                && let Some(first_occ) = occurrences.first()
-                && let Some(value) = first_occ.first()
-            {
-                return Some(ok_one_value(charlist(value)));
+                outer = Term::cons(values, outer);
             }
-            return Some(atom("error"));
+            Term::tuple(vec![atom("ok"), outer])
         }
-        // {ok, [[]]} -- the `nouser` flag itself is still recognised so
-        // that an explicit `-nouser` CLI flag works as in OTP. DREAM no
-        // longer synthesises this flag at boot (see the `user` arm below).
-        "nouser" => return Some(ok_empty_value()),
-        // `-user <mod>` selects the user process module. peer.erl passes
-        // `-user peer` so that user_sup calls peer:start/0 on the child
-        // node; `peer:supervision_child_spec/0` asks `init:get_argument(user)`
-        // and matches `{ok, [["peer"]]}`. We check init_args first so an
-        // explicit `-user` flag always wins; fall back to `dreamvm_user_io`
-        // so OTP's `user_sup:check_flags/3` finds `{user, ["dreamvm_user_io"]}`
-        // and calls `dreamvm_user_io:start/0`, which registers itself as
-        // `user` and enters the io_server loop.
-        //
-        // In interactive-shell mode, no explicit `-user` flag means `error`
-        // (OTP's "flag not set" shape). This lets `user_sup:check_flags/3`
-        // choose its default `{user_drv, start, []}` child and run the real
-        // OTP shell stack on top of `prim_tty`.
-        //
-        // OTP authority: `lib/kernel/src/user_sup.erl::check_flags/3` --
-        //   `{user, [User]} -> {list_to_atom(User), start, []}`.
-        "user" => {
-            if let Some(args) = init_args
-                && let Some(occurrences) = args.get("user")
-            {
-                return Some(ok_occurrences(occurrences));
-            }
-            if init_args.is_some_and(|a| a.interactive_shell) {
-                return Some(atom("error"));
-            }
-            return Some(ok_one_value(charlist("dreamvm_user_io")));
-        }
-        _ => {}
-    }
-
-    // Real command-line flags. When the operator passed `-progname foo`,
-    // `init:get_argument(progname)` answers `{ok, [["foo"]]}` -- the OTP
-    // shape that Phoenix release-mode boots and feature-flag readers
-    // destructure.
-    if let Some(args) = init_args
-        && let Some(occurrences) = args.get(&flag_name)
-    {
-        return Some(ok_occurrences(occurrences));
-    }
-
-    // Absent from both the synthesised set and the command-line table
-    // -> OTP's "flag not set" shape (atom `error`).
-    Some(atom("error"))
+    })
 }
 
 /// Run a `#[bif]` dispatch under the P6 [`dreamvm_resources::CaughtDispatch`]
@@ -17456,6 +17430,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         arguments: Vec<ProcessWord>,
         activated: Vec<ResidentActivatedOperandCoordinate>,
         literal_slots: Vec<usize>,
+        init_get_argument: Option<InitGetArgumentAnswer>,
     ) -> Result<(), InterpError> {
         let resume_ip = self.ip;
         if let Some(holder) = self.resident_stateless_bif.as_ref() {
@@ -17498,6 +17473,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             tail,
             owner: owner.shared(),
             arguments: arguments.into_boxed_slice(),
+            init_get_argument,
             result: self.nil_word,
             exception: None,
             terminal: None,
@@ -17550,6 +17526,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 arguments,
                 Vec::new(),
                 Vec::new(),
+                None,
             );
         }
         let mut arguments = Vec::new();
@@ -17619,6 +17596,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             arguments,
             activated,
             literal_slots,
+            None,
         )
     }
 
@@ -17655,6 +17633,29 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             arguments,
             Vec::new(),
             Vec::new(),
+            None,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_init_get_argument(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        answer: InitGetArgumentAnswer,
+    ) -> Result<(), InterpError> {
+        self.reserve_resident_stateless_bif(
+            ResidentBifTarget::InitGetArgument,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(answer),
         )
     }
 
@@ -18814,6 +18815,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
 
+        if holder.target == ResidentBifTarget::InitGetArgument {
+            let plan = holder
+                .init_get_argument
+                .clone()
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                .prepare_plan()
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            return Ok(ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::ReturnBuild {
+                    arguments: Box::new([]),
+                    pins: Box::new([]),
+                    plan,
+                },
+                retained_pins: Vec::new(),
+            });
+        }
+
         let term_backend = ResidentStatelessBifTermBackend {
             arguments: &holder.arguments,
             scope: std::cell::RefCell::new(scope),
@@ -18822,7 +18840,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let term_scope = TermScope::from_backend(&brand, &term_backend);
         let args = BifArgs::from_scope(term_scope);
         let ResidentBifTarget::Stateless(bif) = holder.target else {
-            return Err(ResidentStatelessBifFailure::Dispatch);
+            unreachable!("the init intercept returned before stateless BIF dispatch")
         };
         let raw_cost = table
             .reduction_cost(bif, args)
@@ -34463,20 +34481,66 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "init" {
             return None;
         }
-        let init_result = self
-            .proc_ctx
-            .as_mut()
-            .and_then(|ctx| dispatch_init(self.process, ctx, func_name, arity))?;
-        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-        Some(match init_result {
-            Ok(v) => self.finish_intercept_value(v, is_tail),
-            Err(exc) => Err(InterpError::Exception(with_synthetic_mfa_top_frame(
-                exc,
-                module_name,
-                func_name,
-                arity,
-            ))),
-        })
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let init_result = self
+                .proc_ctx
+                .as_mut()
+                .and_then(|ctx| dispatch_init(self.process, ctx, func_name, arity))?;
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            Some(match init_result {
+                Ok(v) => self.finish_intercept_value(v, is_tail),
+                Err(exc) => Err(InterpError::Exception(with_synthetic_mfa_top_frame(
+                    exc,
+                    module_name,
+                    func_name,
+                    arity,
+                ))),
+            })
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            if func_name != "get_argument" || arity != 1 {
+                return None;
+            }
+            let answer = {
+                let ctx = self.proc_ctx.as_deref()?;
+                let terms = ctx.term_context?;
+                let flag = with_selected_resident_term(
+                    terms,
+                    *self.process.x_regs.first()?,
+                    |value| value.as_atom().map_err(|_| ())?.ok_or(()),
+                )
+                .ok()?;
+                let root = ctx
+                    .code_path
+                    .as_deref()
+                    .map(|path| path.read().expect("code path lock poisoned"))
+                    .as_deref()
+                    .and_then(derive_otp_root_from_code_path);
+                resolve_init_get_argument_answer(
+                    flag.as_str(),
+                    root.as_deref(),
+                    ctx.init_args.as_deref(),
+                )
+            };
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            let site = if is_tail {
+                ResidentStatelessBifSite::CallExtOnly
+            } else {
+                ResidentStatelessBifSite::CallExt
+            };
+            Some(
+                self.process
+                    .prepare_selected_init_get_argument(
+                        site,
+                        is_tail,
+                        self.cur_module.owner().dispatch_borrow(),
+                        answer,
+                    )
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            )
+        }
     }
 
     /// Try the `net_kernel:*` intercept (#87).

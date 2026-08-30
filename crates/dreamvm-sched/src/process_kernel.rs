@@ -16848,7 +16848,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .interp
                                 .finish_resident_stateless_bif_guard_failure(target);
                         }
-                        let dreamvm_interp::ResidentBifTarget::Stateless(bif) = request.target();
+                        let bif = match request.target() {
+                            dreamvm_interp::ResidentBifTarget::Stateless(bif) => bif,
+                            dreamvm_interp::ResidentBifTarget::InitGetArgument => {
+                                return Err(ResidentStatelessBifFailure::Dispatch);
+                            }
+                        };
                         let entry = table
                             .entry_view(bif)
                             .ok_or(ResidentStatelessBifFailure::Dispatch)?;

@@ -445,6 +445,8 @@ static EEP76_PRIORITY_MSG_TEST_BEAM: &[u8] =
 static APPLY_INTERCEPT_DISPATCH_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/apply_intercept_dispatch_test.beam");
 static MAP_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/map_ops_test.beam");
+static INIT_GET_ARGUMENT_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/init_get_argument_probe.beam");
 static MAPS_FOLD_THROW_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/maps_fold_throw_probe.beam");
 // Large-map iteration order and cross-path map equality.
 static MAP_LARGE_ITERATION_BEAM: &[u8] = include_bytes!("../fixtures/map_large_iteration.beam");
@@ -2194,6 +2196,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "apply_intercept_dispatch_test" => APPLY_INTERCEPT_DISPATCH_TEST_BEAM,
         // Selective-receive marker opcodes.
         "recv_marker_test" => RECV_MARKER_TEST_BEAM,
+        "init_get_argument_probe" => INIT_GET_ARGUMENT_PROBE_BEAM,
         "map_ops_test" => MAP_OPS_TEST_BEAM,
         "map_term_order_diff" => MAP_TERM_ORDER_DIFF_BEAM,
         "maps_fold_throw_probe" => MAPS_FOLD_THROW_PROBE_BEAM,
@@ -2838,6 +2841,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "httpd_serve_probe",
         "inets_probe",
         "inets_with_active_check",
+        "init_get_argument_probe",
         "jit_bitmatch",
         "json_decode_unicode",
         "json_differential",
