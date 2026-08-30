@@ -89,12 +89,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_etf::dream_to_etf;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, SpawnOpts};
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{ChildConfig, ChildPlan, SpawnChildRequest};
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term as DreamTerm};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+use dreamvm_term::Pid as DreamPid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{NodeSubstrate, SubstrateEvent, try_from_down_object};
 use erly_pg_host_core::{PgHost, PgHostError};
@@ -122,7 +129,11 @@ pub(crate) struct ScopeInbound {
     /// The scope whose process received it.
     scope: Atom,
     /// The term, still accounted against the receiving process.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     message: PendingMessage<OffHeapTerm>,
+    /// The selected term owner, still accounted against the receiving process.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    message: PendingMessage<OwnedTerm>,
 }
 
 /// The inbound bridge between every scope's resident process and the host task.
@@ -185,6 +196,7 @@ impl RustProcess for PgScopeProcess {
     /// Decoding stays on the task so the scheduler does minimal work. A send
     /// failure means the task has ended, so the message is dropped; the scope
     /// process is about to be torn down with it.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         if self.runtime.is_none() {
             self.runtime = self
@@ -198,6 +210,26 @@ impl RustProcess for PgScopeProcess {
         let _ = self.inbound_tx.send(ScopeInbound {
             scope: self.scope.clone(),
             message: self.pending.track(OffHeapTerm::detach(&msg)),
+        });
+        Vec::new()
+    }
+
+    /// Forward one selected mailbox owner without reconstructing a process
+    /// term or retaining a resident heap borrow across the host-task channel.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+        if self.runtime.is_none() {
+            self.runtime = self
+                .runtime_receiver
+                .as_mut()
+                .and_then(dreamvm_sched::ResidentRuntimeReceiver::take_if_active);
+            if self.runtime.is_some() {
+                self.runtime_receiver.take();
+            }
+        }
+        let _ = self.inbound_tx.send(ScopeInbound {
+            scope: self.scope.clone(),
+            message: self.pending.track(msg),
         });
         Vec::new()
     }
@@ -290,7 +322,12 @@ fn service_inbound(
         return;
     };
     let term = message.into_inner();
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let Ok(etf) = dream_to_etf(term.as_term()) else {
+        return;
+    };
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let Ok(etf) = owned_to_etf(term) else {
         return;
     };
 

@@ -55,6 +55,78 @@ fn pg_has_one_outbound_registered_name_authority() {
 }
 
 #[test]
+fn selected_pg_scope_mailbox_moves_one_owned_source_to_the_host_task() {
+    let task = include_str!("../../dreamvm-host-runtime/src/task.rs");
+    let inbound = between(
+        task,
+        "pub(crate) struct ScopeInbound {",
+        "/// The inbound bridge between every scope's resident process",
+    );
+    assert!(inbound.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    message: PendingMessage<OffHeapTerm>"
+    ));
+    assert!(inbound.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    message: PendingMessage<OwnedTerm>"
+    ));
+
+    assert!(
+        preceding_attributes(task, "fn handle_message(&mut self, msg: DreamTerm)")
+            .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+    );
+    assert!(
+        preceding_attributes(task, "fn handle_message_owned(&mut self, msg: OwnedTerm)")
+            .contains("#[cfg(feature = \"term-heap-kernel-migration\")]")
+    );
+    let selected_callback = between(
+        task,
+        "fn handle_message_owned(&mut self, msg: OwnedTerm)",
+        "/// Run the host event loop to completion.",
+    );
+    assert!(selected_callback.contains("message: self.pending.track(msg)"));
+    assert!(selected_callback.contains("Vec::new()"));
+    for retired in [
+        "OffHeapTerm",
+        "detach(",
+        "DreamTerm",
+        "dream_to_etf",
+        ".as_term()",
+    ] {
+        assert!(
+            !selected_callback.contains(retired),
+            "selected PG scope callback retained raw authority: {retired}"
+        );
+    }
+
+    let service = between(task, "fn service_inbound(", "async fn service_command(");
+    assert!(service.contains("let term = message.into_inner();"));
+    assert!(service.contains("let Ok(etf) = owned_to_etf(term)"));
+    let down = service
+        .find("decode_monitor_down(&etf)")
+        .expect("DOWN route");
+    let notification = service
+        .find("notification_ref(&etf)")
+        .expect("notification route");
+    let peer = service
+        .find("state.pg.handle_peer_message(&mut state.tx, &etf)")
+        .expect("peer-protocol route");
+    assert!(down < notification && notification < peer);
+
+    let rust_host = include_str!("../../dreamvm-rust-process/src/host.rs");
+    let selected_drive = between(
+        rust_host,
+        "fn drive_selected_with_residents(",
+        "/// Convert a caught `handle_message` panic",
+    );
+    assert_eq!(
+        selected_drive
+            .matches("impl_ref.handle_message_owned(message)")
+            .count(),
+        2,
+        "retained and freshly removed messages must use the owned callback"
+    );
+}
+
+#[test]
 fn selected_pg_send_uses_the_prepared_reg_name_fifo() {
     let node = include_str!("../src/node.rs");
     assert!(
