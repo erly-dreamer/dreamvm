@@ -87,6 +87,25 @@ fn accessible_lowering_retains_otps_register_and_literal_atom_shape() {
 }
 
 #[test]
+fn element_lowering_retains_otps_register_atom_register_shape() {
+    let root = workspace_root();
+    let lower = read(root.join("crates/dreamvm-ir/src/lower.rs"));
+    let start = lower
+        .find("\"get_record_elements\" => {")
+        .expect("get_record_elements lowering arm remains present");
+    let arm = &lower[start..];
+    let end = arm
+        .find("\"is_record_accessible\" => {")
+        .expect("the following native-record lowering arm remains present");
+    let arm = &arm[..end];
+
+    assert!(arm.contains("matches!(rec, Operand::Register(_))"));
+    assert!(arm.contains("DisasmOperand::Atom(Some(field))"));
+    assert!(arm.contains("operand_to_register(op, &chunk[1], \"dst\")"));
+    assert!(!arm.contains("lower_operand_val"));
+}
+
+#[test]
 fn selected_guard_reads_once_before_branch_or_ip_mutation() {
     let root = workspace_root();
     let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
@@ -194,4 +213,59 @@ fn selected_accessibility_has_no_scheduler_or_word_escape() {
             "forbidden authority: {forbidden}"
         );
     }
+}
+
+#[test]
+fn resident_element_batch_validates_before_copying_any_output() {
+    let root = workspace_root();
+    let storage = read(root.join("crates/dreamvm-term/src/execution_word/region_set/storage.rs"));
+    let projection = rust_item(&storage, "pub fn project_owner_native_record_fields_into(");
+    let existence = position(projection, "for field in fields {");
+    let validation = position(
+        &projection[existence + 1..],
+        "self.validate_owner_term_word",
+    ) + existence
+        + 1;
+    let publication = position(
+        projection,
+        "for (field, output) in fields.iter().zip(output_slots)",
+    );
+    assert!(existence < validation);
+    assert!(validation < publication);
+    assert!(!projection[..publication].contains("*output ="));
+    assert!(!projection.contains("Vec::"));
+    assert!(!projection.contains("try_reserve"));
+}
+
+#[test]
+fn selected_element_batch_prearms_every_terminal_before_one_projection() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let operation = rust_item(&interp, "pub(crate) fn selected_native_record_elements(");
+
+    let fail_ip = position(operation, "let fail_ip = resolve_label");
+    let continuation = position(operation, "let continuation_ip = self");
+    let reserve = position(operation, "self.reserve_operand_destination");
+    let projection = position(operation, ".project_native_record_fields_into(");
+    let branch = position(operation, "self.ip = fail_ip;");
+    let publication = position(
+        operation,
+        "*self.prepared_operand_destination_slot(prepared)",
+    );
+    let success = position(operation, "self.ip = continuation_ip;");
+    assert!(fail_ip < continuation);
+    assert!(continuation < reserve);
+    assert!(reserve < projection);
+    assert!(projection < branch);
+    assert!(branch < publication);
+    assert!(publication < success);
+    assert_eq!(
+        operation
+            .matches(".project_native_record_fields_into(")
+            .count(),
+        1
+    );
+    assert!(!operation[projection..].contains("try_reserve"));
+    assert!(!operation.contains("eval_operand"));
+    assert!(!operation.contains("store_register"));
 }

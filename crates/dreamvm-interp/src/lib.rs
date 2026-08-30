@@ -16477,6 +16477,101 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
+    /// Execute one selected `get_record_elements` batch.
+    ///
+    /// All destination capacity and both control-flow terminals are prepared
+    /// before the sole resident projection. The projection fills unpublished
+    /// scratch only after every field exists, so aliases, duplicate
+    /// destinations, and a fail branch cannot expose a partial write.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_native_record_elements(
+        &mut self,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        owner: &ExecutionModuleDispatchBorrow,
+        fail: Label,
+        source: &Operand,
+        elements: &[(Operand, Register)],
+    ) -> Result<(), InterpError> {
+        if fail == Label::NO_FAIL {
+            return Err(InterpError::GuardFailedNoBranch);
+        }
+        let fail_ip = resolve_label(&self.cur_module, fail)?;
+        let continuation_ip = self
+            .ip
+            .checked_add(1)
+            .ok_or(OperandMaterializationFailure::DestinationReservation)?;
+        let count = elements.len();
+        let mut fields = Vec::new();
+        let mut destinations = Vec::new();
+        let mut outputs = Vec::new();
+        fields
+            .try_reserve_exact(count)
+            .map_err(|_| OperandMaterializationFailure::DestinationReservation)?;
+        destinations
+            .try_reserve_exact(count)
+            .map_err(|_| OperandMaterializationFailure::DestinationReservation)?;
+        outputs
+            .try_reserve_exact(count)
+            .map_err(|_| OperandMaterializationFailure::DestinationReservation)?;
+        if fields.capacity() != count
+            || destinations.capacity() != count
+            || outputs.capacity() != count
+        {
+            return Err(OperandMaterializationFailure::DestinationReservation.into());
+        }
+        for (field, destination) in elements {
+            let Operand::Literal(field) = field else {
+                return Err(InterpError::MalformedLexicalOperand);
+            };
+            let ModuleValue::Atom(field) = field.as_ref() else {
+                return Err(InterpError::MalformedLexicalOperand);
+            };
+            fields.push(owner.atom(*field).clone());
+            destinations.push((
+                *destination,
+                self.reserve_operand_destination(*destination)?,
+            ));
+            outputs.push(self.nil_word);
+        }
+
+        let source = match source {
+            Operand::Register(Register::X(index)) => {
+                let index = usize::from(*index);
+                if let Some(source) = self.x_regs.get(index) {
+                    *source
+                } else if index < X_REG_COUNT {
+                    self.nil_word
+                } else {
+                    return Err(InterpError::RegisterOutOfBounds {
+                        reg: Register::X(*index),
+                    });
+                }
+            }
+            Operand::Register(Register::Y(index)) => {
+                let index = usize::from(*index);
+                if index >= self.y_top {
+                    return Err(InterpError::RegisterOutOfBounds {
+                        reg: Register::Y(*index),
+                    });
+                }
+                self.y_stack[self.y_top - 1 - index]
+            }
+            Operand::Literal(_) => return Err(InterpError::MalformedLexicalOperand),
+        };
+        let matched = terms
+            .project_native_record_fields_into(source, &fields, &mut outputs)
+            .map_err(|_| InterpError::MalformedLexicalOperand)?;
+        if !matched {
+            self.ip = fail_ip;
+            return Ok(());
+        }
+        for ((_, prepared), value) in destinations.into_iter().zip(outputs) {
+            *self.prepared_operand_destination_slot(prepared) = value;
+        }
+        self.ip = continuation_ip;
+        Ok(())
+    }
+
     /// Prepare one selected shallow tuple update without exporting words.
     ///
     /// All allocation and coordinate canonicalization complete before the one
@@ -44258,33 +44353,48 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fail: &Label,
         rec: &Operand,
         elements: &[(Operand, Register)],
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
-        let rec_term = eval_operand(rec, self.process, self.cur_module.as_ref())?;
-        // Resolve every requested field up front so a missing field leaves all
-        // destinations untouched (OTP writes as it scans, but the fail path
-        // re-derives the values, so a check-then-write is observably identical
-        // and cleaner). `rec` is dominated by an is_native_record guard in
-        // well-compiled code, so a non-record here is a defensive fail.
-        let mut resolved: Vec<(Register, Term)> = Vec::with_capacity(elements.len());
+        #[cfg(feature = "term-heap-kernel-migration")]
         {
-            let Some(record) = rec_term.as_native_record() else {
-                return self.record_guard_fail(fail);
-            };
-            for (field_op, dst) in elements {
-                let field_atom = self.operand_atom(field_op)?;
-                match record.field(&field_atom) {
-                    Some(v) => resolved.push((*dst, v.clone())),
-                    None => return self.record_guard_fail(fail),
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|context| context.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            self.process
+                .selected_native_record_elements(terms, module, *fail, rec, elements)?;
+            return Ok(DispatchStep::Continue);
+        }
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let _ = module;
+            let rec_term = eval_operand(rec, self.process, self.cur_module.as_ref())?;
+            // Resolve every requested field up front so a missing field leaves all
+            // destinations untouched (OTP writes as it scans, but the fail path
+            // re-derives the values, so a check-then-write is observably identical
+            // and cleaner). `rec` is dominated by an is_native_record guard in
+            // well-compiled code, so a non-record here is a defensive fail.
+            let mut resolved: Vec<(Register, Term)> = Vec::with_capacity(elements.len());
+            {
+                let Some(record) = rec_term.as_native_record() else {
+                    return self.record_guard_fail(fail);
+                };
+                for (field_op, dst) in elements {
+                    let field_atom = self.operand_atom(field_op)?;
+                    match record.field(&field_atom) {
+                        Some(v) => resolved.push((*dst, v.clone())),
+                        None => return self.record_guard_fail(fail),
+                    }
                 }
             }
+            for (dst, value) in resolved {
+                store_register(dst, value, self.process)?;
+            }
+            self.process.ip += 1;
+            Ok(DispatchStep::Continue)
         }
-        for (dst, value) in resolved {
-            store_register(dst, value, self.process)?;
-        }
-        self.process.ip += 1;
-        Ok(DispatchStep::Continue)
     }
 
     /// is_record_accessible {fail, rec, scope} -- OTP-29 native-record

@@ -13389,6 +13389,68 @@ impl RegionSetOwner {
         Ok(true)
     }
 
+    /// Atomically copy named native-record fields into unpublished slots.
+    ///
+    /// Every requested field and child word is validated before any output
+    /// changes. A non-record or missing field returns `Ok(false)` and leaves
+    /// the complete output slice unchanged. No child word is returned outside
+    /// caller-owned slots already joined to this exact owner.
+    #[doc(hidden)]
+    pub fn project_owner_native_record_fields_into(
+        &self,
+        record: ExecutionWord,
+        fields: &[AtomIndex],
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        if fields.len() != output_slots.len() {
+            return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
+        }
+        self.validate_owner_term_word(record)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let term = RegionSetTermRef {
+            owner: self,
+            word: record,
+            _thread_bound: PhantomData,
+        };
+        let Some(projected) =
+            term.with_native_record(|record| -> Result<bool, RegionSetTermProjectionRejection> {
+                for field in fields {
+                    if record
+                        .descriptor
+                        .field_names
+                        .iter()
+                        .all(|candidate| candidate.atom() != field.atom())
+                    {
+                        return Ok(false);
+                    }
+                }
+                for field in fields {
+                    let index = record
+                        .descriptor
+                        .field_names
+                        .iter()
+                        .position(|candidate| candidate.atom() == field.atom())
+                        .expect("every native-record field was prevalidated");
+                    self.validate_owner_term_word(record.descriptor.children.slots[index])
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                }
+                for (field, output) in fields.iter().zip(output_slots) {
+                    let index = record
+                        .descriptor
+                        .field_names
+                        .iter()
+                        .position(|candidate| candidate.atom() == field.atom())
+                        .expect("every native-record field was prevalidated");
+                    *output = record.descriptor.children.slots[index];
+                }
+                Ok(true)
+            })?
+        else {
+            return Ok(false);
+        };
+        projected
+    }
+
     fn validate_owner_term_word(
         &self,
         word: ExecutionWord,
@@ -31921,6 +31983,79 @@ mod tests {
             record.children.slots.as_ref(),
             [ExecutionWord::small(29).unwrap()]
         );
+        owner.close();
+    }
+
+    #[test]
+    fn native_record_field_batch_projection_is_atomic_and_ordered() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let module = builder.atom(Atom::known("record_projection_module"))?;
+            let name = builder.atom(Atom::known("record_projection_name"))?;
+            let left = builder.atom(Atom::known("left"))?;
+            let right = builder.atom(Atom::known("right"))?;
+            let first = builder.small(11)?;
+            let second = builder.small(29)?;
+            let record =
+                builder.native_record(module, name, false, &[(left, first), (right, second)])?;
+            builder.select_result(record)
+        })
+        .unwrap();
+        let prepared = plan
+            .prepare_same_vm_native_record_term_build(
+                crate::PreparedModuleLiteralValueBatch::empty(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+            )
+            .unwrap();
+        let commit = owner
+            .install_prepared_same_vm_module_literal_term_build(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let left = atom_registry::intern_atom(&Atom::known("left"));
+        let right = atom_registry::intern_atom(&Atom::known("right"));
+        let missing = atom_registry::intern_atom(&Atom::known("missing"));
+        let mut outputs = [
+            ExecutionWord::small(71).unwrap(),
+            ExecutionWord::small(73).unwrap(),
+        ];
+        assert!(
+            owner
+                .project_owner_native_record_fields_into(
+                    commit.exported_root,
+                    &[right.clone(), left.clone()],
+                    &mut outputs,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            outputs,
+            [
+                ExecutionWord::small(29).unwrap(),
+                ExecutionWord::small(11).unwrap(),
+            ]
+        );
+
+        let unchanged = [
+            ExecutionWord::small(79).unwrap(),
+            ExecutionWord::small(83).unwrap(),
+        ];
+        outputs = unchanged;
+        assert!(
+            !owner
+                .project_owner_native_record_fields_into(
+                    commit.exported_root,
+                    &[left, missing],
+                    &mut outputs,
+                )
+                .unwrap()
+        );
+        assert_eq!(outputs, unchanged);
         owner.close();
     }
 

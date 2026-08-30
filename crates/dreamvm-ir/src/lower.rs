@@ -1691,6 +1691,13 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 3)?;
             let fail = require_label(op, args, 0, "fail")?;
             let rec = lower_operand(op, args, 1, "rec", atom_table)?;
+            if !matches!(rec, Operand::Register(_)) {
+                return Err(mismatch(
+                    op,
+                    "rec",
+                    "get_record_elements source must be an X or Y register",
+                ));
+            }
             // arg 2: {list, [field_atom, dst_reg, field_atom, dst_reg, ...]}.
             let raw_list = get_arg(op, args, 2, "elements")?;
             let items = match raw_list {
@@ -1715,7 +1722,21 @@ fn lower_instruction_into(
             }
             let mut elements = Vec::with_capacity(items.len() / 2);
             for chunk in items.chunks_exact(2) {
-                let field = lower_operand_val(op, &chunk[0], "field", atom_table)?;
+                let field = match &chunk[0] {
+                    DisasmOperand::Atom(Some(field)) => {
+                        portable_operand(portable_atom_value(atom_table, field)?)
+                    }
+                    DisasmOperand::Atom(None) => {
+                        return Err(mismatch(op, "field", "nil where named atom required"));
+                    }
+                    other => {
+                        return Err(mismatch(
+                            op,
+                            "field",
+                            &format!("expected Atom, got {:?}", std::mem::discriminant(other)),
+                        ));
+                    }
+                };
                 let dst = operand_to_register(op, &chunk[1], "dst")?;
                 elements.push((field, dst));
             }

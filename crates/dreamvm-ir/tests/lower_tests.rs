@@ -6493,7 +6493,12 @@ fn get_record_elements_lowers_typed_operands() {
                 vec![
                     DisasmOperand::Label(4),
                     DisasmOperand::XReg(0),
-                    DisasmOperand::List(vec![]),
+                    DisasmOperand::List(vec![
+                        DisasmOperand::Atom(Some(Atom::from_str("x").unwrap())),
+                        DisasmOperand::XReg(1),
+                        DisasmOperand::Atom(Some(Atom::from_str("y").unwrap())),
+                        DisasmOperand::YReg(0),
+                    ]),
                 ],
             ),
             instr(opcode("label", 1, 1), vec![DisasmOperand::U(4)]),
@@ -6507,10 +6512,75 @@ fn get_record_elements_lowers_typed_operands() {
         .iter()
         .find(|i| matches!(i, Instruction::GetRecordElements { .. }))
         .unwrap();
-    if let Instruction::GetRecordElements { fail, rec, .. } = found {
+    if let Instruction::GetRecordElements {
+        fail,
+        rec,
+        elements,
+    } = found
+    {
         assert_eq!(*fail, Label(4));
         assert_eq!(*rec, Operand::Register(Register::X(0)));
+        assert_eq!(elements.len(), 2);
+        assert!(
+            matches!(&elements[0], (Operand::Literal(value), Register::X(1)) if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(_)))
+        );
+        assert!(
+            matches!(&elements[1], (Operand::Literal(value), Register::Y(0)) if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(_)))
+        );
     }
+}
+
+#[test]
+fn get_record_elements_rejects_nonregister_source_and_dynamic_field() {
+    use std::str::FromStr;
+
+    let build = |rec, field| {
+        one_function_module(
+            "m",
+            "f",
+            1,
+            2,
+            vec![
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+                instr(
+                    opcode("func_info", 2, 3),
+                    vec![
+                        DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                        DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                        DisasmOperand::U(1),
+                    ],
+                ),
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+                instr(
+                    opcode("get_record_elements", 188, 3),
+                    vec![
+                        DisasmOperand::Label(4),
+                        rec,
+                        DisasmOperand::List(vec![field, DisasmOperand::XReg(1)]),
+                    ],
+                ),
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(4)]),
+                instr(opcode("return", 19, 0), vec![]),
+            ],
+        )
+    };
+
+    let literal_source = build(
+        DisasmOperand::Atom(Some(Atom::from_str("not_a_register").unwrap())),
+        DisasmOperand::Atom(Some(Atom::from_str("x").unwrap())),
+    );
+    let error = lower(&literal_source, &make_bif_table())
+        .expect_err("get_record_elements source must retain an exact register");
+    assert!(
+        matches!(error, IrError::OperandMismatch { ref reason, .. } if reason.contains("operand rec"))
+    );
+
+    let dynamic_field = build(DisasmOperand::XReg(0), DisasmOperand::XReg(2));
+    let error = lower(&dynamic_field, &make_bif_table())
+        .expect_err("get_record_elements fields must be literal atoms");
+    assert!(
+        matches!(error, IrError::OperandMismatch { ref reason, .. } if reason.contains("operand field"))
+    );
 }
 
 #[test]

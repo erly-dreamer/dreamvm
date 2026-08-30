@@ -1091,6 +1091,22 @@ impl ProcessTermScope<'_> {
             .project_owner_tuple_element_into(tuple, index, output_slot)
     }
 
+    /// Copy named resident native-record fields into pre-reserved outputs.
+    ///
+    /// The owner validates the complete field cohort before changing any
+    /// output. A non-record or missing field returns `Ok(false)` with every
+    /// slot untouched.
+    pub fn project_native_record_fields_into(
+        &mut self,
+        record: ExecutionWord,
+        fields: &[AtomIndex],
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.heap
+            .region_set
+            .project_owner_native_record_fields_into(record, fields, output_slots)
+    }
+
     /// Atomically unpack one newly built tuple into caller-owned unpublished
     /// output slots.
     ///
