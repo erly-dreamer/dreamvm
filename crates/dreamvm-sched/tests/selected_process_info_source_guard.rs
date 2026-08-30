@@ -195,6 +195,31 @@ fn selected_source_import_plans_precede_holder_arming() {
 }
 
 #[test]
+fn selected_parse_and_snapshot_keep_every_request_role_owner_joined() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+
+    let parse = declaration_body(interp, "pub fn parse_selected_introspect_request(");
+    assert!(parse.contains("with_resident_introspect_source"));
+    assert!(parse.contains("source.visit_list(usize::MAX"));
+    assert!(parse.contains("|source| source.pin()"));
+    assert!(parse.contains("ResidentStatelessBifFailure::TerminalInstall"));
+    assert!(!parse.contains("??"));
+    assert!(!parse.contains("OffHeapTerm"));
+    assert!(!parse.contains("Term::"));
+
+    let snapshot = declaration_body(interp, "pub fn selected_introspect_execution_snapshot(");
+    assert!(snapshot.contains(".map(ExecutionModuleOwner::dispatch_borrow)"));
+    assert!(snapshot.contains("ResidentStatelessBifFailure::StaleRequest"));
+    assert!(!snapshot.contains("self.cur_module"));
+    assert!(snapshot.contains("with_pinned_term_ref_pair"));
+    assert!(snapshot.contains("equivalent_equal(&candidate)"));
+    assert!(snapshot.contains(".with_term_ref(*key, |key| key.pin())"));
+    assert!(snapshot.contains(".with_term_ref(*value, |value| value.pin())"));
+    assert!(!snapshot.contains("ProcessTermScope::pin_term_ref"));
+    assert!(!snapshot.contains("??"));
+}
+
+#[test]
 fn taskless_and_parked_success_settle_after_the_consuming_restore_attempt() {
     let kernel = include_str!("../src/process_kernel.rs");
     for declaration in [

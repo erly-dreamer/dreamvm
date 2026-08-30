@@ -20195,67 +20195,73 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 false
             }
             IntrospectItems::DictionaryKey(_) => {
-                let pin = self.with_resident_introspect_source(scope, |source| source.pin())??;
+                let pin = self
+                    .with_resident_introspect_source(scope, |source| source.pin())?
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 pins.push(pin);
                 keys.push(SelectedIntrospectParsedKey::DictionaryLookup { key_pin: 0 });
                 false
             }
             IntrospectItems::OwnerLayer6(_) => {
-                let name =
-                    self.with_resident_introspect_source(scope, |source| source.as_atom())??;
+                let name = self
+                    .with_resident_introspect_source(scope, |source| source.as_atom())?
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let name = name.ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
                 keys.push(SelectedIntrospectParsedKey::Atom(name));
                 false
             }
             IntrospectItems::KeyList(_) => {
                 let mut rejected = false;
-                let visit = self.with_resident_introspect_source(scope, |source| {
-                    source.visit_list(usize::MAX, |item| {
-                        let RegionSetListItem::Element(item) = item else {
-                            rejected = true;
-                            return false;
-                        };
-                        match item.as_atom() {
-                            Ok(Some(name)) => {
-                                keys.push(SelectedIntrospectParsedKey::Atom(name));
-                                true
-                            }
-                            Ok(None) => {
-                                let dictionary = item.tuple_arity().ok().flatten() == Some(2)
-                                    && item
-                                        .with_tuple_element(0, |tag| tag.as_atom())
+                let visit = self
+                    .with_resident_introspect_source(scope, |source| {
+                        source.visit_list(usize::MAX, |item| {
+                            let RegionSetListItem::Element(item) = item else {
+                                rejected = true;
+                                return false;
+                            };
+                            match item.as_atom() {
+                                Ok(Some(name)) => {
+                                    keys.push(SelectedIntrospectParsedKey::Atom(name));
+                                    true
+                                }
+                                Ok(None) => {
+                                    let dictionary = item.tuple_arity().ok().flatten() == Some(2)
+                                        && item
+                                            .with_tuple_element(0, |tag| tag.as_atom())
+                                            .ok()
+                                            .flatten()
+                                            .and_then(Result::ok)
+                                            .flatten()
+                                            .is_some_and(|tag| tag.as_str() == "dictionary");
+                                    if !dictionary {
+                                        rejected = true;
+                                        return false;
+                                    }
+                                    let pin = item
+                                        .with_tuple_element(1, |key| key.pin())
                                         .ok()
                                         .flatten()
-                                        .and_then(Result::ok)
-                                        .flatten()
-                                        .is_some_and(|tag| tag.as_str() == "dictionary");
-                                if !dictionary {
-                                    rejected = true;
-                                    return false;
+                                        .and_then(Result::ok);
+                                    let Some(pin) = pin else {
+                                        rejected = true;
+                                        return false;
+                                    };
+                                    let key_pin = pins.len();
+                                    pins.push(pin);
+                                    keys.push(SelectedIntrospectParsedKey::DictionaryLookup {
+                                        key_pin,
+                                    });
+                                    true
                                 }
-                                let pin = item
-                                    .with_tuple_element(1, |key| key.pin())
-                                    .ok()
-                                    .flatten()
-                                    .and_then(Result::ok);
-                                let Some(pin) = pin else {
+                                Err(_) => {
                                     rejected = true;
-                                    return false;
-                                };
-                                let key_pin = pins.len();
-                                pins.push(pin);
-                                keys.push(SelectedIntrospectParsedKey::DictionaryLookup {
-                                    key_pin,
-                                });
-                                true
+                                    false
+                                }
                             }
-                            Err(_) => {
-                                rejected = true;
-                                false
-                            }
-                        }
+                        })
                     })
-                })??;
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
                     return Err(ResidentStatelessBifFailure::TerminalInstall);
                 }
@@ -20280,7 +20286,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
         sensitive: bool,
     ) -> Result<SelectedIntrospectExecutionSnapshot, ResidentStatelessBifFailure> {
-        let current_module = self.cur_module.owner().dispatch_borrow();
+        let current_module = self
+            .dispatch_module
+            .as_ref()
+            .map(ExecutionModuleOwner::dispatch_borrow)
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         let current = if self.hibernating {
             Some((
                 erly_symbols::Atom::known("erlang"),
@@ -20364,16 +20374,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 let is_label = wants_label
                     && scope
                         .with_term_ref(*key, |key| key.as_atom())
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
                         .is_some_and(|key| key.as_str() == "$process_label");
                 let mut dictionary_value_ordinal = None;
                 if !sensitive && wants_dictionary {
                     let key_pin = scope
-                        .with_term_ref(*key, dreamvm_gc::ProcessTermScope::pin_term_ref)
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+                        .with_term_ref(*key, |key| key.pin())
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                     let value_pin = scope
-                        .with_term_ref(*value, dreamvm_gc::ProcessTermScope::pin_term_ref)
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+                        .with_term_ref(*value, |value| value.pin())
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                     let key_ordinal = pins.len();
                     pins.push(key_pin);
                     let value_ordinal = pins.len();
@@ -20386,8 +20399,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         Some(ordinal) => ordinal,
                         None => {
                             let value_pin = scope
-                                .with_term_ref(*value, dreamvm_gc::ProcessTermScope::pin_term_ref)
-                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+                                .with_term_ref(*value, |value| value.pin())
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                             let ordinal = pins.len();
                             pins.push(value_pin);
                             ordinal
@@ -20417,11 +20431,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .with_pinned_term_ref_pair(lookup, *candidate, |lookup, candidate| {
                             lookup.equivalent_equal(&candidate)
                         })
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                     if equal {
                         let pin = scope
-                            .with_term_ref(*value, dreamvm_gc::ProcessTermScope::pin_term_ref)
-                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+                            .with_term_ref(*value, |value| value.pin())
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                         selected = Some(pins.len());
                         pins.push(pin);
                         break;
