@@ -11508,6 +11508,124 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Install and project one activated tuple child under complete roots.
+    ///
+    /// Destination and continuation validation precede the heap transaction.
+    /// Root-inventory refusal retains the exact request. Once the qualified
+    /// literal installs, projection into unpublished scratch and the final
+    /// register/IP publication have no failure edge.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_tuple_element_projection(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_interp::TupleElementProjectionRequest,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::TupleElementProjectionRequest,
+        dreamvm_interp::TupleElementProjectionFailure,
+    > {
+        use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as PreparationFailure;
+        use dreamvm_interp::TupleElementProjectionFailure;
+
+        let transaction = (|| {
+            let target = task
+                .interp
+                .prepare_tuple_element_projection_target(&request)?;
+            let index = request.index();
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let built = self
+                .with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let literals = request.prepare_literal_batch(term_lease).map_err(
+                            |rejection| match rejection {
+                                dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
+                                    TupleElementProjectionFailure::RootInventory
+                                }
+                                _ => TupleElementProjectionFailure::ActivatedLiteralUnavailable,
+                            },
+                        )?;
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
+                            term_lease,
+                            literals,
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(PreparationFailure::Inventory(_))
+                            | Err(PreparationFailure::RootScratchAllocationFailure) => {
+                                return Err(TupleElementProjectionFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::Literal(_)) => {
+                                return Err(
+                                    TupleElementProjectionFailure::ActivatedLiteralUnavailable,
+                                );
+                            }
+                            Err(PreparationFailure::TermDomain(_)) => {
+                                return Err(TupleElementProjectionFailure::HeapInstall);
+                            }
+                        };
+                        let retained_zero_roots = retained_zero_roots.expect(
+                            "a prepared tuple projection admitted its root inventory",
+                        );
+                        let commit = prepared
+                            .install()
+                            .map_err(|_| TupleElementProjectionFailure::HeapInstall)?;
+                        let (built, _report, _retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        Ok::<_, TupleElementProjectionFailure>(built)
+                    },
+                )
+                .map_err(|_| TupleElementProjectionFailure::RootInventory)??;
+            let mut values = built.into_values();
+            let built = values
+                .next()
+                .expect("one activated tuple projection installs one exact root");
+            assert!(
+                values.next().is_none(),
+                "one activated tuple projection installs no extra root"
+            );
+            let mut tuple = heap_scope.nil();
+            built.publish_into(&mut tuple);
+            let mut value = heap_scope.nil();
+            let projected = heap_scope
+                .project_tuple_element_into(tuple, index, &mut value)
+                .expect("the exact installed activated tuple remains projectable");
+            assert!(
+                projected,
+                "the exact installed activated tuple retains its qualified shape"
+            );
+            Ok::<_, TupleElementProjectionFailure>((target, value))
+        })();
+
+        match transaction {
+            Ok((target, value)) => {
+                drop(request);
+                task.interp.finish_tuple_element_projection(target, value);
+                RunningResidentMaterialization::Installed
+            }
+            Err(TupleElementProjectionFailure::RootInventory) => {
+                RunningResidentMaterialization::Retry(request)
+            }
+            Err(failure) => match task.interp.abort_tuple_element_projection(request) {
+                Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
+            },
+        }
+    }
+
     /// Install and compare one exact resident `select_val` cohort.
     ///
     /// Qualification has already retained the activated execution generation.

@@ -1790,6 +1790,12 @@ trait CurrentProcessHeapBackend {
         dreamvm_term::RegionSetResidentListCell,
         dreamvm_term::RegionSetTermProjectionRejection,
     >;
+    fn project_tuple_element_into(
+        &mut self,
+        tuple: ExecutionWord,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection>;
     fn observation(&self) -> ProcessHeapObservation;
     fn set_max_minor_gcs(&mut self, value: u16);
     fn set_min_bin_vheap_size(&mut self, value: usize);
@@ -1859,6 +1865,15 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         dreamvm_term::RegionSetTermProjectionRejection,
     > {
         self.project_list_cell_into(source_slot, head_slot)
+    }
+
+    fn project_tuple_element_into(
+        &mut self,
+        tuple: ExecutionWord,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection> {
+        self.project_tuple_element_into(tuple, index, output_slot)
     }
 
     fn observation(&self) -> ProcessHeapObservation {
@@ -2031,6 +2046,23 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap
             .borrow_mut()
             .project_list_cell_into(source_slot, head_slot)
+    }
+
+    /// Copy one resident tuple child into a caller-owned unpublished slot.
+    ///
+    /// The exact process owner validates the tuple and child before the output
+    /// changes. The operation performs no allocation and no child word escapes
+    /// the process heap borrow.
+    #[doc(hidden)]
+    pub fn project_tuple_element_into(
+        &self,
+        tuple: ExecutionWord,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection> {
+        self.heap
+            .borrow_mut()
+            .project_tuple_element_into(tuple, index, output_slot)
     }
 
     fn observation(&self) -> ProcessHeapObservation {

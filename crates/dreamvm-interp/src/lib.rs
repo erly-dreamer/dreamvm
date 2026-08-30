@@ -3034,6 +3034,23 @@ pub enum InterpError {
     #[doc(hidden)]
     #[error("list deconstruction failed: {0}")]
     ListDeconstructionFailed(#[source] ListDeconstructionFailure),
+    /// One activated tuple child must be projected under scheduler root authority.
+    ///
+    /// The instruction has reserved its destination and continuation but has
+    /// not published either. The exact activated owner remains in the request
+    /// across scheduler capacity retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("activated tuple element requires resident settlement")]
+    TupleElementProjectionRequested {
+        /// Move-only exact-owner projection request.
+        request: TupleElementProjectionRequest,
+    },
+    /// The activated tuple projection could not preserve its atomic terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("tuple-element projection failed: {0}")]
+    TupleElementProjectionFailed(#[source] TupleElementProjectionFailure),
 
     /// The exact message selected by `loop_rec` must complete its trace-first
     /// removal under the scheduler's complete running root inventory.
@@ -3561,6 +3578,13 @@ impl From<OperandMaterializationFailure> for InterpError {
 impl From<ListDeconstructionFailure> for InterpError {
     fn from(failure: ListDeconstructionFailure) -> Self {
         Self::ListDeconstructionFailed(failure)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<TupleElementProjectionFailure> for InterpError {
+    fn from(failure: TupleElementProjectionFailure) -> Self {
+        Self::TupleElementProjectionFailed(failure)
     }
 }
 
@@ -4350,6 +4374,31 @@ pub enum ListDeconstructionFailure {
     /// The committed literal did not project as the qualified cons cell.
     #[error("list-deconstruction projection failed")]
     Projection,
+}
+
+/// Failure to preserve one exact selected tuple-element terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug, Error)]
+pub enum TupleElementProjectionFailure {
+    /// The request no longer names the same instruction and execution owner.
+    #[error("stale tuple-element projection request")]
+    StaleRequest,
+    /// The destination could not be reserved before inspecting the source.
+    #[error("tuple-element destination reservation failed")]
+    DestinationReservation,
+    /// The literal does not belong to the retained activated execution owner.
+    #[error("tuple-element literal has a foreign activated locus")]
+    ForeignLocus,
+    /// The owner-qualified literal could not be selected for installation.
+    #[error("tuple-element activated literal is unavailable")]
+    ActivatedLiteralUnavailable,
+    /// The complete scheduler root inventory could not be admitted.
+    #[error("tuple-element root inventory admission failed")]
+    RootInventory,
+    /// The prepared module-literal transaction could not commit.
+    #[error("tuple-element module-literal install failed")]
+    HeapInstall,
 }
 
 /// Failure to preserve one exact selected receive candidate transaction.
@@ -6922,6 +6971,72 @@ impl ListDeconstructionRequest {
 pub struct PreparedListDeconstructionTarget {
     continuation_ip: usize,
     destination: ListDeconstructionDestination,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Move-only request for one activated-literal tuple-child projection.
+///
+/// Destination capacity and the post-instruction IP are complete before this
+/// value exists. The scheduler installs the exact activated root under the
+/// complete running inventory and consumes a validated target only after the
+/// child is held in unpublished resident scratch.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a tuple-element request must settle or terminate the resident"]
+pub struct TupleElementProjectionRequest {
+    resume_ip: usize,
+    continuation_ip: usize,
+    owner: ExecutionModuleDispatchBorrow,
+    value: ModuleValue,
+    index: usize,
+    destination: Register,
+    prepared_destination: ResidentOperandDestination,
+    _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for TupleElementProjectionRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("TupleElementProjectionRequest")
+            .field("resume_ip", &self.resume_ip)
+            .field("continuation_ip", &self.continuation_ip)
+            .field("module", &self.owner.module().module_name())
+            .field("index", &self.index)
+            .field("destination", &self.destination)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl TupleElementProjectionRequest {
+    /// Prepare the sole exact activated tuple root under the withdrawn lease.
+    #[must_use]
+    pub fn prepare_literal_batch(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
+        let coordinates = [ResidentActivatedOperandCoordinate {
+            owner: ResidentActivatedOperandOwner::Execution,
+            value: self.value,
+        }];
+        prepare_resident_module_literal_batch(&self.owner, None, &coordinates, lease)
+    }
+
+    /// Exact tuple child selected by the validated opcode.
+    #[must_use]
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+}
+
+/// Validated allocation-free commit credit for one tuple-child projection.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared tuple-element projection must publish exactly once"]
+pub struct PreparedTupleElementProjectionTarget {
+    continuation_ip: usize,
+    prepared_destination: ResidentOperandDestination,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -9511,6 +9626,15 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::ListDeconstructionFailed(_) => suspended(),
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::TupleElementProjectionRequested { request } => {
+            if process.abort_tuple_element_projection(request).is_err() {
+                panic!("inline tuple-element request rejected its exact abort")
+            }
+            suspended()
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::TupleElementProjectionFailed(_) => suspended(),
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::SelectValMaterializationRequested { request } => {
             if process.abort_resident_select_val(request).is_err() {
@@ -15865,6 +15989,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.ip = target.continuation_ip;
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_tuple_element_projection(
+        &mut self,
+        target: PreparedTupleElementProjectionTarget,
+        value: ProcessWord,
+    ) {
+        *self.prepared_operand_destination_slot(target.prepared_destination) = value;
+        self.ip = target.continuation_ip;
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn tuple_element_source_error(index_out_of_bounds: bool) -> InterpError {
+        InterpError::UnsupportedInstruction {
+            opcode: 66,
+            name: if index_out_of_bounds {
+                "get_tuple_element: index out of bounds"
+            } else {
+                "get_tuple_element: source is not a tuple"
+            },
+        }
+    }
+
     /// Execute one selected `get_hd`, `get_tl`, or `get_list` source.
     ///
     /// Resident sources project under the sole live process term context.
@@ -15951,6 +16097,102 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     },
                     head_slot,
                     source_slot,
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Execute one selected `get_tuple_element` source.
+    ///
+    /// Destination capacity and the continuation are reserved before the
+    /// source is inspected. Resident sources project through the sole process
+    /// term context. Activated sources leave one rootless exact-owner request
+    /// for the scheduler's complete running inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_tuple_element_projection(
+        &mut self,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        owner: ExecutionModuleDispatchBorrow,
+        source: &Operand,
+        index: usize,
+        destination: Register,
+    ) -> Result<(), InterpError> {
+        let prepared_destination = self.reserve_operand_destination(destination)?;
+        let continuation_ip = self
+            .ip
+            .checked_add(1)
+            .ok_or(TupleElementProjectionFailure::DestinationReservation)?;
+        match source {
+            Operand::Literal(value) => {
+                let selected = owner
+                    .activated_module()
+                    .operand(value)
+                    .map_err(|_| TupleElementProjectionFailure::ForeignLocus)?;
+                let projection = selected
+                    .with_term_ref(|term| term.with_tuple_element(index, |_| ()))
+                    .map_err(|_| TupleElementProjectionFailure::ForeignLocus)?;
+                match projection {
+                    Ok(Some(())) => {}
+                    Ok(None) => return Err(Self::tuple_element_source_error(false)),
+                    Err(
+                        dreamvm_term::RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                            ..
+                        },
+                    ) => return Err(Self::tuple_element_source_error(true)),
+                    Err(_) => return Err(InterpError::MalformedLexicalOperand),
+                }
+                Err(InterpError::TupleElementProjectionRequested {
+                    request: TupleElementProjectionRequest {
+                        resume_ip: self.ip,
+                        continuation_ip,
+                        owner,
+                        value: **value,
+                        index,
+                        destination,
+                        prepared_destination,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                })
+            }
+            Operand::Register(register) => {
+                let source = match *register {
+                    Register::X(index) => {
+                        let index = usize::from(index);
+                        if let Some(source) = self.x_regs.get(index) {
+                            *source
+                        } else if index < X_REG_COUNT {
+                            self.nil_word
+                        } else {
+                            return Err(InterpError::RegisterOutOfBounds { reg: *register });
+                        }
+                    }
+                    Register::Y(index) => {
+                        let index = usize::from(index);
+                        if index >= self.y_top {
+                            return Err(InterpError::RegisterOutOfBounds { reg: *register });
+                        }
+                        self.y_stack[self.y_top - 1 - index]
+                    }
+                };
+                let mut output = self.nil_word;
+                match terms.project_tuple_element_into(source, index, &mut output) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(Self::tuple_element_source_error(false)),
+                    Err(
+                        dreamvm_term::RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                            ..
+                        },
+                    ) => return Err(Self::tuple_element_source_error(true)),
+                    Err(_) => return Err(InterpError::MalformedLexicalOperand),
+                }
+                self.commit_tuple_element_projection(
+                    PreparedTupleElementProjectionTarget {
+                        continuation_ip,
+                        prepared_destination,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                    output,
                 );
                 Ok(())
             }
@@ -19443,6 +19685,57 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: ProcessWord,
     ) {
         self.commit_list_deconstruction(target, head, tail);
+    }
+
+    /// Validate one activated tuple-child request before its heap transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_tuple_element_projection_target(
+        &self,
+        request: &TupleElementProjectionRequest,
+    ) -> Result<PreparedTupleElementProjectionTarget, TupleElementProjectionFailure> {
+        let same_owner = self
+            .dispatch_module
+            .as_ref()
+            .is_some_and(|owner| request.owner.same_owner(owner));
+        if self.ip != request.resume_ip
+            || request.continuation_ip != request.resume_ip.checked_add(1).unwrap_or(usize::MAX)
+            || !same_owner
+            || !self.prepared_operand_destination_matches(
+                request.destination,
+                request.prepared_destination,
+            )
+        {
+            return Err(TupleElementProjectionFailure::StaleRequest);
+        }
+        Ok(PreparedTupleElementProjectionTarget {
+            continuation_ip: request.continuation_ip,
+            prepared_destination: request.prepared_destination,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Retire one exact unpublished tuple-child request after precommit failure.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn abort_tuple_element_projection(
+        &self,
+        request: TupleElementProjectionRequest,
+    ) -> Result<(), TupleElementProjectionFailure> {
+        self.prepare_tuple_element_projection_target(&request)?;
+        drop(request);
+        Ok(())
+    }
+
+    /// Publish one already installed tuple child without a failure edge.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_tuple_element_projection(
+        &mut self,
+        target: PreparedTupleElementProjectionTarget,
+        value: ProcessWord,
+    ) {
+        self.commit_tuple_element_projection(target, value);
     }
 
     /// Lend the exact task-private receive candidate and matched register word.
@@ -43192,6 +43485,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|context| context.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let owner = self.cur_module.owner().dispatch_borrow();
+            self.process.selected_tuple_element_projection(
+                terms,
+                owner,
+                src,
+                *index as usize,
+                *dst,
+            )?;
+            return Ok(DispatchStep::Continue);
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::data::get_tuple_element(self.process, &self.cur_module, src, *index, *dst)?;
         Ok(DispatchStep::Continue)
     }

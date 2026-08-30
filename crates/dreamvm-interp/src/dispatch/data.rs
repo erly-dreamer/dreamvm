@@ -93,6 +93,7 @@ pub(crate) fn put_tuple<P: SchedulingPolicy>(
 }
 
 /// get_tuple_element {src, index, dst} -- read the `index`-th tuple element.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_tuple_element<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
