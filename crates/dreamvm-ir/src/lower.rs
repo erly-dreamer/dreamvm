@@ -1737,7 +1737,15 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 3)?;
             let fail = require_label(op, args, 0, "fail")?;
             let rec = lower_operand(op, args, 1, "rec", atom_table)?;
-            let scope = lower_operand(op, args, 2, "scope", atom_table)?;
+            if !matches!(rec, Operand::Register(_)) {
+                return Err(mismatch(
+                    op,
+                    "rec",
+                    "is_record_accessible source must be an X or Y register",
+                ));
+            }
+            let scope = require_atom(op, args, 2, "scope")?;
+            let scope = portable_operand(portable_atom_value(atom_table, &scope)?);
             out.push(Instruction::IsRecordAccessible { fail, rec, scope });
         }
 

@@ -44302,23 +44302,65 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         scope: &Operand,
         module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let rec_term = eval_operand(rec, self.process, self.cur_module.as_ref())?;
-        let scope_atom = self.operand_atom(scope)?;
-        let external = scope_atom.atom().as_str() == "external";
-        let accessible = rec_term.as_native_record().is_some_and(|r| {
-            if external {
-                r.is_exported
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let Operand::Literal(scope) = scope else {
+                return Err(InterpError::MalformedLexicalOperand);
+            };
+            let ModuleValue::Atom(scope) = scope.as_ref() else {
+                return Err(InterpError::MalformedLexicalOperand);
+            };
+            let external = module.atom(*scope).atom().as_str() == "external";
+            let executing_module = module.atom(module.name).atom();
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|context| context.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let accessible = with_lexical_operand(
+                rec,
+                self.process,
+                module.activated_module(),
+                terms,
+                |term| match term {
+                    LexicalOperandRef::Resident(term) => term
+                        .with_native_record(|record| {
+                            record.is_exported()
+                                || (!external && record.module() == executing_module)
+                        })
+                        .map(|accessible| accessible.unwrap_or(false))
+                        .map_err(|_| InterpError::MalformedLexicalOperand),
+                    LexicalOperandRef::Activated(_) => Ok(false),
+                },
+            )?;
+            return if accessible {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
             } else {
-                // Wildcard (`auto_local`): the scope atom is the executing
-                // module; accessible if exported OR defined in this module.
-                r.is_exported || &r.module == module.atom(module.name)
-            }
-        });
-        if accessible {
-            self.process.ip += 1;
-            return Ok(DispatchStep::Continue);
+                self.record_guard_fail(fail)
+            };
         }
-        self.record_guard_fail(fail)
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let rec_term = eval_operand(rec, self.process, self.cur_module.as_ref())?;
+            let scope_atom = self.operand_atom(scope)?;
+            let external = scope_atom.atom().as_str() == "external";
+            let accessible = rec_term.as_native_record().is_some_and(|r| {
+                if external {
+                    r.is_exported
+                } else {
+                    // Wildcard (`auto_local`): the scope atom is the executing
+                    // module; accessible if exported OR defined in this module.
+                    r.is_exported || &r.module == module.atom(module.name)
+                }
+            });
+            if accessible {
+                self.process.ip += 1;
+                return Ok(DispatchStep::Continue);
+            }
+            self.record_guard_fail(fail)
+        }
     }
 
     /// get_record_field {fail, rec, id, field, dst} -- OTP-29 single-field

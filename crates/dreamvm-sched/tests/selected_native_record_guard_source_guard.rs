@@ -69,6 +69,24 @@ fn lowering_retains_otps_register_and_literal_atom_shape() {
 }
 
 #[test]
+fn accessible_lowering_retains_otps_register_and_literal_atom_shape() {
+    let root = workspace_root();
+    let lower = read(root.join("crates/dreamvm-ir/src/lower.rs"));
+    let start = lower
+        .find("\"is_record_accessible\" => {")
+        .expect("is_record_accessible lowering arm remains present");
+    let arm = &lower[start..];
+    let end = arm
+        .find("\"get_record_field\" => {")
+        .expect("the following native-record lowering arm remains present");
+    let arm = &arm[..end];
+
+    assert!(arm.contains("matches!(rec, Operand::Register(_))"));
+    assert!(arm.contains("require_atom(op, args, 2, \"scope\")"));
+    assert!(!arm.contains("lower_operand(op, args, 2"));
+}
+
+#[test]
 fn selected_guard_reads_once_before_branch_or_ip_mutation() {
     let root = workspace_root();
     let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
@@ -108,6 +126,60 @@ fn selected_guard_has_no_scheduler_or_word_escape() {
         .nth(1)
         .and_then(|body| body.split("#[cfg(not(feature").next())
         .expect("selected native-record guard remains delimited");
+
+    for forbidden in [
+        "TermBuilder",
+        "OffHeapTerm",
+        "ExecutionWord",
+        "MaterializationRequested",
+        "try_reserve",
+        "Vec::",
+    ] {
+        assert!(
+            !selected.contains(forbidden),
+            "forbidden authority: {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn selected_accessibility_reads_once_before_branch_or_ip_mutation() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let guard = rust_item(&interp, "fn op_is_record_accessible(");
+    let selected = guard
+        .find("#[cfg(feature = \"term-heap-kernel-migration\")]")
+        .expect("selected native-record accessibility guard exists");
+    let legacy = guard
+        .find("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+        .expect("legacy native-record accessibility guard is default-only");
+    let selected = &guard[selected..legacy];
+
+    let scope = position(selected, "let external = module.atom(*scope)");
+    let read = position(selected, "with_lexical_operand(");
+    let decision = position(selected, "return if accessible");
+    assert!(scope < read);
+    assert!(read < decision);
+    assert_eq!(selected.matches("with_lexical_operand(").count(), 1);
+    assert!(selected.contains("with_native_record"));
+    assert!(selected.contains("record.is_exported()"));
+    assert!(selected.contains("record.module() == executing_module"));
+    assert!(!selected[..read].contains("self.process.ip"));
+    assert!(!selected[..read].contains("record_guard_fail"));
+    assert!(!selected.contains("eval_operand"));
+    assert!(!selected.contains("operand_atom"));
+}
+
+#[test]
+fn selected_accessibility_has_no_scheduler_or_word_escape() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let guard = rust_item(&interp, "fn op_is_record_accessible(");
+    let selected = guard
+        .split("#[cfg(feature = \"term-heap-kernel-migration\")]")
+        .nth(1)
+        .and_then(|body| body.split("#[cfg(not(feature").next())
+        .expect("selected native-record accessibility guard remains delimited");
 
     for forbidden in [
         "TermBuilder",

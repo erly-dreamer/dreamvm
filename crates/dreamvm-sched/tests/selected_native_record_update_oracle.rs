@@ -21,6 +21,12 @@ enum Token {
     Atom(String),
     Small(i64),
     BeginTuple(usize),
+    BeginNativeRecord {
+        module: String,
+        name: String,
+        is_exported: bool,
+        field_names: Vec<String>,
+    },
     End,
 }
 
@@ -35,6 +41,16 @@ impl OwnedTermVisitor for TokenVisitor {
             OwnedTermVisitEvent::Atom(value) => Token::Atom(value.as_str().to_owned()),
             OwnedTermVisitEvent::Small(value) => Token::Small(value),
             OwnedTermVisitEvent::BeginTuple { arity } => Token::BeginTuple(arity),
+            OwnedTermVisitEvent::BeginNativeRecord(header) => Token::BeginNativeRecord {
+                module: header.module.as_str().to_owned(),
+                name: header.name.as_str().to_owned(),
+                is_exported: header.is_exported,
+                field_names: header
+                    .field_names
+                    .iter()
+                    .map(|field| field.as_str().to_owned())
+                    .collect(),
+            },
             OwnedTermVisitEvent::End => Token::End,
             _ => return Err("unexpected selected native-record result family"),
         };
@@ -113,13 +129,15 @@ fn run_pinned_otp() -> Option<String> {
     let fixture_stem = fixture.with_extension("");
     let eval = format!(
         "{{module,native_records}} = code:load_abs(\"{}\"), \
-         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
+         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
          [native_records:update(1,7), \
           native_records:err_badfield_update(1), \
           native_records:err_badrecord_update(notrec), \
           native_records:rname(a), \
           native_records:rname(b), \
-          native_records:rname(other)]), halt().",
+          native_records:rname(other), \
+          native_records:accessible(exported), \
+          native_records:accessible(wrong)]), halt().",
         fixture_stem.display()
     );
     let output = Command::new(erl)
@@ -190,6 +208,35 @@ fn selected_native_records_match_pinned_otp() {
         scenario.run("rname", vec![Term::atom(Atom::known("other"))]),
         vec![Token::Atom("other".to_owned())]
     );
+    assert_eq!(
+        scenario.run("accessible", vec![Term::atom(Atom::known("exported"))]),
+        vec![
+            Token::BeginTuple(2),
+            Token::Atom("ok".to_owned()),
+            Token::Small(7),
+            Token::End,
+        ]
+    );
+    assert_eq!(
+        scenario.run("accessible", vec![Term::atom(Atom::known("wrong"))]),
+        vec![
+            Token::BeginTuple(2),
+            Token::Atom("error".to_owned()),
+            Token::BeginTuple(2),
+            Token::Atom("badrecord".to_owned()),
+            Token::BeginNativeRecord {
+                module: "native_records".to_owned(),
+                name: "point".to_owned(),
+                is_exported: false,
+                field_names: vec!["x".to_owned(), "y".to_owned()],
+            },
+            Token::Small(1),
+            Token::Small(2),
+            Token::End,
+            Token::End,
+            Token::End,
+        ]
+    );
 
     let Some(otp) = run_pinned_otp() else {
         eprintln!("skipping OTP leg: pinned OTP 29.0.5 is unavailable");
@@ -197,6 +244,6 @@ fn selected_native_records_match_pinned_otp() {
     };
     assert_eq!(
         otp,
-        "{7,99}\n{badfield,{{native_records,pt3},bad}}\n{badrecord,{a,b,c}}\npoint\npt3\nother\n"
+        "{7,99}\n{badfield,{{native_records,pt3},bad}}\n{badrecord,{a,b,c}}\npoint\npt3\nother\n{ok,7}\n{error,{badrecord,#native_records:point{x = 1,y = 2}}}\n"
     );
 }

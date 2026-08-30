@@ -6553,10 +6553,62 @@ fn is_record_accessible_lowers_typed_operands() {
         .iter()
         .find(|i| matches!(i, Instruction::IsRecordAccessible { .. }))
         .unwrap();
-    if let Instruction::IsRecordAccessible { fail, rec, .. } = found {
+    if let Instruction::IsRecordAccessible { fail, rec, scope } = found {
         assert_eq!(*fail, Label(4));
         assert_eq!(*rec, Operand::Register(Register::X(0)));
+        assert!(
+            matches!(scope, Operand::Literal(value) if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(_)))
+        );
     }
+}
+
+#[test]
+fn is_record_accessible_rejects_nonregister_source_and_dynamic_scope() {
+    use std::str::FromStr;
+
+    let build = |rec, scope| {
+        one_function_module(
+            "m",
+            "f",
+            1,
+            2,
+            vec![
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+                instr(
+                    opcode("func_info", 2, 3),
+                    vec![
+                        DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                        DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                        DisasmOperand::U(1),
+                    ],
+                ),
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+                instr(
+                    opcode("is_record_accessible", 190, 3),
+                    vec![DisasmOperand::Label(4), rec, scope],
+                ),
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(4)]),
+                instr(opcode("return", 19, 0), vec![]),
+            ],
+        )
+    };
+
+    let literal_source = build(
+        DisasmOperand::Atom(Some(Atom::from_str("not_a_register").unwrap())),
+        DisasmOperand::Atom(Some(Atom::from_str("external").unwrap())),
+    );
+    let error = lower(&literal_source, &make_bif_table())
+        .expect_err("is_record_accessible source must retain an exact register");
+    assert!(
+        matches!(error, IrError::OperandMismatch { ref reason, .. } if reason.contains("operand rec"))
+    );
+
+    let dynamic_scope = build(DisasmOperand::XReg(0), DisasmOperand::XReg(1));
+    let error = lower(&dynamic_scope, &make_bif_table())
+        .expect_err("is_record_accessible scope must be a literal atom");
+    assert!(
+        matches!(error, IrError::OperandMismatch { ref reason, .. } if reason.contains("operand scope"))
+    );
 }
 
 #[test]
