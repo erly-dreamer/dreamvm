@@ -13,8 +13,10 @@
 //!    the same private EPMD), tagged `PeerDirection::Outbound`.
 //! 3. The pool holds all THREE simultaneously; `nodes_connected()` lists all
 //!    three; `nodes()` lists exactly the peers that negotiated `DFLAG_PUBLISHED`.
-//! 4. Each inbound peer routes a SEND into a local DREAM mailbox via one
-//!    `poll_all` drive-all step; DREAM routes a SEND out to the outbound peer.
+//! 4. Each inbound peer routes a SEND through one `poll_all` drive-all step.
+//!    Default observes the local ProcessTable mailbox; selected observes both
+//!    typed FIFO heads. DREAM then routes a SEND to the outbound peer. Selected
+//!    uses the real HostOp, owned scheduler outbox, and prepared node FIFO.
 //!
 //! Uses the in-process EPMD daemon (no external `epmd` binary). Run:
 //!   cargo test -p dreamvm-node --test multi_peer_pool
@@ -30,11 +32,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_erlang::BifTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_distribution::apply_events_to_table;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_node::PendingDistSendBatch;
 use dreamvm_node::{DreamNode, PeerDirection};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_node_substrate::{HostOp, SendDest};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ProcessTable, SpawnOpts};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::DistEvent as DreamDistEvent;
 use dreamvm_resources::DistInbox;
-use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::{RunResult, Scheduler};
+use dreamvm_term::{Pid as DreamPid, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::VmIdentityDomain;
 use erly_erldist_tokio::{
     AcceptOptions, AsyncAdapter, ConnectOptions, DFlag, DFlags, DistMessage, HandshakeIdentity,
     HandshakeRole, bind, connect,
@@ -72,13 +88,25 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let atom_table = Arc::new(AtomTable::default());
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let identity_domain = VmIdentityDomain::new();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let atom_table = scheduler.arc_atom_table();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let identity_domain = scheduler.vm_identity_domain().clone();
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let mut proc_table =
         ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
 
     // A local process that will receive the inbound SENDs.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let local_target = proc_table.spawn(SpawnOpts::default());
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let local_target = scheduler.test_admit_resident(dreamvm_process::SpawnOpts::default());
 
     // --- DREAM hub: visible, listening, EPMD-registered. ---
     // Literal IPv4 host so initiator `@host` resolution matches the 127.0.0.1
@@ -207,12 +235,23 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     // Chunk-3b: poll_all pushes to inbox; drain+apply delivers to proc_table.
     let (tx, rx) = DistInbox::new_in_domain(identity_domain);
     let mut routed = 0usize;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut selected_inbound = 0usize;
     for _ in 0..50 {
         routed += node
             .poll_all(&tx)
             .await
             .expect("poll_all must drive every peer in the pool");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        while let Some(event) = rx.take_front() {
+            if let DreamDistEvent::Send { to, message } = event {
+                assert_eq!(to, local_target);
+                drop(message);
+                selected_inbound += 1;
+            }
+        }
         if routed >= 2 {
             break;
         }
@@ -222,6 +261,7 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
         routed, 2,
         "both inbound SENDs must route via the one poll_all"
     );
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     assert_eq!(
         proc_table
             .get(&local_target)
@@ -230,6 +270,11 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
             .message_len(),
         2,
         "both inbound messages must land in the local mailbox"
+    );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    assert_eq!(
+        selected_inbound, 2,
+        "both inbound messages must remain as typed selected FIFO heads"
     );
 
     // --- Route a message TO the outbound peer and confirm it arrives. ---
@@ -241,13 +286,48 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
         0,
         1,
     ));
-    let outbound_msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(42));
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let outbound_msg = dreamvm_term::OffHeapTerm::detach(&Term::int(42));
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     node.send(&out_target, &outbound_msg, None, None)
         .await
         .expect("DREAM must send to the outbound peer");
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        scheduler
+            .host_op_sender()
+            .send(HostOp::Send {
+                from: local_target.clone(),
+                dest: SendDest::RemotePid(out_target.clone()),
+                msg: dreamvm_term::OffHeapTerm::detach(&Term::int(42)),
+            })
+            .expect("scheduler must retain the selected host send");
+
+        let mut installed = false;
+        for _ in 0..50 {
+            let result = scheduler.run_one();
+            let batch = PendingDistSendBatch::take_from(&mut scheduler);
+            if !batch.is_empty() {
+                node.flush_dist_send_batch(batch).await;
+                installed = true;
+                break;
+            }
+            if matches!(result, RunResult::Drained) {
+                std::thread::yield_now();
+            }
+        }
+        assert!(
+            installed,
+            "selected HostOp must reach the owned distribution outbox"
+        );
+    }
 
     let mut got_outbound = false;
     for _ in 0..50 {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        node.drive_scheduler_boot_once(&mut scheduler)
+            .await
+            .expect("selected prepared FIFO drive must not error");
         for ev in peer_out_conn.poll().await.expect("poll outbound peer") {
             if let erly_erldist_tokio::DistEvent::Message(msg) = ev
                 && matches!(msg.as_ref(), DistMessage::Send { .. })
