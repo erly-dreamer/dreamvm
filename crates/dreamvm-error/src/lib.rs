@@ -2509,6 +2509,75 @@ pub enum DeferredMessageBuildStep {
     },
 }
 
+/// One allocation-complete selected deferred-message build.
+///
+/// The semantic plan names only roots local to the process-owned builder. The
+/// scheduler maps those ordinals into the complete destination inventory
+/// before any heap mutation. A successful nonterminal build replaces the
+/// builder's current partial root; a terminal build produces one tuple whose
+/// children are the exact mailbox messages published at the retained signal
+/// position.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a deferred-message build must install or remain unchanged"]
+pub struct PreparedDeferredMessageBuild {
+    plan: dreamvm_term::PreparedTermBuildPlan,
+    local_roots: Box<[usize]>,
+    reductions: u32,
+    disposition: DeferredMessageBuildDisposition,
+}
+
+/// Publication shape selected by one prepared deferred-message build.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum DeferredMessageBuildDisposition {
+    /// Replace the current partial root and retain the placeholder.
+    Yielded,
+    /// Replace the placeholder with the children of the built tuple.
+    Complete {
+        /// Exact number of adjacent ordinary messages in the tuple.
+        message_count: usize,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedDeferredMessageBuild {
+    /// Construct one purpose-specific selected build.
+    #[doc(hidden)]
+    pub fn new(
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        local_roots: Box<[usize]>,
+        reductions: u32,
+        disposition: DeferredMessageBuildDisposition,
+    ) -> Self {
+        Self {
+            plan,
+            local_roots,
+            reductions,
+            disposition,
+        }
+    }
+
+    /// Consume the build into its scheduler-owned preparation parts.
+    #[doc(hidden)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        dreamvm_term::PreparedTermBuildPlan,
+        Box<[usize]>,
+        u32,
+        DeferredMessageBuildDisposition,
+    ) {
+        (
+            self.plan,
+            self.local_roots,
+            self.reductions,
+            self.disposition,
+        )
+    }
+}
+
 /// Process-owned builder for a mailbox message that cannot be constructed in
 /// one bounded scheduler turn.
 ///
@@ -2520,7 +2589,32 @@ pub enum DeferredMessageBuildStep {
 #[doc(hidden)]
 pub trait DeferredMessageBuilder: 'static {
     /// Run one bounded construction slice.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn resume(&mut self) -> DeferredMessageBuildStep;
+
+    /// Prepare one bounded selected construction slice without changing the
+    /// retained source or any resident root.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, dreamvm_term::RegionSetTermBuildRejection> {
+        Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)
+    }
+
+    /// The partial-root slot replaced after a yielded selected build commits.
+    ///
+    /// The slot stays behind the process owner. The scheduler passes the
+    /// opaque built result to the process purpose terminal rather than reading
+    /// or returning this word.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_partial_root_mut(&mut self) -> Option<&mut dreamvm_term::ExecutionWord> {
+        None
+    }
+
+    /// Advance scalar builder state after the prepared partial-root build has
+    /// committed. No allocation or fallible work is permitted here.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_selected_yield(&mut self) {}
 
     /// Visit every retained process-heap term.
     #[cfg(not(feature = "term-heap-kernel-migration"))]

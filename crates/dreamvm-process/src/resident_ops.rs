@@ -7245,6 +7245,7 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Resume one bounded deferred-message build slice.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn resume_deferred_message_builder(
         &mut self,
         pid: &Pid,

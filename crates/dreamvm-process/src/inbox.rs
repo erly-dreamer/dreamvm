@@ -3447,6 +3447,23 @@ pub enum InboxMessageInsertionReservationRejection {
     Allocation(std::collections::TryReserveError),
 }
 
+/// Allocation-complete replacement of one deferred-message placeholder.
+///
+/// The retained publication reservation freezes the exact inbox structure
+/// while the destination heap builds one bounded slice. Yielding drops this
+/// token without changing the queue. Completion consumes it after the built
+/// message tuple has been projected into private scheduler scratch.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a deferred-message reservation must publish or cancel"]
+pub struct DeferredMessagePublicationReservation {
+    reservation: InboxPublicationReservation,
+    final_state: InboxPublicationFinalState,
+    index: usize,
+    id: u64,
+    message_count: usize,
+}
+
 /// Precommit rejection of an exact resident inbox publication credit.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8998,6 +9015,165 @@ pub struct Inbox {
 }
 
 impl Inbox {
+    /// Reserve one cold-state builder placeholder before its source is moved.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_deferred_message_signal(&mut self) -> Result<(), ()> {
+        self.signal_count.checked_add(1).ok_or(())?;
+        self.entries.try_reserve(1).map_err(|_| ())
+    }
+
+    /// Read the next deferred-message placeholder without removing it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn next_deferred_message_signal(&self) -> Option<(usize, u64)> {
+        if !self.high_prio.is_empty() || self.signal_count == 0 {
+            return None;
+        }
+        self.debug_assert_signal_floor();
+        let index = (self.signal_floor..self.entries.len())
+            .find(|&index| matches!(self.entries[index], InboxEntry::Signal(_)))?;
+        let InboxEntry::Signal(signal) = &self.entries[index] else {
+            unreachable!("the selected deferred scan found a signal")
+        };
+        let Signal::DeferredMessage { id } = signal.as_ref() else {
+            return None;
+        };
+        Some((index, *id))
+    }
+
+    /// Reserve the final one- or two-message replacement while the exact
+    /// placeholder remains installed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn reserve_deferred_message_publication(
+        &mut self,
+        index: usize,
+        id: u64,
+        message_count: usize,
+    ) -> Result<DeferredMessagePublicationReservation, ()> {
+        if !(1..=2).contains(&message_count)
+            || self.next_deferred_message_signal() != Some((index, id))
+        {
+            return Err(());
+        }
+        let after_counts = self
+            .message_counts
+            .checked_add(message_count, message_count)
+            .ok_or(())?;
+        let signal_count = self.signal_count.checked_sub(1).ok_or(())?;
+        let removals = self
+            .removals
+            .checked_add(u64::from(message_count > 1))
+            .ok_or(())?;
+        let reservation = self.publication_identity.reserve().map_err(|_| ())?;
+        if self.entries.try_reserve(message_count - 1).is_err() {
+            return Err(());
+        }
+        let snapshot = self.publication_snapshot();
+        let final_state = InboxPublicationFinalState {
+            entries_len: snapshot
+                .entries_len
+                .checked_add(message_count - 1)
+                .ok_or(())?,
+            entries_capacity: snapshot.entries_capacity,
+            priority_messages_len: snapshot.priority_messages_len,
+            priority_messages_capacity: snapshot.priority_messages_capacity,
+            high_prio_len: snapshot.high_prio_len,
+            high_prio_capacity: snapshot.high_prio_capacity,
+            save_ptr: if index < snapshot.save_ptr {
+                index
+            } else {
+                snapshot.save_ptr
+            },
+            priority_save_ptr: snapshot.priority_save_ptr,
+            message_counts: after_counts.0,
+            signal_count,
+            signal_floor: snapshot
+                .signal_floor
+                .max(index)
+                .checked_add(message_count)
+                .ok_or(())?,
+            removals,
+        };
+        Ok(DeferredMessagePublicationReservation {
+            reservation: reservation.seal(snapshot),
+            final_state,
+            index,
+            id,
+            message_count,
+        })
+    }
+
+    /// Cancel one unchanged deferred-message completion reservation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn cancel_deferred_message_publication(
+        &mut self,
+        reservation: DeferredMessagePublicationReservation,
+    ) -> Result<(), ResidentInboxPublicationCreditRejection> {
+        reservation.reservation.validate(
+            self,
+            reservation.final_state,
+            reservation
+                .reservation
+                .rollback
+                .map(|_| reservation.final_state),
+        )?;
+        drop(reservation);
+        Ok(())
+    }
+
+    /// Replace the retained placeholder with already-built resident messages.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_deferred_messages(
+        &mut self,
+        reservation: DeferredMessagePublicationReservation,
+        messages: &[ExecutionWord],
+    ) {
+        assert_eq!(messages.len(), reservation.message_count);
+        reservation
+            .reservation
+            .validate(
+                self,
+                reservation.final_state,
+                reservation
+                    .reservation
+                    .rollback
+                    .map(|_| reservation.final_state),
+            )
+            .expect("the deferred-message terminal retains its exclusive inbox reservation");
+        let Some(InboxEntry::Signal(signal)) = self.entries.get(reservation.index) else {
+            unreachable!("the deferred-message placeholder remains installed")
+        };
+        assert!(
+            matches!(signal.as_ref(), Signal::DeferredMessage { id } if *id == reservation.id),
+            "the deferred-message terminal retains its exact placeholder"
+        );
+        self.entries[reservation.index] = InboxEntry::Message {
+            term: messages[0],
+            token: ResidentInboxMsgToken::Undefined,
+        };
+        for (offset, message) in messages.iter().copied().enumerate().skip(1) {
+            self.entries.insert(
+                reservation.index + offset,
+                InboxEntry::Message {
+                    term: message,
+                    token: ResidentInboxMsgToken::Undefined,
+                },
+            );
+        }
+        let final_state = reservation.final_state;
+        reservation.reservation.finish();
+        self.save_ptr = final_state.save_ptr;
+        self.priority_save_ptr = final_state.priority_save_ptr;
+        self.message_counts.0 = final_state.message_counts;
+        self.signal_count = final_state.signal_count;
+        self.signal_floor = final_state.signal_floor;
+        self.removals = final_state.removals;
+    }
+
     /// Construct an empty inbox.
     pub fn new() -> Self {
         Self {

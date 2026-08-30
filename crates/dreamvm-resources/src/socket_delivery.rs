@@ -77,7 +77,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(loom)]
 use loom::sync::{Arc, Mutex};
 
-use dreamvm_term::{OffHeapTerm, Pid, Term, VmIdentityDomain};
+use dreamvm_term::{OffHeapTerm, Pid, ReprView, ResourceRef, Term, VmIdentityDomain};
 
 use crate::http_delivery::{HttpParsed, http_parsed_to_term};
 
@@ -535,6 +535,8 @@ struct SocketRegistration {
     /// The socket term handle (`Repr::Resource`) that user code matches on as
     /// the `Socket` element of each message tuple.
     socket_term: OffHeapTerm,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    socket: ResourceRef,
     /// TCP vs TLS: selects the atom family.
     kind: SocketKind,
     /// Current active-mode state.
@@ -553,6 +555,9 @@ pub struct PendingDelivery {
     pub owner: Pid,
     /// The socket term (`Socket` element of the tuple).
     pub socket_term: Term,
+    /// Typed socket identity for selected destination-owned construction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub socket: ResourceRef,
     /// TCP or SSL atom family.
     pub kind: SocketKind,
     /// The payload to wrap.
@@ -672,6 +677,8 @@ struct RegistryInner {
 struct PendingPassive {
     owner: Pid,
     socket_term: OffHeapTerm,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    socket: ResourceRef,
     kind: SocketKind,
 }
 
@@ -748,6 +755,11 @@ impl SocketDeliveryRegistry {
         if !self.accepts_owner(&owner) {
             return None;
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let socket = match socket_term.view() {
+            ReprView::Resource(socket) => socket.clone(),
+            _ => return None,
+        };
         let mut reg = self
             .inner
             .lock()
@@ -759,6 +771,8 @@ impl SocketDeliveryRegistry {
             SocketRegistration {
                 owner,
                 socket_term: OffHeapTerm::detach(&socket_term),
+                #[cfg(feature = "term-heap-kernel-migration")]
+                socket,
                 kind,
                 active: ActiveMode::Passive,
                 rx: None,
@@ -816,6 +830,11 @@ impl SocketDeliveryRegistry {
         if !self.accepts_owner(&owner) {
             return false;
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let socket = match socket_term.view() {
+            ReprView::Resource(socket) => socket.clone(),
+            _ => return false,
+        };
         {
             let mut reg = self
                 .inner
@@ -824,6 +843,8 @@ impl SocketDeliveryRegistry {
             reg.pending_passive.push_back(PendingPassive {
                 owner,
                 socket_term: OffHeapTerm::detach(&socket_term),
+                #[cfg(feature = "term-heap-kernel-migration")]
+                socket,
                 kind,
             });
             self.pending_passive_count
@@ -954,6 +975,8 @@ impl SocketDeliveryRegistry {
                 out.push(PendingDelivery {
                     owner: pending.owner,
                     socket_term: pending.socket_term.into_term(),
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    socket: pending.socket,
                     kind: pending.kind,
                     message: SocketMessage::Passive,
                     emit_passive: false,
@@ -996,6 +1019,8 @@ impl SocketDeliveryRegistry {
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
                             socket_term: s.socket_term.as_term().clone(),
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            socket: s.socket.clone(),
                             kind: s.kind,
                             message: SocketMessage::Data(bytes),
                             emit_passive,
@@ -1016,6 +1041,8 @@ impl SocketDeliveryRegistry {
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
                             socket_term: s.socket_term.as_term().clone(),
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            socket: s.socket.clone(),
                             kind: s.kind,
                             message: framed,
                             emit_passive,
@@ -1031,6 +1058,8 @@ impl SocketDeliveryRegistry {
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
                             socket_term: s.socket_term.as_term().clone(),
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            socket: s.socket.clone(),
                             kind: s.kind,
                             message: sctp,
                             emit_passive,
@@ -1051,6 +1080,8 @@ impl SocketDeliveryRegistry {
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
                             socket_term: s.socket_term.as_term().clone(),
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            socket: s.socket.clone(),
                             kind: s.kind,
                             message: SocketMessage::Datagram {
                                 from,
@@ -1065,6 +1096,8 @@ impl SocketDeliveryRegistry {
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
                             socket_term: s.socket_term.as_term().clone(),
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            socket: s.socket.clone(),
                             kind: s.kind,
                             message: SocketMessage::Error(reason),
                             emit_passive: false,
@@ -1072,6 +1105,8 @@ impl SocketDeliveryRegistry {
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
                             socket_term: s.socket_term.as_term().clone(),
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            socket: s.socket.clone(),
                             kind: s.kind,
                             message: SocketMessage::Closed,
                             emit_passive: false,
@@ -1087,6 +1122,8 @@ impl SocketDeliveryRegistry {
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
                             socket_term: s.socket_term.as_term().clone(),
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            socket: s.socket.clone(),
                             kind: s.kind,
                             message: close_or_err,
                             emit_passive: false,
@@ -1101,6 +1138,8 @@ impl SocketDeliveryRegistry {
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
                             socket_term: s.socket_term.as_term().clone(),
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            socket: s.socket.clone(),
                             kind: s.kind,
                             message: SocketMessage::Passive,
                             emit_passive: false,

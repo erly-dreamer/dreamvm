@@ -9743,6 +9743,34 @@ impl Scheduler {
             // inbox position; the owner builds at most one bounded charlist
             // slice each time it is scheduled. `http_bin` remains the direct
             // binary path below.
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if let socket_delivery::SocketMessage::FramedHttp {
+                parsed,
+                binary: false,
+            } = &delivery.message
+            {
+                let should_wake = self
+                    .kernel
+                    .with_resident(&owner, dreamvm_process::Process::wake_eligible)
+                    .unwrap_or(false);
+                let installed = self.kernel.install_selected_http_delivery(
+                    &owner,
+                    parsed.clone(),
+                    delivery.socket.clone(),
+                    delivery.kind,
+                    delivery.emit_passive,
+                );
+                if installed && should_wake {
+                    // The same Service authority advances BEAM, taskless, and
+                    // RustHost owners. The arrival-positioned placeholder is
+                    // already visible before this wake becomes observable.
+                    if let Some(owner) = self.kernel.resident_pid(&owner) {
+                        self.kernel.queue_wakeup(owner);
+                    }
+                }
+                continue;
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             if let socket_delivery::SocketMessage::FramedHttp {
                 parsed,
                 binary: false,

@@ -1031,6 +1031,19 @@ impl HostAttachmentStore {
         ))
     }
 
+    /// Return one active host's exact root-scope identity without exposing its
+    /// attachment payload.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn active_identity(
+        &self,
+        pid: &Pid,
+    ) -> Option<(DirectoryGeneration, HostAttachmentKey)> {
+        let entry = self.entries.iter().find(|entry| {
+            entry.pid == *pid && matches!(entry.phase, HostAttachmentPhase::Active(_))
+        })?;
+        Some((entry.key.directory_generation(), entry.key))
+    }
+
     /// Install one exact-generation reply before later HostOps may advance.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn install_selected_send(

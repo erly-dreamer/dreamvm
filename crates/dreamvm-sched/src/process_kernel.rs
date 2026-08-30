@@ -98,6 +98,8 @@ use crate::resident_store::{
 use crate::resident_store::{BeamResidentStoreRootAuthority, TasklessResidentStoreRootAuthority};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use crate::root_inventory::{HibernateRootInventory, RunningRootInventory};
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use crate::root_inventory::{DeferredMessageSliceOutcome, RustHostRootInventory};
 #[cfg(feature = "beam")]
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 #[cfg(feature = "beam")]
@@ -30431,6 +30433,228 @@ impl ProcessKernel {
         self.drain_native_process_signals_with_service(resident_pid, false)
     }
 
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn drive_selected_deferred_message(
+        &mut self,
+        pid: &DreamPid,
+    ) -> DeferredMessageSliceOutcome {
+        let Some(kind) = self.resident_execution_kind(pid) else {
+            return DeferredMessageSliceOutcome::Absent;
+        };
+        let atom_table = Arc::clone(&self.atom_table);
+        match kind {
+            ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
+                let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
+                    return DeferredMessageSliceOutcome::Retry;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("a classified deferred-message owner retains Store authority")
+                else {
+                    return DeferredMessageSliceOutcome::Absent;
+                };
+                let term_lease = state.term_domain_lease();
+                let outcome = match kind {
+                    ResidentExecutionKind::Beam => lease
+                        .with_active_beam(|scope| {
+                            let (task, mut heap_scope, mut store_roots, mut resident) =
+                                scope.into_parts();
+                            let Some((index, id)) =
+                                resident.process().inbox.next_deferred_message_signal()
+                            else {
+                                return DeferredMessageSliceOutcome::Absent;
+                            };
+                            let (x_extent, y_extent) =
+                                task.interp.suspended_execution_root_extents();
+                            let plan = RootCountPlan::running(
+                                resident.process(),
+                                &task.interp,
+                                x_extent,
+                                y_extent,
+                            );
+                            let authorities = BeamResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store: store_roots.reborrow(),
+                            };
+                            let mut task_roots = task.split_gc_roots();
+                            let scope = RootScope::split_running(
+                                resident.process_mut(),
+                                &mut task_roots,
+                                TaskNativeOwnerAuthority {
+                                    absence: absence.reborrow(),
+                                },
+                                x_extent,
+                                y_extent,
+                                authorities,
+                            );
+                            RunningRootInventory::new(scope, plan).drive_deferred_message_slice(
+                                &mut heap_scope,
+                                term_lease,
+                                &atom_table,
+                                index,
+                                id,
+                            )
+                        })
+                        .expect("the classified BEAM owner retains its exact task"),
+                    ResidentExecutionKind::Taskless => lease
+                        .with_taskless_gc_scope(|process, mut heap_scope, mut store_roots| {
+                            let Some((index, id)) = process.inbox.next_deferred_message_signal()
+                            else {
+                                return DeferredMessageSliceOutcome::Absent;
+                            };
+                            let plan = RootCountPlan::taskless(process);
+                            let authorities = TasklessResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store: store_roots.reborrow(),
+                            };
+                            let scope = RootScope::split_taskless(
+                                process,
+                                authorities,
+                                TasklessNativeOwnerAuthority { absence },
+                            );
+                            RunningRootInventory::new(scope, plan).drive_deferred_message_slice(
+                                &mut heap_scope,
+                                term_lease,
+                                &atom_table,
+                                index,
+                                id,
+                            )
+                        })
+                        .unwrap_or(DeferredMessageSliceOutcome::Retry),
+                    _ => unreachable!(),
+                };
+                let _ = lease.restore_origin();
+                outcome
+            }
+            ResidentExecutionKind::RustHost => {
+                let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
+                    return DeferredMessageSliceOutcome::Retry;
+                };
+                let Ok((state, residents, native_owner)) =
+                    self.split_rust_host_gc_owner(pid, directory)
+                else {
+                    return DeferredMessageSliceOutcome::Retry;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("an active RustHost retains Store authority")
+                else {
+                    return DeferredMessageSliceOutcome::Absent;
+                };
+                let term_lease = state.term_domain_lease();
+                let outcome = lease
+                    .with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
+                        let Some((index, id)) = process.inbox.next_deferred_message_signal() else {
+                            return DeferredMessageSliceOutcome::Absent;
+                        };
+                        let plan = RootCountPlan::rust_host(process);
+                        let authorities = RustHostResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store: store_roots.reborrow(),
+                        };
+                        let scope = RootScope::split_rust_host(process, authorities, native_owner);
+                        RustHostRootInventory::new(scope, plan).drive_deferred_message_slice(
+                            &mut heap_scope,
+                            term_lease,
+                            &atom_table,
+                            index,
+                            id,
+                        )
+                    })
+                    .unwrap_or(DeferredMessageSliceOutcome::Retry);
+                let _ = lease.restore_origin();
+                outcome
+            }
+            ResidentExecutionKind::PendingSpawn | ResidentExecutionKind::Fiber => {
+                DeferredMessageSliceOutcome::Retry
+            }
+        }
+    }
+
+    /// Install one parsed active-HTTP delivery on its exact destination owner.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_selected_http_delivery(
+        &mut self,
+        pid: &DreamPid,
+        parsed: dreamvm_resources::http_delivery::HttpParsed,
+        socket: dreamvm_term::ResourceRef,
+        kind: dreamvm_resources::socket_delivery::SocketKind,
+        emit_passive: bool,
+    ) -> bool {
+        let Some(owner_kind) = self.resident_execution_kind(pid) else {
+            return false;
+        };
+        let install = |process: &mut dreamvm_process::Process,
+                       nil: ExecutionWord,
+                       parsed,
+                       socket| {
+            let builder = dreamvm_resources::http_delivery::SelectedDeferredHttpMessageBuilder::try_new(
+                parsed,
+                socket,
+                kind,
+                emit_passive,
+                nil,
+            )
+            .unwrap_or_else(|_| panic!("active HTTP builder scratch allocation failed"));
+            process
+                .try_push_selected_deferred_message_builder(Box::new(builder))
+                .unwrap_or_else(|_| panic!("active HTTP placeholder allocation failed"));
+        };
+        match owner_kind {
+            ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
+                let Ok((_state, residents, _absence)) = self.split_resident_gc_owner(pid) else {
+                    return false;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("a classified HTTP destination retains Store authority")
+                else {
+                    return false;
+                };
+                let installed = match owner_kind {
+                    ResidentExecutionKind::Beam => lease
+                        .with_active_beam(|scope| {
+                            let (_task, heap_scope, _store, mut resident) = scope.into_parts();
+                            install(resident.process_mut(), heap_scope.nil(), parsed, socket);
+                        })
+                        .is_ok(),
+                    ResidentExecutionKind::Taskless => lease
+                        .with_taskless_gc_scope(|process, heap_scope, _store| {
+                            install(process, heap_scope.nil(), parsed, socket);
+                        })
+                        .is_ok(),
+                    _ => unreachable!(),
+                };
+                let _ = lease.restore_origin();
+                installed
+            }
+            ResidentExecutionKind::RustHost => {
+                let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
+                    return false;
+                };
+                let Ok((_state, residents, _native_owner)) =
+                    self.split_rust_host_gc_owner(pid, directory)
+                else {
+                    return false;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("an active HTTP RustHost retains Store authority")
+                else {
+                    return false;
+                };
+                let installed = lease
+                    .with_rust_host_gc_scope(key, |process, heap_scope, _store| {
+                        install(process, heap_scope.nil(), parsed, socket);
+                    })
+                    .is_ok();
+                let _ = lease.restore_origin();
+                installed
+            }
+            ResidentExecutionKind::PendingSpawn | ResidentExecutionKind::Fiber => false,
+        }
+    }
+
     fn drain_native_process_signals_with_service(
         &mut self,
         resident_pid: &DreamPid,
@@ -30457,65 +30681,91 @@ impl ProcessKernel {
             // arrival-positioned HTTP charlist builder here. One invocation
             // performs at most one bounded slice; the scheduler wrapper
             // re-publishes a wake while construction remains.
-            let deferred = self
-                .with_resident_mut(pid, |process| {
-                    process.inbox.take_next_deferred_message_signal()
-                })
-                .flatten();
-            if let Some((index, id)) = deferred {
-                progressed = true;
-                #[cfg(feature = "unsafe-arena")]
-                #[allow(unsafe_code)]
-                let arena_guard = self.with_resident_mut(pid, |process| {
-                    // SAFETY: this owner-thread drain exclusively owns the
-                    // parked process for the duration of the builder slice.
-                    unsafe { process.heap.install_arena() }
-                });
-                let step = self
-                    .with_resident_mut(pid, |process| process.resume_deferred_message_builder(id))
-                    .flatten();
-                #[cfg(feature = "unsafe-arena")]
-                drop(arena_guard);
-                match step {
-                    Some(dreamvm_error::DeferredMessageBuildStep::Yielded { reductions }) => {
-                        self.with_resident_mut(pid, |process| {
-                            process.reductions =
-                                process.reductions.saturating_add(u64::from(reductions));
-                            process
-                                .inbox
-                                .restore_signal_in_place(index, Signal::DeferredMessage { id });
-                        });
-                        break;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            match self.drive_selected_deferred_message(pid) {
+                DeferredMessageSliceOutcome::Absent => {}
+                DeferredMessageSliceOutcome::Retry => break,
+                DeferredMessageSliceOutcome::Yielded {
+                    retirement_incident,
+                }
+                | DeferredMessageSliceOutcome::Installed {
+                    retirement_incident,
+                } => {
+                    progressed = true;
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::http_delivery",
+                            "deferred HTTP build committed after contained root retirement"
+                        );
                     }
-                    Some(dreamvm_error::DeferredMessageBuildStep::Complete {
-                        messages,
-                        reductions,
-                        off_heap,
-                    }) => {
-                        let traces = messages.clone();
-                        self.with_resident_mut(pid, |process| {
-                            process.reductions =
-                                process.reductions.saturating_add(u64::from(reductions));
-                            process.finish_deferred_message_builder(id);
-                            process
-                                .inbox
-                                .convert_signal_in_place_many(index, messages, off_heap);
-                        });
-                        for message in &traces {
-                            self.with_resident_ops(|residents| {
-                                residents.trace_message_enqueued(pid, message);
+                    break;
+                }
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let deferred = self
+                    .with_resident_mut(pid, |process| {
+                        process.inbox.take_next_deferred_message_signal()
+                    })
+                    .flatten();
+                if let Some((index, id)) = deferred {
+                    progressed = true;
+                    #[cfg(feature = "unsafe-arena")]
+                    #[allow(unsafe_code)]
+                    let arena_guard = self.with_resident_mut(pid, |process| {
+                        // SAFETY: this owner-thread drain exclusively owns the
+                        // parked process for the duration of the builder slice.
+                        unsafe { process.heap.install_arena() }
+                    });
+                    let step = self
+                        .with_resident_mut(pid, |process| {
+                            process.resume_deferred_message_builder(id)
+                        })
+                        .flatten();
+                    #[cfg(feature = "unsafe-arena")]
+                    drop(arena_guard);
+                    match step {
+                        Some(dreamvm_error::DeferredMessageBuildStep::Yielded { reductions }) => {
+                            self.with_resident_mut(pid, |process| {
+                                process.reductions =
+                                    process.reductions.saturating_add(u64::from(reductions));
+                                process.inbox.restore_signal_in_place(
+                                    index,
+                                    Signal::DeferredMessage { id },
+                                );
                             });
-                        }
-                        if reductions > 0 {
                             break;
                         }
-                        continue;
-                    }
-                    None => {
-                        self.with_resident_mut(pid, |process| {
-                            process.discard_signal_slot(index);
-                        });
-                        continue;
+                        Some(dreamvm_error::DeferredMessageBuildStep::Complete {
+                            messages,
+                            reductions,
+                            off_heap,
+                        }) => {
+                            let traces = messages.clone();
+                            self.with_resident_mut(pid, |process| {
+                                process.reductions =
+                                    process.reductions.saturating_add(u64::from(reductions));
+                                process.finish_deferred_message_builder(id);
+                                process.inbox.convert_signal_in_place_many(
+                                    index, messages, off_heap,
+                                );
+                            });
+                            for message in &traces {
+                                self.with_resident_ops(|residents| {
+                                    residents.trace_message_enqueued(pid, message);
+                                });
+                            }
+                            if reductions > 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        None => {
+                            self.with_resident_mut(pid, |process| {
+                                process.discard_signal_slot(index);
+                            });
+                            continue;
+                        }
                     }
                 }
             }
@@ -40249,6 +40499,7 @@ mod tests {
 
     #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
     impl dreamvm_error::DeferredMessageBuilder for TasklessRootBuilder {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn resume(&mut self) -> dreamvm_error::DeferredMessageBuildStep {
             unreachable!("the root-inventory test does not resume deferred work")
         }
@@ -40292,6 +40543,7 @@ mod tests {
     }
 
     impl dreamvm_error::DeferredMessageBuilder for TwoSliceDeferredBuilder {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn resume(&mut self) -> dreamvm_error::DeferredMessageBuildStep {
             if !self.0 {
                 self.0 = true;

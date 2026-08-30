@@ -1136,6 +1136,19 @@ pub(crate) enum TerminalTermBuildRootMapRejection {
     Map(TermBuildRootMapRejection),
 }
 
+/// Why one process-owned deferred-message builder could not select its exact
+/// local roots from the complete destination inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredMessageTermBuildRootMapRejection {
+    /// A builder-local root lies outside that builder's retained range.
+    OrdinalOutOfRange,
+    /// Exact ordinal scratch or category arithmetic was refused.
+    Allocation,
+    /// The term owner rejected the derived local-root map.
+    Map(TermBuildRootMapRejection),
+}
+
 /// Why continuation-local yielding roots could not join the complete
 /// category-major inventory.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1521,6 +1534,37 @@ impl RootCountPlan {
     ) -> Result<TermBuildRootMap, TerminalTermBuildRootMapRejection> {
         TermBuildRootMap::from_complete_inventory_ordinals(self.capacity(), Box::new([]))
             .map_err(TerminalTermBuildRootMapRejection::Map)
+    }
+
+    /// Map one retained deferred builder's local roots into the complete
+    /// category-major process inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn deferred_message_term_build_root_map(
+        self,
+        builder_offset: usize,
+        local_roots: Box<[usize]>,
+    ) -> Result<TermBuildRootMap, DeferredMessageTermBuildRootMapRejection> {
+        let available = self.counts.get(RootCategory::DeferredMessage);
+        let start = self
+            .category_start(RootCategory::DeferredMessage)
+            .ok_or(DeferredMessageTermBuildRootMapRejection::Allocation)?;
+        let mut ordinals = local_roots.into_vec();
+        for ordinal in &mut ordinals {
+            let local = builder_offset
+                .checked_add(*ordinal)
+                .ok_or(DeferredMessageTermBuildRootMapRejection::Allocation)?;
+            if local >= available {
+                return Err(DeferredMessageTermBuildRootMapRejection::OrdinalOutOfRange);
+            }
+            *ordinal = start
+                .checked_add(local)
+                .ok_or(DeferredMessageTermBuildRootMapRejection::Allocation)?;
+        }
+        TermBuildRootMap::from_complete_inventory_ordinals(
+            self.capacity(),
+            ordinals.into_boxed_slice(),
+        )
+        .map_err(DeferredMessageTermBuildRootMapRejection::Map)
     }
 
     /// Translate continuation-local yielding-root ordinals into one exact
@@ -2182,6 +2226,15 @@ pub(crate) struct RunningRootInventory<'roots> {
     plan: RootCountPlan,
 }
 
+/// Result of one bounded owner-scoped deferred-message service pass.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum DeferredMessageSliceOutcome {
+    Absent,
+    Retry,
+    Yielded { retirement_incident: bool },
+    Installed { retirement_incident: bool },
+}
+
 /// Unadmitted selected hibernate scope retained until the exact collection
 /// supplies its owner-bound root validator.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2254,6 +2307,147 @@ pub(crate) struct RustHostOwnedSendPreparationFailure {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn build_deferred_message_slice<'roots>(
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &dreamvm_term::SchedulerTermLease,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    plan: dreamvm_term::PreparedTermBuildPlan,
+    root_map: dreamvm_term::TermBuildRootMap,
+    admit: impl FnOnce(
+        &mut ProcessRegionRootAdmission<'_>,
+    ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError>,
+) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), ()> {
+    use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+
+    let mut retained_zero_roots = None;
+    let prepared = heap_scope.prepare_term_build(
+        term_lease,
+        plan,
+        root_map,
+        |atom| atom_table.intern(atom.as_str()),
+        |admission| {
+            let inventory = admit(admission).map_err(|_| ())?;
+            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+            retained_zero_roots = Some(zero_roots);
+            Ok::<_, ()>(roots)
+        },
+    );
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(
+            PreparationFailure::TermDomain(_)
+            | PreparationFailure::Plan(_)
+            | PreparationFailure::Inventory(_)
+            | PreparationFailure::RootScratchAllocationFailure,
+        ) => return Err(()),
+    };
+    let retained_zero_roots = retained_zero_roots.ok_or(())?;
+    let commit = prepared.build().map_err(|_| ())?;
+    let (built, _objects, _words, retirement_incident) = commit.into_parts();
+    drop(retained_zero_roots);
+    Ok((built, retirement_incident))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn drive_deferred_message_slice(
+    scope: RootScope<'_>,
+    root_plan: RootCountPlan,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &dreamvm_term::SchedulerTermLease,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    index: usize,
+    id: u64,
+) -> DeferredMessageSliceOutcome {
+    let RootScope {
+        process,
+        execution,
+        table,
+    } = scope;
+    let ProcessRootScope { process } = process;
+    let Some(prepared) = process.prepare_selected_deferred_message_builder(id) else {
+        return DeferredMessageSliceOutcome::Absent;
+    };
+    let Ok((prepared, builder_offset)) = prepared else {
+        return DeferredMessageSliceOutcome::Retry;
+    };
+    let (plan, local_roots, reductions, disposition) = prepared.into_parts();
+    let Ok(root_map) = root_plan
+        .deferred_message_term_build_root_map(builder_offset, local_roots)
+    else {
+        return DeferredMessageSliceOutcome::Retry;
+    };
+    let message_count = match disposition {
+        dreamvm_error::DeferredMessageBuildDisposition::Yielded => None,
+        dreamvm_error::DeferredMessageBuildDisposition::Complete { message_count } => {
+            Some(message_count)
+        }
+    };
+    let mut publication = match message_count {
+        None => None,
+        Some(message_count) => match process
+            .inbox
+            .reserve_deferred_message_publication(index, id, message_count)
+        {
+            Ok(publication) => Some(publication),
+            Err(()) => return DeferredMessageSliceOutcome::Retry,
+        },
+    };
+    let build_scope = RootScope {
+        process: ProcessRootScope {
+            process: &mut *process,
+        },
+        execution,
+        table,
+    };
+    let built = build_deferred_message_slice(
+        heap_scope,
+        term_lease,
+        atom_table,
+        plan,
+        root_map,
+        |admission| RootInventory::admit(build_scope, root_plan, admission),
+    );
+    let (built, retirement_incident) = match built {
+        Ok(built) => built,
+        Err(()) => {
+            if let Some(publication) = publication.take() {
+                let _ = process
+                    .inbox
+                    .cancel_deferred_message_publication(publication);
+            }
+            return DeferredMessageSliceOutcome::Retry;
+        }
+    };
+    match disposition {
+        dreamvm_error::DeferredMessageBuildDisposition::Yielded => {
+            process.commit_selected_deferred_message_yield(id, built, reductions);
+            DeferredMessageSliceOutcome::Yielded {
+                retirement_incident,
+            }
+        }
+        dreamvm_error::DeferredMessageBuildDisposition::Complete { message_count } => {
+            let mut messages = [heap_scope.nil(); 2];
+            if heap_scope
+                .unpack_built_tuple_into(built, &mut messages[..message_count])
+                .is_err()
+            {
+                panic!("a deferred-message plan selected its exact tuple arity");
+            }
+            process.inbox.publish_deferred_messages(
+                publication
+                    .take()
+                    .expect("a complete deferred slice reserved publication"),
+                &messages[..message_count],
+            );
+            process.finish_selected_deferred_message_builder(id, reductions);
+            DeferredMessageSliceOutcome::Installed {
+                retirement_incident,
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 impl<'roots> RustHostRootInventory<'roots> {
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
         Self { scope, plan }
@@ -2264,6 +2458,45 @@ impl<'roots> RustHostRootInventory<'roots> {
         admission: &mut ProcessRegionRootAdmission<'_>,
     ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError> {
         RootInventory::admit(self.scope, self.plan, admission)
+    }
+
+    /// Build one deferred-message slice under this host's complete inventory.
+    pub(crate) fn build_deferred_message_slice(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        root_map: dreamvm_term::TermBuildRootMap,
+    ) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), ()> {
+        build_deferred_message_slice(
+            heap_scope,
+            term_lease,
+            atom_table,
+            plan,
+            root_map,
+            |admission| self.admit(admission),
+        )
+    }
+
+    /// Drive one retained host-owned deferred-message placeholder.
+    pub(crate) fn drive_deferred_message_slice(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        index: usize,
+        id: u64,
+    ) -> DeferredMessageSliceOutcome {
+        drive_deferred_message_slice(
+            self.scope,
+            self.plan,
+            heap_scope,
+            term_lease,
+            atom_table,
+            index,
+            id,
+        )
     }
 
     /// Build and detach one native recipe without exposing a resident word.
@@ -2421,6 +2654,46 @@ pub(crate) struct RunningResidentOwnedSendPreparationFailure {
 impl<'roots> RunningRootInventory<'roots> {
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
         Self { scope, plan }
+    }
+
+    /// Build one deferred-message slice under the complete running or
+    /// taskless inventory.
+    pub(crate) fn build_deferred_message_slice(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        root_map: dreamvm_term::TermBuildRootMap,
+    ) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), ()> {
+        build_deferred_message_slice(
+            heap_scope,
+            term_lease,
+            atom_table,
+            plan,
+            root_map,
+            |admission| self.admit(admission),
+        )
+    }
+
+    /// Drive one retained running or taskless deferred-message placeholder.
+    pub(crate) fn drive_deferred_message_slice(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        index: usize,
+        id: u64,
+    ) -> DeferredMessageSliceOutcome {
+        drive_deferred_message_slice(
+            self.scope,
+            self.plan,
+            heap_scope,
+            term_lease,
+            atom_table,
+            index,
+            id,
+        )
     }
 
     /// Detach one exact yielding-root cohort while every running root remains
@@ -3080,6 +3353,7 @@ mod tests {
     struct OneRootBuilder(Term);
 
     impl DeferredMessageBuilder for OneRootBuilder {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn resume(&mut self) -> DeferredMessageBuildStep {
             unreachable!("root inventory does not resume deferred builders")
         }
@@ -3112,6 +3386,7 @@ mod tests {
     struct ManyRootBuilder(Vec<Term>);
 
     impl DeferredMessageBuilder for ManyRootBuilder {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn resume(&mut self) -> DeferredMessageBuildStep {
             unreachable!("root inventory does not resume deferred builders")
         }

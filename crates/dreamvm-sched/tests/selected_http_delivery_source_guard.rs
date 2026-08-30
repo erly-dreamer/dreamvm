@@ -1,0 +1,187 @@
+//! Source and real-oracle laws for selected active HTTP delivery.
+
+fn item<'source>(source: &'source str, marker: &str) -> &'source str {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing Rust item: {marker}"));
+    let body = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .unwrap_or_else(|| panic!("missing Rust item body: {marker}"));
+    let mut depth = 0usize;
+    for (offset, byte) in source[body..].bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .unwrap_or_else(|| panic!("unbalanced Rust item: {marker}"));
+                if depth == 0 {
+                    return &source[start..=body + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated Rust item: {marker}")
+}
+
+#[test]
+fn selected_socket_ingress_keeps_parsed_bytes_and_resource_identity_typed() {
+    let socket = include_str!("../../dreamvm-resources/src/socket_delivery.rs");
+    let delivery = item(socket, "pub struct PendingDelivery {");
+    assert!(delivery.contains("pub socket: ResourceRef"));
+    assert!(delivery.contains("pub message: SocketMessage"));
+
+    let framed = item(socket, "    FramedHttp {");
+    assert!(framed.contains("parsed: HttpParsed"));
+    assert!(!framed.contains("Term"));
+    assert!(!framed.contains("OffHeapTerm"));
+}
+
+#[test]
+fn selected_builder_is_bounded_without_a_total_message_cap() {
+    let http = include_str!("../../dreamvm-resources/src/http_delivery.rs");
+    assert!(http.contains("pub const HTTP_CHARLIST_CELLS_PER_SLICE: usize = 256"));
+    let builder = item(http, "pub struct SelectedDeferredHttpMessageBuilder {");
+    for required in [
+        "parsed: HttpParsed",
+        "socket: ResourceRef",
+        "current: Option<ExecutionWord>",
+        "built: Vec<ExecutionWord>",
+    ] {
+        assert!(builder.contains(required), "missing selected field {required}");
+    }
+    for forbidden in ["Term,", "OffHeapTerm", "max_message", "truncate"] {
+        assert!(
+            !builder.contains(forbidden),
+            "selected builder regained forbidden authority {forbidden}"
+        );
+    }
+
+    let prepare = item(http, "    fn prepare_plan(&self)");
+    assert!(prepare.contains("HTTP_CHARLIST_CELLS_PER_SLICE"));
+    assert!(prepare.contains("DeferredMessageBuildDisposition::Yielded"));
+    assert!(prepare.contains("prepare_complete"));
+    assert!(!prepare.contains("while"));
+}
+
+#[test]
+fn placeholder_and_partial_roots_survive_every_precommit_retry() {
+    let process = include_str!("../../dreamvm-process/src/process.rs");
+    let install = item(
+        process,
+        "pub fn try_push_selected_deferred_message_builder(",
+    );
+    let reserve_signal = install
+        .find("try_reserve_deferred_message_signal")
+        .expect("placeholder capacity is reserved");
+    let reserve_builder = install
+        .find("deferred_message_builders.try_reserve(1)")
+        .expect("builder holder capacity is reserved");
+    let insert_builder = install
+        .find("deferred_message_builders.insert")
+        .expect("builder is installed");
+    let publish_signal = install
+        .find("push_signal(Signal::DeferredMessage")
+        .expect("placeholder is published");
+    assert!(reserve_signal < reserve_builder);
+    assert!(reserve_builder < insert_builder);
+    assert!(insert_builder < publish_signal);
+
+    let inventory = include_str!("../src/root_inventory.rs");
+    let drive = item(inventory, "fn drive_deferred_message_slice(");
+    let prepare = drive
+        .find("prepare_selected_deferred_message_builder")
+        .expect("builder remains in its holder during preparation");
+    let reserve = drive
+        .find("reserve_deferred_message_publication")
+        .expect("final mailbox seats are reserved before mutation");
+    let build = drive
+        .find("build_deferred_message_slice(")
+        .expect("bounded heap build follows reservation");
+    let cancel = drive
+        .find("cancel_deferred_message_publication")
+        .expect("a failed build cancels only the final seat reservation");
+    let publish = drive
+        .find("publish_deferred_messages")
+        .expect("publication is the complete terminal");
+    let finish = drive
+        .find("finish_selected_deferred_message_builder")
+        .expect("the holder retires after publication");
+    assert!(prepare < reserve && reserve < build);
+    assert!(build < cancel && cancel < publish && publish < finish);
+    assert!(!drive.contains("take_next_deferred_message_signal"));
+}
+
+#[test]
+fn final_publication_replaces_one_placeholder_with_one_or_two_messages() {
+    let inbox = include_str!("../../dreamvm-process/src/inbox.rs");
+    let reserve = item(inbox, "pub fn reserve_deferred_message_publication(");
+    assert!(reserve.contains("if !(1..=2).contains(&message_count)"));
+    assert!(reserve.contains("checked_add(message_count, message_count)"));
+    assert!(reserve.contains("checked_add(u64::from(message_count > 1))"));
+    assert!(reserve.contains("entries.try_reserve(message_count - 1)"));
+
+    let publish = item(inbox, "pub fn publish_deferred_messages(");
+    let replace = publish
+        .find("self.entries[reservation.index] = InboxEntry::Message")
+        .expect("the first result replaces the placeholder");
+    let insert = publish
+        .find("self.entries.insert(")
+        .expect("the optional passive result remains adjacent");
+    let finish = publish
+        .find("reservation.reservation.finish()")
+        .expect("exclusive publication retires last");
+    assert!(replace < insert && insert < finish);
+}
+
+#[test]
+fn one_service_driver_covers_beam_taskless_and_rust_host_owners() {
+    let kernel = include_str!("../src/process_kernel.rs");
+    let drive = item(kernel, "fn drive_selected_deferred_message(");
+    for required in [
+        "with_active_beam",
+        "with_taskless_gc_scope",
+        "with_rust_host_gc_scope",
+        "RunningRootInventory::new",
+        "RustHostRootInventory::new",
+        "drive_deferred_message_slice",
+    ] {
+        assert!(drive.contains(required), "missing owner route {required}");
+    }
+
+    let service = item(kernel, "fn drain_native_process_signals_with_service(");
+    assert!(service.contains("drive_selected_deferred_message"));
+    assert!(service.contains("DeferredMessageSliceOutcome::Retry => break"));
+    assert!(service.contains("DeferredMessageSliceOutcome::Yielded"));
+    assert!(service.contains("DeferredMessageSliceOutcome::Installed"));
+
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let ingress = item(drain, "pub(crate) fn deliver_async_io_messages(&mut self)");
+    let selected = ingress
+        .find("install_selected_http_delivery")
+        .expect("typed selected ingress is live");
+    let legacy = ingress
+        .find("DeferredHttpMessageBuilder::new")
+        .expect("default ingress remains available");
+    assert!(selected < legacy);
+    assert!(ingress[..legacy].contains("term-heap-kernel-migration"));
+}
+
+#[test]
+fn real_active_and_passive_http_oracle_remains_pinned() {
+    let oracle = include_str!("../../dreamvm-cli/tests/dream_inet_http_active_diff.rs");
+    for required in [
+        "fn active_http_delivery_matches_otp()",
+        "{packet, http}",
+        "{packet, http_bin}",
+        "{active, ActiveN}",
+        "tcp_passive",
+        "lists:duplicate(1536, $x)",
+        "lists:duplicate(1543, $v)",
+        "assert_eq!(\n        otp, dream",
+    ] {
+        assert!(oracle.contains(required), "missing real oracle law {required}");
+    }
+}

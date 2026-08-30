@@ -34,6 +34,8 @@ use dreamvm_bif_traits::KernelMask;
 use dreamvm_error::DeferredMessageBuilder;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::PreparedDeferredMessageBuild;
 use dreamvm_gc::ProcessHeap;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_gc::{ProcessDetachedIoReplyShape, ProcessDetachedMessageRootBatch};
@@ -6978,6 +6980,93 @@ impl Process {
         self.push_signal(Signal::DeferredMessage { id });
     }
 
+    /// Install one selected deferred builder only after its exact placeholder
+    /// and cold-map seats are available.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_push_selected_deferred_message_builder(
+        &mut self,
+        builder: Box<dyn DeferredMessageBuilder>,
+    ) -> Result<(), Box<dyn DeferredMessageBuilder>> {
+        if self.inbox.try_reserve_deferred_message_signal().is_err() {
+            return Err(builder);
+        }
+        let rare = self.rare_mut();
+        if rare.deferred_message_builders.try_reserve(1).is_err() {
+            return Err(builder);
+        }
+        let id = rare.next_deferred_message_id;
+        let Some(next_id) = id.checked_add(1) else {
+            return Err(builder);
+        };
+        rare.next_deferred_message_id = next_id;
+        let replaced = rare.deferred_message_builders.insert(id, builder);
+        assert!(replaced.is_none(), "live deferred-message ids never repeat");
+        self.push_signal(Signal::DeferredMessage { id });
+        Ok(())
+    }
+
+    /// Prepare one immutable selected slice and report this builder's root
+    /// offset inside the complete deferred-message category.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_deferred_message_builder(
+        &self,
+        id: u64,
+    ) -> Option<
+        Result<(PreparedDeferredMessageBuild, usize), dreamvm_term::RegionSetTermBuildRejection>,
+    > {
+        let rare = self.rare_opt()?;
+        let mut offset = 0usize;
+        for (candidate, builder) in &rare.deferred_message_builders {
+            if *candidate == id {
+                return Some(
+                    builder
+                        .prepare_selected()
+                        .map(|prepared| (prepared, offset)),
+                );
+            }
+            offset = offset.checked_add(builder.term_root_count())?;
+        }
+        None
+    }
+
+    /// Publish one committed yielded slice into its private partial-root slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_deferred_message_yield(
+        &mut self,
+        id: u64,
+        built: dreamvm_gc::ProcessBuiltTerm,
+        reductions: u32,
+    ) {
+        let builder = self
+            .rare_opt_mut()
+            .and_then(|rare| rare.deferred_message_builders.get_mut(&id))
+            .expect("a committed deferred slice retains its exact builder");
+        let slot = builder
+            .selected_partial_root_mut()
+            .expect("a yielded deferred slice retains one partial-root slot");
+        built.publish_into(slot);
+        builder.commit_selected_yield();
+        self.reductions = self.reductions.saturating_add(u64::from(reductions));
+    }
+
+    /// Complete one selected deferred publication after the inbox atomically
+    /// replaced its retained placeholder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_selected_deferred_message_builder(&mut self, id: u64, reductions: u32) {
+        let removed = self
+            .rare_opt_mut()
+            .and_then(|rare| rare.deferred_message_builders.remove(&id));
+        assert!(
+            removed.is_some(),
+            "completion retires its exact deferred builder"
+        );
+        self.reductions = self.reductions.saturating_add(u64::from(reductions));
+    }
+
     /// Whether this process owns unfinished mailbox construction.
     pub fn has_deferred_message_builders(&self) -> bool {
         self.rare_opt()
@@ -6985,6 +7074,7 @@ impl Process {
     }
 
     /// Resume the builder named by an inbox placeholder.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn resume_deferred_message_builder(
         &mut self,
         id: u64,
