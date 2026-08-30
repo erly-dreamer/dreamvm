@@ -178,3 +178,52 @@ fn direct_kill_exit_stays_a_rootless_sentinel_without_token() {
     assert!(envelope.reason().is_kill());
     assert!(!envelope.has_trace_token());
 }
+
+#[test]
+fn over_limit_exit_reason_retains_canonical_malformed_recipe() {
+    let atoms = Arc::new(AtomTable::default());
+    let node = "dream-malformed-exit@host";
+    let (sender, receiver) = distributed_inbox(node);
+    let reason = Term::List {
+        elements: vec![Term::SmallInteger(0); 65_536],
+        tail: Box::new(Term::Nil),
+    };
+    let message = DistMessage::Exit2 {
+        from: remote_pid(8),
+        to: local_pid(node, 4),
+        reason,
+        trace_token: None,
+    };
+
+    assert!(
+        collect_dist_events(
+            &message,
+            &atoms,
+            &sender,
+            &NodeName::parse("peer@host").unwrap(),
+        )
+        .expect("over-limit exit retains its observable fallback")
+    );
+    let DistEvent::Exit { envelope, .. } = receiver.take_front().expect("one FIFO head") else {
+        panic!("expected an exit event")
+    };
+    let (reason, token) = envelope.into_parts();
+    assert!(token.is_none());
+    let recipe = reason
+        .into_recipe()
+        .expect("the malformed fallback is an abnormal reason recipe");
+    let mut recipe_atoms = Vec::new();
+    recipe
+        .try_for_each_atom::<core::convert::Infallible>(|atom| {
+            recipe_atoms.push(atom.as_str().to_owned());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(recipe_atoms, ["error", "malformed_reason"]);
+    drop(
+        recipe
+            .prepare_plan()
+            .expect("the canonical malformed fallback remains buildable"),
+    );
+    assert!(receiver.take_front().is_none());
+}

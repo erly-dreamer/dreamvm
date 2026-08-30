@@ -19,7 +19,7 @@ fn every_message_target_compiles_the_same_selected_envelope() {
     }
     assert!(ROUTER.contains("fn compile_selected_message("));
     assert!(ROUTER.contains("OwnedMessageEnvelope::from_etf_recipe("));
-    assert!(ROUTER.contains("StagedToken::InstallEtf("));
+    assert!(ROUTER.contains("StagedToken::InstallEtf"));
 }
 
 #[test]

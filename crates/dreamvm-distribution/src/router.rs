@@ -31,8 +31,11 @@ use dreamvm_resources::{
     OwnedMessageEnvelope, SelectedEtfExitEnvelope, SelectedEtfExitReason, SelectedEtfSeqTraceToken,
     StagedToken,
 };
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[inline]
 fn transfer_term(term: Term) -> OffHeapTerm {
     OffHeapTerm::detach(&term)
@@ -42,6 +45,7 @@ use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::error::DistError;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::term_conv::etf_to_dream_in_domain;
 
 /// Enforce the OTP control opcodes whose source pid must belong to the
@@ -156,6 +160,7 @@ fn admitted_external_ref(
 /// input, and it returns [`DistError::UnsupportedTermShape`] rather than
 /// guessing an encoding -- an option rendered wrong would be validated against
 /// the wrong grammar and could spawn a process the peer did not ask for.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn spawn_opts_to_etf(options: &SpawnOptList) -> Result<erly_etf::Term, DistError> {
     use erly_etf::Term as EtfTerm;
     // An improper (or non-list) `Opts` is not a framing fault: OTP's
@@ -401,6 +406,7 @@ fn parse_selected_dist_spawn_options(
     Ok(selected)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_inbound_payload(
     payload: &erly_etf::Term,
     atom_table: &Arc<AtomTable>,
@@ -577,6 +583,7 @@ fn compile_selected_message(
     )))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_optional_trace_token(
     token: Option<&erly_etf::Term>,
     atom_table: &Arc<AtomTable>,
@@ -587,6 +594,7 @@ fn decode_optional_trace_token(
         .transpose()
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_exit_reason(
     reason: &erly_etf::Term,
     atom_table: &Arc<AtomTable>,
@@ -829,6 +837,7 @@ fn summarize_global_arg(t: &erly_etf::Term) -> String {
 /// OTP reference: `erts/emulator/beam/external.c` `erts_atom_put` returns
 /// `THE_NON_VALUE` when the table is full; `erts_dist_command/3` tears down
 /// the connection when the decode fails.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn etf_to_dream_checked(
     etf: &erly_etf::Term,
     atom_table: &Arc<AtomTable>,
@@ -3119,6 +3128,7 @@ pub fn apply_events_to_table(
 /// PayloadExit2 arms.  The substitution makes the failure observable (a
 /// trapping receiver can match `{error, malformed_reason}`) rather than
 /// silently dropping the exit signal or substituting an opaque atom.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn malformed_exit_reason_dream_term(atom_table: &Arc<AtomTable>) -> Term {
     let error_idx = atom_table
         .intern("error")
