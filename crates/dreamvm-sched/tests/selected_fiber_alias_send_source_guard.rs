@@ -39,7 +39,20 @@ fn fiber_alias_send_enters_the_common_move_only_transaction() {
         .expect("selected fiber send ingress");
     assert!(send.contains("dreamvm_messaging::Dest::Pid(target)"));
     assert!(send.contains("dreamvm_messaging::Dest::Alias(alias)"));
-    assert!(send.contains("PendingResidentSend::native(target, msg)"));
+    let pid = send
+        .split("dreamvm_messaging::Dest::Pid(target) => {")
+        .nth(1)
+        .and_then(|body| body.split("dreamvm_messaging::Dest::Alias(alias)").next())
+        .expect("selected pid send ingress");
+    assert!(pid.contains("PendingResidentSend::native("));
+    assert!(pid.contains("ReplyTarget::Pid(target)"));
+    let alias = send
+        .split("dreamvm_messaging::Dest::Alias(alias) => {")
+        .nth(1)
+        .and_then(|body| body.split("dreamvm_messaging::Dest::Name(name)").next())
+        .expect("selected alias send ingress");
+    assert!(alias.contains("PendingResidentSend::native("));
+    assert!(alias.contains("ReplyTarget::Alias(alias)"));
     assert!(!send.contains("deliver_send("));
 }
 
