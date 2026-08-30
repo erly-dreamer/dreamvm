@@ -35094,6 +35094,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Intercept the two native callbacks used by OTP's `os_mon` application
     /// module. Public `cpu_sup`, `memsup`, and `disksup` functions remain
     /// ordinary Erlang bytecode and call their registered native workers.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_intercept_os_mon(
         &mut self,
         module_name: &str,
@@ -35137,6 +35138,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
         })
+    }
+
+    /// Refresh `os_mon`'s VM-local configuration before selected native
+    /// callback dispatch.
+    ///
+    /// The selected static-BIF path already owns argument admission, result
+    /// installation, trap settlement, and exception materialization. Returning
+    /// `None` here deliberately lets that resident transaction serve every
+    /// registered callback while retaining the one interpreter-side effect
+    /// required by `os_mon:init/1`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_intercept_os_mon(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        _dest_arity: u32,
+        arity: u32,
+        _is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if !dreamvm_bif_os_mon::OS_MON_MODULES.contains(&module_name) {
+            return None;
+        }
+        if module_name == "os_mon" && func_name == "init" && arity == 1 {
+            self.refresh_os_mon_config(true);
+        }
+        None
     }
 
     fn refresh_os_mon_config(&self, running: bool) {
