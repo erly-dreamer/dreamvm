@@ -212,6 +212,39 @@ fn one_service_driver_covers_beam_taskless_and_rust_host_owners() {
 }
 
 #[test]
+fn selected_http_never_reenters_the_legacy_interpreter_builder() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    assert!(interp.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    #[doc(hidden)]\n    #[error(\"deferred mailbox message build yielded"
+    ));
+
+    let finish = item(interp, "fn finish_deferred_message_yield(");
+    assert!(finish.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            Err(InterpError::DeferredMessageBuildYielded"
+    ));
+
+    let containment = item(interp, "fn contain_inline_apply_control<");
+    assert!(containment.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        InterpError::DeferredMessageBuildYielded"
+    ));
+
+    let selected_drain = item(
+        interp,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\nfn drain_signals(",
+    );
+    assert!(selected_drain.contains("InterpError::ResidentSignalServiceBoundary"));
+    assert!(!selected_drain.contains("DeferredMessageBuildYielded"));
+
+    let legacy_drain = interp
+        .find("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nfn drain_signals_inner(")
+        .expect("legacy builder consumer remains default-only");
+    let legacy_builder = interp
+        .find("resume_deferred_message_builder(caller_erl_pid, id)")
+        .expect("default interpreter retains deferred-builder service");
+    assert!(legacy_drain < legacy_builder);
+}
+
+#[test]
 fn real_active_and_passive_http_oracle_remains_pinned() {
     let oracle = include_str!("../../dreamvm-cli/tests/dream_inet_http_active_diff.rs");
     for required in [

@@ -3369,6 +3369,7 @@ pub enum InterpError {
     /// slice. [`Dispatcher::run`] charges the work, preserves the current
     /// module, and translates this to [`Self::Yielded`] before returning to the
     /// scheduler.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[doc(hidden)]
     #[error("deferred mailbox message build yielded ({reductions} reductions)")]
     DeferredMessageBuildYielded { reductions: u32 },
@@ -10293,9 +10294,11 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
         InterpError::MailboxAwaitContinue => {
             panic!("inline dispatch crossed a preflighted external service boundary")
         }
-        InterpError::DeferredMessageBuildYielded { .. }
-        | InterpError::Hibernate { .. }
-        | InterpError::HaltCalled => {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        InterpError::DeferredMessageBuildYielded { .. } => {
+            panic!("inline dispatch crossed a preflighted external service boundary")
+        }
+        InterpError::Hibernate { .. } | InterpError::HaltCalled => {
             panic!("inline dispatch crossed a preflighted external service boundary")
         }
     }
@@ -27159,6 +27162,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         result: Result<ProcessWord, InterpError>,
     ) -> Result<ProcessWord, InterpError> {
         match result {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Err(InterpError::DeferredMessageBuildYielded { reductions }) => {
                 self.process.charge_raw_reductions(reductions);
                 self.save_dispatch_module();
