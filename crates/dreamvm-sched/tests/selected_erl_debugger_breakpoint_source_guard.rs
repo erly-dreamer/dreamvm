@@ -1,0 +1,152 @@
+//! Source laws for selected `erl_debugger:breakpoint/3` verdict settlement.
+
+fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
+    let start = source
+        .find(declaration)
+        .unwrap_or_else(|| panic!("missing declaration: {declaration}"));
+    let body_start = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("declaration body must open");
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
+        match *byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..body_start + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("declaration body must close: {declaration}")
+}
+
+fn cfg_block<'source>(source: &'source str, cfg: &str) -> &'source str {
+    let start = source
+        .find(cfg)
+        .unwrap_or_else(|| panic!("missing cfg: {cfg}"));
+    let body_start = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("cfg block must open");
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
+        match *byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..body_start + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("cfg block must close: {cfg}")
+}
+
+#[test]
+fn selected_breakpoint_verdict_reads_words_and_uses_the_live_holder() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let intercept = declaration_body(interp, "fn try_intercept_erl_debugger_breakpoint(");
+    let selected = cfg_block(
+        intercept,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]",
+    );
+    assert!(selected.contains("with_selected_resident_term"));
+    assert!(selected.contains("value.as_atom()"));
+    assert!(selected.contains(".as_small()"));
+    assert!(selected.contains("debugger_loaded_module(&m_atom)"));
+    assert!(selected.contains("breakpoint_lines.contains_line(line)"));
+    assert!(selected.contains("line_map.contains_line(line)"));
+    assert!(selected.contains("prepare_selected_erl_debugger_breakpoint_verdict"));
+    assert!(selected.contains("finish_resident_stateless_bif_replay"));
+    for old_authority in [
+        ".view()",
+        "Term::",
+        "finish_intercept_value",
+        "advance_after_intercept",
+        "InterpError::Exception",
+        "Vec<Term>",
+    ] {
+        assert!(
+            !selected.contains(old_authority),
+            "selected debugger verdict retains old authority: {old_authority}"
+        );
+    }
+
+    let default = cfg_block(
+        intercept,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    assert!(default.contains("self.process.x_regs[0].view()"));
+    assert!(default.contains("Term::tuple"));
+    assert!(default.contains("self.advance_after_intercept(is_tail)"));
+}
+
+#[test]
+fn breakpoint_taxonomy_uses_the_rootless_stateless_result_terminal() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let prepare = declaration_body(
+        interp,
+        "fn prepare_selected_erl_debugger_breakpoint_verdict(",
+    );
+    assert!(prepare.contains("ResidentBifTarget::ErlDebuggerBreakpointVerdict"));
+    assert!(prepare.contains("Register::X(0)"));
+    assert!(prepare.contains("Label::NO_FAIL"));
+    assert!(prepare.contains("erl_debugger_breakpoint = Some(verdict)"));
+
+    let plan = declaration_body(interp, "impl ErlDebuggerBreakpointVerdict");
+    assert!(plan.contains("PreparedTermBuildPlan::build(0"));
+    assert!(plan.contains("Self::ModuleMissing(module)"));
+    assert!(plan.contains("Self::LineRejected { unsupported, line }"));
+    assert!(plan.contains("builder.select_result(result)"));
+
+    let invoke = declaration_body(interp, "pub fn invoke_resident_stateless_bif(");
+    assert!(invoke.contains("ResidentBifTarget::ErlDebuggerBreakpointVerdict"));
+    assert!(invoke.contains("ResidentStatelessBifStagedTerminal::ReturnBuild"));
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let terminal = declaration_body(kernel, "fn install_running_resident_stateless_bif(");
+    assert!(terminal.contains("build_running_resident_stateless_term"));
+    assert!(terminal.contains("finish_resident_stateless_bif_return_build"));
+    assert!(terminal.contains("ResidentBifTarget::ErlDebuggerBreakpointVerdict"));
+
+    for source in [
+        include_str!("../src/task.rs"),
+        include_str!("../src/root_inventory.rs"),
+        include_str!("../src/run_loop/mod.rs"),
+    ] {
+        assert!(!source.contains("ErlDebuggerBreakpointVerdict"));
+    }
+}
+
+#[test]
+fn real_beam_and_pinned_otp_pin_every_breakpoint_outcome() {
+    let breakpoints = include_str!("../../dreamvm-interp/tests/erl_debugger_breakpoints.rs");
+    assert!(breakpoints.contains("OTP 29.0.5"));
+    assert!(breakpoints.contains("{arm_body,ok}"));
+    assert!(breakpoints.contains("{disarm_body,ok}"));
+    assert!(breakpoints.contains("{error,{unsupported,35}}"));
+    assert!(breakpoints.contains("{error,{badkey,37}}"));
+    assert!(breakpoints.contains("{error,{badkey,no_such_module_xyzzy}}"));
+
+    let autohit = include_str!("../../dreamvm-interp/tests/erl_debugger_autohit.rs");
+    assert!(autohit.contains("OTP 29.0.5"));
+    assert!(autohit.contains("debugger_autohit_line_breakpoint_suspends_and_resumes"));
+    assert!(autohit.contains("debugger_breakpoint_badkey_on_unloaded_module"));
+
+    for fixture in [
+        "erl_debugger_breakpoints_test",
+        "cover_compiled",
+        "factorial",
+        "erl_debugger_autohit_test",
+    ] {
+        let bytes = dreamvm_test_fixtures::fixture_bytes(fixture);
+        dreamvm_loader::parse_beam(bytes)
+            .unwrap_or_else(|error| panic!("parse pinned debugger fixture {fixture}: {error}"));
+    }
+}

@@ -5319,6 +5319,8 @@ pub enum ResidentBifTarget {
     InitGetArgument,
     /// DREAM's resident `release_handler:install_release/1,2` mismatch result.
     ReleaseInstallMismatch,
+    /// DREAM's resident `erl_debugger:breakpoint/3` taxonomy verdict.
+    ErlDebuggerBreakpointVerdict,
 }
 
 /// Failure to preserve one selected stateless-BIF transaction.
@@ -5443,6 +5445,7 @@ struct ResidentStatelessBifCohort {
     owner: ExecutionModuleDispatchBorrow,
     arguments: Box<[ProcessWord]>,
     init_get_argument: Option<InitGetArgumentAnswer>,
+    erl_debugger_breakpoint: Option<ErlDebuggerBreakpointVerdict>,
     result: ProcessWord,
     exception: Option<ResidentException>,
     terminal: Option<ResidentStatelessBifTerminal>,
@@ -11692,6 +11695,13 @@ enum InitGetArgumentAnswer {
     Occurrences(Vec<Vec<String>>),
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+enum ErlDebuggerBreakpointVerdict {
+    ModuleMissing(erly_symbols::Atom),
+    LineRejected { unsupported: bool, line: u32 },
+}
+
 fn resolve_init_get_argument_answer(
     flag_name: &str,
     root: Option<&str>,
@@ -11766,6 +11776,39 @@ impl InitGetArgumentAnswer {
             builder.select_result(answer)
         })
         .map_err(|_| RegionSetTermBuildRejection::Allocation)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ErlDebuggerBreakpointVerdict {
+    fn prepare_plan(self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let error = builder.atom(erly_symbols::Atom::known("error"))?;
+            let reason = match self {
+                Self::ModuleMissing(module) => {
+                    let badkey = builder.atom(
+                        erly_symbols::Atom::from_utf8(b"badkey")
+                            .expect("the debugger rejection is a valid atom"),
+                    )?;
+                    let module = builder.atom(module)?;
+                    builder.tuple(&[badkey, module])?
+                }
+                Self::LineRejected { unsupported, line } => {
+                    let reason = if unsupported { "unsupported" } else { "badkey" };
+                    let reason = builder.atom(
+                        erly_symbols::Atom::from_utf8(reason.as_bytes())
+                            .expect("the debugger rejection is a valid atom"),
+                    )?;
+                    let line = builder.small(i64::from(line))?;
+                    builder.tuple(&[reason, line])?
+                }
+            };
+            let result = builder.tuple(&[error, reason])?;
+            builder.select_result(result)
+        })
     }
 }
 
@@ -17577,6 +17620,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             owner: owner.shared(),
             arguments: arguments.into_boxed_slice(),
             init_get_argument,
+            erl_debugger_breakpoint: None,
             result: self.nil_word,
             exception: None,
             terminal: None,
@@ -17791,6 +17835,79 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), InterpError> {
         self.reserve_resident_stateless_bif(
             ResidentBifTarget::ReleaseInstallMismatch,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_erl_debugger_breakpoint_replay_ready(
+        &self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> bool {
+        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
+            holder.resume_ip == self.ip
+                && holder.target == ResidentBifTarget::ErlDebuggerBreakpointVerdict
+                && holder.site == site
+                && holder.destination == Register::X(0)
+                && holder.fail == Label::NO_FAIL
+                && holder.tail == tail
+                && holder.owner.same_dispatch_owner(owner)
+                && holder.arguments.is_empty()
+                && holder.terminal.is_some()
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_erl_debugger_breakpoint_verdict(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        verdict: ErlDebuggerBreakpointVerdict,
+    ) -> Result<(), InterpError> {
+        let result = self.reserve_resident_stateless_bif(
+            ResidentBifTarget::ErlDebuggerBreakpointVerdict,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        if matches!(
+            &result,
+            Err(InterpError::StatelessBifDispatchRequested { .. })
+        ) {
+            self.resident_stateless_bif
+                .as_mut()
+                .expect("the debugger verdict request installs its holder")
+                .erl_debugger_breakpoint = Some(verdict);
+        }
+        result
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn replay_selected_erl_debugger_breakpoint_verdict(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+    ) -> Result<(), InterpError> {
+        self.reserve_resident_stateless_bif(
+            ResidentBifTarget::ErlDebuggerBreakpointVerdict,
             site,
             Register::X(0),
             Label::NO_FAIL,
@@ -18961,7 +19078,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
         if matches!(
             holder.target,
-            ResidentBifTarget::InitGetArgument | ResidentBifTarget::ReleaseInstallMismatch
+            ResidentBifTarget::InitGetArgument
+                | ResidentBifTarget::ReleaseInstallMismatch
+                | ResidentBifTarget::ErlDebuggerBreakpointVerdict
         ) {
             let plan = match holder.target {
                 ResidentBifTarget::InitGetArgument => holder
@@ -18985,6 +19104,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     })
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
                 }
+                ResidentBifTarget::ErlDebuggerBreakpointVerdict => holder
+                    .erl_debugger_breakpoint
+                    .clone()
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                    .prepare_plan()
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
                 ResidentBifTarget::Stateless(_) => {
                     unreachable!("only resident compatibility targets enter this branch")
                 }
@@ -41055,52 +41180,117 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // No process context means no code table to judge against: fall through
         // rather than answer `badkey` for a module we simply cannot see.
         self.proc_ctx.as_ref()?;
-        // x0 = Module, x1 = Line, x2 = Flag. Only intervene once every argument
-        // is well-shaped; a malformed arg falls through so the `#[bif]` raises
-        // the canonical `badarg` (OTP checks argument shape before module code).
-        let m_atom = match self.process.x_regs[0].view() {
-            ReprView::Atom(a) => a.atom().clone(),
-            _ => return None,
-        };
-        let line = match self.process.x_regs[1].view() {
-            ReprView::Int(n) if n > 0 && n <= u32::MAX as i64 => n as u32,
-            _ => return None,
-        };
-        let flag_ok = matches!(self.process.x_regs[2].view(),
-            ReprView::Atom(a) if matches!(a.atom().as_str(), "true" | "false"));
-        if !flag_ok {
-            return None;
-        }
 
-        let atom =
-            |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"));
-        let module = match self.debugger_loaded_module(&m_atom) {
-            Some(module) => module,
-            None => {
-                self.process.x_regs[0] = Term::tuple(vec![
-                    atom("error"),
-                    Term::tuple(vec![atom("badkey"), Term::atom(m_atom)]),
-                ]);
-                return Some(self.advance_after_intercept(is_tail));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let site = if is_tail {
+                ResidentStatelessBifSite::CallExtOnly
+            } else {
+                ResidentStatelessBifSite::CallExt
+            };
+            let owner = self.cur_module.owner().dispatch_borrow();
+            if self
+                .process
+                .selected_erl_debugger_breakpoint_replay_ready(site, is_tail, &owner)
+            {
+                return Some(
+                    self.process
+                        .replay_selected_erl_debugger_breakpoint_verdict(site, is_tail, owner)
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
             }
-        };
 
-        if module.module().breakpoint_lines.contains_line(line) {
-            // An armable line: fall through to the installing `#[bif]`.
-            return None;
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            let m_atom = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                value.as_atom().map_err(|_| ())?.ok_or(())
+            })
+            .ok()?;
+            let line = with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+                value
+                    .as_small()
+                    .filter(|line| *line > 0)
+                    .and_then(|line| u32::try_from(line).ok())
+                    .ok_or(())
+            })
+            .ok()?;
+            let flag_ok = with_selected_resident_term(terms, self.process.x_regs[2], |value| {
+                let flag = value.as_atom().map_err(|_| ())?.ok_or(())?;
+                matches!(flag.as_str(), "true" | "false")
+                    .then_some(())
+                    .ok_or(())
+            })
+            .is_ok();
+            if !flag_ok {
+                return None;
+            }
+
+            let verdict = match self.debugger_loaded_module(&m_atom) {
+                None => ErlDebuggerBreakpointVerdict::ModuleMissing(m_atom),
+                Some(module) if module.module().breakpoint_lines.contains_line(line) => {
+                    return None;
+                }
+                Some(module) => ErlDebuggerBreakpointVerdict::LineRejected {
+                    unsupported: module.module().line_map.contains_line(line),
+                    line,
+                },
+            };
+            return Some(
+                self.process
+                    .prepare_selected_erl_debugger_breakpoint_verdict(site, is_tail, owner, verdict)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
         }
-        // Named by the location table but carrying no breakpoint site ->
-        // `unsupported`; never named at all -> `badkey`.
-        let verdict = if module.module().line_map.contains_line(line) {
-            "unsupported"
-        } else {
-            "badkey"
-        };
-        self.process.x_regs[0] = Term::tuple(vec![
-            atom("error"),
-            Term::tuple(vec![atom(verdict), Term::int(i64::from(line))]),
-        ]);
-        Some(self.advance_after_intercept(is_tail))
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            // x0 = Module, x1 = Line, x2 = Flag. Only intervene once every argument
+            // is well-shaped; a malformed arg falls through so the `#[bif]` raises
+            // the canonical `badarg` (OTP checks argument shape before module code).
+            let m_atom = match self.process.x_regs[0].view() {
+                ReprView::Atom(a) => a.atom().clone(),
+                _ => return None,
+            };
+            let line = match self.process.x_regs[1].view() {
+                ReprView::Int(n) if n > 0 && n <= u32::MAX as i64 => n as u32,
+                _ => return None,
+            };
+            let flag_ok = matches!(self.process.x_regs[2].view(),
+            ReprView::Atom(a) if matches!(a.atom().as_str(), "true" | "false"));
+            if !flag_ok {
+                return None;
+            }
+
+            let atom = |s: &str| {
+                Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
+            };
+            let module = match self.debugger_loaded_module(&m_atom) {
+                Some(module) => module,
+                None => {
+                    self.process.x_regs[0] = Term::tuple(vec![
+                        atom("error"),
+                        Term::tuple(vec![atom("badkey"), Term::atom(m_atom)]),
+                    ]);
+                    return Some(self.advance_after_intercept(is_tail));
+                }
+            };
+
+            if module.module().breakpoint_lines.contains_line(line) {
+                // An armable line: fall through to the installing `#[bif]`.
+                return None;
+            }
+            // Named by the location table but carrying no breakpoint site ->
+            // `unsupported`; never named at all -> `badkey`.
+            let verdict = if module.module().line_map.contains_line(line) {
+                "unsupported"
+            } else {
+                "badkey"
+            };
+            self.process.x_regs[0] = Term::tuple(vec![
+                atom("error"),
+                Term::tuple(vec![atom(verdict), Term::int(i64::from(line))]),
+            ]);
+            Some(self.advance_after_intercept(is_tail))
+        }
     }
 
     /// `erl_debugger:breakpoints/1,3` intercept: enumerate a module's available
