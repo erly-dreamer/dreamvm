@@ -509,6 +509,12 @@ PID or registered-name `noproc` reply without publishing a false name binding.
 An in-VM watcher instead receives its ordinary immediate `DOWN` through its
 own exact delivery route.
 
+Selected inbound links prepare both possible terminal effects before touching
+the target producer: one stable identity-only link signal and one
+allocation-complete `noproc` response. A liveness loss at commit selects the
+already prepared response, so the distribution front can retry on capacity
+without losing or duplicating either relationship half.
+
 Introspection requests follow the same lifecycle rule. Once the table accepts
 a request, either the target serves it or exit cleanup supplies the dead-target
 answer (`undefined`, or `false` for an old-code frame scan). A record in

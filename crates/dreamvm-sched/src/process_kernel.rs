@@ -6059,6 +6059,18 @@ enum SelectedMailboxPayload {
     },
 }
 
+/// Result of one selected inbound distribution relationship publication.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum SelectedInboundRelationshipPublication {
+    /// The signal or its required `noproc` response is durably published.
+    Settled {
+        /// A postpublication wake incident retained for scheduler containment.
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
+    /// Capacity rejected before any relationship effect became visible.
+    Retry,
+}
+
 /// Move-only completion of one installed selected stable-producer front.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 struct InstalledRunningResidentInboxPublication<'roots> {
@@ -20445,6 +20457,62 @@ impl ProcessKernel {
             }
         };
         self.publish_selected_mailbox_payload(target, payload, token, priority, wake_target)
+    }
+
+    /// Publish one inbound distribution link or its exact `noproc` response.
+    ///
+    /// The response batch and destination route are allocation-complete before
+    /// the signal producer is touched. If liveness changes at commit, the
+    /// prebuilt response replaces the signal without a second allocation.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_dist_link(
+        &mut self,
+        target: &DreamPid,
+        remote: &DreamPid,
+    ) -> SelectedInboundRelationshipPublication {
+        let pending = dreamvm_process::PendingDistRelationshipNoproc::Link {
+            local: target.clone(),
+            remote: remote.clone(),
+        };
+        let noproc = match self.state.prepare_dist_relationship_noproc(pending) {
+            Ok(noproc) => noproc,
+            Err(_) => return SelectedInboundRelationshipPublication::Retry,
+        };
+        let delivery = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => match route.prepare_dist_link(remote.clone()) {
+                Ok(delivery) => Some(delivery),
+                Err(_) => return SelectedInboundRelationshipPublication::Retry,
+            },
+            Ok(None) => None,
+            Err(()) => return SelectedInboundRelationshipPublication::Retry,
+        };
+
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        match delivery {
+            None => {
+                context.state.commit_dist_relationship_noproc(noproc);
+                SelectedInboundRelationshipPublication::Settled { incident: None }
+            }
+            Some(delivery) => {
+                match dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut context,
+                    delivery,
+                ) {
+                    Ok(true) => SelectedInboundRelationshipPublication::Settled { incident: None },
+                    Ok(false) => {
+                        context.state.commit_dist_relationship_noproc(noproc);
+                        SelectedInboundRelationshipPublication::Settled { incident: None }
+                    }
+                    Err(incident) => SelectedInboundRelationshipPublication::Settled {
+                        incident: Some(incident),
+                    },
+                }
+            }
+        }
     }
 
     /// Build and publish one inbound value to an off-VM channel alias.

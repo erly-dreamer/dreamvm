@@ -428,13 +428,14 @@ pub use table::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use table::{
-    PendingOwnedDistSend, PreparedOwnedDistSendAdmission, PreparedResidentCallTraceFailure,
-    PreparedResidentDeliveryRoute, PreparedResidentExitTraceFailure, PreparedResidentPortExit,
-    PreparedResidentPortExitCommit, PreparedResidentPortExitDelivery,
-    PreparedResidentSendTraceFailure, PreparedResidentSeqTraceReceiveFailure,
-    PreparedResidentSeqTraceSendFailure, PreparedResidentSignalDelivery,
-    PreparedResidentSystemTaskReplyFailure, PreparedSelectedOwnerExit, SelectedExitTraceRequest,
-    SelectedOwnerExitDetachRequest, SelectedOwnerExitDetachedTerms, SelectedOwnerExitPrepareError,
+    PendingOwnedDistSend, PreparedDistRelationshipNoproc, PreparedOwnedDistSendAdmission,
+    PreparedResidentCallTraceFailure, PreparedResidentDeliveryRoute,
+    PreparedResidentExitTraceFailure, PreparedResidentPortExit, PreparedResidentPortExitCommit,
+    PreparedResidentPortExitDelivery, PreparedResidentSendTraceFailure,
+    PreparedResidentSeqTraceReceiveFailure, PreparedResidentSeqTraceSendFailure,
+    PreparedResidentSignalDelivery, PreparedResidentSystemTaskReplyFailure,
+    PreparedSelectedOwnerExit, SelectedExitTraceRequest, SelectedOwnerExitDetachRequest,
+    SelectedOwnerExitDetachedTerms, SelectedOwnerExitPrepareError,
     SelectedOwnerExitReasonReplacementFailure, SelectedOwnerExitSupplementalRoles,
     SelectedRustHostAttachmentReason, SelectedRustHostCallbackReason, SelectedStartupCloseReason,
     commit_prepared_resident_port_exit, commit_prepared_resident_signal_delivery,

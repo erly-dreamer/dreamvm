@@ -7354,6 +7354,28 @@ impl Scheduler {
                 )
                 .map_err(|_| event)
             }
+            DistEvent::Link { to, from } => {
+                if self.forward_dist_event_to_owner(&event, to) {
+                    return Ok(());
+                }
+                match self.kernel.publish_selected_dist_link(to, from) {
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Settled {
+                        incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "inbound link published with a contained wake incident"
+                            );
+                        }
+                        Ok(())
+                    }
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Retry => {
+                        Err(event)
+                    }
+                }
+            }
             _ => Err(event),
         }
     }

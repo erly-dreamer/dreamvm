@@ -1837,6 +1837,12 @@ committing the alias and invoking its callback. Post-owner-swap or callback
 failure is contained and never replayed. The route never fabricates a process
 heap, resident inventory, legacy term, or sequence-receive event.
 
+An inbound distribution link advances through the same one-front discipline.
+The scheduler reserves its `noproc` response before preparing the target's
+stable signal route. Signal commit wins when the target is still live;
+otherwise the prebuilt response is queued without another allocation. A
+capacity failure restores the unchanged link event at the durable FIFO head.
+
 ## Garbage collection and limits
 
 GC runs at a scheduler boundary through one `RootInventory` schema with the

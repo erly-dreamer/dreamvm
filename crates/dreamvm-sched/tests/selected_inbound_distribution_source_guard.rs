@@ -46,6 +46,8 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
         "forward_dist_event_to_owner",
         "publish_selected_dist_message",
         "publish_selected_channel_alias_envelope",
+        "DistEvent::Link",
+        "publish_selected_dist_link",
         "gate_priority",
     ] {
         assert!(
@@ -65,6 +67,44 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
         .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
         .expect("legacy batch applier is default-only");
     assert!(legacy_at - cfg_at < 160);
+}
+
+#[test]
+fn inbound_link_prepares_both_terminal_outcomes_before_publication() {
+    let process = include_str!("../../dreamvm-process/src/table.rs");
+    let route = rust_item(process, "pub fn prepare_dist_link(");
+    assert!(route.contains("PreparedResidentSignalBatch::try_identity"));
+    assert!(route.contains("crate::Signal::Link { from }"));
+
+    let reserve = rust_item(process, "pub fn prepare_dist_relationship_noproc(");
+    assert!(reserve.contains("PreparedOwnedBatch::try_with_capacity(1)"));
+    assert!(reserve.contains("batch.push_prepared(pending)"));
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let publish = rust_item(kernel, "pub(crate) fn publish_selected_dist_link(");
+    for required in [
+        "prepare_dist_relationship_noproc(pending)",
+        "prepare_resident_delivery_route(target)",
+        "route.prepare_dist_link(remote.clone())",
+        "commit_prepared_resident_signal_delivery",
+        "commit_dist_relationship_noproc(noproc)",
+        "SelectedInboundRelationshipPublication::Retry",
+    ] {
+        assert!(publish.contains(required), "missing link law: {required}");
+    }
+    let noproc_at = publish
+        .find("prepare_dist_relationship_noproc(pending)")
+        .expect("noproc output is reserved");
+    let route_at = publish
+        .find("prepare_resident_delivery_route(target)")
+        .expect("the stable destination route is prepared");
+    let commit_at = publish
+        .find("commit_prepared_resident_signal_delivery")
+        .expect("the identity signal commits once");
+    assert!(noproc_at < route_at && route_at < commit_at);
+    assert!(!publish.contains("ProcessTable"));
+    assert!(!publish.contains("OffHeapTerm"));
+    assert!(!publish.contains("Term::"));
 }
 
 #[test]

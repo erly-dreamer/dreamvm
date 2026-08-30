@@ -3138,6 +3138,13 @@ struct SelectedOwnerExitPublicationRoute {
 #[doc(hidden)]
 pub struct PreparedResidentDeliveryRoute(SelectedOwnerExitPublicationRoute);
 
+/// Allocation-complete selected response for one inbound relationship that
+/// cannot reach a live local process.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared relationship response must publish or retire"]
+pub struct PreparedDistRelationshipNoproc(PreparedOwnedBatch<PendingDistRelationshipNoproc>);
+
 /// Selected port-exit preparation outcome which never consumes its source.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -3362,6 +3369,25 @@ impl PreparedResidentSeqTraceReceiveFailure {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentDeliveryRoute {
+    /// Bind one allocation-complete inbound distribution link signal.
+    #[doc(hidden)]
+    pub fn prepare_dist_link(
+        self,
+        from: Pid,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
+        let batch =
+            match crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::Link {
+                from,
+            }) {
+                Ok(batch) => batch,
+                Err(_) => return Err(self),
+            };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Bind one source-conserving resident user message to this stable route.
     #[doc(hidden)]
     pub fn prepare_user_message(
@@ -5630,6 +5656,27 @@ impl ProcessState {
         self.prepare_selected_owner_exit_publication_route(target)
             .map(|route| route.map(PreparedResidentDeliveryRoute))
             .map_err(|_| ())
+    }
+
+    /// Reserve one exact relationship-noproc publication before signal work.
+    #[doc(hidden)]
+    pub fn prepare_dist_relationship_noproc(
+        &self,
+        pending: PendingDistRelationshipNoproc,
+    ) -> Result<PreparedDistRelationshipNoproc, PendingDistRelationshipNoproc> {
+        let mut batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => return Err(pending),
+        };
+        batch.push_prepared(pending);
+        Ok(PreparedDistRelationshipNoproc(batch))
+    }
+
+    /// Publish one allocation-complete relationship-noproc response.
+    #[doc(hidden)]
+    pub fn commit_dist_relationship_noproc(&mut self, pending: PreparedDistRelationshipNoproc) {
+        self.pending_dist_relationship_noprocs
+            .commit_prepared(pending.0);
     }
 
     /// Prepare one selected port exit against the target's stable producer.
@@ -18524,6 +18571,45 @@ pub(crate) fn resolve_pending_introspect_on_exit(owner: &mut impl ResidentOwner,
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use super::*;
+    use dreamvm_atom_table::AtomTable;
+    use erly_symbols::{Atom, Pid as ErlPid};
+
+    fn process_state() -> ProcessState {
+        ProcessState::new_with_runtime_limits(
+            Arc::new(AtomTable::default()),
+            Arc::new(SpawnDefaultsStore::new()),
+            Arc::new(PendingWorkDefaultsStore::new()),
+            crate::ProcessLimit::new(64).expect("the fixture process limit is valid"),
+        )
+    }
+
+    #[test]
+    fn relationship_noproc_reservation_commits_exact_front() {
+        let mut state = process_state();
+        let local = state
+            .identity_domain()
+            .mint_pid(7, 0)
+            .expect("the local relationship target is valid");
+        let remote = Pid::external(ErlPid::new(Atom::known("peer@host"), 41, 0, 1));
+        let pending = PendingDistRelationshipNoproc::Link { local, remote };
+        let expected = pending.clone();
+
+        let prepared = state
+            .prepare_dist_relationship_noproc(pending)
+            .expect("one relationship response reserves one exact queue slot");
+        assert!(state.take_pending_dist_relationship_noprocs().is_empty());
+
+        state.commit_dist_relationship_noproc(prepared);
+        assert_eq!(
+            state.take_pending_dist_relationship_noprocs(),
+            vec![expected]
+        );
+    }
+}
 
 #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
