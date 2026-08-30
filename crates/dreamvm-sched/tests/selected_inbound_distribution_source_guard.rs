@@ -45,8 +45,8 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
         "DistEvent::AliasSend",
         "forward_dist_event_to_owner",
         "publish_selected_dist_message",
+        "publish_selected_channel_alias_envelope",
         "gate_priority",
-        "has_channel_alias",
     ] {
         assert!(
             selected.contains(required),
@@ -65,6 +65,56 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
         .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
         .expect("legacy batch applier is default-only");
     assert!(legacy_at - cfg_at < 160);
+}
+
+#[test]
+fn channel_alias_holds_destination_authority_through_owned_publication() {
+    let kernel = include_str!("../src/process_kernel.rs");
+    let publish = rust_item(
+        kernel,
+        "pub(crate) fn publish_selected_channel_alias_envelope(",
+    );
+    for required in [
+        "reserve_selected_channel_alias(alias)",
+        "OwnedMessagePayload::Etf(payload)",
+        "payload.prepare_plan()",
+        "ProcessHeap::build_off_vm_owned_plan",
+        "drop(token)",
+        "reservation.commit()",
+        "sender.send_owned(owned)",
+        "SelectedInboundChannelAliasPublication::Retry",
+        "failure.is_postcommit()",
+    ] {
+        assert!(
+            publish.contains(required),
+            "missing channel publication law: {required}"
+        );
+    }
+    assert!(!publish.contains("OffHeapTerm"));
+    assert!(!publish.contains("Term::"));
+
+    let reserve_at = publish
+        .find("reserve_selected_channel_alias(alias)")
+        .expect("the exact one-shot route is reserved");
+    let build_at = publish
+        .find("ProcessHeap::build_off_vm_owned_plan")
+        .expect("the canonical payload builds under the zero-root terminal");
+    let token_at = publish
+        .rfind("drop(token)")
+        .expect("the transported token retires before the external effect");
+    let commit_at = publish
+        .rfind("reservation.commit()")
+        .expect("the reserved route commits once");
+    let send_at = publish
+        .find("sender.send_owned(owned)")
+        .expect("only canonical owned payload reaches the channel");
+    assert!(reserve_at < build_at);
+    assert!(build_at < token_at && token_at < commit_at && commit_at < send_at);
+
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let selected = rust_item(drain, "fn apply_selected_dist_event(");
+    assert!(selected.contains("SelectedInboundChannelAliasPublication::Retry"));
+    assert!(selected.contains("Err(event)"));
 }
 
 #[test]

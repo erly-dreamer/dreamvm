@@ -5788,6 +5788,27 @@ pub(crate) struct ResidentMailboxPublicationOutcome {
     pub(crate) retirement_incident: bool,
 }
 
+/// Result of one reservation-held off-VM channel-alias publication.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum SelectedInboundChannelAliasPublication {
+    /// The alias disappeared before its exact route could be reserved.
+    Missing,
+    /// A precommit capacity gate retained the original distribution front.
+    Retry,
+    /// The token retired and the one-shot destination was consumed exactly once.
+    Installed {
+        /// The temporary owner swap retired a contained destructor panic.
+        retirement_incident: bool,
+    },
+    /// A terminal qualification, owner, or callback failure was contained.
+    Fatal {
+        /// The temporary owner swap reported a contained retirement incident.
+        retirement_incident: bool,
+        /// First destructor or destination callback panic, when one occurred.
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
+}
+
 /// Owner-side result of consuming one selected stable-producer front.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20424,6 +20445,123 @@ impl ProcessKernel {
             }
         };
         self.publish_selected_mailbox_payload(target, payload, token, priority, wake_target)
+    }
+
+    /// Build and publish one inbound value to an off-VM channel alias.
+    ///
+    /// The exact one-shot route stays reserved while the immutable ETF recipe
+    /// builds through a private zero-root owner. Every retry gate precedes the
+    /// owner swap and restores that reservation. After success, the carried
+    /// sequence token retires before the route commits and invokes its external
+    /// callback, matching the selected native channel-send ordering without
+    /// fabricating a process or resident root inventory.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_channel_alias_envelope(
+        &mut self,
+        alias: &DreamRef,
+        message: OwnedMessageEnvelope,
+    ) -> SelectedInboundChannelAliasPublication {
+        use dreamvm_gc::OffVmOwnedTermBuildFailure as BuildFailure;
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_term::{
+            RegionSetOwnerBuildRejection, RegionSetTermBuildRejection,
+            TermBuildPlanPreparationRejection,
+        };
+
+        let reservation = match self.state.reserve_selected_channel_alias(alias) {
+            Ok(Some(reservation)) => reservation,
+            Ok(None) => return SelectedInboundChannelAliasPublication::Missing,
+            Err(()) => return SelectedInboundChannelAliasPublication::Retry,
+        };
+        let (payload, token, _priority) = message.into_parts();
+        let payload = match payload {
+            OwnedMessagePayload::Etf(payload) => payload,
+            other => {
+                let incident = retire_selected_send_values((reservation, other, token));
+                return SelectedInboundChannelAliasPublication::Fatal {
+                    retirement_incident: incident.is_some(),
+                    incident,
+                };
+            }
+        };
+        let plan = match payload.prepare_plan() {
+            Ok(plan) => plan,
+            Err(RegionSetTermBuildRejection::Allocation) => {
+                if let Some(incident) = retire_selected_send_values((reservation, payload, token)) {
+                    return SelectedInboundChannelAliasPublication::Fatal {
+                        retirement_incident: true,
+                        incident: Some(incident),
+                    };
+                }
+                return SelectedInboundChannelAliasPublication::Retry;
+            }
+            Err(_) => {
+                let incident = retire_selected_send_values((reservation, payload, token));
+                return SelectedInboundChannelAliasPublication::Fatal {
+                    retirement_incident: incident.is_some(),
+                    incident,
+                };
+            }
+        };
+        let built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            self.state.term_domain_lease(),
+            plan,
+            |atom| self.atom_table.intern(atom.as_str()),
+        );
+        let (owned, retirement_incident) = match built {
+            Ok(ready) => ready,
+            Err(
+                BuildFailure::Owner(RegionSetOwnerBuildRejection::AllocationFailure)
+                | BuildFailure::Preparation(PreparationFailure::Plan(
+                    TermBuildPlanPreparationRejection::Allocation,
+                ))
+                | BuildFailure::Preparation(PreparationFailure::RootScratchAllocationFailure)
+                | BuildFailure::Build(RegionSetTermBuildRejection::Allocation),
+            ) => {
+                if let Some(incident) = retire_selected_send_values((reservation, payload, token)) {
+                    return SelectedInboundChannelAliasPublication::Fatal {
+                        retirement_incident: true,
+                        incident: Some(incident),
+                    };
+                }
+                return SelectedInboundChannelAliasPublication::Retry;
+            }
+            Err(failure) => {
+                let postcommit = failure.is_postcommit();
+                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(payload);
+                    drop(token);
+                    if postcommit && let Some(sender) = reservation.commit() {
+                        drop(sender);
+                    }
+                }))
+                .err();
+                return SelectedInboundChannelAliasPublication::Fatal {
+                    retirement_incident: incident.is_some(),
+                    incident,
+                };
+            }
+        };
+
+        let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(payload);
+            drop(token);
+            if let Some(sender) = reservation.commit() {
+                sender.send_owned(owned);
+            } else {
+                drop(owned);
+            }
+        }))
+        .err();
+        match incident {
+            Some(incident) => SelectedInboundChannelAliasPublication::Fatal {
+                retirement_incident,
+                incident: Some(incident),
+            },
+            None => SelectedInboundChannelAliasPublication::Installed {
+                retirement_incident,
+            },
+        }
     }
 
     /// Publish one already-prepared rootless build into an exact mailbox.

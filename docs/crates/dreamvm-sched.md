@@ -1829,9 +1829,13 @@ restores the unchanged head on any prepublication failure. A carried sequence
 token reserves both payload and label roles, builds them in one destination
 transaction, and publishes the pair atomically. Alias priority is gated only
 after consulting the receiver-owned EEP-76 alias authority. An off-VM channel
-alias remains at the FIFO head until its separate canonical destination decode
-terminal can consume the recipe; it is never silently dropped or reconstructed
-through a legacy term.
+alias reserves its exact one-shot route while a private zero-root RegionSet
+builds the compiled ETF recipe into canonical `OwnedTerm` ownership. Every
+precommit capacity rejection restores the unchanged distribution front and the
+route reservation. Success retires any transported sequence token before
+committing the alias and invoking its callback. Post-owner-swap or callback
+failure is contained and never replayed. The route never fabricates a process
+heap, resident inventory, legacy term, or sequence-receive event.
 
 ## Garbage collection and limits
 

@@ -7307,13 +7307,41 @@ impl Scheduler {
             }
             DistEvent::AliasSend { alias, message } => {
                 let Some(target) = self.kernel.state().resolve_alias(alias) else {
-                    // Off-VM channel aliases need their own destination-owned
-                    // canonical decode terminal. Retain that FIFO front rather
-                    // than silently dropping or rebuilding it through Term.
-                    return if self.kernel.state().has_channel_alias(alias) {
-                        Err(event)
-                    } else {
-                        Ok(())
+                    return match self
+                        .kernel
+                        .publish_selected_channel_alias_envelope(alias, message.clone())
+                    {
+                        crate::process_kernel::SelectedInboundChannelAliasPublication::Missing => {
+                            Ok(())
+                        }
+                        crate::process_kernel::SelectedInboundChannelAliasPublication::Retry => {
+                            Err(event)
+                        }
+                        crate::process_kernel::SelectedInboundChannelAliasPublication::Installed {
+                            retirement_incident,
+                        } => {
+                            if retirement_incident {
+                                tracing::error!(
+                                    target: "dreamvm_sched::distribution",
+                                    "inbound channel alias build contained a retirement panic"
+                                );
+                            }
+                            Ok(())
+                        }
+                        crate::process_kernel::SelectedInboundChannelAliasPublication::Fatal {
+                            retirement_incident,
+                            incident,
+                        } => {
+                            if let Some(incident) = incident {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                retirement_incident,
+                                "inbound channel alias publication failed after qualification"
+                            );
+                            Ok(())
+                        }
                     };
                 };
                 if self.forward_dist_event_to_owner(&event, &target) {
