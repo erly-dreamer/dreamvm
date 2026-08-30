@@ -159,6 +159,43 @@ fn inbound_pid_exit_reserves_builds_and_publishes_one_signal() {
 }
 
 #[test]
+fn inbound_altact_exit_target_authority_is_one_snapshot() {
+    let aliases = include_str!("../../dreamvm-process/src/alias_registry.rs");
+    let resolve = rust_item(aliases, "pub fn selected_inbound_exit_target(");
+    for required in [
+        "self.alias_to_target.get(&key)",
+        "AliasTarget::Pid(owner)",
+        "wire_priority && self.priority_aliases.contains(&key)",
+    ] {
+        assert!(
+            resolve.contains(required),
+            "missing alias target law: {required}"
+        );
+    }
+    assert!(!resolve.contains("AliasTarget::Channel("));
+
+    let table = include_str!("../../dreamvm-process/src/table.rs");
+    let snapshot = rust_item(table, "pub fn resolve_selected_inbound_alias_exit(");
+    assert_eq!(snapshot.matches(".read()").count(), 1);
+    assert!(snapshot.contains("selected_inbound_exit_target(alias, wire_priority)"));
+    assert!(snapshot.contains("SelectedInboundAliasExitTarget { owner, priority }"));
+
+    let inbox = include_str!("../../dreamvm-process/src/inbox.rs");
+    let recipe = rust_item(inbox, "pub fn selected_inbound_dist_alias_exit(");
+    assert!(recipe.contains("selected_inbound_dist_exit(from, reason, roots, trace, false)"));
+    assert!(recipe.contains("*recipe_priority = priority"));
+    assert!(!recipe.contains("OffHeapTerm"));
+    assert!(!recipe.contains("ExecutionWord"));
+
+    let differential =
+        include_str!("../../dreamvm-acceptance/tests/cross_node_exit_named_alias_diff.rs");
+    assert!(differential.contains("OTP 29.0.5"));
+    assert!(differential.contains("cross_node_exit_named_alias_matches_cbeam"));
+    assert!(differential.contains("custom_named_reason"));
+    assert!(differential.contains("custom_alias_reason"));
+}
+
+#[test]
 fn inbound_unlink_family_preserves_ack_and_idempotence_ordering() {
     let process = include_str!("../../dreamvm-process/src/table.rs");
     let unlink = rust_item(process, "pub fn prepare_dist_unlink(");

@@ -2817,6 +2817,31 @@ impl ResidentSignalPublicationRecipe {
         Self::exact_owned_roots(roots, expected, kind)
     }
 
+    /// Bind one selected ALTACT process-alias exit from canonical owned roles.
+    ///
+    /// Alias resolution has already snapshotted both the process owner and the
+    /// receiver-side EEP-76 gate. The recipe remains a direct exit and differs
+    /// from a pid-targeted direct exit only in that qualified priority bit.
+    #[doc(hidden)]
+    pub fn selected_inbound_dist_alias_exit(
+        from: dreamvm_term::Pid,
+        reason: SelectedInboundDistExitReasonKind,
+        roots: Vec<OwnedTerm>,
+        trace: Option<InboxSeqTraceTokenMetadata>,
+        priority: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        let mut recipe = Self::selected_inbound_dist_exit(from, reason, roots, trace, false)?;
+        let ResidentSignalRecipeKind::Exit {
+            priority: recipe_priority,
+            ..
+        } = &mut recipe.kind
+        else {
+            unreachable!("an inbound exit constructor always binds an exit recipe")
+        };
+        *recipe_priority = priority;
+        Ok(recipe)
+    }
+
     fn port_exit(
         from: dreamvm_term::Port,
         roots: Option<OwnedTermCohort>,
@@ -13885,6 +13910,33 @@ mod migration_tests {
             domain.mint_port(1).expect("fixture port"),
         )
         .expect("a normal port exit has no resident roots")
+    }
+
+    #[test]
+    fn selected_alias_exit_is_direct_and_retains_qualified_priority() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let source = domain.mint_pid(50, 0).expect("source fixture pid");
+        let recipe = ResidentSignalPublicationRecipe::selected_inbound_dist_alias_exit(
+            source,
+            SelectedInboundDistExitReasonKind::Normal,
+            Vec::new(),
+            None,
+            true,
+        )
+        .expect("a scalar alias exit has no resident roots");
+
+        let ResidentSignalRecipeKind::Exit {
+            link_exit,
+            priority,
+            normal_kills,
+            ..
+        } = recipe.kind
+        else {
+            panic!("the purpose constructor must bind one exit recipe")
+        };
+        assert!(!link_exit, "an ALTACT alias exit is direct");
+        assert!(priority, "the qualified EEP-76 bit is retained");
+        assert!(!normal_kills, "a remote direct exit is not self-exit");
     }
 
     fn system_task_reply_batch(

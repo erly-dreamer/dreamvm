@@ -456,6 +456,28 @@ impl AliasRegistry {
         }
     }
 
+    /// Resolve one inbound distribution exit to a process alias snapshot.
+    ///
+    /// Owner and priority qualification come from the same registry read. A
+    /// channel alias is not a BEAM process target and therefore resolves as
+    /// absent. The wire priority bit is effective only for an active priority
+    /// alias, matching the receiver-side EEP-76 gate.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn selected_inbound_exit_target(
+        &self,
+        alias: &Ref,
+        wire_priority: bool,
+    ) -> Option<(Pid, bool)> {
+        let key = self.alias_key(alias)?;
+        let (_, AliasTarget::Pid(owner)) = self.alias_to_target.get(&key)? else {
+            return None;
+        };
+        Some((
+            owner.clone(),
+            wire_priority && self.priority_aliases.contains(&key),
+        ))
+    }
+
     /// Take the channel sender for `alias`, if it is a live *channel* alias,
     /// unregistering it in the same step (a channel completion route is
     /// one-shot).
@@ -1153,6 +1175,40 @@ mod tests {
         assert!(
             reservation.commit().is_none(),
             "cancellation retires the unpublished destination"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_inbound_exit_resolves_process_priority_in_one_snapshot() {
+        let domain = VmIdentityDomain::new();
+        let plain = alias_ref(&domain, 15);
+        let priority = alias_ref(&domain, 16);
+        let channel = alias_ref(&domain, 17);
+        let mut registry = AliasRegistry::new(domain.clone());
+        registry.insert(plain.clone(), pid(&domain, 40));
+        registry.insert_priority(priority.clone(), pid(&domain, 41));
+        registry.insert_channel(channel.clone(), CompletionSender::new_owned(drop));
+
+        assert_eq!(
+            registry.selected_inbound_exit_target(&plain, true),
+            Some((pid(&domain, 40), false)),
+            "wire priority cannot promote an ordinary alias"
+        );
+        assert_eq!(
+            registry.selected_inbound_exit_target(&priority, false),
+            Some((pid(&domain, 41), false)),
+            "an inactive wire priority bit stays ordinary"
+        );
+        assert_eq!(
+            registry.selected_inbound_exit_target(&priority, true),
+            Some((pid(&domain, 41), true)),
+            "both priority authorities admit priority delivery"
+        );
+        assert_eq!(
+            registry.selected_inbound_exit_target(&channel, true),
+            None,
+            "an off-VM channel is not a process exit target"
         );
     }
 }

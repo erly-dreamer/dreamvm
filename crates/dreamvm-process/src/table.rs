@@ -77,6 +77,23 @@ type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
 /// A delivery-wake sender carrying one exact route observation.
 type RoutedCrossSchedSender = CrossSchedSenderT<crate::RoutedPidSignal>;
 
+/// Exact process-alias destination admitted for one selected inbound exit.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedInboundAliasExitTarget {
+    owner: Pid,
+    priority: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedInboundAliasExitTarget {
+    /// Consume the snapshot into its resident route and priority decision.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (Pid, bool) {
+        (self.owner, self.priority)
+    }
+}
+
 /// Resolve the static scheduler chosen for a process at initial placement.
 type PlacementHomeResolver = Box<dyn Fn(&Pid) -> Option<usize> + Send + Sync>;
 
@@ -8143,6 +8160,26 @@ impl ProcessState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(alias)
+    }
+
+    /// Resolve one selected inbound alias exit under one registry snapshot.
+    ///
+    /// The returned owner is only a destination candidate. The scheduler must
+    /// still reserve its exact resident route before building the exit reason.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resolve_selected_inbound_alias_exit(
+        &self,
+        alias: &DreamRef,
+        wire_priority: bool,
+    ) -> Option<SelectedInboundAliasExitTarget> {
+        alias.local_parts(&self.identity_domain)?;
+        let (owner, priority) = self
+            .alias_table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .selected_inbound_exit_target(alias, wire_priority)?;
+        Some(SelectedInboundAliasExitTarget { owner, priority })
     }
 
     /// Reserve one exact local off-VM channel alias without consuming it.
