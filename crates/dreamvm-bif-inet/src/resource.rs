@@ -24,7 +24,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use dreamvm_term::{OffHeapTerm, Pid, Term};
+use dreamvm_term::{Pid, Term};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf as TcpOwnedReadHalf, OwnedWriteHalf as TcpOwnedWriteHalf};
 use tokio::net::unix::{OwnedReadHalf as UnixOwnedReadHalf, OwnedWriteHalf as UnixOwnedWriteHalf};
@@ -2588,9 +2588,7 @@ fn drain_active_frames(
             if header == 0 {
                 SocketMessage::Data(data)
             } else {
-                SocketMessage::Framed {
-                    payload: OffHeapTerm::detach(&binary_payload_with_header(&data, header)),
-                }
+                SocketMessage::Framed { data, header }
             }
         } else {
             // List mode: carry raw bytes so the charlist is consed in-slot at
@@ -2703,7 +2701,8 @@ fn drain_active_frames(
                     port_data_message(frame, binary_mode, header)
                 } else if binary_mode {
                     SocketMessage::Framed {
-                        payload: OffHeapTerm::detach(&binary_payload_with_header(&frame, header)),
+                        data: frame,
+                        header,
                     }
                 } else {
                     SocketMessage::FramedList(frame)

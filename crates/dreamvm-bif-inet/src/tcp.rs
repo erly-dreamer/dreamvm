@@ -7330,15 +7330,12 @@ mod tests {
             })
             .collect();
         assert_eq!(deliveries.len(), 1, "active:true must deliver one message");
-        let payload = match &deliveries[0].message {
-            socket_delivery::SocketMessage::Framed { payload } => payload.clone(),
+        let (data, header) = match &deliveries[0].message {
+            socket_delivery::SocketMessage::Framed { data, header } => (data, header),
             other => panic!("expected a Framed header payload, got {other:?}"),
         };
-        // Re-wrap as {ok, Payload} to reuse the split assertion.
-        let (prefix, tail) =
-            ok_header_split(Term::tuple(vec![atom_term("ok"), payload.into_term()]));
-        assert_eq!(prefix, b"abc");
-        assert_eq!(tail, b"defgh");
+        assert_eq!(data, b"abcdefgh");
+        assert_eq!(*header, 3);
 
         let _ = bif_close_1_inner(client);
         let _ = bif_close_1_inner(server);
@@ -12286,10 +12283,10 @@ mod tests {
     /// Pull the binary bytes out of a binary-framing `Framed` delivery payload.
     fn framed_bin(d: &socket_delivery::PendingDelivery) -> Vec<u8> {
         match &d.message {
-            socket_delivery::SocketMessage::Framed { payload } => match payload.view() {
-                ReprView::Binary(b) => b.to_vec(),
-                other => panic!("framed payload must be a binary, got {other:?}"),
-            },
+            socket_delivery::SocketMessage::Framed { data, header: 0 } => data.clone(),
+            socket_delivery::SocketMessage::Framed { header, .. } => {
+                panic!("framed binary helper requires header 0, got {header}")
+            }
             other => panic!("expected a binary Framed delivery, got {other:?}"),
         }
     }

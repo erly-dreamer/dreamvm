@@ -30872,6 +30872,17 @@ impl ProcessKernel {
         self.install_selected_socket_deferred_builder(pid, Box::new(builder))
     }
 
+    /// Install one bounded framed binary delivery under the exact retained
+    /// socket placeholder authority.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_selected_socket_framed_delivery(
+        &mut self,
+        pid: &DreamPid,
+        builder: dreamvm_resources::socket_delivery::SelectedDeferredSocketFramedBuilder,
+    ) -> SelectedSocketDataAdmission {
+        self.install_selected_socket_deferred_builder(pid, Box::new(builder))
+    }
+
     /// Install one bounded list-mode socket delivery under the same exact
     /// placeholder authority as a raw binary delivery.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]

@@ -193,6 +193,53 @@ main(_) ->
     halt(0).
 "#;
 
+const FRAMED_BINARY_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+
+split([], Prefix) ->
+    {proper, list_to_binary(lists:reverse(Prefix))};
+split(Tail, Prefix) when is_binary(Tail) ->
+    {improper, list_to_binary(lists:reverse(Prefix)), Tail};
+split([Head | Tail], Prefix) ->
+    split(Tail, [Head | Prefix]).
+
+shape(Payload) when is_binary(Payload) -> {binary, Payload};
+shape(Payload) -> split(Payload, []).
+
+next_data(Socket) ->
+    receive {tcp, Socket, Payload} -> Payload after 1000 -> timeout end.
+
+main(_) ->
+    {ok, Listener} = gen_tcp:listen(
+        0, [binary, {packet, line}, {active, false}, {ip, {127,0,0,1}}]),
+    {ok, {_, Port}} = inet:sockname(Listener),
+    {ok, Client} = gen_tcp:connect(
+        {127,0,0,1}, Port, [binary, {packet, raw}, {active, false}]),
+    {ok, Server} = gen_tcp:accept(Listener),
+
+    ok = inet:setopts(Server, [{header, 0}, {active, 3}]),
+    ok = gen_tcp:send(Client, <<"plain\n">>),
+    Plain = next_data(Server),
+
+    ok = inet:setopts(Server, [{header, 3}]),
+    ok = gen_tcp:send(Client, <<"eight\n">>),
+    Improper = next_data(Server),
+
+    ok = inet:setopts(Server, [{header, 10}]),
+    ok = gen_tcp:send(Client, <<"ok\n">>),
+    Proper = next_data(Server),
+    Passive = receive {tcp_passive, Server} -> tcp_passive
+              after 1000 -> timeout
+              end,
+
+    io:format("framed_binary=~0p~n",
+              [{shape(Plain), shape(Improper), shape(Proper), Passive}]),
+    gen_tcp:close(Server),
+    gen_tcp:close(Client),
+    gen_tcp:close(Listener),
+    halt(0).
+"#;
+
 fn write_probe() -> TempFile {
     tempfile("inet-active-count", ".escript", PROBE)
 }
@@ -203,6 +250,10 @@ fn write_raw_active_probe() -> TempFile {
 
 fn write_list_active_probe() -> TempFile {
     tempfile("inet-active-list", ".escript", LIST_ACTIVE_PROBE)
+}
+
+fn write_framed_binary_probe() -> TempFile {
+    tempfile("inet-active-framed-binary", ".escript", FRAMED_BINARY_PROBE)
 }
 
 fn run(command: &Path, args: &[&std::ffi::OsStr]) -> String {
@@ -320,5 +371,34 @@ fn packet_line_list_active_two_fifo_matches_otp() {
         result_lines(&dream),
         result_lines(&otp),
         "DREAM line/list active-count FIFO diverged from OTP:\nDREAM:\n{dream}\nOTP:\n{otp}",
+    );
+}
+
+#[test]
+fn packet_line_binary_header_shapes_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = write_framed_binary_probe();
+    let otp = run(
+        tool_bin(&otp_root, "escript").as_path(),
+        &[script.as_os_str()],
+    );
+    let dream = run(
+        dream_bin().as_path(),
+        &[std::ffi::OsStr::new("escript"), script.as_os_str()],
+    );
+
+    assert_eq!(
+        result_lines(&otp),
+        [
+            "framed_binary={{binary,<<\"plain\\n\">>},{improper,<<\"eig\">>,<<\"ht\\n\">>},{proper,<<\"ok\\n\">>},tcp_passive}"
+        ],
+        "pinned OTP framed binary header baseline changed:\n{otp}",
+    );
+    assert_eq!(
+        result_lines(&dream),
+        result_lines(&otp),
+        "DREAM framed binary header behavior diverged from OTP:\nDREAM:\n{dream}\nOTP:\n{otp}",
     );
 }
