@@ -8,7 +8,6 @@
 //! Payloads use erly's ETF and identity types. The `dreamvm-bif-pg` boundary is
 //! responsible for converting to and from DREAM terms.
 
-use dreamvm_process::PendingMessage;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::oneshot;
@@ -166,9 +165,9 @@ pub enum HostCommand {
         scope: Atom,
     },
     /// An inbound pg protocol term arrived for this scope over DREAM's
-    /// distribution (a REG_SEND to the scope name, routed by
-    /// `dreamvm_distribution::router` to the host process's mailbox and
-    /// forwarded here by `SupervisedPgHost::handle_message`).
+    /// distribution. Ordinary REG_SEND delivery enters the registered
+    /// `PgScopeProcess`; this command serves callers that already decoded and
+    /// routed the protocol term.
     ///
     /// Maps to `PgHost::handle_peer_message`, driving the discover / local_data
     /// / update peer-broadcast state machine. This is the entry point for a
@@ -185,15 +184,6 @@ pub enum HostCommand {
         scope: Atom,
         /// The decoded protocol term (`{discover, Peer, Version}` etc.).
         term: EtfTerm,
-    },
-    /// Internal accounted form of [`PeerMessage`](Self::PeerMessage) used by
-    /// the supervised DREAM process bridge.
-    #[doc(hidden)]
-    TrackedPeerMessage {
-        /// The addressed pg scope.
-        scope: Atom,
-        /// Accounted protocol term from the process bridge.
-        term: PendingMessage<EtfTerm>,
     },
     /// A local member process exited: remove it from every group in every
     /// scope and notify subscribers, exactly as OTP's scope `gen_server` does

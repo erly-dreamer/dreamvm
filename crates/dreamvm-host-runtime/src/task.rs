@@ -525,12 +525,6 @@ async fn service_command(
                 let _ = state.pg.handle_peer_message(&mut state.tx, &term);
             }
         }
-        HostCommand::TrackedPeerMessage { scope, term } => {
-            let term = term.into_inner();
-            if let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await {
-                let _ = state.pg.handle_peer_message(&mut state.tx, &term);
-            }
-        }
         HostCommand::MemberDown { pid } => {
             // A local member process exited. Each scope now monitors its members
             // from a resident pid, so the scheduler's own `{'DOWN', ...}` reaches

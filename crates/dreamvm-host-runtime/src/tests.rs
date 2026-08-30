@@ -15,8 +15,8 @@
 //! - the peer connect/disconnect entry points are accepted by the bridge (the
 //!   C3/C4 wiring seam) -- the cross-node remote-view sync semantics themselves
 //!   are pinned by erly's own oracle in `erly-pg-host-core`;
-//! - the supervising `SupervisedPgHost`'s `Drop` shuts the task down, after
-//!   which the handle reports `HostGone`.
+//! - explicit host shutdown closes the command channel, after which surviving
+//!   handles report `HostGone`.
 //!
 //! Member pids come from [`member_pid`], which admits a real resident in the
 //! test VM: the host monitors what it is asked to join, so a pid the process
@@ -34,7 +34,6 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_node_substrate::{HostOp, HostOpSender, QuiescenceAck, QuiescenceWaitOutcome};
 use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{
     NodeIdentityReservation, Pid as DreamPid, Ref as DreamRef, VmIdentityDomain,
@@ -44,7 +43,7 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 use tokio::runtime::Runtime;
 
-use crate::{HostEvent, HostRuntimeError, PgHostEvents, PgHostHandle, SupervisedPgHost};
+use crate::{HostEvent, HostRuntimeError, PgHostEvents, PgHostHandle};
 
 const HOST_NODE: &str = "dream@127.0.0.1";
 
@@ -1225,139 +1224,6 @@ fn inbound_peer_message_populates_remote_overlay() {
     );
 
     handle.shutdown();
-}
-
-/// The `SupervisedPgHost::handle_message` inbound seam: a REG_SEND to the scope
-/// name arrives at the host process's mailbox as a DREAM `Term`; the process
-/// converts it to ETF and forwards it into the host. Driving `handle_message`
-/// directly (the scheduler's `RustProcessHost::drive` calls it the same way)
-/// must reach the host and populate the overlay -- proving the
-/// router -> process-mailbox -> handle_peer_message path end to end (minus the
-/// socket, which G1 exercises with two live nodes).
-#[test]
-fn handle_message_forwards_inbound_term_into_host() {
-    use dreamvm_rust_process::RustProcess;
-
-    let vm = PgTestVm::start();
-    let rt = runtime();
-    let (handle, _events) = spawn_host(&vm, &rt);
-    handle.enable_peer_broadcast().expect("enable");
-
-    let atom_table = Arc::new(AtomTable::new(256));
-    // Intern the atoms the inbound term carries so ETF<->DREAM round-trips
-    // through the shared table (the router interns these on the real path).
-    let bif_handle = handle.clone();
-    let mut process = SupervisedPgHost::new(handle);
-
-    let peer = peer_pid("dream2@127.0.0.1", 20);
-    let member = peer_pid("dream2@127.0.0.1", 21);
-
-    // Build the inbound discover / local_data as DREAM terms (what the router
-    // hands the process mailbox), then drive them through handle_message.
-    let discover_etf = EtfTerm::Tuple(vec![
-        EtfTerm::Atom(atom("discover")),
-        EtfTerm::Pid(peer.clone()),
-        EtfTerm::SmallInteger(1),
-    ]);
-    let local_data_etf = EtfTerm::Tuple(vec![
-        EtfTerm::Atom(atom("local_data")),
-        EtfTerm::Pid(peer),
-        EtfTerm::SmallInteger(1),
-        EtfTerm::Map(vec![(
-            group("g"),
-            EtfTerm::List {
-                elements: vec![EtfTerm::Pid(member.clone())],
-                tail: Box::new(EtfTerm::Nil),
-            },
-        )]),
-    ]);
-    let discover_dream = dreamvm_distribution::term_conv::etf_to_dream(&discover_etf, &atom_table)
-        .expect("discover converts to DREAM");
-    let local_data_dream =
-        dreamvm_distribution::term_conv::etf_to_dream(&local_data_etf, &atom_table)
-            .expect("local_data converts to DREAM");
-
-    assert!(
-        process.handle_message(discover_dream).is_empty(),
-        "handle_message returns no reply terms"
-    );
-    process.handle_message(local_data_dream);
-
-    let members = await_until(
-        &rt,
-        || bif_handle.get_members(group("g")),
-        |m| !m.is_empty(),
-        50,
-    );
-    assert_eq!(
-        members,
-        vec![member],
-        "inbound term reached the host overlay"
-    );
-
-    bif_handle.shutdown();
-}
-
-// ---------------------------------------------------------------------------
-// Supervision: the host task lives exactly as long as the DREAM process
-// ---------------------------------------------------------------------------
-
-/// Spawning `SupervisedPgHost` into the `ProcessTable` registers a real DREAM
-/// pid; the handle drives the host while the process lives. When the process
-/// exits (`RustProcessHost::exit` force-closes the wrapping resource, dropping
-/// the `SupervisedPgHost`, whose `Drop` sends `Shutdown`), the host task winds
-/// down -- observed via a separately-held BIF handle reporting `HostGone`.
-#[test]
-fn supervised_host_lifecycle_owns_the_task() {
-    let vm = PgTestVm::start();
-    let rt = runtime();
-    let (handle, _events) = spawn_host(&vm, &rt);
-
-    let atom_table = Arc::new(AtomTable::new(64));
-    let mut table = ProcessTable::new(Arc::clone(&atom_table));
-
-    let supervised = SupervisedPgHost::new(handle);
-    // The handle a BIF (C7) would hold, kept alive past the process exit so the
-    // test can observe the task winding down. The Shutdown is what stops the
-    // task; an outstanding handle clone does not keep it running.
-    let bif_handle = supervised.handle();
-
-    let (pid, host) = spawn_rust_process(supervised, SpawnOpts::default(), &mut table)
-        .expect("test process capacity");
-    assert!(table.get(&pid).is_some(), "host process is in the table");
-
-    // While the process lives, the host serves queries through the BIF handle.
-    let member = member_pid(&vm);
-    rt.block_on(bif_handle.join(group("workers"), vec![member.clone()]))
-        .expect("join while alive");
-    assert_eq!(
-        rt.block_on(bif_handle.get_members(group("workers")))
-            .unwrap(),
-        vec![member.to_erly()]
-    );
-
-    // Exit the process: removes it from the table and force-closes the
-    // resource, dropping the SupervisedPgHost -> Drop sends Shutdown.
-    host.exit(&mut table);
-    assert!(
-        table.get(&pid).is_none(),
-        "exited process removed from table"
-    );
-
-    // The host task observes the Shutdown and ends; the surviving BIF handle
-    // then reports HostGone on its next query (retry to let the task wind down).
-    let mut last = Ok(vec![]);
-    for _ in 0..50 {
-        last = rt.block_on(bif_handle.which_groups());
-        if last.is_err() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        matches!(last, Err(HostRuntimeError::HostGone)),
-        "after the supervising process exits, the host is gone; got {last:?}"
-    );
 }
 
 #[test]

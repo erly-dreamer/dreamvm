@@ -12,9 +12,9 @@
 //!
 //! `docs/process/backlog.md` carried, under `### BEAM-compat divergences`, a
 //! "pg per-scope host isolation -- cross-node multi-scope routing" residual.
-//! That residual describes a limitation of the NATIVE `SupervisedPgHost`
-//! substrate (only the default scope gets a registered host; `CapturedSend`
-//! carries no scope tag), which has NO live consumer -- DREAM's real pg is
+//! That residual described a limitation of a retired native single-wrapper
+//! substrate (only the default scope got a registered host and `CapturedSend`
+//! carried no scope tag), which had no live consumer. DREAM's default pg is
 //! bytecode. This test pins the OBSERVABLE that matters: on the live bytecode
 //! path, does per-scope membership converge and stay isolated across two nodes,
 //! byte-matching what a genuine OTP peer produces? It also guards `pg`'s

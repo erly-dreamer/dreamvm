@@ -490,6 +490,45 @@ fn deleted_parallel_installer_cannot_return() {
 }
 
 #[test]
+fn retired_pg_wrapper_cannot_return() {
+    let root = workspace_root();
+    let crates = root.join("crates");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&crates).expect("workspace crates directory") {
+        let source_root = entry.expect("workspace crate entry").path().join("src");
+        if source_root.is_dir() {
+            rust_sources(&source_root, &mut files);
+        }
+    }
+
+    for path in files {
+        let source = read(&path);
+        for retired in ["SupervisedPgHost", "TrackedPeerMessage"] {
+            assert!(
+                !source.contains(retired),
+                "retired pg mailbox authority returned in {}: {retired}",
+                path.display()
+            );
+        }
+    }
+
+    let task = read(root.join("crates/dreamvm-host-runtime/src/task.rs"));
+    let scope_process = rust_item(&task, "impl RustProcess for PgScopeProcess");
+    assert!(scope_process.contains("fn handle_message_owned(&mut self, msg: OwnedTerm)"));
+    assert!(scope_process.contains("message: self.pending.track(msg)"));
+
+    let installer = rust_item(&task, "async fn spawn_scope_process(");
+    assert!(installer.contains("admission.seat_rust_process("));
+    assert!(installer.contains("PgScopeProcess::new(scope, inbound_tx, runtime_receiver)"));
+
+    let cli = read(root.join("crates/dreamvm-cli/src/daemon_cmd.rs"));
+    let install_runtime = rust_item(&cli, "fn install_selected_pg_runtime(");
+    assert!(install_runtime.contains("PgHostHandle::spawn_in_domain("));
+    assert!(install_runtime.contains("node.attach_pg_host(handle.clone())"));
+    assert!(install_runtime.contains("install_selected_pg_service("));
+}
+
+#[test]
 fn production_source_has_no_raw_root_host_callers() {
     let root = workspace_root();
     let mut files = Vec::new();

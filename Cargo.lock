@@ -1940,7 +1940,6 @@ dependencies = [
  "dreamvm-bif-os-mon",
  "dreamvm-bif-traits",
  "dreamvm-code-server",
- "dreamvm-distribution",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-ets",

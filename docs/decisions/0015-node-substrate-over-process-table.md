@@ -28,8 +28,9 @@ trying to register `file_server_2` (erly's `FileHost`). The findings:
 - `RustProcess::handle_message` has no reply target; the scheduler does
   not drive `RustProcessHost` at all.
 
-So a `SupervisedFileHost` clone of `SupervisedPgHost` cannot work. The
-correct seam is the keystone DREAM has deferred: the `NodeSubstrate` impl
+So cloning the then-current single pg supervisor for `SupervisedFileHost`
+cannot work. The correct seam is the keystone DREAM has deferred: the
+`NodeSubstrate` impl
 over `ProcessTable`. It is generic (it unblocks every in-process erly
 host, not just file), which is the justification for building it rather
 than a one-off file adapter. Full design:
@@ -37,8 +38,8 @@ than a one-off file adapter. Full design:
 
 The decisive runtime constraint is ADR 0014: `ProcessTable` is owned by
 the `Scheduler` by value, one per scheduler thread, lock-free, never
-shared. The erly host loop runs as a tokio task (the proven
-`SupervisedPgHost` topology). A tokio task therefore cannot hold
+shared. The erly host loop runs as a tokio task (the proven pg host-task
+topology). A tokio task therefore cannot hold
 `&mut ProcessTable`; the reply must cross back to the owning scheduler as
 a queued effect.
 
@@ -77,8 +78,8 @@ scheduler's `&mut ProcessTable`.** Specifically:
    direct `table.send`.
 
 4. **The erly host is not a `RustProcess`; its supervisor is.** The
-   `RustProcess` (in `dreamvm-host-runtime`, reusing the `SupervisedPgHost`
-   shape) owns the tokio task running the erly `FileHost`'s
+   `RustProcess` (in `dreamvm-host-runtime`, reusing the resident supervisor
+   shape first exercised by pg) owns the tokio task running the erly `FileHost`'s
    `recv().await` + `handle_mailbox_event` loop. `RustProcess` keeps its
    minimal lifecycle surface; the reply path is the `HostOp` channel, not
    a `handle_message` return value. The schedulable-rust-process-entity
@@ -112,7 +113,7 @@ scheduler's `&mut ProcessTable`.** Specifically:
 - Builds the generic in-process-host seam once: code / global / io /
   supervisor / erpc reuse it. It is DREAM's north-star convergence seam
   (ADR 0011), so the keystone is laid for the Rust-native OTP services.
-- Reuses proven mechanisms (the `SupervisedPgHost` supervision shape, the
+- Reuses proven mechanisms (the pg host-task supervision shape, the
   slot-boundary drain, the `dreamvm-etf` conv), concentrating new surface
   in the substrate impl + one drain step.
 - ADR-0014-safe from day one: the reply is a queued effect applied under
@@ -219,7 +220,8 @@ section. This amendment is the binding record.
   `crates/dreamvm-sched/src/lib.rs:338` (`Scheduler` owns `ProcessTable`),
   `crates/dreamvm-sched/src/run_loop/mod.rs:185-207` (slot-boundary
   drains), `crates/dreamvm-rust-process/src/{trait_def,host,spawn}.rs`,
-  `crates/dreamvm-host-runtime/src/{lib,task}.rs` (`SupervisedPgHost`),
+  `crates/dreamvm-host-runtime/src/{handle,task}.rs` (pg host task and scope
+  residents),
   `crates/dreamvm-etf/src/conv.rs` (term conversion).
 - OTP: `lib/stdlib/src/gen.erl:240-282` (`'$gen_call'` envelope +
   `{Tag, Reply}`), `lib/kernel/src/file_server.erl`,

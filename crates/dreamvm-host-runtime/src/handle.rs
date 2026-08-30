@@ -1,6 +1,5 @@
-//! [`PgHostHandle`]: the asynchronous API the pg BIFs drive, plus
-//! [`SupervisedPgHost`], the `RustProcess` that ties the host task's lifecycle
-//! to a DREAM process.
+//! [`PgHostHandle`]: the asynchronous API the pg BIFs and node coordinator
+//! drive.
 //!
 //! # The bridge, end to end
 //!
@@ -31,10 +30,10 @@ use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender, channel as s
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_node_substrate::HostOpSender;
-use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator};
+use dreamvm_process::PidGenerator;
 use dreamvm_sched::{Scheduler, SpawnChildRequest};
 use dreamvm_term::{
-    Pid as DreamPid, Ref as DreamRef, Term, VmActiveIdentityError, VmIdentityDomain, VmWireIdentity,
+    Pid as DreamPid, Ref as DreamRef, VmActiveIdentityError, VmIdentityDomain, VmWireIdentity,
 };
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
@@ -160,13 +159,11 @@ impl PgHostHandle {
         let (command_tx, command_rx) = unbounded_channel::<HostCommand>();
         let (event_tx, event_rx): (StdSender<HostEvent>, StdReceiver<HostEvent>) = std_channel();
         // P2 exit-to-peers: unlike the mint-pid-first hosts (file/code/io/
-        // global/net_kernel/erpc), the pg host's BEAM-visible resident pid
-        // is NOT minted here -- it is minted caller-side by wrapping this handle
-        // in a `SupervisedPgHost` and calling `spawn_rust_process` AFTER
-        // `spawn_in_domain()` returns and this task has already started. So there is no
-        // pid to hand the watcher at task-start, and pg stays log-only on a
-        // panic for now. Closing this needs a mint-pid-first restructure of the
-        // pg spawn path (see the A1 report); `None` keeps today's behaviour.
+        // global/net_kernel/erpc), each pg scope's BEAM-visible resident pid is
+        // minted later by the host task through the scheduler-owned child
+        // admission lane. There is therefore no single pid to hand the watcher
+        // at task start, and pg stays log-only on a panic for now. Closing this
+        // needs a scope-aware watcher design; `None` keeps today's behaviour.
         let default_scope = scope.clone();
         crate::supervise::spawn_supervised(
             &runtime,
@@ -596,9 +593,9 @@ impl PgHostHandle {
     /// arrived over DREAM's distribution) into that scope's peer-broadcast state
     /// machine (`PgHost::handle_peer_message`).
     ///
-    /// Fire-and-forget. Driven by `SupervisedPgHost::handle_message` (the DREAM
-    /// process registered under the scope name converts the inbound DREAM term
-    /// to ETF and calls this) -- or by C7's node-coordinator inbound router.
+    /// Fire-and-forget. A caller that already decoded an inbound scope term can
+    /// use this route directly. Ordinary REG_SEND delivery enters the resident
+    /// `PgScopeProcess` mailbox instead.
     ///
     /// # Errors
     ///
@@ -618,13 +615,6 @@ impl PgHostHandle {
     /// See [`Self::peer_message_in`].
     pub fn peer_message(&self, term: EtfTerm) -> Result<(), HostRuntimeError> {
         self.peer_message_in(self.default_scope.clone(), term)
-    }
-
-    fn tracked_peer_message(&self, term: PendingMessage<EtfTerm>) -> Result<(), HostRuntimeError> {
-        self.send(HostCommand::TrackedPeerMessage {
-            scope: self.default_scope.clone(),
-            term,
-        })
     }
 
     /// Tell the host a local member process exited: reap it from every group
@@ -684,8 +674,8 @@ impl PgHostHandle {
 
     /// Send a [`HostCommand::Shutdown`], stopping the host task.
     ///
-    /// Called by the supervising [`SupervisedPgHost`] on its own exit so the
-    /// host's lifecycle is tied to the DREAM process.
+    /// The selected runtime calls this during VM teardown. Tests and explicit
+    /// embedders may also stop a host directly.
     pub fn shutdown(&self) {
         let _ = self.command_tx.send(HostCommand::Shutdown);
     }
@@ -745,90 +735,5 @@ impl PgHostEvents {
             out.push(event);
         }
         out
-    }
-}
-
-/// A `RustProcess` that supervises the pg host task: its lifecycle owns the
-/// task's lifecycle.
-///
-/// Spawned via `dreamvm_rust_process::spawn_rust_process`, this appears in the
-/// DREAM resident graph with a real pid. Its `RustProcessHost` drives it; when
-/// the host process exits (via `RustProcessHost::exit`, or the GC drop hook
-/// firing on the wrapping `Resource`), `Drop` sends a [`HostCommand::Shutdown`]
-/// so the async task stops and every scope's registry is dropped with it. That
-/// is the start/link/monitor/shutdown/restart-on-crash tie the scope doc
-/// requires: the host task lives exactly as long as this DREAM process.
-///
-/// Each scope monitors its own group members from its own resident process and
-/// removes them when it observes `DOWN`; a scope's mail therefore reaches the
-/// host task without passing through this process. Membership notifications are
-/// exposed separately through [`PgHostEvents`](crate::PgHostEvents) for the
-/// scheduler to deliver.
-pub struct SupervisedPgHost {
-    handle: PgHostHandle,
-    pending: PendingMessageTracker,
-}
-
-impl SupervisedPgHost {
-    /// Wrap an already-spawned host handle in a supervisable process.
-    ///
-    /// The returned value is passed to
-    /// `dreamvm_rust_process::spawn_rust_process` to install it as a resident
-    /// and obtain its supervising `RustProcessHost`. The runtime then registers
-    /// the scope name to this process's pid in resident process state, so
-    /// an inbound REG_SEND to the scope name lands in this process's mailbox and
-    /// its `RustProcess` implementation forwards the message to the host.
-    ///
-    pub fn new(handle: PgHostHandle) -> Self {
-        Self {
-            handle,
-            pending: PendingMessageTracker::new(),
-        }
-    }
-
-    /// Return a clone of the host's driving handle.
-    pub fn handle(&self) -> PgHostHandle {
-        self.handle.clone()
-    }
-}
-
-impl Drop for SupervisedPgHost {
-    /// On process exit (explicit `exit()` or GC drop hook), stop the host task.
-    ///
-    /// The async task also stops if every `PgHostHandle` clone is dropped (the
-    /// command channel closes); this is the deterministic shutdown when the
-    /// supervising process goes away while a BIF still holds a handle clone.
-    fn drop(&mut self) {
-        self.handle.shutdown();
-    }
-}
-
-impl dreamvm_rust_process::RustProcess for SupervisedPgHost {
-    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
-        Some(self.pending.clone())
-    }
-
-    /// Forward an inbound pg protocol message into the host (C7 inbound path).
-    ///
-    /// The scope name is registered to this resident process's pid,
-    /// so `dreamvm_distribution::router` delivers an inbound REG_SEND to the
-    /// scope name as a `MailboxEvent::Message` here. We convert the DREAM term
-    /// to an `erly_etf::Term` and hand it to the host via the handle, which
-    /// drives `PgHost::handle_peer_message` (the discover / local_data / update
-    /// state machine). A non-protocol term is dropped inside the host
-    /// (`handle_peer_message` returns `false`); a term that does not convert to
-    /// ETF is dropped here. Returns no reply terms: the host's own
-    /// notifications flow out via `PgHostEvents`, not as `handle_message`
-    /// replies.
-    ///
-    /// OTP mapping: the scope gen_server's `handle_info/2` for inbound
-    /// discover / local_data / update messages (`data_publisher.erl`).
-    fn handle_message(&mut self, msg: Term) -> Vec<Term> {
-        // A term the converter cannot represent is not a pg protocol message;
-        // dropping it is correct (the host would reject it anyway).
-        if let Ok(etf) = dreamvm_distribution::term_conv::dream_to_etf(&msg) {
-            let _ = self.handle.tracked_peer_message(self.pending.track(etf));
-        }
-        Vec::new()
     }
 }

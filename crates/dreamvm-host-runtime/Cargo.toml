@@ -16,7 +16,6 @@ beam = [
     "native-processes",
     "dep:dreamvm",
     "dep:dreamvm-code-server",
-    "dep:dreamvm-distribution",
     "dep:dreamvm-ets",
     "dep:dreamvm-logging",
     "dep:dreamvm-bif-os-mon",
@@ -37,7 +36,6 @@ term-heap-kernel-migration = [
     "dreamvm-bif-os-mon/term-heap-kernel-migration",
     "dreamvm-bif-traits/term-heap-kernel-migration",
     "dreamvm-code-server/term-heap-kernel-migration",
-    "dreamvm-distribution/term-heap-kernel-migration",
     "dreamvm-etf/term-heap-kernel-migration",
     "dreamvm-ets/term-heap-kernel-migration",
     "dreamvm-fiber/term-heap-kernel-migration",
@@ -57,16 +55,12 @@ term-heap-kernel-migration = [
 # SchedulerRuntime, which is the machinery behind `Vm::start`. The production
 # edge is downward (layer 8 -> 7); dreamvm's reciprocal dependency is test-only.
 dreamvm = { path = "../dreamvm", optional = true, default-features = false }
-# The RustProcess trait whose lifecycle owns the host task (start/shutdown).
+# The RustProcess trait implemented by installed resident host adapters.
 dreamvm-rust-process = { path = "../dreamvm-rust-process", default-features = false }
-# Term: the RustProcess::handle_message signature surface.
+# Terms owned by resident and hosted process protocols.
 dreamvm-term = { path = "../dreamvm-term" }
-# Atom table + DREAM<->ETF term conversion: SupervisedPgHost::handle_message
-# converts an inbound REG_SEND DREAM term to an erly_etf::Term before feeding
-# it into the host's peer-broadcast state machine (C7 inbound path). Both at
-# layer 8 / 5 -- downward / same-layer, no cycle.
+# VM-scoped atoms shared by resident host adapters.
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-distribution = { path = "../dreamvm-distribution", optional = true }
 # ADR 0015 C3 (file_server_2 drive task):
 # - dreamvm-node-substrate (layer 7): DreamSubstrateTx + HostOp, the push-only
 #   NodeSubstrate the drive task drives (downward edge).
