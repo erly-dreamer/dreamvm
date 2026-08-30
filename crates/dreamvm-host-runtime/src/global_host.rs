@@ -24,11 +24,18 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_etf::dream_to_etf;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender, SubstrateQuery};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
-use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+use dreamvm_term::Pid as DreamPid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_global_host_core::GlobalHost;
 use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SubstrateEvent, try_from_down_object};
@@ -55,14 +62,22 @@ const GLOBAL_NAME_SERVER: &[u8] = b"global_name_server";
 pub struct SupervisedGlobalHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope, as a DREAM term) is forwarded here.
-    inbound_tx: UnboundedSender<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    inbound_tx: UnboundedSender<PendingMessage<OffHeapTerm>>,
+    /// The selected inbound bridge retains the exact mailbox owner until the
+    /// drive task consumes it for ETF conversion.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    inbound_tx: UnboundedSender<PendingMessage<OwnedTerm>>,
     pending: PendingMessageTracker,
 }
 
 /// The receiver half of the inbound bridge, returned by
 /// [`SupervisedGlobalHost::new`] and consumed by [`SupervisedGlobalHost::start`].
 pub struct GlobalHostInbound {
-    rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    rx: UnboundedReceiver<PendingMessage<OffHeapTerm>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
 }
 
 impl SupervisedGlobalHost {
@@ -168,10 +183,19 @@ impl dreamvm_rust_process::RustProcess for SupervisedGlobalHost {
     /// scheduler does minimal work. A send failure means the drive task has
     /// ended, so the message is dropped. Replies return through the
     /// host-operation channel.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
-            .send(self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg)));
+            .send(self.pending.track(OffHeapTerm::detach(&msg)));
+        Vec::new()
+    }
+
+    /// Move one selected mailbox owner to the drive task without rebuilding a
+    /// raw process term or retaining a resident heap borrow across the channel.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+        let _ = self.inbound_tx.send(self.pending.track(msg));
         Vec::new()
     }
 }
@@ -305,7 +329,12 @@ impl GlobalRequest {
 /// [`GlobalHost::handle_event`] turns into the deletion of the registration
 /// whose holder died. Anything else is dropped.
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))] mut inbound_rx: UnboundedReceiver<
+        PendingMessage<OffHeapTerm>,
+    >,
+    #[cfg(feature = "term-heap-kernel-migration")] mut inbound_rx: UnboundedReceiver<
+        PendingMessage<OwnedTerm>,
+    >,
     host_op_tx: HostOpSender,
     query_tx: Option<StdSender<SubstrateQuery>>,
     pid_gen: Arc<PidGenerator>,
@@ -341,7 +370,12 @@ async fn drive(
         let dream_term = dream_term.into_inner();
         // Convert the DREAM mailbox term to erly's etf::Term, then decode the
         // '$gen_call' envelope. A term that does not convert is dropped.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let Ok(etf_term) = dream_to_etf(dream_term.as_term()) else {
+            continue;
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let Ok(etf_term) = owned_to_etf(dream_term) else {
             continue;
         };
         let Some(envelope) = GenCallEnvelope::try_from_term(&etf_term) else {
@@ -449,7 +483,7 @@ fn atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("static reply atom is valid"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use std::sync::Mutex;
 
