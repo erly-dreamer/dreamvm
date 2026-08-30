@@ -2818,8 +2818,8 @@ mod shims_impl {
     /// for a wildcard scope (any other atom -- the executing module name),
     /// accessible iff exported OR defined in the current module. Mirrors
     /// `op_is_record_accessible`; the current-module name comes from
-    /// `JitFrame.module` (the live `DreamModule`), exactly the `module.name` the
-    /// interpreter reads.
+    /// `JitFrame.module` (the exact activated execution owner), projected to
+    /// the same portable module and activated name the interpreter reads.
     pub extern "C" fn shim_is_record_accessible(
         frame: *mut JitFrame,
         _code_ctx: u64,
@@ -2839,10 +2839,13 @@ mod shims_impl {
             record.is_exported
         } else {
             // Wildcard (`auto_local`): accessible if exported OR defined in the
-            // SAFETY: frame.module points to the executing `DreamModule` for
+            // SAFETY: frame.module points to the executing activated owner for
             // the whole native call.
-            let module = unsafe { &*(*frame).module };
-            record.is_exported || record.module == module.name
+            let activation = unsafe { &*(*frame).module };
+            record.is_exported
+                || activation
+                    .atom(activation.module().name)
+                    .is_some_and(|module| record.module == *module)
         };
         u64::from(accessible)
     }
@@ -2982,29 +2985,43 @@ mod shims_impl {
             unreachable!("resident fresh record creation deopts before field decoding");
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             {
-                // CREATE path. The record definition + executing module name come from
-                // the live `DreamModule` in `JitFrame` (as `shim_is_record_accessible`
-                // does).
-                // SAFETY: frame.module points to the executing `DreamModule` for
+                // CREATE path. The record definition and executing module name
+                // come through the exact activated owner in `JitFrame`, as in
+                // `shim_is_record_accessible`.
+                // SAFETY: frame.module points to the executing activated owner for
                 // the whole native call.
-                let module = unsafe { &*(*frame).module };
+                let activation = unsafe { &*(*frame).module };
+                let module = activation.module();
+                let Some(execution_module) = activation.atom(module.name) else {
+                    return 1;
+                };
                 let Some((rec_module, rec_name, is_external)) =
-                    dreamvm_interp::classify_record_id(&id_term, &module.name)
+                    dreamvm_interp::classify_record_id(&id_term, execution_module)
                 else {
                     return 1; // malformed id -> deopt (interp raises badrecord)
                 };
-                if is_external && rec_module != module.name {
+                if is_external && rec_module != *execution_module {
                     // Foreign-module definition resolution needs the process module
                     // table, which the shim does not have -> deopt to the interpreter.
                     return 1;
                 }
-                let Some(def) = module.records.iter().find(|d| d.name == rec_name) else {
+                let Some(def) = module
+                    .records
+                    .iter()
+                    .find(|definition| activation.atom(definition.name) == Some(&rec_name))
+                else {
                     return 1; // unknown record -> deopt (interp raises badrecord)
                 };
                 if is_external && !def.is_exported {
                     return 1; // external create of a non-exported record -> deopt
                 }
-                dreamvm_interp::build_created_record(&rec_module, &rec_name, def, &supplied)
+                dreamvm_interp::build_created_record(
+                    &rec_module,
+                    &rec_name,
+                    def,
+                    &supplied,
+                    activation,
+                )
             }
         } else {
             // UPDATE path: the source instance is self-describing (no registry).

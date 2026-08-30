@@ -37,19 +37,22 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{BsMatchCommand, DreamModule, Instruction, Operand, Register, lower};
+use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_ir::{BsMatchCommand, Instruction, Operand, Register, lower};
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, execute_jit, run_or_interpret};
 use dreamvm_loader::parse_beam;
 #[cfg(all(feature = "unsafe-arena", feature = "test-observability"))]
 use dreamvm_term::BinaryMatchContext;
 use dreamvm_term::{AtomIndex, Pid, Term};
 
-fn load(atoms: &AtomTable, bif: &BifTable) -> DreamModule {
+mod support;
+use support::{activate, activated_function, activated_named_atom};
+
+fn load(bif: &BifTable) -> Arc<ActivatedExecutionModule> {
     let repr =
         parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_bitmatch")).expect("parse_beam");
-    lower(&repr, bif).expect("lower")
+    activate(lower(&repr, bif).expect("lower"))
 }
 
 /// Run `func(args)` through both `call_function` (interpreter) and
@@ -58,7 +61,7 @@ fn load(atoms: &AtomTable, bif: &BifTable) -> DreamModule {
 /// (so the differential is JIT-vs-interp, not interp-vs-interp). Returns the
 /// (identical) result.
 fn assert_equiv(
-    module: &DreamModule,
+    module: &Arc<ActivatedExecutionModule>,
     func: &AtomIndex,
     args: &[Term],
     bif: &BifTable,
@@ -88,14 +91,14 @@ fn assert_equiv(
 
     if expect_compiled {
         assert!(
-            cache.get_compiled(module, func, arity).is_some()
-                && !cache.is_interpreter_only(module, func, arity),
+            cache.get_compiled(module.module(), func, arity).is_some()
+                && !cache.is_interpreter_only(module.module(), func, arity),
             "{func:?}/{arity} must be JIT-compiled (not interpreter-only): the \
              differential is only meaningful when the JIT side compiled"
         );
     } else {
         assert!(
-            cache.is_interpreter_only(module, func, arity),
+            cache.is_interpreter_only(module.module(), func, arity),
             "{func:?}/{arity} must be rejected (interpreter-only): it carries an \
              opcode the JIT does not admit, so it must deopt cleanly"
         );
@@ -107,7 +110,7 @@ fn assert_equiv(
 /// per-slot reduction budget of `slot_budget`, resetting the budget and
 /// re-dispatching on every yield. Returns the final result and the yield count.
 fn drive_preemptible(
-    module: &DreamModule,
+    module: &Arc<ActivatedExecutionModule>,
     func: &AtomIndex,
     args: &[Term],
     bif: &BifTable,
@@ -120,7 +123,8 @@ fn drive_preemptible(
     let mut process = dreamvm_interp::Process::new(pid);
     process.set_args(args);
     process.ip = module
-        .resolve_function(func, args.len() as u32)
+        .module()
+        .resolve_function(func.atom(), args.len() as u32)
         .expect("resolve entry");
 
     let mut yields = 0usize;
@@ -148,10 +152,9 @@ fn seed_bytes(n: usize) -> Vec<u8> {
 #[cfg(all(feature = "unsafe-arena", feature = "test-observability"))]
 #[test]
 fn shared_match_context_falls_back_without_mutating_its_alias() {
-    let atoms = AtomTable::default();
     let bif = Arc::new(BifTable::new());
-    let module = load(&atoms, &bif);
-    let sum32 = atoms.intern("sum32").expect("sum32");
+    let module = load(&bif);
+    let sum32 = activated_function(&module, "sum32", 2);
     let context = Term::match_context(BinaryMatchContext::from_bytes(Arc::from([
         0, 0, 0, 5, 0, 0, 0, 7,
     ])));
@@ -163,7 +166,10 @@ fn shared_match_context_falls_back_without_mutating_its_alias() {
     let mut process = dreamvm_interp::Process::new(pid);
     process.x_regs[0] = context;
     process.x_regs[1] = Term::int(0);
-    process.ip = module.resolve_function(&sum32, 2).expect("resolve sum32/2");
+    process.ip = module
+        .module()
+        .resolve_function(sum32.atom(), 2)
+        .expect("resolve sum32/2");
 
     dreamvm_interp::reset_bs_match_observability();
     let interpreted = dreamvm_interp::Dispatcher::new(&mut process, &module, &bif, None)
@@ -197,7 +203,6 @@ fn shared_match_context_falls_back_without_mutating_its_alias() {
         sum32,
         2,
         &module,
-        None,
         &mut x_regs,
         &bif,
         &mut fcalls,
@@ -222,10 +227,9 @@ fn shared_match_context_falls_back_without_mutating_its_alias() {
 
 #[test]
 fn bitmatch_bignum_guard_miss_deopts_with_entry_arguments_restored() {
-    let atoms = AtomTable::default();
     let bif = Arc::new(BifTable::new());
-    let module = load(&atoms, &bif);
-    let sum32 = atoms.intern("sum32").expect("sum32");
+    let module = load(&bif);
+    let sum32 = activated_function(&module, "sum32", 2);
     let subject = Term::binary(vec![0, 0, 0, 5]);
     let accumulator = Term::int(1_i64 << 60);
     let args = [subject.clone(), accumulator.clone()];
@@ -248,7 +252,6 @@ fn bitmatch_bignum_guard_miss_deopts_with_entry_arguments_restored() {
         sum32.clone(),
         2,
         &module,
-        None,
         &mut x_regs,
         &bif,
         &mut fcalls,
@@ -289,17 +292,14 @@ fn bitmatch_bignum_guard_miss_deopts_with_entry_arguments_restored() {
 
 #[test]
 fn jit_bitsyntax_matches_interpreter() {
-    let atoms = AtomTable::default();
     let bif = Arc::new(BifTable::new());
-    let module = load(&atoms, &bif);
+    let module = load(&bif);
 
-    let sum32 = atoms.intern("sum32").expect("sum32");
-    let sum32_bits = atoms.intern("sum32_bits").expect("sum32_bits");
-    let sum_bits = atoms.intern("sum_bits").expect("sum_bits");
-    let tail_lens = atoms.intern("tail_lens").expect("tail_lens");
-    let rollback_commands = atoms
-        .intern("rollback_commands")
-        .expect("rollback_commands");
+    let sum32 = activated_function(&module, "sum32", 2);
+    let sum32_bits = activated_function(&module, "sum32_bits", 2);
+    let sum_bits = activated_function(&module, "sum_bits", 2);
+    let tail_lens = activated_function(&module, "tail_lens", 2);
+    let rollback_commands = activated_function(&module, "rollback_commands", 3);
 
     // --- sum32: aligned 32-bit walk (the hot shape) ---
     // Empty subject: the bs_match on <<>> fails immediately -> base clause
@@ -372,16 +372,18 @@ fn jit_bitsyntax_matches_interpreter() {
     // failure-only assertion below is meaningful only while x3 and x4 are the
     // pending integer destinations and a later command can reject the match.
     let rollback_start = module
-        .resolve_function(&rollback_commands, 3)
+        .module()
+        .resolve_function(rollback_commands.atom(), 3)
         .expect("resolve rollback_commands/3");
     let rollback_end = module
+        .module()
         .functions
         .iter()
-        .filter_map(|function| module.label_offsets.get(&function.entry).copied())
+        .filter_map(|function| module.module().label_offsets.get(&function.entry).copied())
         .filter(|start| *start > rollback_start)
         .min()
-        .unwrap_or(module.instructions.len());
-    let rollback_match = module.instructions[rollback_start..rollback_end]
+        .unwrap_or(module.module().instructions.len());
+    let rollback_match = module.module().instructions[rollback_start..rollback_end]
         .iter()
         .find_map(|instruction| match instruction {
             Instruction::BsMatch {
@@ -416,7 +418,7 @@ fn jit_bitsyntax_matches_interpreter() {
          {rollback_match:?}"
     );
 
-    let failed = atoms.intern("failed").expect("failed");
+    let failed = activated_named_atom(&module, "failed");
     let failure_subject = Term::binary(vec![1, 2, 0]);
     let failure_args = [failure_subject.clone(), Term::int(99), failure_subject];
     let expected_failure = Term::tuple(vec![Term::atom_indexed(failed), Term::int(99)]);
@@ -448,7 +450,6 @@ fn jit_bitsyntax_matches_interpreter() {
         rollback_commands.clone(),
         3,
         &module,
-        None,
         &mut x_regs,
         &bif,
         &mut fcalls,

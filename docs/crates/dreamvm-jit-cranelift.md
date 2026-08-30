@@ -31,8 +31,10 @@ the same VM's code server retains its other half. The code server implements
 the P4 committed-generation seal prerequisite, but neither that seal nor the
 pairing is visible to this crate. The service has no binding directory,
 `BindingOpen`, generation query, address, publication, or invocation surface.
-`LegacyOwningAbi12` is ineligible for that future binding; a selected C5
-product and exact literal/material-owner schema remain typed blockers.
+`LegacyOwningAbi12` is ineligible for that future binding. A selected C5
+product and its resident runtime material projection remain typed blockers.
+Portable literal coordinates already remain pointer-free until an exact
+activated module binds them for the legacy product.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -826,15 +828,15 @@ Single-commit effects also remain rejected until one compiler/runtime
 authority supplies exact prepare, commit-receipt, post-commit, and resume
 policy. A protocol class alone does not establish the effect phase.
 
-The current JIT accepts only the portable values that remain process-independent
-scalars: small integers, atoms, and nil. It can retain those values and scalar
-select-case vectors in the existing typed material store. Any executable
-operand, select-case key, or used record default that names a module term image
-is rejected before Cranelift context construction, object definition, or
-material publication. The JIT does not project that image through `Term`, cache
-a detached value, or borrow another runtime's literal owner. Image-bearing code
-stays interpreted until native admission receives the exact activated
-execution-word product for its module generation.
+The current JIT retains process-independent scalars directly and keeps module
+term-image values as portable coordinates through lowering and artifact
+emission. Live compilation resolves those coordinates through the exact
+`ActivatedExecutionModule` before constructing a `CodeBinding`; static loading
+does the same before publishing a retained entry. Foreign and out-of-range
+coordinates fail closed. Neither path snapshots a `Term`, `OffHeapTerm`, raw
+module `Arc`, or detached value. The selected resident execution-word build has
+no legacy native value ABI, so image-bearing live admission returns the typed
+resident-authority failure and remains interpreted.
 
 `PutRecord` consults defaults only in its fresh-creation form, where `src` is
 the literal nil sentinel. A statically named field update replaces the matching
@@ -1077,9 +1079,10 @@ The current architecture cannot truthfully expose several requested families:
 
 Under `test-observability`, the same selected diagnostic compile also retains a
 `JitCurrentNativeObservationPacket`. The caller supplies the
-`CompilerExecutionIr` for that real function. Packet construction first binds
-those VM-neutral facts back to the supplied `DreamModule`, rejects a function
-mismatch, and then keeps the semantic and emitted denominators distinct:
+`CompilerExecutionIr` for that real function and the exact
+`ActivatedExecutionModule` used for compilation. Packet construction binds
+those VM-neutral facts through that owner, rejects a function mismatch, and
+then keeps the semantic and emitted denominators distinct:
 
 - the execution side retains canonical and reachable instruction counts plus
   every `ExecutionStatepoint`, including its instruction source, subsite,
@@ -1235,6 +1238,8 @@ The lowering store and its runtime consumers form this closed inventory:
 | --- | --- |
 | Literal | A stable scalar `Term` address consumed by literal moves and operand decoding |
 | Cases | A scalar `[(Term, u32)]` slice consumed by select-value and tuple-arity helpers |
+| Module value coordinate | One portable term-image ordinal, bound through the exact `ActivatedExecutionModule` before publication |
+| Module select cases | Portable scalar, atom-image, and term-image coordinates plus exact labels, bound through the same activated owner |
 | Operand encoding | A `u64` vector consumed by tuple, map, and record helpers; flagged words point at literal entries |
 | Bit-syntax commands | A `BsMatchCommand` slice consumed by the bit-syntax match helper and interpreter command runner |
 
@@ -1244,6 +1249,13 @@ payload length, then the kind payload. A literal payload is canonical,
 131-prefixed ETF. A select-case payload starts with a little-endian `u32`
 count, followed in dense runtime order by a little-endian `u64` ETF byte
 length, the canonical ETF key, and the exact little-endian `u32` target label.
+Module-value payloads carry only an owning term-image ordinal. Module select
+cases use closed tags for a small integer, atom-image ordinal, nil, or
+term-image ordinal followed by the exact target label. They contain no
+`Term`, `OffHeapTerm`, activated owner, or runtime address. Static and live
+publication resolve these coordinates through the exact
+`ActivatedExecutionModule`; a foreign coordinate or a failed prepublication
+reservation produces a typed fallback without publishing a partial binding.
 An operand-encoding payload starts with a little-endian `u32` count. Each
 operand then has a one-byte tag followed by either its exact little-endian
 `u64` immediate or the little-endian `u32` dense ordinal of a literal material.
@@ -1253,8 +1265,9 @@ The bit-syntax payload starts with a little-endian `u32` command count.
 `EnsureAtLeast`, `EnsureExactly`, `Integer`, `Binary`, `Eq`, `Skip`, `GetTail`,
 `Utf8`, `Utf16`, and `Utf32` retain stable tags 1 through 10 in that order.
 The operand-free `NeverMatches` command uses tag 11. Material version 2 and
-lowering-schema dimension 2 keep artifacts that understand this failure-only
-command distinct from older artifacts.
+the unchanged scalar payloads remain byte-compatible. Lowering-schema
+dimension 3 keeps artifacts that understand portable module coordinates
+distinct from older artifacts.
 Numeric fields use their explicit typed little-endian width. Binary size uses
 option tag 0 for `None` or tag 1 plus a `u64` for `Some`. Field flags use bits
 0 through 2 for little-endian, signed, and native. Registers use tag 1 for X
@@ -1290,12 +1303,14 @@ fabricate a relocation.
 
 Focused tests prove byte-for-byte product determinism, canonical manifest
 encoding, every recipe family, exact internal edges in a real recursive BEAM
-fixture, scalar literal and select-case material, rejection of valid portable
-image operands and used creation defaults before artifact publication,
+fixture, scalar literal and select-case material, portable image-coordinate
+emission and exact-owner binding, foreign and out-of-range coordinate rejection
+before static or dynamic publication, selected resident-authority rejection,
+used creation defaults before artifact publication,
 non-consumption of defaults on record updates, pointer-free operand vectors,
 and rejection of machine imports, defined but unbound targets, invalid material
-references, and nonportable terms. Cursor-based tests cover every current
-bit-syntax command field, and a real bit-syntax BEAM proves deterministic
+references, and malformed coordinate tags. Cursor-based tests cover every
+current bit-syntax command field, and a real bit-syntax BEAM proves deterministic
 object and manifest identities through the production assembly seam. A
 generated-project fixture proves transactional exact object/manifest
 materialization and fail-closed preservation of the last complete set. The CLI
@@ -1496,7 +1511,9 @@ The crate exposes these groups of maintainer-facing API:
   boundary, and explicit-unavailability packets under
   `register-storage-tournament` for the safe RA-6 shadow comparison; and
 - `CraneliftLeafJit`, `leaf_jit_factory`, and `execute_jit` under `unsafe-jit`
-  for runtime wiring and explicit native execution.
+  for runtime wiring and explicit native execution. Raw `execute_jit` entry
+  requires the exact activated owner used for compilation and fails closed on
+  a foreign generation before native entry.
 
 The exported activation counters and external-target views exist to prove that
 tests reached the intended native lowering. They are diagnostics, not an

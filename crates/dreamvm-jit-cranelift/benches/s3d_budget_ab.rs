@@ -28,16 +28,22 @@
 #![allow(missing_docs)]
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{
     DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register, lower,
 };
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, BifRef, Term};
 use std::hint::black_box;
+use std::sync::Arc;
 
-fn plus_bif_ref(atom_table: &AtomTable, bif_table: &BifTable) -> BifRef {
+mod support;
+#[cfg(feature = "unsafe-jit")]
+use support::activated_named_atom;
+use support::{activate, activated_atom, portable_atom_image};
+
+fn plus_bif_ref(bif_table: &BifTable) -> BifRef {
     let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let repr = parse_beam(bytes).expect("parse arith.beam");
     let module = lower(&repr, bif_table).expect("lower arith");
@@ -52,21 +58,18 @@ fn plus_bif_ref(atom_table: &AtomTable, bif_table: &BifTable) -> BifRef {
 /// `driver/0 -> outer/0 -> head/0 (xN)`; head is `M` adds. Labels 1/2 driver,
 /// 3/4 outer, 5/6 head.
 fn driver_outer_head(
-    atom_table: &AtomTable,
     plus: BifRef,
     n_head_calls: usize,
     head_ops: usize,
-) -> (DreamModule, AtomIndex) {
-    let modname = atom_table.intern("s3dab").expect("intern module");
-    let driver = atom_table.intern("driver").expect("intern driver");
-    let outer = atom_table.intern("outer").expect("intern outer");
-    let head = atom_table.intern("head").expect("intern head");
+) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let (image, [modname, driver, outer, head]) =
+        portable_atom_image(["s3dab", "driver", "outer", "head"]);
 
     let mut instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: modname.clone(),
-            function: driver.clone(),
+            module: modname,
+            function: driver,
             arity: 0,
         },
         Instruction::Label { n: 2 },
@@ -77,8 +80,8 @@ fn driver_outer_head(
         Instruction::Return,
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: modname.clone(),
-            function: outer.clone(),
+            module: modname,
+            function: outer,
             arity: 0,
         },
         Instruction::Label { n: 4 }, // outer entry
@@ -94,8 +97,8 @@ fn driver_outer_head(
     // head/0: X0=3, X1=4, then head_ops adds (X0 = X0 + X1). Result = 3 + 4*ops.
     instrs.push(Instruction::Label { n: 5 });
     instrs.push(Instruction::FuncInfo {
-        module: modname.clone(),
-        function: head.clone(),
+        module: modname,
+        function: head,
         arity: 0,
     });
     instrs.push(Instruction::Label { n: 6 }); // head entry
@@ -126,10 +129,11 @@ fn driver_outer_head(
         }
     }
     let module = DreamModule::with_defaults(
+        image,
         modname,
         vec![
             FunctionIr {
-                name: driver.clone(),
+                name: driver,
                 arity: 0,
                 entry: Label(2),
             },
@@ -147,13 +151,15 @@ fn driver_outer_head(
         instrs,
         offsets,
     );
-    (module, driver)
+    let owner = activate(module);
+    let driver = activated_atom(&owner, driver);
+    (owner, driver)
 }
 
 #[cfg(feature = "unsafe-jit")]
-fn assert_outer_compiles(module: &DreamModule, atom_table: &AtomTable, bif: &BifTable) {
+fn assert_outer_compiles(module: &Arc<ActivatedExecutionModule>, bif: &BifTable) {
     use dreamvm_jit_cranelift::{JitCache, JitCompiler};
-    let outer = atom_table.intern("outer").expect("intern outer");
+    let outer = activated_named_atom(module, "outer");
     let mut cache = JitCache::new();
     let mut compiler =
         JitCompiler::new(std::sync::Arc::new(BifTable::new())).expect("create JitCompiler");
@@ -167,7 +173,7 @@ fn assert_outer_compiles(module: &DreamModule, atom_table: &AtomTable, bif: &Bif
         bif,
     );
     assert!(
-        cache.get_compiled(module, &outer, 0).is_some(),
+        cache.get_compiled(module.module(), &outer, 0).is_some(),
         "outer/0 must compile (native-call or inline depending on env) -- else the \
          JIT leg is not measuring what it claims"
     );
@@ -176,7 +182,7 @@ fn assert_outer_compiles(module: &DreamModule, atom_table: &AtomTable, bif: &Bif
 /// Drive one full workload through the SAME invocation path for both legs.
 ///
 /// The interp and JIT legs must differ ONLY by whether the leaf-JIT factory is
-/// registered -- not by the call entry. Both share one `Arc<DreamModule>` (a
+/// registered, not by the call entry. Both share one exact activated owner (a
 /// refcount bump, not a per-call deep clone) and a PER-MODULE `Arc<CodeLoadEpoch>`.
 ///
 /// The shared epoch is load-bearing: `call_function` mints a FRESH
@@ -193,7 +199,7 @@ fn assert_outer_compiles(module: &DreamModule, atom_table: &AtomTable, bif: &Bif
 /// body; within an M leg the epoch is stable so the cache stays warm.
 #[inline]
 fn drive(
-    module: &std::sync::Arc<DreamModule>,
+    module: &Arc<ActivatedExecutionModule>,
     entry: &AtomIndex,
     bif_table: &std::sync::Arc<BifTable>,
     _epoch: &std::sync::Arc<dreamvm_interp::CodeLoadEpoch>,
@@ -220,9 +226,8 @@ fn drive(
 }
 
 fn bench_s3d_budget(c: &mut Criterion) {
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let plus = plus_bif_ref(&atom_table, &bif_table);
+    let plus = plus_bif_ref(&bif_table);
 
     let n_head_calls = 50usize;
     let head_sizes = [4usize, 16, 64, 256];
@@ -238,17 +243,16 @@ fn bench_s3d_budget(c: &mut Criterion) {
     let bif_table = std::sync::Arc::new(bif_table);
     let modules: Vec<(
         usize,
-        std::sync::Arc<DreamModule>,
+        Arc<ActivatedExecutionModule>,
         AtomIndex,
         std::sync::Arc<dreamvm_interp::CodeLoadEpoch>,
     )> = head_sizes
         .iter()
         .map(|&m| {
-            let t = AtomTable::default();
-            let (module, driver) = driver_outer_head(&t, plus, n_head_calls, m);
+            let (module, driver) = driver_outer_head(plus, n_head_calls, m);
             (
                 m,
-                std::sync::Arc::new(module),
+                module,
                 driver,
                 std::sync::Arc::new(dreamvm_interp::CodeLoadEpoch::new()),
             )
@@ -270,7 +274,7 @@ fn bench_s3d_budget(c: &mut Criterion) {
 
     for (m, module, driver, epoch) in &modules {
         #[cfg(feature = "unsafe-jit")]
-        assert_outer_compiles(module, &atom_table, &bif_table);
+        assert_outer_compiles(module, &bif_table);
         let expected = Term::int(3 + 4 * *m as i64);
         c.bench_function(&format!("s3dab/M{m}/jit-{mode}"), |b| {
             b.iter(|| {

@@ -23,13 +23,17 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, lower};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 
-fn load(name: &str, atoms: &AtomTable, bif: &BifTable) -> DreamModule {
+mod support;
+use support::{activate, activated_atom, activated_function, portable_atom_image_from_indices};
+
+fn load(name: &str, bif: &BifTable) -> Arc<ActivatedExecutionModule> {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse_beam");
-    lower(&repr, bif).expect("lower")
+    activate(lower(&repr, bif).expect("lower"))
 }
 
 /// The whole live-hook recursion gate in one test: references first (pure
@@ -40,21 +44,21 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     let atoms = AtomTable::default();
     let bif = Arc::new(BifTable::new());
 
-    let fib_mod = load("fib", &atoms, &bif);
-    let fib = atoms.intern("fib").expect("fib");
-    let fact_mod = load("factorial", &atoms, &bif);
-    let fact = atoms.intern("fact").expect("fact");
-    let raise_mod = load("rec_raise", &atoms, &bif);
-    let r = atoms.intern("r").expect("r");
-    let hold_mod = load("rec_hold", &atoms, &bif);
-    let hold = atoms.intern("hold").expect("hold");
+    let fib_mod = load("fib", &bif);
+    let fib = activated_function(&fib_mod, "fib", 1);
+    let fact_mod = load("factorial", &bif);
+    let fact = activated_function(&fact_mod, "fact", 1);
+    let raise_mod = load("rec_raise", &bif);
+    let r = activated_function(&raise_mod, "r", 2);
+    let hold_mod = load("rec_hold", &bif);
+    let hold = activated_function(&hold_mod, "hold", 2);
 
     // Saved-Y get_list/put_list: `copy/1` saves the list head in a Y slot across
     // the recursive call and re-conses it. Deep inputs unwind + reconstruct the
     // saved-Y frame thousands of times; a lost/miswritten Y slot shows up as a
     // wrong copied list.
-    let copy_mod = load("rec_saved_y", &atoms, &bif);
-    let copy = atoms.intern("copy").expect("copy");
+    let copy_mod = load("rec_saved_y", &bif);
+    let copy = activated_function(&copy_mod, "copy", 1);
     // Lengths spanning native-complete (<= cap) and deep-unwind-and-reconstruct.
     let copy_lens: [i64; 7] = [0, 1, 2, 7, 100, 800, 3000];
     let copy_inputs: Vec<Term> = copy_lens.iter().map(|&len| int_list(1..=len)).collect();
@@ -64,8 +68,8 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     // and deep outer recursion. The compact boundary input makes one filter
     // scan past the former 8,192-cell limit without running a full sieve to
     // 10,000; the shim unit tests cover the deopt backstop independently.
-    let sieve_mod = load("sieve", &atoms, &bif);
-    let sieve = atoms.intern("sieve").expect("sieve");
+    let sieve_mod = load("sieve", &bif);
+    let sieve = activated_function(&sieve_mod, "sieve", 1);
     let sieve_cases = [
         ("small candidate list", int_list(2..=50)),
         ("deep recursion", int_list(2..=4000)),
@@ -73,13 +77,13 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     ];
 
     // Increment 2: mutual-recursion SCCs (all in one module).
-    let mut_mod = load("rec_mutual", &atoms, &bif);
-    let ev = atoms.intern("ev").expect("ev");
-    let od = atoms.intern("od").expect("od");
-    let ta = atoms.intern("ta").expect("ta");
-    let mf = atoms.intern("mf").expect("mf");
-    let hev = atoms.intern("hev").expect("hev");
-    let mrev = atoms.intern("rev").expect("rev");
+    let mut_mod = load("rec_mutual", &bif);
+    let ev = activated_function(&mut_mod, "ev", 1);
+    let od = activated_function(&mut_mod, "od", 1);
+    let ta = activated_function(&mut_mod, "ta", 1);
+    let mf = activated_function(&mut_mod, "mf", 1);
+    let hev = activated_function(&mut_mod, "hev", 2);
+    let mrev = activated_function(&mut_mod, "rev", 2);
     // Depths spanning native-complete and deep-unwind-and-reconstruct.
     let ev_depths: [i64; 6] = [0, 1, 2, 7, 60, 150];
     let ta_depths: [i64; 5] = [0, 1, 5, 40, 111];
@@ -225,19 +229,22 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     // equal the deep interpreter reference.
     let drv_name = atoms.intern("recdrv").expect("recdrv");
     let go = atoms.intern("go").expect("go");
+    let fib_module_name = activated_atom(&fib_mod, fib_mod.module().name);
+    let (driver_image, [drv_name_locus, go_locus, fib_module_locus, fib_locus]) =
+        portable_atom_image_from_indices([&drv_name, &go, &fib_module_name, &fib]);
     let drv_instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: drv_name.clone(),
-            function: go.clone(),
+            module: drv_name_locus,
+            function: go_locus,
             arity: 1,
         },
         Instruction::Label { n: 2 },
         Instruction::CallExt {
             arity: 1,
             dest: ExtFunc {
-                module: fib_mod.name.clone(),
-                function: fib.clone(),
+                module: fib_module_locus,
+                function: fib_locus,
                 arity: 1,
                 bif_slot: None,
             },
@@ -248,18 +255,22 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     off.insert(Label(1), 0);
     off.insert(Label(2), 2);
     let drv_mod = DreamModule::with_defaults(
-        drv_name.clone(),
+        driver_image,
+        drv_name_locus,
         vec![FunctionIr {
-            name: go.clone(),
+            name: go_locus,
             arity: 1,
             entry: Label(2),
         }],
         drv_instrs,
         off,
     );
-    let mut mt: HashMap<AtomIndex, Arc<DreamModule>> = HashMap::new();
-    mt.insert(fib_mod.name.clone(), Arc::new(fib_mod.clone()));
-    mt.insert(drv_name.clone(), Arc::new(drv_mod.clone()));
+    let drv_mod = activate(drv_mod);
+    let drv_name = activated_atom(&drv_mod, drv_name_locus);
+    let go = activated_atom(&drv_mod, go_locus);
+    let mut mt: HashMap<AtomIndex, Arc<ActivatedExecutionModule>> = HashMap::new();
+    mt.insert(fib_module_name, Arc::clone(&fib_mod));
+    mt.insert(drv_name, Arc::clone(&drv_mod));
     let cross = dreamvm_interp::call_function_with_modules::<dreamvm_interp::LatencyPolicy>(
         &drv_mod,
         go.clone(),

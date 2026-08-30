@@ -21,11 +21,14 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_jit_cranelift::{DispatchTable, ExtTargetView, ExtView, JitCompiler, execute_jit};
 use dreamvm_term::{AtomIndex, ReprView, Term};
+
+mod support;
+use support::{activate, activated_atom, portable_atom_image};
 
 macro_rules! lit {
     ($value:expr) => {
@@ -34,14 +37,13 @@ macro_rules! lit {
 }
 
 /// A leaf callee module `bmod` exporting `bval/0 -> 42`.
-fn callee_module(table: &AtomTable) -> (DreamModule, AtomIndex, AtomIndex) {
-    let bmod = table.intern("bmod").expect("intern bmod");
-    let bval = table.intern("bval").expect("intern bval");
+fn callee_module() -> (Arc<ActivatedExecutionModule>, AtomIndex, AtomIndex) {
+    let (image, [bmod, bval]) = portable_atom_image(["bmod", "bval"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: bmod.clone(),
-            function: bval.clone(),
+            module: bmod,
+            function: bval,
             arity: 0,
         },
         Instruction::Label { n: 2 },
@@ -55,40 +57,42 @@ fn callee_module(table: &AtomTable) -> (DreamModule, AtomIndex, AtomIndex) {
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
-        bmod.clone(),
+        image,
+        bmod,
         vec![FunctionIr {
-            name: bval.clone(),
+            name: bval,
             arity: 0,
             entry: Label(2),
         }],
         instrs,
         offsets,
     );
+    let module = activate(module);
+    let bmod = activated_atom(&module, bmod);
+    let bval = activated_atom(&module, bval);
     (module, bmod, bval)
 }
 
 /// A caller module `amod` exporting `acall/0 -> bmod:bval()` (a cross-module tail
 /// call, lowered as `CallExtOnly`).
 fn caller_module(
-    table: &AtomTable,
-    bmod: &AtomIndex,
-    bval: &AtomIndex,
-) -> (DreamModule, AtomIndex) {
-    let amod = table.intern("amod").expect("intern amod");
-    let acall = table.intern("acall").expect("intern acall");
+    _bmod: &AtomIndex,
+    _bval: &AtomIndex,
+) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let (image, [amod, acall, bmod, bval]) = portable_atom_image(["amod", "acall", "bmod", "bval"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: amod.clone(),
-            function: acall.clone(),
+            module: amod,
+            function: acall,
             arity: 0,
         },
         Instruction::Label { n: 2 },
         Instruction::CallExtOnly {
             arity: 0,
             dest: ExtFunc {
-                module: bmod.clone(),
-                function: bval.clone(),
+                module: bmod,
+                function: bval,
                 arity: 0,
                 bif_slot: None,
             },
@@ -98,27 +102,29 @@ fn caller_module(
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
-        amod.clone(),
+        image,
+        amod,
         vec![FunctionIr {
-            name: acall.clone(),
+            name: acall,
             arity: 0,
             entry: Label(2),
         }],
         instrs,
         offsets,
     );
+    let module = activate(module);
+    let acall = activated_atom(&module, acall);
     (module, acall)
 }
 
 /// A module-agnostic callee whose native heap check can exit under pressure.
-fn heap_callee_module(table: &AtomTable) -> (DreamModule, AtomIndex, AtomIndex) {
-    let bmod = table.intern("heap_bmod").expect("intern heap_bmod");
-    let keep = table.intern("keep").expect("intern keep");
+fn heap_callee_module() -> (Arc<ActivatedExecutionModule>, AtomIndex, AtomIndex) {
+    let (image, [bmod, keep]) = portable_atom_image(["heap_bmod", "keep"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: bmod.clone(),
-            function: keep.clone(),
+            module: bmod,
+            function: keep,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -145,39 +151,41 @@ fn heap_callee_module(table: &AtomTable) -> (DreamModule, AtomIndex, AtomIndex) 
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
-        bmod.clone(),
+        image,
+        bmod,
         vec![FunctionIr {
-            name: keep.clone(),
+            name: keep,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         offsets,
     );
+    let module = activate(module);
+    let bmod = activated_atom(&module, bmod);
+    let keep = activated_atom(&module, keep);
     (module, bmod, keep)
 }
 
 fn heap_caller_module(
-    table: &AtomTable,
-    bmod: &AtomIndex,
-    keep: &AtomIndex,
+    _bmod: &AtomIndex,
+    _keep: &AtomIndex,
     tail: bool,
-) -> (DreamModule, AtomIndex) {
-    let amod = table
-        .intern(if tail { "heap_tail_amod" } else { "heap_amod" })
-        .expect("intern heap caller module");
-    let call = table.intern("call").expect("intern call");
+) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let caller_name = if tail { "heap_tail_amod" } else { "heap_amod" };
+    let (image, [amod, call, bmod, keep]) =
+        portable_atom_image([caller_name, "call", "heap_bmod", "keep"]);
     let dest = ExtFunc {
-        module: bmod.clone(),
-        function: keep.clone(),
+        module: bmod,
+        function: keep,
         arity: 1,
         bif_slot: None,
     };
     let mut instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: amod.clone(),
-            function: call.clone(),
+            module: amod,
+            function: call,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -191,15 +199,18 @@ fn heap_caller_module(
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         amod,
         vec![FunctionIr {
-            name: call.clone(),
+            name: call,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         offsets,
     );
+    let module = activate(module);
+    let call = activated_atom(&module, call);
     (module, call)
 }
 
@@ -210,30 +221,28 @@ fn heap_caller_module(
 /// 42 + 1 = 43`: the cross-module leg is epoch-guarded + native, and the local
 /// leg is a native JIT->JIT tail call over the SAME shared frame.
 fn mixed_caller_module(
-    table: &AtomTable,
     bif: &BifTable,
-    bmod: &AtomIndex,
-    bval: &AtomIndex,
-) -> (DreamModule, AtomIndex) {
-    let cmod = table.intern("cmod").expect("intern cmod");
-    let cmixed = table.intern("cmixed").expect("intern cmixed");
-    let cinc = table.intern("cinc").expect("intern cinc");
+    _bmod: &AtomIndex,
+    _bval: &AtomIndex,
+) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let (image, [cmod, cmixed, cinc, bmod, bval]) =
+        portable_atom_image(["cmod", "cmixed", "cinc", "bmod", "bval"]);
     let plus = bif.lookup("erlang", "+", 2).expect("erlang:+/2 registered");
 
     let instrs = vec![
         // cmixed/0: X0 = bmod:bval(); tail-call cinc(X0).
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: cmod.clone(),
-            function: cmixed.clone(),
+            module: cmod,
+            function: cmixed,
             arity: 0,
         },
         Instruction::Label { n: 2 },
         Instruction::CallExt {
             arity: 0,
             dest: ExtFunc {
-                module: bmod.clone(),
-                function: bval.clone(),
+                module: bmod,
+                function: bval,
                 arity: 0,
                 bif_slot: None,
             },
@@ -245,8 +254,8 @@ fn mixed_caller_module(
         // cinc/1: X0 = X0 + 1; return.
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: cmod.clone(),
-            function: cinc.clone(),
+            module: cmod,
+            function: cinc,
             arity: 1,
         },
         Instruction::Label { n: 4 },
@@ -266,15 +275,16 @@ fn mixed_caller_module(
     offsets.insert(Label(3), 5);
     offsets.insert(Label(4), 7);
     let module = DreamModule::with_defaults(
-        cmod.clone(),
+        image,
+        cmod,
         vec![
             FunctionIr {
-                name: cmixed.clone(),
+                name: cmixed,
                 arity: 0,
                 entry: Label(2),
             },
             FunctionIr {
-                name: cinc.clone(),
+                name: cinc,
                 arity: 1,
                 entry: Label(4),
             },
@@ -282,6 +292,8 @@ fn mixed_caller_module(
         instrs,
         offsets,
     );
+    let module = activate(module);
+    let cmixed = activated_atom(&module, cmixed);
     (module, cmixed)
 }
 
@@ -294,12 +306,11 @@ fn mixed_caller_module(
 #[test]
 fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
-    let table = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
 
     // The cross-module callee must be compiled + ext_callable first.
-    let (bmod, bmod_name, bval) = callee_module(&table);
+    let (bmod, bmod_name, bval) = callee_module();
     let b_compiled = compiler
         .compile_function(&bmod, bval.clone(), 0)
         .expect("compile bmod:bval/0");
@@ -308,12 +319,12 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
     let mut ext_view = ExtView::new();
     let mut dispatch = DispatchTable::default();
     ext_view.insert(
-        (bmod_name.clone(), bval.clone(), 0),
+        (bmod_name.atom().clone(), bval.atom().clone(), 0),
         ExtTargetView::new(true).with_code_ptr(b_compiled.code_ptr),
     );
 
     // Compile the MIXED head with the ext view.
-    let (cmod, cmixed) = mixed_caller_module(&table, bif.as_ref(), &bmod_name, &bval);
+    let (cmod, cmixed) = mixed_caller_module(bif.as_ref(), &bmod_name, &bval);
     let c_compiled = compiler
         .compile_function_with_ext(&cmod, cmixed.clone(), 0, &ext_view, &epoch, &mut dispatch)
         .expect("compile cmod:cmixed/0 as a MIXED cross-module + local caller");
@@ -331,7 +342,6 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
         cmixed.clone(),
         0,
         &cmod,
-        None,
         &mut x,
         &bif,
         &mut fcalls,
@@ -363,7 +373,6 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
         cmixed.clone(),
         0,
         &cmod,
-        None,
         &mut x2,
         &bif,
         &mut fcalls2,
@@ -382,10 +391,9 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
 #[test]
 fn cross_module_heap_shortfall_reenters_the_live_interpreter() {
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
-    let table = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
-    let (bmod, bmod_name, keep) = heap_callee_module(&table);
+    let (bmod, bmod_name, keep) = heap_callee_module();
     let b_compiled = compiler
         .compile_function(&bmod, keep.clone(), 1)
         .expect("compile heap-checking cross-module target");
@@ -400,12 +408,12 @@ fn cross_module_heap_shortfall_reenters_the_live_interpreter() {
     let mut ext_view = ExtView::new();
     let mut dispatch = DispatchTable::default();
     ext_view.insert(
-        (bmod_name.clone(), keep.clone(), 1),
+        (bmod_name.atom().clone(), keep.atom().clone(), 1),
         ExtTargetView::new(true).with_code_ptr(b_compiled.code_ptr),
     );
 
     for tail in [false, true] {
-        let (amod, call) = heap_caller_module(&table, &bmod_name, &keep, tail);
+        let (amod, call) = heap_caller_module(&bmod_name, &keep, tail);
         let compiled = compiler
             .compile_function_with_ext(&amod, call.clone(), 1, &ext_view, &epoch, &mut dispatch)
             .expect("compile cross-module heap caller");
@@ -419,7 +427,6 @@ fn cross_module_heap_shortfall_reenters_the_live_interpreter() {
             call.clone(),
             1,
             &amod,
-            None,
             &mut x,
             &bif,
             &mut fcalls,
@@ -442,7 +449,6 @@ fn cross_module_heap_shortfall_reenters_the_live_interpreter() {
             call,
             1,
             &amod,
-            None,
             &mut x,
             &bif,
             &mut fcalls,
@@ -471,13 +477,12 @@ fn cross_module_heap_shortfall_reenters_the_live_interpreter() {
 fn callext_epoch_guard_deopts_on_code_load() {
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
     let unrelated_vm_epoch = dreamvm_interp::CodeLoadEpoch::new();
-    let table = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
 
     // Compile the callee first (into the shared JITModule) so its FuncId is a
     // stable, referenceable native cross-module target.
-    let (bmod, bmod_name, bval) = callee_module(&table);
+    let (bmod, bmod_name, bval) = callee_module();
     let b_compiled = compiler
         .compile_function(&bmod, bval.clone(), 0)
         .expect("compile bmod:bval/0");
@@ -490,13 +495,13 @@ fn callext_epoch_guard_deopts_on_code_load() {
     let mut ext_view = ExtView::new();
     let mut dispatch = DispatchTable::default();
     ext_view.insert(
-        (bmod_name.clone(), bval.clone(), 0),
+        (bmod_name.atom().clone(), bval.atom().clone(), 0),
         ExtTargetView::new(true).with_code_ptr(b_compiled.code_ptr),
     );
 
     // Compile the caller with the ext view: its CallExtOnly native-lowers to an
     // epoch-guarded call to the callee's FuncId.
-    let (amod, acall) = caller_module(&table, &bmod_name, &bval);
+    let (amod, acall) = caller_module(&bmod_name, &bval);
     let a_compiled = compiler
         .compile_function_with_ext(&amod, acall.clone(), 0, &ext_view, &epoch, &mut dispatch)
         .expect("compile amod:acall/0 as a cross-module caller");
@@ -520,7 +525,6 @@ fn callext_epoch_guard_deopts_on_code_load() {
         acall.clone(),
         0,
         &amod,
-        None,
         &mut x,
         &bif,
         &mut fcalls,
@@ -555,7 +559,6 @@ fn callext_epoch_guard_deopts_on_code_load() {
         acall.clone(),
         0,
         &amod,
-        None,
         &mut x2,
         &bif,
         &mut fcalls2,

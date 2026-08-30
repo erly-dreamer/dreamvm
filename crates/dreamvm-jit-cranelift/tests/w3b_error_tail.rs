@@ -18,18 +18,21 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_ir::lower;
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
+
+mod support;
+use support::{activate, activated_function};
 
 /// Run `func(args)` through both the interpreter and `run_or_interpret`, assert
 /// the results match, and assert the JIT compiled the function (so W3b admission
 /// actually fired -- the differential is JIT-vs-interp, not interp-vs-interp).
 fn assert_admits_and_matches(
-    module: &DreamModule,
+    module: &Arc<ActivatedExecutionModule>,
     func: &AtomIndex,
     args: &[Term],
     bif: &BifTable,
@@ -53,8 +56,8 @@ fn assert_admits_and_matches(
         "{func:?}/1({args:?}): JIT must equal interpreter"
     );
     assert!(
-        cache.get_compiled(module, func, 1).is_some()
-            && !cache.is_interpreter_only(module, func, 1),
+        cache.get_compiled(module.module(), func, 1).is_some()
+            && !cache.is_interpreter_only(module.module(), func, 1),
         "{func:?}/1 must be JIT-compiled (W3b admission): the differential is only \
          meaningful when the JIT side compiled"
     );
@@ -66,7 +69,7 @@ fn assert_admits_and_matches(
 /// still compiled the function (so admission fired -- the error tail did not
 /// force interpreter-only).
 fn assert_admits_and_both_raise(
-    module: &DreamModule,
+    module: &Arc<ActivatedExecutionModule>,
     func: &AtomIndex,
     args: &[Term],
     bif: &BifTable,
@@ -92,8 +95,8 @@ fn assert_admits_and_both_raise(
         "{func:?}/1({args:?}): JIT (deopt-to-interp) must raise, got {jit:?}"
     );
     assert!(
-        cache.get_compiled(module, func, 1).is_some()
-            && !cache.is_interpreter_only(module, func, 1),
+        cache.get_compiled(module.module(), func, 1).is_some()
+            && !cache.is_interpreter_only(module.module(), func, 1),
         "{func:?}/1 must be JIT-compiled despite the error tail (W3b admission)"
     );
 }
@@ -108,15 +111,14 @@ fn int_list(xs: &[i64]) -> Term {
 
 #[test]
 fn w3b_error_tail_shapes_admit_and_match_interpreter() {
-    let atoms = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     let repr =
         parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_error_tail")).expect("parse_beam");
-    let module = lower(&repr, bif.as_ref()).expect("lower");
+    let module = activate(lower(&repr, bif.as_ref()).expect("lower"));
 
-    let sum_pos = atoms.intern("sum_pos").expect("sum_pos");
-    let prod = atoms.intern("prod").expect("prod");
-    let lc_double = atoms.intern("lc_double").expect("lc_double");
+    let sum_pos = activated_function(&module, "sum_pos", 1);
+    let prod = activated_function(&module, "prod", 1);
+    let lc_double = activated_function(&module, "lc_double", 1);
 
     // sum_pos: recursive success path admits + matches; the erlang:error tail
     // no longer forces interpreter-only.

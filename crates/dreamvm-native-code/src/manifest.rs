@@ -175,6 +175,10 @@ pub enum ArtifactMaterialKind {
     OperandEncoding = 3,
     /// Canonical bit-syntax match command vector.
     BitSyntaxCommands = 4,
+    /// One module-image value coordinate, resolved by an exact activated owner.
+    ModuleValueCoordinate = 5,
+    /// Module-image select values and their exact BEAM labels.
+    ModuleSelectCases = 6,
 }
 
 /// Exact serialized identity of one typed runtime material.
@@ -1432,6 +1436,8 @@ impl<'a> ManifestDecoder<'a> {
                 2 => ArtifactMaterialKind::SelectCases,
                 3 => ArtifactMaterialKind::OperandEncoding,
                 4 => ArtifactMaterialKind::BitSyntaxCommands,
+                5 => ArtifactMaterialKind::ModuleValueCoordinate,
+                6 => ArtifactMaterialKind::ModuleSelectCases,
                 tag => {
                     return Err(ArtifactManifestError::UnknownTag {
                         kind: "artifact material",
@@ -1715,6 +1721,44 @@ mod tests {
                 "_e00000002_r00_o00000000_k01"
             )
         );
+    }
+
+    #[test]
+    fn portable_module_material_kinds_round_trip_without_value_payloads() {
+        let entry = identities().0;
+        let materials = vec![
+            ArtifactMaterial::from_bytes(
+                ArtifactMaterialKind::ModuleValueCoordinate,
+                b"private-coordinate",
+            ),
+            ArtifactMaterial::from_bytes(
+                ArtifactMaterialKind::ModuleSelectCases,
+                b"private-select-coordinates",
+            ),
+        ];
+        let manifest = ArtifactManifest::try_new(
+            key(),
+            ArtifactObjectIdentity::from_bytes(b"object"),
+            abi(),
+            vec![ArtifactDefinition::new(
+                entry,
+                ArtifactDefinitionLinkage::CatalogEntry,
+                ArtifactCallConvention::SystemV,
+                8,
+                Vec::new(),
+                materials.clone(),
+            )],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("portable coordinate materials form a closed manifest");
+
+        let decoded = ArtifactManifest::decode(
+            &manifest.canonical_bytes(),
+            ArtifactManifestDecodeLimits::default(),
+        )
+        .expect("portable coordinate material tags decode");
+        assert_eq!(decoded.definitions()[0].materials(), materials);
     }
 
     #[test]

@@ -11,7 +11,7 @@
 use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use dreamvm_ir::{DreamModule, FunctionIr, Label, LabelOffsets};
+use dreamvm_ir::{DreamModule, FunctionIr, Label, LabelOffsets, PortableModuleAtomImage};
 use dreamvm_term::AtomIndex;
 use erly_symbols::Atom;
 use rustc_hash::FxHashMap;
@@ -27,55 +27,75 @@ fn atom(name: &str, index: u32) -> AtomIndex {
 }
 
 fn build_owned_index(
-    functions: &[FunctionIr],
+    functions: &[(AtomIndex, u32, Label)],
     labels: &LabelOffsets,
 ) -> FxHashMap<(AtomIndex, u32), usize> {
     let mut index = FxHashMap::default();
     index.reserve(functions.len());
-    for function in functions {
-        if let Some(&entry) = labels.get(&function.entry) {
-            index
-                .entry((function.name.clone(), function.arity))
-                .or_insert(entry);
+    for (name, arity, entry) in functions {
+        if let Some(&entry) = labels.get(entry) {
+            index.entry((name.clone(), *arity)).or_insert(entry);
         }
     }
     index
 }
 
 fn resolution(c: &mut Criterion) {
-    let mut functions = Vec::with_capacity(FUNCTION_COUNT as usize);
+    let module_name = "resolution_bench".parse::<Atom>().unwrap();
+    let mut canonical_functions = Vec::with_capacity(FUNCTION_COUNT as usize);
+    let mut owned_functions = Vec::with_capacity(FUNCTION_COUNT as usize);
     let mut labels = LabelOffsets::new();
     let mut baseline = FxHashMap::default();
     for index in 0..FUNCTION_COUNT {
-        let name = atom(&format!("function_{index}"), index + 1);
+        let canonical = format!("function_{index}").parse::<Atom>().unwrap();
+        let name = atom(canonical.as_str(), index + 1);
         let label = Label(index + 1);
         labels.insert(label, index as usize);
-        functions.push(FunctionIr {
-            name: name.clone(),
-            arity: index % 4,
-            entry: label,
-        });
+        canonical_functions.push(canonical);
+        owned_functions.push((name.clone(), index % 4, label));
         baseline.insert((name, index % 4), index as usize);
     }
 
-    let module_name = atom("resolution_bench", 0);
+    let atom_image = PortableModuleAtomImage::new(
+        std::iter::once(module_name.clone())
+            .chain(canonical_functions.iter().cloned())
+            .collect(),
+    )
+    .expect("benchmark atom image is unique");
+    let module_locus = atom_image
+        .locus_of(&module_name)
+        .expect("module name belongs to the benchmark image");
+    let functions = canonical_functions
+        .iter()
+        .enumerate()
+        .map(|(index, name)| FunctionIr {
+            name: atom_image
+                .locus_of(name)
+                .expect("function belongs to the benchmark image"),
+            arity: index as u32 % 4,
+            entry: Label(index as u32 + 1),
+        })
+        .collect::<Vec<_>>();
     let module = DreamModule::with_defaults(
-        module_name.clone(),
+        atom_image.clone(),
+        module_locus,
         functions.clone(),
         vec![],
         labels.clone(),
     );
-    let target = atom("function_255", FUNCTION_COUNT + 100);
+    let target = "function_255".parse::<Atom>().unwrap();
+    let owned_target = atom(target.as_str(), FUNCTION_COUNT + 100);
     let arity = 255 % 4;
     assert_eq!(module.resolve_function(&target, arity), Some(255));
-    let missing = atom("missing_function", FUNCTION_COUNT + 101);
+    let missing = "missing_function".parse::<Atom>().unwrap();
+    let owned_missing = atom(missing.as_str(), FUNCTION_COUNT + 101);
 
     let mut group = c.benchmark_group("function_resolution");
     group.bench_function("steady_hit/owned_clone_std", |b| {
         b.iter(|| {
             black_box(
                 baseline
-                    .get(&(black_box(&target).clone(), black_box(arity)))
+                    .get(&(black_box(&owned_target).clone(), black_box(arity)))
                     .copied(),
             )
         })
@@ -89,7 +109,7 @@ fn resolution(c: &mut Criterion) {
         b.iter(|| {
             black_box(
                 baseline
-                    .get(&(black_box(&missing).clone(), black_box(arity)))
+                    .get(&(black_box(&owned_missing).clone(), black_box(arity)))
                     .copied(),
             )
         })
@@ -101,10 +121,10 @@ fn resolution(c: &mut Criterion) {
     });
     group.bench_function("lazy_first_hit/owned_clone_std", |b| {
         b.iter(|| {
-            let index = build_owned_index(black_box(&functions), black_box(&labels));
+            let index = build_owned_index(black_box(&owned_functions), black_box(&labels));
             black_box(
                 index
-                    .get(&(black_box(&target).clone(), black_box(arity)))
+                    .get(&(black_box(&owned_target).clone(), black_box(arity)))
                     .copied(),
             )
         })
@@ -113,7 +133,8 @@ fn resolution(c: &mut Criterion) {
         b.iter_batched(
             || {
                 DreamModule::with_defaults(
-                    module_name.clone(),
+                    atom_image.clone(),
+                    module_locus,
                     functions.clone(),
                     vec![],
                     labels.clone(),

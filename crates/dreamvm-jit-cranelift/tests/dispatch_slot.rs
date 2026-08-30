@@ -24,14 +24,17 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_jit_cranelift::{
     DispatchTable, ExtView, JitCache, JitCompiler, dispatch_trampoline_hits, execute_jit,
     run_or_interpret,
 };
 use dreamvm_term::{AtomIndex, ReprView, Term};
+
+mod support;
+use support::{activate, activated_atom, portable_atom_image};
 
 macro_rules! lit {
     ($value:expr) => {
@@ -47,14 +50,13 @@ static TRAMPOLINE_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(())
 
 /// A leaf callee module `bmod` exporting `bval/0 -> value`. `value`
 /// parametrizes the body so a "reloaded" generation is observable.
-fn callee_module(table: &AtomTable, value: i64) -> (DreamModule, AtomIndex, AtomIndex) {
-    let bmod = table.intern("slot_bmod").expect("intern slot_bmod");
-    let bval = table.intern("bval").expect("intern bval");
+fn callee_module(value: i64) -> (Arc<ActivatedExecutionModule>, AtomIndex, AtomIndex) {
+    let (image, [bmod, bval]) = portable_atom_image(["slot_bmod", "bval"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: bmod.clone(),
-            function: bval.clone(),
+            module: bmod,
+            function: bval,
             arity: 0,
         },
         Instruction::Label { n: 2 },
@@ -68,15 +70,19 @@ fn callee_module(table: &AtomTable, value: i64) -> (DreamModule, AtomIndex, Atom
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
-        bmod.clone(),
+        image,
+        bmod,
         vec![FunctionIr {
-            name: bval.clone(),
+            name: bval,
             arity: 0,
             entry: Label(2),
         }],
         instrs,
         offsets,
     );
+    let module = activate(module);
+    let bmod = activated_atom(&module, bmod);
+    let bval = activated_atom(&module, bval);
     (module, bmod, bval)
 }
 
@@ -84,26 +90,24 @@ fn callee_module(table: &AtomTable, value: i64) -> (DreamModule, AtomIndex, Atom
 /// `CallExtOnly` (tail) or `CallExt` + `Return` (non-tail) lowering so both
 /// slot call shapes are covered.
 fn caller_module(
-    table: &AtomTable,
-    bmod: &AtomIndex,
-    bval: &AtomIndex,
+    _bmod: &AtomIndex,
+    _bval: &AtomIndex,
     tail: bool,
-) -> (DreamModule, AtomIndex) {
-    let amod = table
-        .intern(if tail { "slot_tail_amod" } else { "slot_amod" })
-        .expect("intern caller module");
-    let acall = table.intern("acall").expect("intern acall");
+) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let caller_name = if tail { "slot_tail_amod" } else { "slot_amod" };
+    let (image, [amod, acall, bmod, bval]) =
+        portable_atom_image([caller_name, "acall", "slot_bmod", "bval"]);
     let dest = ExtFunc {
-        module: bmod.clone(),
-        function: bval.clone(),
+        module: bmod,
+        function: bval,
         arity: 0,
         bif_slot: None,
     };
     let mut instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: amod.clone(),
-            function: acall.clone(),
+            module: amod,
+            function: acall,
             arity: 0,
         },
         Instruction::Label { n: 2 },
@@ -117,15 +121,18 @@ fn caller_module(
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
-        amod.clone(),
+        image,
+        amod,
         vec![FunctionIr {
-            name: acall.clone(),
+            name: acall,
             arity: 0,
             entry: Label(2),
         }],
         instrs,
         offsets,
     );
+    let module = activate(module);
+    let acall = activated_atom(&module, acall);
     (module, acall)
 }
 
@@ -133,7 +140,7 @@ fn caller_module(
 fn run(
     code_ptr: *const u8,
     name: &AtomIndex,
-    module: &DreamModule,
+    module: &Arc<ActivatedExecutionModule>,
     bif: &Arc<BifTable>,
 ) -> dreamvm_interp::LeafJitOutcome {
     let mut x = vec![Term::nil(); 1024];
@@ -143,7 +150,6 @@ fn run(
         name.clone(),
         0,
         module,
-        None,
         &mut x,
         bif,
         &mut fcalls,
@@ -176,18 +182,17 @@ fn uncompiled_callee_routes_through_trampoline_then_upgrades_in_place() {
     let _hits_guard = TRAMPOLINE_COUNTER_LOCK.lock().unwrap();
     for tail in [true, false] {
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
-        let table = AtomTable::default();
         let bif = Arc::new(BifTable::new());
         let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
         let mut dispatch = DispatchTable::default();
 
-        let (bmod_ir, bmod, bval) = callee_module(&table, 42);
-        let key = (bmod.clone(), bval.clone(), 0);
+        let (bmod_ir, bmod, bval) = callee_module(42);
+        let key = (bmod.atom().clone(), bval.atom().clone(), 0);
 
         // Compile the CALLER FIRST -- the callee is completely unknown (empty
         // ext view). Slot mode must ADMIT (pre-A0 this deferred and the caller
         // stayed interpreted).
-        let (amod, acall) = caller_module(&table, &bmod, &bval, tail);
+        let (amod, acall) = caller_module(&bmod, &bval, tail);
         let a_compiled = compiler
             .compile_function_with_ext(
                 &amod,
@@ -251,13 +256,12 @@ fn uncompiled_callee_routes_through_trampoline_then_upgrades_in_place() {
 fn retire_returns_slot_to_trampoline() {
     let _hits_guard = TRAMPOLINE_COUNTER_LOCK.lock().unwrap();
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
-    let table = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
     let mut cache = JitCache::new();
 
-    let (bmod_ir, bmod, bval) = callee_module(&table, 42);
-    let key = (bmod.clone(), bval.clone(), 0);
+    let (bmod_ir, bmod, bval) = callee_module(42);
+    let key = (bmod.atom().clone(), bval.atom().clone(), 0);
     run_or_interpret(
         &mut cache,
         &mut compiler,
@@ -269,7 +273,7 @@ fn retire_returns_slot_to_trampoline() {
     )
     .expect("compile and run slot_bmod:bval/0");
     let b_code_ptr = cache
-        .get_compiled(&bmod_ir, &bval, 0)
+        .get_compiled(bmod_ir.module(), &bval, 0)
         .expect("callee cached")
         .code_ptr;
     let mut ext_view = ExtView::new();
@@ -278,7 +282,7 @@ fn retire_returns_slot_to_trampoline() {
         dreamvm_jit_cranelift::ExtTargetView::new(true).with_code_ptr(b_code_ptr),
     );
 
-    let (amod, acall) = caller_module(&table, &bmod, &bval, true);
+    let (amod, acall) = caller_module(&bmod, &bval, true);
     let a_compiled = compiler
         .compile_function_with_ext(
             &amod,
@@ -298,7 +302,7 @@ fn retire_returns_slot_to_trampoline() {
     // Demote the callee through the production path. The slot must return to
     // the trampoline in the same step (and the graveyard keeps the retired
     // entry's literals alive for any still-running caller).
-    cache.retire(&bmod_ir, &bval, 0);
+    cache.retire(bmod_ir.module(), &bval, 0);
     let slot = cache
         .dispatch
         .get(&key)
@@ -322,19 +326,18 @@ fn retire_returns_slot_to_trampoline() {
 #[test]
 fn epoch_move_resets_slots_and_new_generation_install_selects_new_code() {
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
-    let table = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
     let mut cache = JitCache::new();
 
     // Generation 0: callee v1 (returns 42), caller compiled + slot seeded.
-    let (bmod_v1, bmod, bval) = callee_module(&table, 42);
-    let key = (bmod.clone(), bval.clone(), 0);
+    let (bmod_v1, bmod, bval) = callee_module(42);
+    let key = (bmod.atom().clone(), bval.atom().clone(), 0);
     let gen0 = epoch.load();
     let b_v1 = compiler
         .compile_function(&bmod_v1, bval.clone(), 0)
         .expect("compile callee v1");
-    let (amod, acall) = caller_module(&table, &bmod, &bval, true);
+    let (amod, acall) = caller_module(&bmod, &bval, true);
     let a_v1 = compiler
         .compile_function_with_ext(
             &amod,
@@ -374,7 +377,7 @@ fn epoch_move_resets_slots_and_new_generation_install_selects_new_code() {
     // Generation 1: callee v2 (returns 43) compiles and installs; a caller
     // recompiled at the new generation selects the NEW code through the SAME
     // persistent slot allocation.
-    let (bmod_v2, _, _) = callee_module(&table, 43);
+    let (bmod_v2, _, _) = callee_module(43);
     let b_v2 = compiler
         .compile_function(&bmod_v2, bval.clone(), 0)
         .expect("compile callee v2");

@@ -1,4 +1,4 @@
-use dreamvm_ir::{BsFieldFlags, BsMatchCommand, Register};
+use dreamvm_ir::{BsFieldFlags, BsMatchCommand, DreamModule, ModuleValue, Register};
 use dreamvm_native_code::{ArtifactManifestError, ArtifactMaterial, ArtifactMaterialKind};
 use dreamvm_term::Term;
 
@@ -27,6 +27,8 @@ pub(crate) enum ArtifactMaterialEncodingError {
     MaterialReferenceOutOfRange { ordinal: usize },
     #[error("operand encoding literal reference ordinal {ordinal} does not name a literal")]
     InvalidLiteralReference { ordinal: usize },
+    #[error("module value coordinate does not belong to the serialized module image")]
+    ForeignModuleValueCoordinate,
 }
 
 /// One decoded operand from a static artifact material table.
@@ -49,6 +51,26 @@ pub enum DecodedArtifactMaterial {
     OperandEncoding(Vec<DecodedArtifactOperand>),
     /// Typed bit-syntax match commands.
     BitSyntaxCommands(Vec<BsMatchCommand>),
+    /// One exact ordinal in the owning module's portable term image.
+    ModuleValueCoordinate(u32),
+    /// Portable module values and their exact BEAM labels.
+    ModuleSelectCases(Vec<(DecodedArtifactModuleValue, u32)>),
+}
+
+/// One portable module value decoded from a static artifact.
+///
+/// Atom and compound coordinates remain private image ordinals until the
+/// static catalog binds them through the exact activated module generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodedArtifactModuleValue {
+    /// A resident small integer.
+    Small(i64),
+    /// Ordinal in the owning module's portable atom image.
+    Atom(u32),
+    /// The empty list.
+    Nil,
+    /// Ordinal in the owning module's portable term image.
+    Image(u32),
 }
 
 /// Why a retained static artifact material cannot be decoded.
@@ -137,6 +159,9 @@ pub enum StaticArtifactMaterialDecodeError {
     /// A register tag is neither X nor Y.
     #[error("unknown static artifact register tag {0}")]
     UnknownRegisterTag(u8),
+    /// A module-value tag is outside the versioned inventory.
+    #[error("unknown static artifact module-value tag {0}")]
+    UnknownModuleValueTag(u8),
     /// Complete records were followed by unconsumed payload bytes.
     #[error("static artifact {kind:?} payload has {trailing} trailing bytes")]
     TrailingPayload {
@@ -225,8 +250,40 @@ pub fn decode_static_artifact_material(
             decoder.finish(expected.kind())?;
             DecodedArtifactMaterial::BitSyntaxCommands(commands)
         }
+        ArtifactMaterialKind::ModuleValueCoordinate => {
+            let ordinal = decoder.u32()?;
+            decoder.finish(expected.kind())?;
+            DecodedArtifactMaterial::ModuleValueCoordinate(ordinal)
+        }
+        ArtifactMaterialKind::ModuleSelectCases => {
+            let count = decoder.u32()?;
+            let mut cases = Vec::new();
+            for _ in 0..count {
+                let value = decode_module_value(&mut decoder)?;
+                let label = decoder.u32()?;
+                cases.push((value, label));
+            }
+            decoder.finish(expected.kind())?;
+            DecodedArtifactMaterial::ModuleSelectCases(cases)
+        }
     };
     Ok(decoded)
+}
+
+fn decode_module_value(
+    decoder: &mut MaterialDecoder<'_>,
+) -> Result<DecodedArtifactModuleValue, StaticArtifactMaterialDecodeError> {
+    Ok(match decoder.u8()? {
+        1 => DecodedArtifactModuleValue::Small(decoder.i64()?),
+        2 => DecodedArtifactModuleValue::Atom(decoder.u32()?),
+        3 => DecodedArtifactModuleValue::Nil,
+        4 => DecodedArtifactModuleValue::Image(decoder.u32()?),
+        tag => {
+            return Err(StaticArtifactMaterialDecodeError::UnknownModuleValueTag(
+                tag,
+            ));
+        }
+    })
 }
 
 fn decode_envelope(
@@ -489,6 +546,43 @@ impl SerializedArtifactMaterial {
         Ok(Self::from_payload(kind, &payload))
     }
 
+    pub(crate) fn module_value_coordinate(
+        module: &DreamModule,
+        value: ModuleValue,
+    ) -> Result<Self, ArtifactMaterialEncodingError> {
+        let kind = ArtifactMaterialKind::ModuleValueCoordinate;
+        let ModuleValue::Image(index) = value else {
+            return Err(ArtifactMaterialEncodingError::ForeignModuleValueCoordinate);
+        };
+        let ordinal = module
+            .literal_image
+            .indices()
+            .position(|candidate| candidate == index)
+            .and_then(|ordinal| u32::try_from(ordinal).ok())
+            .ok_or(ArtifactMaterialEncodingError::ForeignModuleValueCoordinate)?;
+        Ok(Self::from_payload(kind, &ordinal.to_le_bytes()))
+    }
+
+    pub(crate) fn module_select_cases(
+        module: &DreamModule,
+        cases: &[(ModuleValue, u32)],
+    ) -> Result<Self, ArtifactMaterialEncodingError> {
+        let kind = ArtifactMaterialKind::ModuleSelectCases;
+        let count = u32::try_from(cases.len()).map_err(|_| {
+            ArtifactMaterialEncodingError::TooManyElements {
+                kind,
+                count: cases.len(),
+            }
+        })?;
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&count.to_le_bytes());
+        for (value, label) in cases {
+            encode_module_value(module, *value, &mut payload)?;
+            payload.extend_from_slice(&label.to_le_bytes());
+        }
+        Ok(Self::from_payload(kind, &payload))
+    }
+
     pub(crate) fn operand_encoding(
         operands: &[MaterialOperand],
     ) -> Result<Self, ArtifactMaterialEncodingError> {
@@ -632,6 +726,41 @@ impl SerializedArtifactMaterial {
     }
 }
 
+fn encode_module_value(
+    module: &DreamModule,
+    value: ModuleValue,
+    payload: &mut Vec<u8>,
+) -> Result<(), ArtifactMaterialEncodingError> {
+    match value {
+        ModuleValue::Small(value) => {
+            payload.push(1);
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        ModuleValue::Atom(index) => {
+            let ordinal = module
+                .atom_image
+                .indices()
+                .position(|candidate| candidate == index)
+                .and_then(|ordinal| u32::try_from(ordinal).ok())
+                .ok_or(ArtifactMaterialEncodingError::ForeignModuleValueCoordinate)?;
+            payload.push(2);
+            payload.extend_from_slice(&ordinal.to_le_bytes());
+        }
+        ModuleValue::Nil => payload.push(3),
+        ModuleValue::Image(index) => {
+            let ordinal = module
+                .literal_image
+                .indices()
+                .position(|candidate| candidate == index)
+                .and_then(|ordinal| u32::try_from(ordinal).ok())
+                .ok_or(ArtifactMaterialEncodingError::ForeignModuleValueCoordinate)?;
+            payload.push(4);
+            payload.extend_from_slice(&ordinal.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
 fn encode_bs_flags(flags: BsFieldFlags) -> u8 {
     u8::from(flags.little) | (u8::from(flags.signed) << 1) | (u8::from(flags.native) << 2)
 }
@@ -662,15 +791,20 @@ fn encode_term(
 
 #[cfg(test)]
 mod tests {
-    use dreamvm_ir::{BsFieldFlags, BsMatchCommand, Register};
-    use dreamvm_native_code::ArtifactMaterialKind;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_ir::{
+        BsFieldFlags, BsMatchCommand, DreamModule, LabelOffsets, ModuleValue,
+        PortableModuleAtomImage, Register, lower,
+    };
+    use dreamvm_loader::parse_beam;
+    use dreamvm_native_code::{ArtifactMaterial, ArtifactMaterialKind};
     use dreamvm_term::Term;
 
     use crate::context::{MaterialOperand, MaterializationStore};
 
     use super::{
-        DecodedArtifactMaterial, DecodedArtifactOperand, MATERIAL_ENCODING_VERSION,
-        MATERIAL_HEADER_LEN, MATERIAL_MAGIC, SerializedArtifactMaterial,
+        DecodedArtifactMaterial, DecodedArtifactModuleValue, DecodedArtifactOperand,
+        MATERIAL_ENCODING_VERSION, MATERIAL_HEADER_LEN, MATERIAL_MAGIC, SerializedArtifactMaterial,
         StaticArtifactMaterialDecodeError, decode_static_artifact_material,
     };
 
@@ -680,6 +814,21 @@ mod tests {
             .expect("canonical field width");
         *cursor += N;
         value
+    }
+
+    fn empty_module() -> DreamModule {
+        let identity: erly_symbols::Atom = "artifact_material".parse().expect("module atom");
+        let atoms = PortableModuleAtomImage::deduplicated([identity.clone()])
+            .expect("one module atom image");
+        let module = atoms.locus_of(&identity).expect("module atom locus");
+        DreamModule::with_defaults(atoms, module, Vec::new(), Vec::new(), LabelOffsets::new())
+    }
+
+    fn fixture_module(name: &str) -> DreamModule {
+        let bif_table = BifTable::new();
+        let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("committed fixture must parse");
+        lower(&repr, &bif_table).expect("committed fixture must lower")
     }
 
     fn take_u8(bytes: &[u8], cursor: &mut usize) -> u8 {
@@ -782,6 +931,86 @@ mod tests {
     }
 
     #[test]
+    fn portable_module_coordinates_round_trip_without_value_snapshots() {
+        let module = fixture_module("bignum_literal");
+        let image = module
+            .literal_image
+            .indices()
+            .next()
+            .expect("bignum fixture has one compound image value");
+        let atom = module.name;
+
+        let coordinate =
+            SerializedArtifactMaterial::module_value_coordinate(&module, ModuleValue::Image(image))
+                .expect("exact module coordinate serializes");
+        assert_eq!(
+            decode_static_artifact_material(coordinate.identity(), coordinate.bytes())
+                .expect("coordinate material decodes"),
+            DecodedArtifactMaterial::ModuleValueCoordinate(0)
+        );
+
+        let cases = SerializedArtifactMaterial::module_select_cases(
+            &module,
+            &[
+                (ModuleValue::Small(-7), 11),
+                (ModuleValue::Atom(atom), 13),
+                (ModuleValue::Nil, 17),
+                (ModuleValue::Image(image), 19),
+            ],
+        )
+        .expect("portable module cases serialize");
+        assert_eq!(
+            decode_static_artifact_material(cases.identity(), cases.bytes())
+                .expect("portable module cases decode"),
+            DecodedArtifactMaterial::ModuleSelectCases(vec![
+                (DecodedArtifactModuleValue::Small(-7), 11),
+                (DecodedArtifactModuleValue::Atom(0), 13),
+                (DecodedArtifactModuleValue::Nil, 17),
+                (DecodedArtifactModuleValue::Image(0), 19),
+            ])
+        );
+    }
+
+    #[test]
+    fn portable_module_material_rejects_foreign_and_unknown_coordinates() {
+        let module = fixture_module("bignum_literal");
+        let foreign_module = fixture_module("bignum_literal");
+        let foreign = foreign_module
+            .literal_image
+            .indices()
+            .next()
+            .expect("foreign fixture has one compound image value");
+        assert!(matches!(
+            SerializedArtifactMaterial::module_value_coordinate(
+                &module,
+                ModuleValue::Image(foreign)
+            ),
+            Err(super::ArtifactMaterialEncodingError::ForeignModuleValueCoordinate)
+        ));
+
+        let image = module
+            .literal_image
+            .indices()
+            .next()
+            .expect("bignum fixture has one compound image value");
+        let material = SerializedArtifactMaterial::module_select_cases(
+            &module,
+            &[(ModuleValue::Image(image), 23)],
+        )
+        .expect("valid module case serializes");
+        let mut malformed = material.bytes().to_vec();
+        malformed[MATERIAL_HEADER_LEN + 4] = u8::MAX;
+        let expected =
+            ArtifactMaterial::from_bytes(ArtifactMaterialKind::ModuleSelectCases, &malformed);
+        assert!(matches!(
+            decode_static_artifact_material(expected, &malformed),
+            Err(StaticArtifactMaterialDecodeError::UnknownModuleValueTag(
+                u8::MAX
+            ))
+        ));
+    }
+
+    #[test]
     fn operand_encoding_preserves_immediates_and_literal_ordinals() {
         let mut store = MaterializationStore::default();
         let literal = store.pin_literal(Term::from(99_i64));
@@ -790,7 +1019,7 @@ mod tests {
             MaterialOperand::literal(literal),
         ]);
         let materials = store
-            .serialize_artifact_materials()
+            .serialize_artifact_materials(&empty_module())
             .expect("valid operand material references");
         let material = &materials[1];
         let bytes = material.bytes();
@@ -827,7 +1056,7 @@ mod tests {
         store.pin_encodings(vec![MaterialOperand::literal(cases)]);
 
         assert!(matches!(
-            store.serialize_artifact_materials(),
+            store.serialize_artifact_materials(&empty_module()),
             Err((
                 1,
                 super::ArtifactMaterialEncodingError::InvalidLiteralReference { ordinal: 0 }

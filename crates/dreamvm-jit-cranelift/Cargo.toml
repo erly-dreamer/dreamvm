@@ -9,6 +9,7 @@ description = "Cranelift-backed baseline JIT compiler for DREAM"
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
@@ -22,6 +23,7 @@ dreamvm-loader = { path = "../dreamvm-loader" }
 # panic the JIT is about to convert to a typed error + interpreter fall-back).
 # Layer 5 (downward from this layer-8 crate).
 dreamvm-resources = { path = "../dreamvm-resources" }
+erly-symbols = { workspace = true }
 cranelift-codegen = { workspace = true }
 cranelift-frontend = { workspace = true }
 cranelift-module = { workspace = true }
@@ -52,7 +54,6 @@ loom = { workspace = true, optional = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-erly-symbols = { workspace = true }
 criterion = { workspace = true }
 tempfile = { workspace = true }
 

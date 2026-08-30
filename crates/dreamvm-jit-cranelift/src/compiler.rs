@@ -121,6 +121,7 @@ use dreamvm_native_code::{
 use smallvec::SmallVec;
 
 use dreamvm_bif_erlang::{BifTable, IntFastOp};
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_interp::{CostModel, InterpError, NativeRecursionSite, StandardCost, call_function};
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_interp::{
@@ -130,8 +131,8 @@ use dreamvm_interp::{
 #[cfg(feature = "test-observability")]
 use dreamvm_ir::CompilerExecutionIr;
 use dreamvm_ir::{
-    BsMatchCommand, BsStartMode, DreamModule, FunctionIr, Instruction, Label, ModuleValue, Operand,
-    OperandRole, Register, TypeFactKind,
+    BsMatchCommand, BsStartMode, DreamModule, FunctionIr, Instruction, Label, ModuleAtomIndex,
+    ModuleValue, Operand, OperandRole, Register, TypeFactKind,
 };
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_term::LegacyOwningTermAbi;
@@ -139,6 +140,7 @@ use dreamvm_term::fixnum::{
     FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT,
 };
 use dreamvm_term::{AtomIndex, Term};
+use erly_symbols::Atom;
 
 use crate::artifact_material::{ArtifactMaterialEncodingError, SerializedArtifactMaterial};
 #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
@@ -154,12 +156,12 @@ use crate::code_observation::{
 use crate::context::{
     CODE_CTX_LOCAL_CONTEXTS_OFFSET, CODE_CTX_MATERIALS_OFFSET, CODE_CTX_RUNTIME_OFFSET,
     CODE_CTX_SLOTS_OFFSET, CodeBinding, CodeBindingSpec, LocalContextBinding,
-    MATERIAL_LITERAL_FLAG, MaterialOperand, MaterialRef, MaterializationStore,
-    PublishedNativeTarget, RUNTIME_CTX_EPOCH_OFFSET, RUNTIME_CTX_HELPERS_OFFSET, register_binding,
-    unregister_binding,
+    MATERIAL_LITERAL_FLAG, MaterialBindingError, MaterialOperand, MaterialRef,
+    MaterializationStore, PublishedNativeTarget, RUNTIME_CTX_EPOCH_OFFSET,
+    RUNTIME_CTX_HELPERS_OFFSET, register_binding, unregister_binding,
 };
 #[cfg(feature = "unsafe-jit")]
-use crate::context::{JitCodeCtx, registered_code_ctx};
+use crate::context::{JitCodeCtx, registered_code_ctx_for_owner};
 #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
 use crate::dispatch::dispatch_trampoline_generation;
 use crate::dispatch::{
@@ -205,6 +207,15 @@ pub enum JitError {
         /// Opcode variant name.
         name: &'static str,
     },
+
+    /// A portable atom coordinate does not belong to the module being
+    /// compiled.
+    #[error("foreign module atom coordinate reached JIT compilation")]
+    ForeignAtomLocus,
+
+    /// Portable material could not bind through the exact activated owner.
+    #[error(transparent)]
+    MaterialBinding(#[from] MaterialBindingError),
 
     /// Cranelift module error.
     #[error("cranelift module error: {0}")]
@@ -286,6 +297,9 @@ fn finish_compile_observation(
         Ok(_) => CompileOutcome::Succeeded,
         Err(JitError::UnsupportedOpcode { .. }) => CompileOutcome::Unsupported,
         Err(JitError::FunctionNotFound { .. }) => CompileOutcome::MissingFunction,
+        Err(JitError::ForeignAtomLocus | JitError::MaterialBinding(_)) => {
+            CompileOutcome::BindingFailure
+        }
         Err(JitError::DiagnosticCapture { .. }) => CompileOutcome::DiagnosticFailure,
         Err(
             JitError::Module(_)
@@ -359,16 +373,16 @@ impl NativeDiagnosticBatch {
     /// # Errors
     ///
     /// Returns [`JitCurrentNativeObservationError`] when `execution` does not
-    /// bind to `module`, names a different function, or this batch retained no
-    /// selected definition.
+    /// bind to the exact activated owner's module, names a different function,
+    /// or this batch retained no selected definition.
     #[cfg(feature = "test-observability")]
     pub fn current_native_observation_packet(
         &self,
-        module: &DreamModule,
+        owner: &ActivatedExecutionModule,
         execution: &CompilerExecutionIr,
     ) -> Result<JitCurrentNativeObservationPacket, JitCurrentNativeObservationError> {
         build_current_native_packet(
-            module,
+            owner,
             execution,
             self.selected,
             &self.current_native_definitions,
@@ -737,8 +751,11 @@ type FinishedDiagnosticCapture = NativeDiagnosticRecord;
 
 fn diagnostic_navigation(module: &DreamModule, func_ir: &FunctionIr) -> Vec<NativeDiagnosticMfa> {
     vec![NativeDiagnosticMfa::new(
-        module.name.atom().as_str(),
-        func_ir.name.atom().as_str(),
+        module.module_name().as_str(),
+        module
+            .atom(func_ir.name)
+            .expect("a diagnostic function belongs to its module image")
+            .as_str(),
         func_ir.arity,
         func_ir.entry.0,
     )]
@@ -1069,7 +1086,7 @@ pub struct CompiledFunction {
     /// can emit a native call to this function.
     pub func_id: FuncId,
     /// Name of the compiled function.
-    pub name: AtomIndex,
+    pub name: Atom,
     /// Arity of the compiled function.
     pub arity: u32,
     /// Native-call callees compiled as part of this function's region tree,
@@ -1096,7 +1113,7 @@ pub struct CompiledFunction {
     /// the single-key demotion path). The hook keys the SCC's deopt backstop
     /// on the entry (`scc_group[0]`) and demotes the whole set together: a
     /// compiled member must never native-call a demoted member's stale code.
-    pub scc_group: Vec<(AtomIndex, u32)>,
+    pub scc_group: Vec<(Atom, u32)>,
     /// True when this function natively lowered one or more cross-module
     /// `CallExt`/`CallExtOnly` sites. A cross-module caller must always hand a
     /// deopt back to the live interpreter so `CallExt` re-resolves against the
@@ -1133,6 +1150,8 @@ pub struct CompiledFunction {
     pub native_recursion_sites: Arc<[NativeRecursionSite]>,
     /// Immutable runtime/code binding passed beside the native frame.
     code_binding: Arc<CodeBinding>,
+    /// Exact activated generation whose coordinates were bound into this code.
+    activation_owner: Arc<ActivatedExecutionModule>,
     /// Stable immutable publication descriptor for this entry and its exact
     /// code binding. Present whenever native execution is enabled.
     native_target: Option<Arc<PublishedNativeTarget>>,
@@ -1200,7 +1219,12 @@ fn build_native_target(
 fn publish_compiled(mut compiled: CompiledFunction) -> CompiledFunction {
     compiled.native_target = build_native_target(compiled.code_ptr, &compiled.code_binding);
     if let Some(target) = compiled.native_target.as_ref() {
-        register_binding(compiled.code_ptr, &compiled.code_binding, target);
+        register_binding(
+            compiled.code_ptr,
+            &compiled.code_binding,
+            target,
+            Arc::as_ptr(&compiled.activation_owner),
+        );
     }
     compiled
 }
@@ -1258,23 +1282,15 @@ impl RuntimeModuleIdentity {
 /// MFA key would then let whichever body compiled first satisfy the other.
 /// Exact source/process-local generation identity closes that hole.
 ///
-/// `AtomIndex`'s `Eq` and `Hash` delegate to the wrapped `erly_symbols::Atom`
-/// (see `dreamvm_term::AtomIndex` -- its `PartialEq` / `Hash` impls compare
-/// and hash `self.atom`, not `self.packed`). Using `AtomIndex` directly in the
-/// key therefore gives correct deduplication across module reloads and
-/// differing generation/index values that represent the same atom name.
-///
-/// The original key was `(name.as_packed(), arity)`, which both dropped the
-/// module and compared raw u64 packed bits: two `AtomIndex` values wrapping
-/// the same atom but carrying different generation counters (e.g. after a
-/// reload) or different table indices (table-free `pack(a, 0, 0)` vs.
-/// intern-assigned `pack(a, N, G)`) would hash and compare differently,
-/// causing spurious cache misses or stale interpreter-only marks.
+/// Canonical atom identities deliberately omit VM packing. Runtime callers
+/// still enter with `AtomIndex`, while portable IR carries image-qualified
+/// `ModuleAtomIndex`; both project to the same canonical identity before a key
+/// is formed. No packed atom is fabricated to bridge those domains.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
-    module: AtomIndex,
+    module: Atom,
     generation: RuntimeModuleIdentity,
-    function: AtomIndex,
+    function: Atom,
     arity: u32,
 }
 
@@ -1285,25 +1301,70 @@ impl CacheKey {
 
     #[cfg(feature = "unsafe-jit")]
     fn is_for_module(&self, module: &DreamModule) -> bool {
-        self.module == module.name && self.generation == RuntimeModuleIdentity::of(module)
+        self.module == *module.module_name() && self.generation == RuntimeModuleIdentity::of(module)
     }
 }
 
 fn cache_key(module: &DreamModule, name: &AtomIndex, arity: u32) -> CacheKey {
+    cache_key_for_atom(module, name.atom(), arity)
+}
+
+fn cache_key_for_atom(module: &DreamModule, name: &Atom, arity: u32) -> CacheKey {
     CacheKey {
-        module: module.name.clone(),
+        module: module.module_name().clone(),
         generation: RuntimeModuleIdentity::of(module),
         function: name.clone(),
         arity,
     }
 }
 
+fn module_atom(module: &DreamModule, index: ModuleAtomIndex) -> Result<&Atom, JitError> {
+    module.atom(index).ok_or(JitError::ForeignAtomLocus)
+}
+
+fn function_locus(
+    module: &DreamModule,
+    name: &AtomIndex,
+    arity: u32,
+) -> Result<ModuleAtomIndex, JitError> {
+    module
+        .functions
+        .iter()
+        .find(|function| function.arity == arity && module.atom(function.name) == Some(name.atom()))
+        .map(|function| function.name)
+        .ok_or_else(|| JitError::FunctionNotFound {
+            name: name.clone(),
+            arity,
+        })
+}
+
 /// Current-code external dispatch remains an MFA resolution point. Unlike a
 /// local JIT cache entry, it does not represent an old frame's generation.
-type DispatchKey = (AtomIndex, AtomIndex, u32);
+type DispatchKey = (Atom, Atom, u32);
 
-fn dispatch_key(module: &AtomIndex, name: &AtomIndex, arity: u32) -> DispatchKey {
+fn dispatch_key(module: &Atom, name: &Atom, arity: u32) -> DispatchKey {
     (module.clone(), name.clone(), arity)
+}
+
+fn dispatch_key_for_ext(
+    module: &DreamModule,
+    dest: &dreamvm_ir::ExtFunc,
+) -> Result<DispatchKey, JitError> {
+    let target_module = module.atom(dest.module).ok_or(JitError::ForeignAtomLocus)?;
+    let target_function = module
+        .atom(dest.function)
+        .ok_or(JitError::ForeignAtomLocus)?;
+    Ok(dispatch_key(target_module, target_function, dest.arity))
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn current_module_by_canonical<'table>(
+    module_table: &'table HashMap<AtomIndex, Arc<ActivatedExecutionModule>>,
+    name: &Atom,
+) -> Option<&'table Arc<ActivatedExecutionModule>> {
+    module_table
+        .iter()
+        .find_map(|(candidate, module)| (candidate.atom() == name).then_some(module))
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -1318,9 +1379,8 @@ fn cache_key_is_current(
         // process without a module table fails closed instead of guessing.
         return !live_process;
     };
-    module_table
-        .get(&key.module)
-        .is_some_and(|module| key.is_for_module(module))
+    current_module_by_canonical(module_table, &key.module)
+        .is_some_and(|module| key.is_for_module(module.module()))
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -1332,7 +1392,10 @@ fn module_is_current(
     let Some(module_table) = ctx.and_then(|ctx| ctx.module_table.as_ref()) else {
         return !live_process;
     };
-    static_module_matches_current(module, module_table.get(&module.name).map(Arc::as_ref))
+    static_module_matches_current(
+        module,
+        current_module_by_canonical(module_table, module.module_name()).map(|owner| owner.module()),
+    )
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -1349,8 +1412,8 @@ fn static_module_is_current(
 ) -> bool {
     let current = ctx
         .and_then(|ctx| ctx.module_table.as_ref())
-        .and_then(|module_table| module_table.get(&module.name))
-        .map(Arc::as_ref);
+        .and_then(|module_table| current_module_by_canonical(module_table, module.module_name()))
+        .map(|owner| owner.module());
     static_module_matches_current(module, current)
 }
 
@@ -1839,33 +1902,35 @@ impl JitCompiler {
         }
     }
 
-    /// Compile one function by name from `module` (no cross-module context).
+    /// Compile one function by name through its exact activated owner.
     ///
-    /// The public entry keeps its stable signature; cross-module `CallExt`
-    /// lowering is only reachable via [`Self::compile_function_with_ext`]
-    /// with an ext view from the hook's cache. With an empty view, a
-    /// `CallExt` stays unsupported (interpreter-only), which is what every
-    /// standalone and test caller wants.
+    /// Cross-module `CallExt` lowering is only reachable via
+    /// [`Self::compile_function_with_ext`] with an ext view from the hook's
+    /// cache. With an empty view, a `CallExt` stays unsupported
+    /// (interpreter-only), which is what every standalone and test caller
+    /// wants. Portable atom and material coordinates bind through `owner`
+    /// before any code binding is published.
     ///
     /// # Errors
     ///
     /// Returns [`JitError::FunctionNotFound`] when the function is absent,
-    /// [`JitError::UnsupportedOpcode`] when any instruction in the region
-    /// cannot be lowered safely, [`JitError::FinalizePanicked`] when
-    /// Cranelift's relocation pass panics (also poisons the compiler), or
-    /// [`JitError::CompilerPoisoned`] once a prior finalize panic poisoned
-    /// this compiler.
+    /// [`JitError::ForeignAtomLocus`] or [`JitError::MaterialBinding`] when a
+    /// portable coordinate cannot bind through `owner`,
+    /// [`JitError::UnsupportedOpcode`] when an instruction cannot be lowered
+    /// safely, [`JitError::FinalizePanicked`] when Cranelift's relocation pass
+    /// panics (also poisoning the compiler), or [`JitError::CompilerPoisoned`]
+    /// once a prior finalize panic poisoned this compiler.
     pub fn compile_function(
         &mut self,
-        module: &DreamModule,
+        owner: &Arc<ActivatedExecutionModule>,
         name: AtomIndex,
         arity: u32,
     ) -> Result<CompiledFunction, JitError> {
+        let module = owner.module();
         #[cfg(feature = "test-observability")]
-        let mut observation = self
-            .code_observation
-            .as_ref()
-            .map(|observer| observer.begin_compile(module, &name, arity, CompileKind::Leaf));
+        let mut observation = self.code_observation.as_ref().map(|observer| {
+            observer.begin_compile(owner.as_ref(), &name, arity, CompileKind::Leaf)
+        });
         if self.poisoned {
             let result = Err(JitError::CompilerPoisoned);
             #[cfg(feature = "test-observability")]
@@ -1875,15 +1940,17 @@ impl JitCompiler {
         // No epoch -> the ext-caller path is never taken, so the scratch
         // dispatch table is never populated.
         let mut scratch_dispatch = DispatchTable::default();
-        let result = match self.compile_function_with_ext_inner(
-            module,
-            name,
-            arity,
-            &ExtView::new(),
-            None,
-            &mut scratch_dispatch,
-            None,
-        ) {
+        let result = match function_locus(module, &name, arity).and_then(|name| {
+            self.compile_function_with_ext_inner(
+                owner,
+                name,
+                arity,
+                &ExtView::new(),
+                None,
+                &mut scratch_dispatch,
+                None,
+            )
+        }) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
                 self.poisoned = true;
@@ -1906,24 +1973,21 @@ impl JitCompiler {
     ///
     /// The same set as [`Self::compile_function`], since the diagnostic
     /// collection rides the shared inner path rather than adding failure
-    /// modes of its own: [`JitError::FunctionNotFound`] when the function is
-    /// absent, [`JitError::UnsupportedOpcode`] when an instruction cannot be
-    /// lowered safely, [`JitError::FinalizePanicked`] when Cranelift's
-    /// relocation pass panics (which also poisons the compiler), and
-    /// [`JitError::CompilerPoisoned`] once a prior finalize panic has poisoned
-    /// it. A diagnostic that cannot be recorded does not fail the compile.
+    /// modes of its own. A diagnostic that cannot be recorded does not fail
+    /// the compile. See [`Self::compile_function`] for identity, material,
+    /// lowering, finalization, and poisoned-compiler failures.
     pub fn compile_function_with_diagnostics(
         &mut self,
-        module: &DreamModule,
+        owner: &Arc<ActivatedExecutionModule>,
         name: AtomIndex,
         arity: u32,
         diagnostics: &mut NativeDiagnosticBatch,
     ) -> Result<CompiledFunction, JitError> {
+        let module = owner.module();
         #[cfg(feature = "test-observability")]
-        let mut observation = self
-            .code_observation
-            .as_ref()
-            .map(|observer| observer.begin_compile(module, &name, arity, CompileKind::Diagnostic));
+        let mut observation = self.code_observation.as_ref().map(|observer| {
+            observer.begin_compile(owner.as_ref(), &name, arity, CompileKind::Diagnostic)
+        });
         if self.poisoned {
             let result = Err(JitError::CompilerPoisoned);
             #[cfg(feature = "test-observability")]
@@ -1931,15 +1995,17 @@ impl JitCompiler {
             return result;
         }
         let mut scratch_dispatch = DispatchTable::default();
-        let result = match self.compile_function_with_ext_inner(
-            module,
-            name,
-            arity,
-            &ExtView::new(),
-            None,
-            &mut scratch_dispatch,
-            Some(diagnostics),
-        ) {
+        let result = match function_locus(module, &name, arity).and_then(|name| {
+            self.compile_function_with_ext_inner(
+                owner,
+                name,
+                arity,
+                &ExtView::new(),
+                None,
+                &mut scratch_dispatch,
+                Some(diagnostics),
+            )
+        }) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
                 self.poisoned = true;
@@ -1964,7 +2030,7 @@ impl JitCompiler {
     /// capture errors as [`Self::compile_function_with_diagnostics`].
     pub fn compile_function_with_ext_diagnostics(
         &mut self,
-        module: &DreamModule,
+        owner: &Arc<ActivatedExecutionModule>,
         name: AtomIndex,
         arity: u32,
         ext_view: &ExtView,
@@ -1972,26 +2038,28 @@ impl JitCompiler {
         dispatch: &mut DispatchTable,
         diagnostics: &mut NativeDiagnosticBatch,
     ) -> Result<CompiledFunction, JitError> {
+        let module = owner.module();
         #[cfg(feature = "test-observability")]
-        let mut observation = self
-            .code_observation
-            .as_ref()
-            .map(|observer| observer.begin_compile(module, &name, arity, CompileKind::Diagnostic));
+        let mut observation = self.code_observation.as_ref().map(|observer| {
+            observer.begin_compile(owner.as_ref(), &name, arity, CompileKind::Diagnostic)
+        });
         if self.poisoned {
             let result = Err(JitError::CompilerPoisoned);
             #[cfg(feature = "test-observability")]
             finish_compile_observation(&mut observation, &result);
             return result;
         }
-        let result = match self.compile_function_with_ext_inner(
-            module,
-            name,
-            arity,
-            ext_view,
-            Some(code_load_epoch),
-            dispatch,
-            Some(diagnostics),
-        ) {
+        let result = match function_locus(module, &name, arity).and_then(|name| {
+            self.compile_function_with_ext_inner(
+                owner,
+                name,
+                arity,
+                ext_view,
+                Some(code_load_epoch),
+                dispatch,
+                Some(diagnostics),
+            )
+        }) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
                 self.poisoned = true;
@@ -2027,33 +2095,35 @@ impl JitCompiler {
     /// See [`Self::compile_function`] for the error cases.
     pub fn compile_function_with_ext(
         &mut self,
-        module: &DreamModule,
+        owner: &Arc<ActivatedExecutionModule>,
         name: AtomIndex,
         arity: u32,
         ext_view: &ExtView,
         code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
         dispatch: &mut DispatchTable,
     ) -> Result<CompiledFunction, JitError> {
+        let module = owner.module();
         #[cfg(feature = "test-observability")]
-        let mut observation = self
-            .code_observation
-            .as_ref()
-            .map(|observer| observer.begin_compile(module, &name, arity, CompileKind::Leaf));
+        let mut observation = self.code_observation.as_ref().map(|observer| {
+            observer.begin_compile(owner.as_ref(), &name, arity, CompileKind::Leaf)
+        });
         if self.poisoned {
             let result = Err(JitError::CompilerPoisoned);
             #[cfg(feature = "test-observability")]
             finish_compile_observation(&mut observation, &result);
             return result;
         }
-        let result = match self.compile_function_with_ext_inner(
-            module,
-            name,
-            arity,
-            ext_view,
-            Some(code_load_epoch),
-            dispatch,
-            None,
-        ) {
+        let result = match function_locus(module, &name, arity).and_then(|name| {
+            self.compile_function_with_ext_inner(
+                owner,
+                name,
+                arity,
+                ext_view,
+                Some(code_load_epoch),
+                dispatch,
+                None,
+            )
+        }) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
                 // The shared JITModule may now be in an inconsistent state.
@@ -2084,22 +2154,24 @@ impl JitCompiler {
     /// See [`Self::compile_function`] for the error cases.
     pub fn compile_process_function(
         &mut self,
-        module: &DreamModule,
+        owner: &Arc<ActivatedExecutionModule>,
         name: AtomIndex,
         arity: u32,
     ) -> Result<CompiledFunction, JitError> {
+        let module = owner.module();
         #[cfg(feature = "test-observability")]
-        let mut observation = self
-            .code_observation
-            .as_ref()
-            .map(|observer| observer.begin_compile(module, &name, arity, CompileKind::Process));
+        let mut observation = self.code_observation.as_ref().map(|observer| {
+            observer.begin_compile(owner.as_ref(), &name, arity, CompileKind::Process)
+        });
         if self.poisoned {
             let result = Err(JitError::CompilerPoisoned);
             #[cfg(feature = "test-observability")]
             finish_compile_observation(&mut observation, &result);
             return result;
         }
-        let result = match self.compile_process_function_inner(module, name, arity) {
+        let result = match function_locus(module, &name, arity)
+            .and_then(|name| self.compile_process_function_inner(owner, name, arity))
+        {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
                 self.poisoned = true;
@@ -2114,24 +2186,23 @@ impl JitCompiler {
 
     fn compile_process_function_inner(
         &mut self,
-        module: &DreamModule,
-        name: AtomIndex,
+        owner: &Arc<ActivatedExecutionModule>,
+        name: ModuleAtomIndex,
         arity: u32,
     ) -> Result<CompiledFunction, JitError> {
+        let module = owner.module();
         let func_ir = module
             .functions
             .iter()
             .find(|f| f.name == name && f.arity == arity)
-            .ok_or_else(|| JitError::FunctionNotFound {
-                name: name.clone(),
-                arity,
-            })?
+            .ok_or(JitError::ForeignAtomLocus)?
             .clone();
         let (start_ip, end_ip) = function_instruction_range(module, &func_ir);
         let instrs = &module.instructions[start_ip..end_ip];
         let bif_table = Arc::clone(&self.bif_table);
         compile_process_one(
             &mut self.jit_module,
+            owner,
             module,
             &func_ir,
             start_ip,
@@ -2142,22 +2213,20 @@ impl JitCompiler {
 
     fn compile_function_with_ext_inner(
         &mut self,
-        module: &DreamModule,
-        name: AtomIndex,
+        owner: &Arc<ActivatedExecutionModule>,
+        name: ModuleAtomIndex,
         arity: u32,
         ext_view: &ExtView,
         code_load_epoch: Option<&Arc<dreamvm_interp::CodeLoadEpoch>>,
         dispatch: &mut DispatchTable,
         mut diagnostics: Option<&mut NativeDiagnosticBatch>,
     ) -> Result<CompiledFunction, JitError> {
+        let module = owner.module();
         let func_ir = module
             .functions
             .iter()
             .find(|f| f.name == name && f.arity == arity)
-            .ok_or_else(|| JitError::FunctionNotFound {
-                name: name.clone(),
-                arity,
-            })?
+            .ok_or(JitError::ForeignAtomLocus)?
             .clone();
 
         let (start_ip, end_ip) = function_instruction_range(module, &func_ir);
@@ -2190,15 +2259,16 @@ impl JitCompiler {
             matches!(
                 i,
                 Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
-            ) && !is_static_append_call_ext(i)
-                && !is_never_returning_error_call(i)
-                && !static_counters_add_tail_window(instrs, index, self.bif_table.as_ref())
+            ) && !is_static_append_call_ext(module, i)
+                && !is_never_returning_error_call(module, i)
+                && !static_counters_add_tail_window(module, instrs, index, self.bif_table.as_ref())
                     .is_some_and(|window| {
                         window.tail_label == func_ir.entry.0 && window.tail_arity == func_ir.arity
                     })
         });
         if head_has_ext && let Some(code_load_epoch) = code_load_epoch {
             match plan_ext_caller(
+                module,
                 instrs,
                 ext_view,
                 self.bif_table.as_ref(),
@@ -2214,6 +2284,7 @@ impl JitCompiler {
                     // `ext_caller = true` tolerates the head-level cross-module sites
                     // in the inlinability pre-scan (they lower via `ext`, not inline).
                     let (native_map, owned_callees) = self.plan_local_natives(
+                        owner,
                         module,
                         &func_ir,
                         instrs,
@@ -2244,6 +2315,7 @@ impl JitCompiler {
                         });
                     let mut compiled = compile_one_ext(
                         &mut self.jit_module,
+                        owner,
                         module,
                         &func_ir,
                         instrs,
@@ -2266,7 +2338,13 @@ impl JitCompiler {
 
         if let Some(plan) = list_filter_rem_ne_zero_plan(&func_ir, instrs, self.bif_table.as_ref())
         {
-            return compile_list_filter_rem_ne_zero(&mut self.jit_module, module, &func_ir, plan);
+            return compile_list_filter_rem_ne_zero(
+                &mut self.jit_module,
+                owner,
+                module,
+                &func_ir,
+                plan,
+            );
         }
 
         // RECURSION MODE (Shape-1 non-tail recursion, self OR mutual). If the head
@@ -2287,10 +2365,11 @@ impl JitCompiler {
             // self-call). A pure self / mutual recursion has no call-outs and gets
             // `Some(empty)`.
             if let Some((call_out_map, mut call_out_callees)) =
-                self.plan_recursion_call_outs(module, &members, ext_view, code_load_epoch)?
+                self.plan_recursion_call_outs(owner, module, &members, ext_view, code_load_epoch)?
             {
                 let mut compiled = compile_scc(
                     &mut self.jit_module,
+                    owner,
                     module,
                     &members,
                     &call_out_map,
@@ -2313,6 +2392,7 @@ impl JitCompiler {
         let label_map: HashMap<u32, &FunctionIr> =
             module.functions.iter().map(|f| (f.entry.0, f)).collect();
         let (native_map, owned_callees) = self.plan_local_natives(
+            owner,
             module,
             &func_ir,
             instrs,
@@ -2342,6 +2422,7 @@ impl JitCompiler {
             });
         let mut compiled = compile_one(
             &mut self.jit_module,
+            owner,
             module,
             &func_ir,
             instrs,
@@ -2398,6 +2479,7 @@ impl JitCompiler {
     /// propagates -- the head then stays interpreter-only.
     fn plan_local_natives(
         &mut self,
+        owner: &Arc<ActivatedExecutionModule>,
         module: &DreamModule,
         func_ir: &FunctionIr,
         instrs: &[Instruction],
@@ -2411,7 +2493,7 @@ impl JitCompiler {
         let lowering_policy = NativeLoweringPolicy::jit();
 
         let fully_inlinable = {
-            let mut stack = vec![(func_ir.name.clone(), func_ir.arity)];
+            let mut stack = vec![(func_ir.name, func_ir.arity)];
             let mut budget = lowering_policy.inline_budget;
             let empty = HashSet::new();
             region_inlinable(
@@ -2466,8 +2548,8 @@ impl JitCompiler {
                 // dispatch table stays empty (no slot is ever minted here).
                 let mut local_scratch_dispatch = DispatchTable::default();
                 let compiled = self.compile_function_with_ext_inner(
-                    module,
-                    callee.name.clone(),
+                    owner,
+                    callee.name,
                     callee.arity,
                     ext_view,
                     code_load_epoch,
@@ -2510,6 +2592,7 @@ impl JitCompiler {
     /// mis-lowering a callee that could yield mid-recursion.
     fn plan_recursion_call_outs(
         &mut self,
+        owner: &Arc<ActivatedExecutionModule>,
         module: &DreamModule,
         members: &[SccMember],
         ext_view: &ExtView,
@@ -2582,8 +2665,8 @@ impl JitCompiler {
             // mints no dispatch slot -- a scratch table stays empty.
             let mut callout_scratch_dispatch = DispatchTable::default();
             let compiled = match self.compile_function_with_ext_inner(
-                module,
-                callee.name.clone(),
+                owner,
+                callee.name,
                 callee.arity,
                 ext_view,
                 code_load_epoch,
@@ -4734,8 +4817,13 @@ fn artifact_recipe_members(
         .into_iter()
         .map(|function| {
             let (start, end) = function_instruction_range(module, function);
-            let y_depth = recursion_admit(&module.instructions[start..end], &member_set, bif_table)
-                .map_err(|name| JitError::UnsupportedOpcode { name })?;
+            let y_depth = recursion_admit(
+                module,
+                &module.instructions[start..end],
+                &member_set,
+                bif_table,
+            )
+            .map_err(|name| JitError::UnsupportedOpcode { name })?;
             Ok(SccMember {
                 func_ir: function.clone(),
                 y_depth,
@@ -4835,8 +4923,8 @@ fn lower_artifact_definition(
             )?;
             let (start, end) = function_instruction_range(module, function);
             let instructions = &module.instructions[start..end];
-            let y_depth =
-                leaf_y_depth(instructions).map_err(|name| JitError::UnsupportedOpcode { name })?;
+            let y_depth = leaf_y_depth(module, instructions)
+                .map_err(|name| JitError::UnsupportedOpcode { name })?;
             let source_ips: Vec<usize> = (start..end).collect();
             let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
             let (state, context) = lower_body(
@@ -5240,15 +5328,16 @@ fn stage_artifact_definition(
         bif_table,
         diagnostics.as_mut(),
     )?;
-    let materials = materials
-        .serialize_artifact_materials()
-        .map_err(
-            |(ordinal, source)| ArtifactObjectError::MaterialSerialization {
-                definition: definition_identity,
-                ordinal,
-                source,
-            },
-        )?;
+    let materials =
+        materials
+            .serialize_artifact_materials(module)
+            .map_err(
+                |(ordinal, source)| ArtifactObjectError::MaterialSerialization {
+                    definition: definition_identity,
+                    ordinal,
+                    source,
+                },
+            )?;
     Ok(LoweredArtifactDefinition {
         identity: definition_identity,
         context,
@@ -5262,7 +5351,7 @@ fn current_static_artifact_dimensions(runtime: RuntimeIdentity) -> ArtifactDimen
         product: NativeExecutionProduct::LegacyOwningAbi12,
         schemas: ArtifactSchemaVersions::new(
             ARTIFACT_MANIFEST_ENCODING_VERSION,
-            2,
+            3,
             1,
             1,
             1,
@@ -6091,7 +6180,11 @@ pub fn project_static_module_aot(
             };
             StaticSourceEntryProjection {
                 entry_label,
-                function: function.name.atom().as_str().to_owned(),
+                function: module
+                    .atom(function.name)
+                    .expect("an artifact function belongs to its module image")
+                    .as_str()
+                    .to_owned(),
                 arity: function.arity,
                 admission,
             }
@@ -6099,7 +6192,7 @@ pub fn project_static_module_aot(
         .collect();
 
     Ok(StaticModuleAotProjection {
-        module: module.name.atom().as_str().to_owned(),
+        module: module.module_name().as_str().to_owned(),
         raw_beam: key.beam(),
         artifact: key.digest(),
         object_identity,
@@ -6299,6 +6392,7 @@ pub fn static_artifact_key(
 }
 
 fn static_external_call_rejection(
+    module: &DreamModule,
     instructions: &[Instruction],
     start: usize,
     entry_label: u32,
@@ -6310,9 +6404,9 @@ fn static_external_call_rejection(
         .enumerate()
         .find_map(|(index, instruction)| match instruction {
             Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }
-                if !is_static_append_call_ext(instruction)
-                    && !is_never_returning_error_call(instruction)
-                    && !static_counters_add_tail_window(instructions, index, bif_table)
+                if !is_static_append_call_ext(module, instruction)
+                    && !is_never_returning_error_call(module, instruction)
+                    && !static_counters_add_tail_window(module, instructions, index, bif_table)
                         .is_some_and(|window| {
                             window.tail_label == entry_label && window.tail_arity == arity
                         }) =>
@@ -6322,8 +6416,14 @@ fn static_external_call_rejection(
                     reason: NativeRejectionReason::UnsupportedOpcode,
                     detail: format!(
                         "external call to {}:{}/{} is outside static artifact admission",
-                        dest.module.atom().as_str(),
-                        dest.function.atom().as_str(),
+                        module
+                            .atom(dest.module)
+                            .map(Atom::as_str)
+                            .unwrap_or("<foreign-module-locus>"),
+                        module
+                            .atom(dest.function)
+                            .map(Atom::as_str)
+                            .unwrap_or("<foreign-function-locus>"),
                         dest.arity
                     ),
                     source: Some(NativeSourceLocation::BeamInstruction {
@@ -6444,6 +6544,7 @@ impl ArtifactModulePlanner<'_> {
         let (start, end) = function_instruction_range(self.module, function);
         let instrs = &self.module.instructions[start..end];
         if let Some(rejection) = static_external_call_rejection(
+            self.module,
             instrs,
             start,
             function.entry.0,
@@ -6461,7 +6562,7 @@ impl ArtifactModulePlanner<'_> {
             .map(|candidate| (candidate.entry.0, candidate))
             .collect();
         let fully_inlinable = {
-            let mut stack = vec![(function.name.clone(), function.arity)];
+            let mut stack = vec![(function.name, function.arity)];
             let mut budget = NativeLoweringPolicy::ARTIFACT.inline_budget;
             region_inlinable(
                 self.module,
@@ -6503,7 +6604,7 @@ impl ArtifactModulePlanner<'_> {
                 self.bif_table,
             );
             let targets: HashSet<u32> = native.union(&tails).copied().collect();
-            let mut stack = vec![(function.name.clone(), function.arity)];
+            let mut stack = vec![(function.name, function.arity)];
             let mut budget = NativeLoweringPolicy::ARTIFACT.inline_budget;
             if let Err(detail) = region_inlinable(
                 self.module,
@@ -6994,13 +7095,61 @@ impl State {
         self.materials.pin_literal(t)
     }
 
-    /// Pin one portable scalar after whole-body admission has excluded images.
-    fn pin_module_value(&mut self, value: &ModuleValue) -> MaterialRef {
-        self.pin_literal(inline_module_value(value))
+    /// Pin one portable module value without snapshotting compound image data.
+    fn pin_module_value(
+        &mut self,
+        module: &DreamModule,
+        value: &ModuleValue,
+    ) -> Result<MaterialRef, JitError> {
+        match value {
+            ModuleValue::Image(index) => {
+                if module
+                    .literal_image
+                    .indices()
+                    .any(|candidate| candidate == *index)
+                {
+                    Ok(self.materials.pin_module_value(*value))
+                } else {
+                    Err(JitError::MaterialBinding(
+                        MaterialBindingError::ForeignCoordinate,
+                    ))
+                }
+            }
+            _ => Ok(self.pin_literal(inline_module_value(module, value)?)),
+        }
     }
 
     fn pin_cases(&mut self, cases: Vec<(Term, u32)>) -> MaterialRef {
         self.materials.pin_cases(cases)
+    }
+
+    fn pin_module_cases(
+        &mut self,
+        module: &DreamModule,
+        cases: Vec<(ModuleValue, u32)>,
+    ) -> Result<MaterialRef, JitError> {
+        for (value, _) in &cases {
+            match value {
+                ModuleValue::Atom(index) => {
+                    if module.atom(*index).is_none() {
+                        return Err(JitError::ForeignAtomLocus);
+                    }
+                }
+                ModuleValue::Image(index) => {
+                    if !module
+                        .literal_image
+                        .indices()
+                        .any(|candidate| candidate == *index)
+                    {
+                        return Err(JitError::MaterialBinding(
+                            MaterialBindingError::ForeignCoordinate,
+                        ));
+                    }
+                }
+                ModuleValue::Small(_) | ModuleValue::Nil => {}
+            }
+        }
+        Ok(self.materials.pin_module_cases(cases))
     }
 
     /// Retain a typed `put_tuple` element-encoding slice and return its material
@@ -7019,197 +7168,24 @@ impl State {
     }
 }
 
-/// Project only the process-independent scalar subset used by existing JIT
-/// material helpers. A module image needs an activated execution-word owner,
-/// so admission rejects it before code generation reaches this seam.
-fn inline_module_value(value: &ModuleValue) -> Term {
-    match value {
+/// Project only the process-independent scalar subset used by JIT materials.
+/// Compound image values stay as portable coordinates until publication.
+fn inline_module_value(module: &DreamModule, value: &ModuleValue) -> Result<Term, JitError> {
+    Ok(match value {
         ModuleValue::Small(value) => Term::int(*value),
-        ModuleValue::Atom(atom) => Term::atom(atom.clone()),
+        ModuleValue::Atom(atom) => Term::atom(
+            module
+                .atom(*atom)
+                .ok_or(JitError::ForeignAtomLocus)?
+                .clone(),
+        ),
         ModuleValue::Nil => Term::nil(),
         ModuleValue::Image(_) => {
-            unreachable!("module image values are rejected before JIT code generation")
+            return Err(JitError::MaterialBinding(
+                MaterialBindingError::ResidentAuthorityUnavailable,
+            ));
         }
-    }
-}
-
-fn operand_has_module_image(operand: &Operand) -> bool {
-    matches!(operand, Operand::Literal(value) if matches!(**value, ModuleValue::Image(_)))
-}
-
-/// Detect image-backed values in every instruction family the current JIT can
-/// admit. Families outside this inventory already fail closed as unsupported.
-fn admitted_instruction_has_module_image(instruction: &Instruction) -> bool {
-    let operand = |operand: &Operand| operand_has_module_image(operand);
-    let operands = |operands: &[Operand]| operands.iter().any(&operand);
-    match instruction {
-        Instruction::Move { src, .. }
-        | Instruction::IsInteger { src, .. }
-        | Instruction::IsAtom { src, .. }
-        | Instruction::IsPid { src, .. }
-        | Instruction::IsList { src, .. }
-        | Instruction::IsNil { src, .. }
-        | Instruction::IsNonemptyList { src, .. }
-        | Instruction::IsTuple { src, .. }
-        | Instruction::IsMap { src, .. }
-        | Instruction::IsFloat { src, .. }
-        | Instruction::IsNumber { src, .. }
-        | Instruction::IsBinary { src, .. }
-        | Instruction::IsReference { src, .. }
-        | Instruction::IsPort { src, .. }
-        | Instruction::IsFunction { src, .. }
-        | Instruction::IsBoolean { src, .. }
-        | Instruction::IsBitstring { src, .. }
-        | Instruction::TestArity { src, .. }
-        | Instruction::IsTaggedTuple { src, .. }
-        | Instruction::GetTupleElement { src, .. }
-        | Instruction::GetHd { src, .. }
-        | Instruction::GetTl { src, .. }
-        | Instruction::GetList { src, .. }
-        | Instruction::IsAnyNativeRecord { src, .. }
-        | Instruction::SelectTupleArity { src, .. }
-        | Instruction::BsStartMatch3 { src, .. }
-        | Instruction::BsStartMatch4 { src, .. } => operand(src),
-        Instruction::IsEqExact { a, b, .. }
-        | Instruction::IsGe { a, b, .. }
-        | Instruction::IsLt { a, b, .. }
-        | Instruction::GcBif2 { a, b, .. }
-        | Instruction::Bif2 { a, b, .. } => operand(a) || operand(b),
-        Instruction::GcBif1 { a, .. } | Instruction::Bif1 { a, .. } => operand(a),
-        Instruction::GcBif3 { a, b, c, .. } | Instruction::Bif3 { a, b, c, .. } => {
-            operand(a) || operand(b) || operand(c)
-        }
-        Instruction::IsFunction2 { src, arity, .. } => operand(src) || operand(arity),
-        Instruction::PutList { head, tail, .. } => operand(head) || operand(tail),
-        Instruction::PutTuple { elements, .. } => operands(elements),
-        Instruction::IsNativeRecord {
-            rec, module, name, ..
-        } => operand(rec) || operand(module) || operand(name),
-        Instruction::GetRecordElements { rec, elements, .. } => {
-            operand(rec) || elements.iter().any(|(field, _)| operand(field))
-        }
-        Instruction::IsRecordAccessible { rec, scope, .. } => operand(rec) || operand(scope),
-        Instruction::GetRecordField { rec, id, field, .. } => {
-            operand(rec) || operand(id) || operand(field)
-        }
-        Instruction::PutRecord {
-            id, src, updates, ..
-        } => {
-            operand(id)
-                || operand(src)
-                || updates
-                    .iter()
-                    .any(|(field, value)| operand(field) || operand(value))
-        }
-        Instruction::GetMapElements { src, pairs, .. } => {
-            operand(src) || pairs.iter().any(|(key, _)| operand(key))
-        }
-        Instruction::HasMapFields { src, keys, .. } => operand(src) || operands(keys),
-        Instruction::PutMapAssoc { src, pairs, .. }
-        | Instruction::PutMapExact { src, pairs, .. } => {
-            operand(src)
-                || pairs
-                    .iter()
-                    .any(|(key, value)| operand(key) || operand(value))
-        }
-        Instruction::SelectVal { src, cases, .. } => {
-            operand(src)
-                || cases
-                    .iter()
-                    .any(|(value, _)| matches!(value, ModuleValue::Image(_)))
-        }
-        Instruction::BsMatch { ctx, .. } | Instruction::BsGetPosition { ctx, .. } => operand(ctx),
-        Instruction::BsGetBinary2 { ms, size, .. }
-        | Instruction::BsGetInteger2 { ms, size, .. }
-        | Instruction::BsGetFloat2 { ms, size, .. }
-        | Instruction::BsSkipBits2 { ms, size, .. } => operand(ms) || operand(size),
-        Instruction::BsSetPosition { ctx, pos } => operand(ctx) || operand(pos),
-        _ => false,
-    }
-}
-
-fn record_has_used_module_image_default(
-    module: &DreamModule,
-    record: &dreamvm_ir::RecordDef,
-    updates: &[(Operand, Operand)],
-) -> bool {
-    record.fields.iter().any(|field| {
-        let has_image_default = matches!(field.default.as_ref(), Some(ModuleValue::Image(_)));
-        let statically_overridden = updates.iter().any(|(name, _)| {
-            matches!(
-                name,
-                Operand::Literal(value)
-                    if matches!(
-                        value.as_ref(),
-                        ModuleValue::Atom(name)
-                            if module.atom(field.name) == Some(name)
-                    )
-            )
-        });
-        has_image_default && !statically_overridden
     })
-}
-
-fn put_record_uses_module_image_default(
-    module: &DreamModule,
-    id: &Operand,
-    src: &Operand,
-    updates: &[(Operand, Operand)],
-) -> bool {
-    if !matches!(src, Operand::Literal(value) if value.as_ref() == &ModuleValue::Nil) {
-        return false;
-    }
-
-    match id {
-        Operand::Literal(value) => match value.as_ref() {
-            ModuleValue::Atom(name) => module
-                .records
-                .iter()
-                .find(|record| module.atom(record.name) == Some(name))
-                .is_some_and(|record| {
-                    record_has_used_module_image_default(module, record, updates)
-                }),
-            ModuleValue::Small(_) | ModuleValue::Nil | ModuleValue::Image(_) => false,
-        },
-        // A dynamic creation id can select any local record. Reject when an
-        // image default is not provably replaced by a statically named update.
-        Operand::Register(_) => module
-            .records
-            .iter()
-            .any(|record| record_has_used_module_image_default(module, record, updates)),
-    }
-}
-
-fn body_has_module_image(module: &DreamModule, instructions: &[Instruction]) -> bool {
-    if instructions
-        .iter()
-        .any(admitted_instruction_has_module_image)
-    {
-        return true;
-    }
-    instructions.iter().any(|instruction| {
-        matches!(
-            instruction,
-            Instruction::PutRecord {
-                id,
-                src,
-                updates,
-                ..
-            } if put_record_uses_module_image_default(module, id, src, updates)
-        )
-    })
-}
-
-fn reject_body_module_images(
-    module: &DreamModule,
-    instructions: &[Instruction],
-) -> Result<(), JitError> {
-    if body_has_module_image(module, instructions) {
-        return Err(JitError::UnsupportedOpcode {
-            name: "ModuleValue-Image",
-        });
-    }
-    Ok(())
 }
 
 /// LIT_FLAG: high bit set means the u64 is a pointer to a `Term`.
@@ -7359,8 +7335,12 @@ const JIT_SMALL_INT_SELECT_MAX_CASES: usize = DreamModule::SELECT_VAL_INDEX_MIN_
 /// must reject any instruction with a Y-register comparison operand before
 /// this function is called. Callers must ensure Y-register operands are caught
 /// in the pre-scan; this is checked by the `has_y_operand` predicate.
-fn encode_cmp_operand(state: &mut State, op: &Operand) -> MaterialOperand {
-    match op {
+fn encode_cmp_operand(
+    state: &mut State,
+    module: &DreamModule,
+    op: &Operand,
+) -> Result<MaterialOperand, JitError> {
+    Ok(match op {
         Operand::Register(Register::X(i)) => MaterialOperand::immediate(*i as u64),
         Operand::Register(Register::Y(_)) => {
             // Pre-scan invariant violated: Y-register in comparison operand.
@@ -7369,16 +7349,20 @@ fn encode_cmp_operand(state: &mut State, op: &Operand) -> MaterialOperand {
             // somehow reached; the function should have been rejected earlier.
             MaterialOperand::literal(state.pin_literal(Term::nil()))
         }
-        Operand::Literal(value) => MaterialOperand::literal(state.pin_module_value(value)),
-    }
+        Operand::Literal(value) => MaterialOperand::literal(state.pin_module_value(module, value)?),
+    })
 }
 
-fn encode_process_operand(state: &mut State, op: &Operand) -> MaterialOperand {
-    match op {
+fn encode_process_operand(
+    state: &mut State,
+    module: &DreamModule,
+    op: &Operand,
+) -> Result<MaterialOperand, JitError> {
+    Ok(match op {
         Operand::Register(Register::X(i)) => MaterialOperand::immediate(*i as u64),
         Operand::Register(Register::Y(i)) => MaterialOperand::immediate(Y_REG_FLAG | u64::from(*i)),
-        Operand::Literal(value) => MaterialOperand::literal(state.pin_module_value(value)),
-    }
+        Operand::Literal(value) => MaterialOperand::literal(state.pin_module_value(module, value)?),
+    })
 }
 
 fn emit_material_operand(
@@ -7617,18 +7601,20 @@ fn unique_native_boundary_external_site(
     let (start_ip, _) = function_instruction_range(module, func_ir);
     let mut unique = None;
     for (index, instruction) in instrs.iter().enumerate() {
-        if is_static_append_call_ext(instruction) || is_never_returning_error_call(instruction) {
+        if is_static_append_call_ext(module, instruction)
+            || is_never_returning_error_call(module, instruction)
+        {
             continue;
         }
         let (dest, raw_fixnum) = match instruction {
             Instruction::CallExt { dest, .. } => {
-                let key = dispatch_key(&dest.module, &dest.function, dest.arity);
+                let key = dispatch_key_for_ext(module, dest).ok()?;
                 (dest, ext.raw_fixnum.contains_key(&key))
             }
             Instruction::CallExtOnly { dest, .. } => (dest, false),
             _ => continue,
         };
-        let key = dispatch_key(&dest.module, &dest.function, dest.arity);
+        let key = dispatch_key_for_ext(module, dest).ok()?;
         if raw_fixnum || ext.slot_ordinal(&key).is_none() {
             continue;
         }
@@ -7640,8 +7626,8 @@ fn unique_native_boundary_external_site(
                 offset: u64::try_from(start_ip + index)
                     .expect("BEAM instruction offset must fit u64"),
             },
-            target_module: dest.module.atom().as_str().to_owned(),
-            target_function: dest.function.atom().as_str().to_owned(),
+            target_module: module.atom(dest.module)?.as_str().to_owned(),
+            target_function: module.atom(dest.function)?.as_str().to_owned(),
             target_arity: dest.arity,
         });
     }
@@ -8450,7 +8436,6 @@ fn lower_body(
     process_mode: bool,
     mut diagnostics: Option<&mut DiagnosticLoweringCapture>,
 ) -> Result<(State, Context), JitError> {
-    reject_body_module_images(module, instrs)?;
     let diagnostic_entry_ip = source_ips.and_then(|ips| ips.first()).copied();
     let diagnostic_yield_ip = instrs.iter().enumerate().find_map(|(index, instr)| {
         matches!(
@@ -8823,8 +8808,13 @@ fn sanitize_dump_component(value: &str) -> String {
 fn dump_base_name(module: &DreamModule, func_ir: &FunctionIr, func_id: FuncId) -> String {
     format!(
         "jit_{}_{}_{}_f{}",
-        sanitize_dump_component(module.name.atom().as_str()),
-        sanitize_dump_component(func_ir.name.atom().as_str()),
+        sanitize_dump_component(module.module_name().as_str()),
+        sanitize_dump_component(
+            module
+                .atom(func_ir.name)
+                .expect("a dumped function belongs to its module image")
+                .as_str(),
+        ),
         func_ir.arity,
         func_id.as_u32()
     )
@@ -8841,8 +8831,11 @@ fn maybe_dump_clif(module: &DreamModule, func_ir: &FunctionIr, func_id: FuncId, 
     let path = dir.join(format!("{base}.clif"));
     let text = format!(
         "; DREAM JIT CLIF dump\n; module={}\n; function={}/{}\n; func_id={}\n{}\n",
-        module.name.atom().as_str(),
-        func_ir.name.atom().as_str(),
+        module.module_name().as_str(),
+        module
+            .atom(func_ir.name)
+            .expect("a dumped function belongs to its module image")
+            .as_str(),
         func_ir.arity,
         func_id.as_u32(),
         func.display()
@@ -8935,8 +8928,10 @@ fn dump_code_metadata(
     let symbol = info.symbol.as_deref().unwrap_or("");
     let text = format!(
         "module: {}\nfunction: {}\narity: {}\nfunc_id: {}\naddress_hex: {:#x}\nsize_hex: {:#x}\nsize_decimal: {}\nsize_source: {}\nperf_symbol: {}\ntruncated: {}\ndisassemble: objdump -D -b binary -m i386:x86-64 -M intel {}\n",
-        module.name.atom().as_str(),
-        func_ir.name.atom().as_str(),
+        module.module_name().as_str(),
+        module_atom(module, func_ir.name)
+            .map(Atom::as_str)
+            .unwrap_or("<foreign-atom-locus>"),
         func_ir.arity,
         func_id.as_u32(),
         info.addr,
@@ -9507,27 +9502,35 @@ fn finalize_definitions_checked(jit_module: &mut JITModule) -> Result<(), JitErr
 }
 
 /// True iff this is the narrow static BIF call shape the JIT can lower directly.
-fn is_static_append_call_ext(instr: &Instruction) -> bool {
+fn is_static_append_call_ext(module: &DreamModule, instr: &Instruction) -> bool {
     let Instruction::CallExt { arity, dest } = instr else {
         return false;
     };
     *arity == 2
         && dest.arity == 2
         && dest.bif_ref().is_some()
-        && dest.module.atom().as_str() == "erlang"
-        && dest.function.atom().as_str() == "++"
+        && module
+            .atom(dest.module)
+            .is_some_and(|atom| atom.as_str() == "erlang")
+        && module
+            .atom(dest.function)
+            .is_some_and(|atom| atom.as_str() == "++")
 }
 
 /// True iff this call names the checked stateful BIF selected by Gate C-1.
-fn is_static_counters_add_call_ext(instr: &Instruction) -> bool {
+fn is_static_counters_add_call_ext(module: &DreamModule, instr: &Instruction) -> bool {
     let Instruction::CallExt { arity, dest } = instr else {
         return false;
     };
     *arity == 3
         && dest.arity == 3
         && dest.bif_ref().is_some()
-        && dest.module.atom().as_str() == "counters"
-        && dest.function.atom().as_str() == "add"
+        && module
+            .atom(dest.module)
+            .is_some_and(|atom| atom.as_str() == "counters")
+        && module
+            .atom(dest.function)
+            .is_some_and(|atom| atom.as_str() == "add")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9547,6 +9550,7 @@ struct StaticCountersAddTailWindow {
 /// every post-effect op is non-deoptimizing. Other `counters:add/3` shapes
 /// retain ordinary dispatch.
 fn static_counters_add_tail_window(
+    module: &DreamModule,
     instrs: &[Instruction],
     idx: usize,
     bif_table: &BifTable,
@@ -9580,7 +9584,7 @@ fn static_counters_add_tail_window(
     };
     if incr.as_small() != Some(1)
         || index.as_small() != Some(1)
-        || !is_static_counters_add_call_ext(instrs.get(idx)?)
+        || !is_static_counters_add_call_ext(module, instrs.get(idx)?)
     {
         return None;
     }
@@ -9626,14 +9630,18 @@ fn static_counters_add_tail_window(
 /// list-comprehension / `fun` helpers whose sole cross-module call is the cold
 /// `erlang:error(bad_generator)`-style error tail. A user cannot shadow the
 /// `erlang` builtins, so module+function+arity uniquely identifies the pair.
-fn is_never_returning_error_call(instr: &Instruction) -> bool {
+fn is_never_returning_error_call(module: &DreamModule, instr: &Instruction) -> bool {
     let dest = match instr {
         Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => dest,
         _ => return false,
     };
     dest.arity == 1
-        && dest.module.atom().as_str() == "erlang"
-        && matches!(dest.function.atom().as_str(), "error" | "nif_error")
+        && module
+            .atom(dest.module)
+            .is_some_and(|atom| atom.as_str() == "erlang")
+        && module
+            .atom(dest.function)
+            .is_some_and(|atom| matches!(atom.as_str(), "error" | "nif_error"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9649,6 +9657,7 @@ struct StaticAppendNilRhsFrameWindow {
 }
 
 fn static_append_nil_rhs_window(
+    module: &DreamModule,
     instrs: &[Instruction],
     idx: usize,
 ) -> Option<StaticAppendNilRhsWindow> {
@@ -9680,7 +9689,10 @@ fn static_append_nil_rhs_window(
         return None;
     };
 
-    if src_x != dst_x || !matches!(**rhs, ModuleValue::Nil) || !is_static_append_call_ext(append) {
+    if src_x != dst_x
+        || !matches!(**rhs, ModuleValue::Nil)
+        || !is_static_append_call_ext(module, append)
+    {
         return None;
     }
 
@@ -9692,6 +9704,7 @@ fn static_append_nil_rhs_window(
 }
 
 fn static_append_nil_rhs_frame_window(
+    module: &DreamModule,
     instrs: &[Instruction],
     idx: usize,
     self_loop_label: u32,
@@ -9711,7 +9724,7 @@ fn static_append_nil_rhs_frame_window(
     else {
         return None;
     };
-    let append = static_append_nil_rhs_window(instrs, append_idx)?;
+    let append = static_append_nil_rhs_window(module, instrs, append_idx)?;
     let Instruction::Move {
         src: Operand::Register(Register::Y(0)),
         dst: Register::X(0),
@@ -9992,6 +10005,7 @@ fn pack_list_filter_costs(instrs: &[Instruction]) -> Option<u64> {
 
 fn compile_list_filter_rem_ne_zero(
     jit_module: &mut JITModule,
+    owner: &Arc<ActivatedExecutionModule>,
     module: &DreamModule,
     func_ir: &FunctionIr,
     plan: ListFilterRemNeZeroPlan,
@@ -10012,7 +10026,7 @@ fn compile_list_filter_rem_ne_zero(
     Ok(publish_compiled(CompiledFunction {
         code_ptr,
         func_id,
-        name: func_ir.name.clone(),
+        name: module_atom(module, func_ir.name)?.clone(),
         arity: func_ir.arity,
         _native_callees: Vec::new(),
         recursive: false,
@@ -10025,6 +10039,7 @@ fn compile_list_filter_rem_ne_zero(
         native_resume_binding: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
         code_binding: Arc::new(CodeBinding::inert()),
+        activation_owner: Arc::clone(owner),
         native_target: None,
         #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
         boundary_metadata: NativeBoundaryMetadata::new(
@@ -10102,10 +10117,19 @@ pub(super) fn static_entry_ext_callable(module: &DreamModule, func_ir: &Function
     !has_self_tail_backedge(module, func_ir) && region_module_agnostic(module, func_ir)
 }
 
+fn bind_materials(
+    mut materials: MaterializationStore,
+    owner: &ActivatedExecutionModule,
+) -> Result<MaterializationStore, JitError> {
+    materials.bind_module_values(owner)?;
+    Ok(materials)
+}
+
 /// Compile ONE non-recursion function (a leaf, or an S3a-inline / S3d-native
 /// region). Recursion (self OR mutual) goes through [`compile_scc`] instead.
 fn compile_one(
     jit_module: &mut JITModule,
+    owner: &Arc<ActivatedExecutionModule>,
     module: &DreamModule,
     func_ir: &FunctionIr,
     instrs: &[Instruction],
@@ -10116,6 +10140,7 @@ fn compile_one(
     let ext = ExtCallCtx::default();
     compile_one_ext(
         jit_module,
+        owner,
         module,
         func_ir,
         instrs,
@@ -10136,13 +10161,14 @@ struct LiveDiagnosticRequest<'a> {
 
 fn compile_process_one(
     jit_module: &mut JITModule,
+    owner: &Arc<ActivatedExecutionModule>,
     module: &DreamModule,
     func_ir: &FunctionIr,
     start_ip: usize,
     instrs: &[Instruction],
     bif_table: &BifTable,
 ) -> Result<CompiledFunction, JitError> {
-    let y_depth = process_region_admit(func_ir, instrs, bif_table)
+    let y_depth = process_region_admit(module, func_ir, instrs, bif_table)
         .map_err(|name| JitError::UnsupportedOpcode { name })?;
     let source_ips: Vec<usize> = (start_ip..start_ip + instrs.len()).collect();
     let empty_native = JitNativeCalleePlan::default();
@@ -10173,10 +10199,11 @@ fn compile_process_one(
     let code_ptr = jit_module.get_finalized_function(func_id);
     maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
 
+    let materials = bind_materials(state.materials, owner)?;
     let code_binding = CodeBinding::batch(vec![CodeBindingSpec {
         epoch_owner: None,
         slot_owners: Vec::new(),
-        materials: state.materials,
+        materials,
         local_contexts: Vec::new(),
     }])
     .pop()
@@ -10184,7 +10211,7 @@ fn compile_process_one(
     Ok(publish_compiled(CompiledFunction {
         code_ptr,
         func_id,
-        name: func_ir.name.clone(),
+        name: module_atom(module, func_ir.name)?.clone(),
         arity: func_ir.arity,
         _native_callees: Vec::new(),
         recursive: false,
@@ -10197,6 +10224,7 @@ fn compile_process_one(
         native_resume_binding: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
         code_binding,
+        activation_owner: Arc::clone(owner),
         native_target: None,
         #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
         boundary_metadata: NativeBoundaryMetadata::new(
@@ -10219,6 +10247,7 @@ fn compile_process_one(
 #[allow(clippy::too_many_arguments)]
 fn compile_one_ext(
     jit_module: &mut JITModule,
+    owner: &Arc<ActivatedExecutionModule>,
     module: &DreamModule,
     func_ir: &FunctionIr,
     instrs: &[Instruction],
@@ -10240,7 +10269,7 @@ fn compile_one_ext(
     // interpreter-only -- no partial regions). The leaf path carries no
     // per-instruction Y-depth (unwind spilling is recursion-only). `ext_caller`
     // tolerates head-level cross-module calls (lowered via `ext`).
-    let mut inline_stack = vec![(func_ir.name.clone(), func_ir.arity)];
+    let mut inline_stack = vec![(func_ir.name, func_ir.arity)];
     let mut budget = s3_inline_budget();
     if let Err(name) = region_inlinable(
         module,
@@ -10255,7 +10284,8 @@ fn compile_one_ext(
     ) {
         return Err(JitError::UnsupportedOpcode { name });
     }
-    let y_depth = leaf_y_depth(instrs).map_err(|name| JitError::UnsupportedOpcode { name })?;
+    let y_depth =
+        leaf_y_depth(module, instrs).map_err(|name| JitError::UnsupportedOpcode { name })?;
 
     let namespace = JitSymbolNamespace::fresh();
     let func_id = declare_jit_function(
@@ -10334,15 +10364,16 @@ fn compile_one_ext(
     }
     maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
 
+    let materials = bind_materials(state.materials, owner)?;
     let code_binding = CodeBinding::batch(vec![
-        ext.code_binding_spec(state.materials, native_context_bindings(native_plan)),
+        ext.code_binding_spec(materials, native_context_bindings(native_plan)),
     ])
     .pop()
     .expect("single emitted body has one code binding");
     let compiled = publish_compiled(CompiledFunction {
         code_ptr,
         func_id,
-        name: func_ir.name.clone(),
+        name: module_atom(module, func_ir.name)?.clone(),
         arity: func_ir.arity,
         _native_callees: Vec::new(),
         recursive: false,
@@ -10355,6 +10386,7 @@ fn compile_one_ext(
         native_resume_binding: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
         code_binding,
+        activation_owner: Arc::clone(owner),
         native_target: None,
         #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
         boundary_metadata: NativeBoundaryMetadata::new(
@@ -10385,6 +10417,7 @@ fn compile_one_ext(
 /// the group retains all member contexts until the set is demoted atomically.
 fn compile_scc(
     jit_module: &mut JITModule,
+    owner: &Arc<ActivatedExecutionModule>,
     module: &DreamModule,
     members: &[SccMember],
     extern_natives: &JitNativeCalleePlan,
@@ -10394,10 +10427,24 @@ fn compile_scc(
     RECURSIVE_SCC_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tail_return_calls = members.iter().all(|m| m.cache_guarded_x_operands);
     if tail_return_calls && fused_tail_cycle_admitted(module, members) {
-        return compile_fused_tail_scc(jit_module, module, members, extern_natives, bif_table);
+        return compile_fused_tail_scc(
+            jit_module,
+            owner,
+            module,
+            members,
+            extern_natives,
+            bif_table,
+        );
     }
     if !tail_return_calls && fused_non_tail_scc_admitted(module, members) {
-        return compile_fused_non_tail_scc(jit_module, module, members, extern_natives, bif_table);
+        return compile_fused_non_tail_scc(
+            jit_module,
+            owner,
+            module,
+            members,
+            extern_natives,
+            bif_table,
+        );
     }
     // 1. Declare every member's `FuncId` first (so a cross-member call has a
     //    target to reference) and build the shared member map used by every
@@ -10448,10 +10495,15 @@ fn compile_scc(
     let empty_ext = ExtCallCtx::default();
 
     // The whole SCC's identity, for set-wide demotion (entry first).
-    let scc_group: Vec<(AtomIndex, u32)> = members
+    let scc_group: Vec<(Atom, u32)> = members
         .iter()
-        .map(|m| (m.func_ir.name.clone(), m.func_ir.arity))
-        .collect();
+        .map(|m| {
+            Ok((
+                module_atom(module, m.func_ir.name)?.clone(),
+                m.func_ir.arity,
+            ))
+        })
+        .collect::<Result<_, JitError>>()?;
 
     // 2. Define each member body against the shared member map.
     let mut states: Vec<State> = Vec::with_capacity(members.len());
@@ -10507,13 +10559,15 @@ fn compile_scc(
 
     let mut binding_specs: Vec<CodeBindingSpec> = states
         .into_iter()
-        .map(|state| CodeBindingSpec {
-            epoch_owner: None,
-            slot_owners: Vec::new(),
-            materials: state.materials,
-            local_contexts: scc_context_bindings(extern_natives, members.len()),
+        .map(|state| {
+            Ok(CodeBindingSpec {
+                epoch_owner: None,
+                slot_owners: Vec::new(),
+                materials: bind_materials(state.materials, owner)?,
+                local_contexts: scc_context_bindings(extern_natives, members.len()),
+            })
         })
-        .collect();
+        .collect::<Result<_, JitError>>()?;
     if tail_return_calls {
         binding_specs.extend((0..members.len()).map(|member_index| CodeBindingSpec {
             epoch_owner: None,
@@ -10536,7 +10590,7 @@ fn compile_scc(
         compiled.push(publish_compiled(CompiledFunction {
             code_ptr,
             func_id: fid,
-            name: m.func_ir.name.clone(),
+            name: module_atom(module, m.func_ir.name)?.clone(),
             arity: m.func_ir.arity,
             _native_callees: Vec::new(),
             recursive: true,
@@ -10549,6 +10603,7 @@ fn compile_scc(
             native_resume_binding: None,
             native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
             code_binding: Arc::clone(&bindings[binding_index]),
+            activation_owner: Arc::clone(owner),
             native_target: None,
             #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
             boundary_metadata: NativeBoundaryMetadata::new(
@@ -10752,6 +10807,7 @@ fn typed_hot_move_admitted(src: &Operand, dst: Register) -> bool {
 
 fn compile_fused_non_tail_scc(
     jit_module: &mut JITModule,
+    owner: &Arc<ActivatedExecutionModule>,
     module: &DreamModule,
     members: &[SccMember],
     extern_natives: &JitNativeCalleePlan,
@@ -10760,6 +10816,7 @@ fn compile_fused_non_tail_scc(
     if members.len() == 1 {
         return compile_fused_non_tail_direct_scc(
             jit_module,
+            owner,
             module,
             members,
             extern_natives,
@@ -10767,11 +10824,19 @@ fn compile_fused_non_tail_scc(
         );
     }
 
-    compile_fused_non_tail_shared_scc(jit_module, module, members, extern_natives, bif_table)
+    compile_fused_non_tail_shared_scc(
+        jit_module,
+        owner,
+        module,
+        members,
+        extern_natives,
+        bif_table,
+    )
 }
 
 fn compile_fused_non_tail_direct_scc(
     jit_module: &mut JITModule,
+    owner: &Arc<ActivatedExecutionModule>,
     module: &DreamModule,
     members: &[SccMember],
     extern_natives: &JitNativeCalleePlan,
@@ -10795,10 +10860,15 @@ fn compile_fused_non_tail_direct_scc(
     let fused_call_labels: Arc<HashSet<u32>> =
         Arc::new(members.iter().map(|m| m.func_ir.entry.0).collect());
     let typed_hot_state = fused_non_tail_typed_hot_admitted(module, members, bif_table);
-    let scc_group: Vec<(AtomIndex, u32)> = members
+    let scc_group: Vec<(Atom, u32)> = members
         .iter()
-        .map(|m| (m.func_ir.name.clone(), m.func_ir.arity))
-        .collect();
+        .map(|m| {
+            Ok((
+                module_atom(module, m.func_ir.name)?.clone(),
+                m.func_ir.arity,
+            ))
+        })
+        .collect::<Result<_, JitError>>()?;
     let empty_ext = ExtCallCtx::default();
 
     let mut states = Vec::with_capacity(members.len());
@@ -10840,14 +10910,14 @@ fn compile_fused_non_tail_direct_scc(
         .into_iter()
         .map(|state| {
             native_sites.push(Arc::from(state.native_recursion_sites));
-            CodeBindingSpec {
+            Ok(CodeBindingSpec {
                 epoch_owner: None,
                 slot_owners: Vec::new(),
-                materials: state.materials,
+                materials: bind_materials(state.materials, owner)?,
                 local_contexts: native_context_bindings(extern_natives),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, JitError>>()?;
     let bindings = CodeBinding::batch(specs);
     let mut compiled = Vec::with_capacity(members.len());
     for (index, (m, &fid)) in members.iter().zip(func_ids.iter()).enumerate() {
@@ -10856,7 +10926,7 @@ fn compile_fused_non_tail_direct_scc(
         compiled.push(publish_compiled(CompiledFunction {
             code_ptr,
             func_id: fid,
-            name: m.func_ir.name.clone(),
+            name: module_atom(module, m.func_ir.name)?.clone(),
             arity: m.func_ir.arity,
             _native_callees: Vec::new(),
             recursive: true,
@@ -10869,6 +10939,7 @@ fn compile_fused_non_tail_direct_scc(
             native_resume_binding: None,
             native_recursion_sites: Arc::clone(&native_sites[index]),
             code_binding: Arc::clone(&bindings[index]),
+            activation_owner: Arc::clone(owner),
             native_target: None,
             #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
             boundary_metadata: NativeBoundaryMetadata::new(
@@ -10886,6 +10957,7 @@ fn compile_fused_non_tail_direct_scc(
 
 fn compile_fused_non_tail_shared_scc(
     jit_module: &mut JITModule,
+    owner: &Arc<ActivatedExecutionModule>,
     module: &DreamModule,
     members: &[SccMember],
     extern_natives: &JitNativeCalleePlan,
@@ -10915,10 +10987,15 @@ fn compile_fused_non_tail_shared_scc(
     let entry_labels: Arc<Vec<u32>> = Arc::new(members.iter().map(|m| m.func_ir.entry.0).collect());
     let fused_call_labels: Arc<HashSet<u32>> = Arc::new(entry_labels.iter().copied().collect());
     let typed_hot_state = fused_non_tail_typed_hot_admitted(module, members, bif_table);
-    let scc_group: Vec<(AtomIndex, u32)> = members
+    let scc_group: Vec<(Atom, u32)> = members
         .iter()
-        .map(|m| (m.func_ir.name.clone(), m.func_ir.arity))
-        .collect();
+        .map(|m| {
+            Ok((
+                module_atom(module, m.func_ir.name)?.clone(),
+                m.func_ir.arity,
+            ))
+        })
+        .collect::<Result<_, JitError>>()?;
     let empty_ext = ExtCallCtx::default();
     let (instrs, source_ips, y_depth) = fused_non_tail_shared_body_inputs(module, members);
     let rec = RecursionCtx {
@@ -10961,7 +11038,7 @@ fn compile_fused_non_tail_shared_scc(
     let mut specs = vec![CodeBindingSpec {
         epoch_owner: None,
         slot_owners: Vec::new(),
-        materials: body_state.materials,
+        materials: bind_materials(body_state.materials, owner)?,
         local_contexts: native_context_bindings(extern_natives),
     }];
     specs.extend((0..members.len()).map(|_| CodeBindingSpec {
@@ -10978,7 +11055,7 @@ fn compile_fused_non_tail_shared_scc(
         compiled.push(publish_compiled(CompiledFunction {
             code_ptr,
             func_id: fid,
-            name: m.func_ir.name.clone(),
+            name: module_atom(module, m.func_ir.name)?.clone(),
             arity: m.func_ir.arity,
             _native_callees: Vec::new(),
             recursive: true,
@@ -10995,6 +11072,7 @@ fn compile_fused_non_tail_shared_scc(
                 Arc::from(Vec::<NativeRecursionSite>::new())
             },
             code_binding: Arc::clone(&bindings[idx + 1]),
+            activation_owner: Arc::clone(owner),
             native_target: None,
             #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
             boundary_metadata: NativeBoundaryMetadata::new(
@@ -11151,6 +11229,7 @@ pub(crate) fn static_fused_native_resume_sites(
 
 fn compile_fused_tail_scc(
     jit_module: &mut JITModule,
+    owner: &Arc<ActivatedExecutionModule>,
     module: &DreamModule,
     members: &[SccMember],
     extern_natives: &JitNativeCalleePlan,
@@ -11173,10 +11252,15 @@ fn compile_fused_tail_scc(
     let member_map = Arc::new(member_map);
     let fused_tail_labels: Arc<HashSet<u32>> =
         Arc::new(members.iter().map(|m| m.func_ir.entry.0).collect());
-    let scc_group: Vec<(AtomIndex, u32)> = members
+    let scc_group: Vec<(Atom, u32)> = members
         .iter()
-        .map(|m| (m.func_ir.name.clone(), m.func_ir.arity))
-        .collect();
+        .map(|m| {
+            Ok((
+                module_atom(module, m.func_ir.name)?.clone(),
+                m.func_ir.arity,
+            ))
+        })
+        .collect::<Result<_, JitError>>()?;
     let empty_ext = ExtCallCtx::default();
 
     let mut states = Vec::with_capacity(members.len());
@@ -11214,13 +11298,15 @@ fn compile_fused_tail_scc(
 
     let specs = states
         .into_iter()
-        .map(|state| CodeBindingSpec {
-            epoch_owner: None,
-            slot_owners: Vec::new(),
-            materials: state.materials,
-            local_contexts: native_context_bindings(extern_natives),
+        .map(|state| {
+            Ok(CodeBindingSpec {
+                epoch_owner: None,
+                slot_owners: Vec::new(),
+                materials: bind_materials(state.materials, owner)?,
+                local_contexts: native_context_bindings(extern_natives),
+            })
         })
-        .collect();
+        .collect::<Result<_, JitError>>()?;
     let bindings = CodeBinding::batch(specs);
     let mut compiled = Vec::with_capacity(members.len());
     for (index, (m, &fid)) in members.iter().zip(func_ids.iter()).enumerate() {
@@ -11229,7 +11315,7 @@ fn compile_fused_tail_scc(
         compiled.push(publish_compiled(CompiledFunction {
             code_ptr,
             func_id: fid,
-            name: m.func_ir.name.clone(),
+            name: module_atom(module, m.func_ir.name)?.clone(),
             arity: m.func_ir.arity,
             _native_callees: Vec::new(),
             recursive: true,
@@ -11242,6 +11328,7 @@ fn compile_fused_tail_scc(
             native_resume_binding: None,
             native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
             code_binding: Arc::clone(&bindings[index]),
+            activation_owner: Arc::clone(owner),
             native_target: None,
             #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
             boundary_metadata: NativeBoundaryMetadata::new(
@@ -11372,8 +11459,9 @@ fn emit_instrs(
     // tail-cycle member labels use the same delayed seal because member jumps can
     // add predecessors after the target label's textual block was emitted.
     let loop_header_key = (inst_id == 0).then_some((0u32, self_loop.label));
-    let loop_lattice_on =
-        inst_id == 0 && rec.is_none() && lattice_eligible(instrs, self_loop, bif_table, ext);
+    let loop_lattice_on = inst_id == 0
+        && rec.is_none()
+        && lattice_eligible(module, instrs, self_loop, bif_table, ext);
     let fused_tail_label_arity = rec.as_ref().and_then(|r| {
         if r.fused_tail_labels.is_empty() {
             None
@@ -11653,9 +11741,13 @@ fn emit_instrs(
             deopt_block
         };
 
-        if let Some(window) =
-            static_append_nil_rhs_frame_window(instrs, idx, self_loop.label, self_loop.arity)
-        {
+        if let Some(window) = static_append_nil_rhs_frame_window(
+            module,
+            instrs,
+            idx,
+            self_loop.label,
+            self_loop.arity,
+        ) {
             if block_terminated {
                 continue;
             }
@@ -11697,7 +11789,7 @@ fn emit_instrs(
             continue;
         }
 
-        if let Some(window) = static_append_nil_rhs_window(instrs, idx) {
+        if let Some(window) = static_append_nil_rhs_window(module, instrs, idx) {
             if block_terminated {
                 continue;
             }
@@ -11758,7 +11850,7 @@ fn emit_instrs(
                 instr,
                 Instruction::Call { .. } | Instruction::Return | Instruction::IsInteger { .. }
             );
-        let raw_ext_keeps_lattice = raw_ext_fixnum_for_instr(ext, instr).is_some();
+        let raw_ext_keeps_lattice = raw_ext_fixnum_for_instr(module, ext, instr).is_some();
         if lattice.active
             && !typed_keeps_raw_state
             && !raw_ext_keeps_lattice
@@ -12156,8 +12248,8 @@ fn emit_instrs(
                         // the slab is coherent for the shim.
                         flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                         emit_move(
-                            builder, state, helper_abi, frame_ptr, ctx_ptr, zero, src, *dst,
-                        );
+                            builder, state, module, helper_abi, frame_ptr, ctx_ptr, zero, src, *dst,
+                        )?;
                         block_terminated = false;
                         continue;
                     }
@@ -12195,8 +12287,8 @@ fn emit_instrs(
                             let raw = builder.ins().iconst(I64, n);
                             set_lattice_y_with_lower(&mut lattice, d, raw, Some(n));
                             emit_move(
-                                builder, state, helper_abi, frame_ptr, ctx_ptr, zero, src, *dst,
-                            );
+                                builder, state, module, helper_abi, frame_ptr, ctx_ptr, zero, src, *dst,
+                            )?;
                             block_terminated = false;
                             continue;
                         }
@@ -12217,8 +12309,8 @@ fn emit_instrs(
                     }
                 }
                 emit_move(
-                    builder, state, helper_abi, frame_ptr, ctx_ptr, zero, src, *dst,
-                );
+                    builder, state, module, helper_abi, frame_ptr, ctx_ptr, zero, src, *dst,
+                )?;
             }
 
             Instruction::Allocate { stack_need, .. }
@@ -12477,8 +12569,9 @@ fn emit_instrs(
                 // `shim_bif2`, so any lattice-held value must be flushed first
                 // (its slab occupant is stale).
                 flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
-                let (ai, bi) =
-                    materialize_two(state, builder, helper_abi, frame_ptr, ctx_ptr, zero, a, b);
+                let (ai, bi) = materialize_two(
+                    state, module, builder, helper_abi, frame_ptr, ctx_ptr, zero, a, b,
+                )?;
                 let bif_v = builder.ins().iconst(I64, bif.0 as i64);
                 let ab_packed = builder.ins().iconst(I64, ((ai as i64) << 16) | (bi as i64));
                 // Allocate a per-call-site scratch slot (A.10 fix): consecutive
@@ -12530,7 +12623,9 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let ai = materialize_one(state, builder, helper_abi, frame_ptr, ctx_ptr, zero, a);
+                let ai = materialize_one(
+                    state, module, builder, helper_abi, frame_ptr, ctx_ptr, zero, a,
+                )?;
                 let bif_v = builder.ins().iconst(I64, bif.0 as i64);
                 let av = builder.ins().iconst(I64, ai as i64);
                 // Allocate a per-call-site scratch slot (A.10 fix): same counter
@@ -12631,8 +12726,8 @@ fn emit_instrs(
                     continue;
                 }
                 flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
-                let ae = encode_cmp_operand(state, a);
-                let be = encode_cmp_operand(state, b);
+                let ae = encode_cmp_operand(state, module, a)?;
+                let be = encode_cmp_operand(state, module, b)?;
                 let av = emit_material_operand(builder, ctx_ptr, ae);
                 let bv = emit_material_operand(builder, ctx_ptr, be);
                 let ret = call_helper!(
@@ -12708,8 +12803,8 @@ fn emit_instrs(
                     continue;
                 }
                 flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
-                let ae = encode_cmp_operand(state, a);
-                let be = encode_cmp_operand(state, b);
+                let ae = encode_cmp_operand(state, module, a)?;
+                let be = encode_cmp_operand(state, module, b)?;
                 let av = emit_material_operand(builder, ctx_ptr, ae);
                 let bv = emit_material_operand(builder, ctx_ptr, be);
                 let ret = call_helper!(
@@ -12784,8 +12879,8 @@ fn emit_instrs(
                     continue;
                 }
                 flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
-                let ae = encode_cmp_operand(state, a);
-                let be = encode_cmp_operand(state, b);
+                let ae = encode_cmp_operand(state, module, a)?;
+                let be = encode_cmp_operand(state, module, b)?;
                 let av = emit_material_operand(builder, ctx_ptr, ae);
                 let bv = emit_material_operand(builder, ctx_ptr, be);
                 let ret = call_helper!(
@@ -12880,7 +12975,7 @@ fn emit_instrs(
                         // representation that is not a raw fixnum tag.
                         builder.switch_to_block(shim_block);
                         builder.seal_block(shim_block);
-                        let e = encode_cmp_operand(state, src);
+                        let e = encode_cmp_operand(state, module, src)?;
                         let v_enc = emit_material_operand(builder, ctx_ptr, e);
                         let ret = call_helper!(
                             builder,
@@ -12908,7 +13003,7 @@ fn emit_instrs(
                     }
                     _ => {
                         // Y-register or other: original shim path.
-                        let e = encode_cmp_operand(state, src);
+                        let e = encode_cmp_operand(state, module, src)?;
                         let v_enc = emit_material_operand(builder, ctx_ptr, e);
                         let ret = call_helper!(
                             builder,
@@ -12933,7 +13028,7 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let e = encode_cmp_operand(state, src);
+                let e = encode_cmp_operand(state, module, src)?;
                 let v = emit_material_operand(builder, ctx_ptr, e);
                 let ret = call_helper!(
                     builder,
@@ -13001,7 +13096,7 @@ fn emit_instrs(
                     // type-test variants above; no other case is reachable.
                     _ => unreachable!("type-test arm reached with non-type-test instruction"),
                 };
-                let e = encode_process_operand(state, src);
+                let e = encode_process_operand(state, module, src)?;
                 let v = emit_material_operand(builder, ctx_ptr, e);
                 let ret = call_helper!(
                     builder, helper_abi, helper, frame_ptr, ctx_ptr, v, zero, zero
@@ -13024,9 +13119,9 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(state, src);
+                let src_e = encode_cmp_operand(state, module, src)?;
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
-                let ar_e = encode_cmp_operand(state, arity);
+                let ar_e = encode_cmp_operand(state, module, arity)?;
                 let av = emit_material_operand(builder, ctx_ptr, ar_e);
                 let ret = call_helper!(
                     builder,
@@ -13057,7 +13152,7 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_process_operand(state, src);
+                let src_e = encode_process_operand(state, module, src)?;
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let av = builder.ins().iconst(I64, *arity as i64);
                 let ret = call_helper!(
@@ -13097,7 +13192,7 @@ fn emit_instrs(
                 let scratch = BIF_Y_SCRATCH_BASE + (*bif_scratch_count % BIF_Y_SCRATCH_SLOTS);
                 *bif_scratch_count += 1;
                 let di = x_or_scratch(*dst, scratch);
-                let src_e = encode_process_operand(state, src);
+                let src_e = encode_process_operand(state, module, src)?;
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let iv = builder.ins().iconst(I64, *index as i64);
                 let dv = builder.ins().iconst(I64, di as i64);
@@ -13145,7 +13240,7 @@ fn emit_instrs(
                     Instruction::GetTl { .. } => NativeHelper::GetTl,
                     _ => unreachable!("outer pattern restricts to GetHd/GetTl"),
                 };
-                let src_e = encode_cmp_operand(state, src);
+                let src_e = encode_cmp_operand(state, module, src)?;
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let dv = builder.ins().iconst(I64, di as i64);
                 let ret = call_helper!(
@@ -13162,7 +13257,7 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(state, src);
+                let src_e = encode_cmp_operand(state, module, src)?;
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 // Pack (hd << 32) | tl into one argument slot; each 32-bit field
                 // carries a Y-destination flag in its top bit (recursion mode's
@@ -13202,10 +13297,12 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(state, src);
+                let src_e = encode_cmp_operand(state, module, src)?;
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let encs: Vec<MaterialOperand> =
-                    keys.iter().map(|k| encode_cmp_operand(state, k)).collect();
+                    keys.iter()
+                        .map(|key| encode_cmp_operand(state, module, key))
+                        .collect::<Result<Vec<_>, JitError>>()?;
                 let count = keys.len() as u64;
                 let kptr = state.pin_encodings(encs);
                 let kpv = load_material_address(builder, ctx_ptr, kptr);
@@ -13233,11 +13330,11 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(state, src);
+                let src_e = encode_cmp_operand(state, module, src)?;
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let mut flat: Vec<MaterialOperand> = Vec::with_capacity(pairs.len() * 2);
                 for (key_op, dst) in pairs {
-                    let ke = encode_cmp_operand(state, key_op);
+                    let ke = encode_cmp_operand(state, module, key_op)?;
                     let di = match dst {
                         Register::X(i) => *i as u64,
                         Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
@@ -13280,7 +13377,7 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(state, src);
+                let src_e = encode_cmp_operand(state, module, src)?;
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let ret = call_helper!(
                     builder,
@@ -13313,11 +13410,11 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let rec_e = encode_cmp_operand(state, rec);
+                let rec_e = encode_cmp_operand(state, module, rec)?;
                 let rv = emit_material_operand(builder, ctx_ptr, rec_e);
-                let mod_e = encode_cmp_operand(state, rec_module);
+                let mod_e = encode_cmp_operand(state, module, rec_module)?;
                 let mv = emit_material_operand(builder, ctx_ptr, mod_e);
-                let name_e = encode_cmp_operand(state, name);
+                let name_e = encode_cmp_operand(state, module, name)?;
                 let nv = emit_material_operand(builder, ctx_ptr, name_e);
                 let ret = call_helper!(
                     builder,
@@ -13350,11 +13447,11 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let rec_e = encode_cmp_operand(state, rec);
+                let rec_e = encode_cmp_operand(state, module, rec)?;
                 let rv = emit_material_operand(builder, ctx_ptr, rec_e);
                 let mut flat: Vec<MaterialOperand> = Vec::with_capacity(elements.len() * 2);
                 for (field_op, dst) in elements {
-                    let fe = encode_cmp_operand(state, field_op);
+                    let fe = encode_cmp_operand(state, module, field_op)?;
                     let di = match dst {
                         Register::X(i) => *i as u64,
                         Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
@@ -13393,9 +13490,9 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let rec_e = encode_cmp_operand(state, rec);
+                let rec_e = encode_cmp_operand(state, module, rec)?;
                 let rv = emit_material_operand(builder, ctx_ptr, rec_e);
-                let scope_e = encode_cmp_operand(state, scope);
+                let scope_e = encode_cmp_operand(state, module, scope)?;
                 let scv = emit_material_operand(builder, ctx_ptr, scope_e);
                 let ret = call_helper!(
                     builder,
@@ -13437,10 +13534,10 @@ fn emit_instrs(
                     Register::X(i) => *i,
                     Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                 };
-                let rec_e = encode_cmp_operand(state, rec);
+                let rec_e = encode_cmp_operand(state, module, rec)?;
                 let rv = emit_material_operand(builder, ctx_ptr, rec_e);
-                let id_e = encode_cmp_operand(state, id);
-                let field_e = encode_cmp_operand(state, field);
+                let id_e = encode_cmp_operand(state, module, id)?;
+                let field_e = encode_cmp_operand(state, module, field)?;
                 let idf_ptr = state.pin_encodings(vec![id_e, field_e]);
                 let iv = load_material_address(builder, ctx_ptr, idf_ptr);
                 let dv = builder.ins().iconst(I64, di as i64);
@@ -13480,8 +13577,8 @@ fn emit_instrs(
                 // `put_list {y,0},{x,0},{x,0}`); it is identical to
                 // `encode_cmp_operand` for X and literal operands, and the shim's
                 // `decode_operand` already reads Y via the Y flag.
-                let he = encode_process_operand(state, head);
-                let te = encode_process_operand(state, tail);
+                let he = encode_process_operand(state, module, head)?;
+                let te = encode_process_operand(state, module, tail)?;
                 let hv = emit_material_operand(builder, ctx_ptr, he);
                 let tv = emit_material_operand(builder, ctx_ptr, te);
                 let dv = builder.ins().iconst(I64, di as i64);
@@ -13516,8 +13613,8 @@ fn emit_instrs(
                 let di = x_or_scratch(*dst, scratch);
                 let encs: Vec<MaterialOperand> = elements
                     .iter()
-                    .map(|e| encode_process_operand(state, e))
-                    .collect();
+                    .map(|e| encode_process_operand(state, module, e))
+                    .collect::<Result<Vec<_>, JitError>>()?;
                 let count = encs.len() as u64;
                 let eptr = state.pin_encodings(encs);
                 let epv = load_material_address(builder, ctx_ptr, eptr);
@@ -13561,7 +13658,7 @@ fn emit_instrs(
                     continue;
                 }
                 flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
-                let src_enc = encode_process_operand(state, src);
+                let src_enc = encode_process_operand(state, module, src)?;
                 let dst_enc = encode_register(*dst);
                 let src_v = emit_material_operand(builder, ctx_ptr, src_enc);
                 let dst_v = builder.ins().iconst(I64, dst_enc as i64);
@@ -13634,7 +13731,7 @@ fn emit_instrs(
                     continue;
                 }
                 flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
-                let ctx_enc = encode_process_operand(state, ctx);
+                let ctx_enc = encode_process_operand(state, module, ctx)?;
                 let (cmds_ptr, cmds_len) = state.pin_bs_commands(commands.clone());
                 let ctx_v = emit_material_operand(builder, ctx_ptr, ctx_enc);
                 let offset = process_source_ip(source_ips, idx);
@@ -13726,8 +13823,8 @@ fn emit_instrs(
                     continue;
                 }
                 flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
-                let ms_enc = encode_process_operand(state, ms);
-                let size_enc = encode_process_operand(state, size);
+                let ms_enc = encode_process_operand(state, module, ms)?;
+                let size_enc = encode_process_operand(state, module, size)?;
                 let dst_enc = encode_register(*dst);
                 let packed = dst_enc | (u64::from(*unit) << 32) | (u64::from(*size_all) << 48);
                 let ms_v = emit_material_operand(builder, ctx_ptr, ms_enc);
@@ -13937,12 +14034,12 @@ fn emit_instrs(
                     Register::X(i) => *i,
                     Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                 };
-                let src_e = encode_cmp_operand(state, src);
+                let src_e = encode_cmp_operand(state, module, src)?;
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let mut flat: Vec<MaterialOperand> = Vec::with_capacity(pairs.len() * 2);
                 for (key_op, val_op) in pairs {
-                    flat.push(encode_cmp_operand(state, key_op));
-                    flat.push(encode_cmp_operand(state, val_op));
+                    flat.push(encode_cmp_operand(state, module, key_op)?);
+                    flat.push(encode_cmp_operand(state, module, val_op)?);
                 }
                 let count = pairs.len() as u64;
                 let pptr = state.pin_encodings(flat);
@@ -13992,13 +14089,13 @@ fn emit_instrs(
                     Register::X(i) => *i,
                     Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                 };
-                let id_e = encode_cmp_operand(state, id);
-                let src_e = encode_cmp_operand(state, src);
+                let id_e = encode_cmp_operand(state, module, id)?;
+                let src_e = encode_cmp_operand(state, module, src)?;
                 let idsrc_ptr = state.pin_encodings(vec![id_e, src_e]);
                 let mut flat: Vec<MaterialOperand> = Vec::with_capacity(updates.len() * 2);
                 for (field_op, val_op) in updates {
-                    flat.push(encode_cmp_operand(state, field_op));
-                    flat.push(encode_cmp_operand(state, val_op));
+                    flat.push(encode_cmp_operand(state, module, field_op)?);
+                    flat.push(encode_cmp_operand(state, module, val_op)?);
                 }
                 let count = updates.len() as u64;
                 let ups_ptr = state.pin_encodings(flat);
@@ -14038,7 +14135,7 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(state, src);
+                let src_e = encode_cmp_operand(state, module, src)?;
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let av = builder.ins().iconst(I64, *arity as i64);
                 let tag = module
@@ -14075,13 +14172,13 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(state, src);
+                let src_e = encode_cmp_operand(state, module, src)?;
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let case_pairs: Vec<(Term, u32)> = cases
                     .iter()
                     .map(|(a, l)| (Term::int(*a as i64), l.0))
                     .collect();
-                let cases_len = case_pairs.len();
+                let cases_len = cases.len();
                 let cptr = state.pin_cases(case_pairs);
                 let cpv = load_material_address(builder, ctx_ptr, cptr);
                 let fail_n = fail.0 as u64;
@@ -14151,14 +14248,27 @@ fn emit_instrs(
                     continue;
                 }
                 flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
-                let src_e = encode_cmp_operand(state, src);
+                let src_e = encode_cmp_operand(state, module, src)?;
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
-                let case_pairs: Vec<(Term, u32)> = cases
+                let has_module_image = cases
                     .iter()
-                    .map(|(value, label)| (inline_module_value(value), label.0))
-                    .collect();
-                let cases_len = case_pairs.len();
-                let cptr = state.pin_cases(case_pairs);
+                    .any(|(value, _)| matches!(value, ModuleValue::Image(_)));
+                let cases_len = cases.len();
+                let cptr = if has_module_image {
+                    state.pin_module_cases(
+                        module,
+                        cases
+                            .iter()
+                            .map(|(value, label)| (*value, label.0))
+                            .collect(),
+                    )?
+                } else {
+                    let case_pairs: Vec<(Term, u32)> = cases
+                        .iter()
+                        .map(|(value, label)| Ok((inline_module_value(module, value)?, label.0)))
+                        .collect::<Result<Vec<_>, JitError>>()?;
+                    state.pin_cases(case_pairs)
+                };
                 let cpv = load_material_address(builder, ctx_ptr, cptr);
                 let fail_n = fail.0 as u64;
                 let packed = ((cases_len as u64) << 32) | fail_n;
@@ -14707,7 +14817,7 @@ fn emit_instrs(
                             let callee_id = *next_inst_id;
                             *next_inst_id += 1;
                             let callee_source_ips: Vec<usize> = (s..e).collect();
-                            let callee_y_depth = leaf_y_depth(callee_slice)
+                            let callee_y_depth = leaf_y_depth(module, callee_slice)
                                 .map_err(|name| JitError::UnsupportedOpcode { name })?;
                             let mut callee_unwind = inline_unwind.to_vec();
                             callee_unwind.push(InlineUnwindFrame {
@@ -15073,7 +15183,8 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                if let Some(window) = static_counters_add_tail_window(instrs, idx, bif_table)
+                if let Some(window) =
+                    static_counters_add_tail_window(module, instrs, idx, bif_table)
                     && window.tail_label == self_loop.label
                     && window.tail_arity == self_loop.arity
                 {
@@ -15135,12 +15246,12 @@ fn emit_instrs(
                 // same convention as the fixnum-guard-miss deopt): the interpreter
                 // re-runs the faulting op and raises the exact OTP exception. The
                 // block is terminated (the call never returns).
-                if is_never_returning_error_call(instr) {
+                if is_never_returning_error_call(module, instr) {
                     builder.ins().jump(deopt_block, &[]);
                     block_terminated = true;
                     continue;
                 }
-                if is_static_append_call_ext(instr) {
+                if is_static_append_call_ext(module, instr) {
                     flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                     STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let ret = call_helper!(
@@ -15160,7 +15271,7 @@ fn emit_instrs(
                     block_terminated = false;
                     continue;
                 }
-                let key = dispatch_key(&dest.module, &dest.function, dest.arity);
+                let key = dispatch_key_for_ext(module, dest)?;
                 if let Some(raw) = ext.raw_fixnum.get(&key).copied() {
                     emit_ext_epoch_guard(builder, ctx_ptr, ext.epoch0, deopt_block);
                     if charge {
@@ -15248,12 +15359,12 @@ fn emit_instrs(
                 }
                 // W3b: a never-returning erlang:error/1 / nif_error/1 tail call-out
                 // -- jump to the deopt/unwind block (interpreter re-runs + raises).
-                if is_never_returning_error_call(instr) {
+                if is_never_returning_error_call(module, instr) {
                     builder.ins().jump(deopt_block, &[]);
                     block_terminated = true;
                     continue;
                 }
-                let key = dispatch_key(&dest.module, &dest.function, dest.arity);
+                let key = dispatch_key_for_ext(module, dest)?;
                 let call = if let Some(ordinal) = ext.slot_ordinal(&key) {
                     // SLOT DISPATCH (tail form) -- see the `CallExt` arm.
                     emit_ext_epoch_guard(builder, ctx_ptr, ext.epoch0, deopt_block);
@@ -15621,7 +15732,7 @@ fn region_inlinable(
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
     slice: &[Instruction],
-    inline_stack: &mut Vec<(AtomIndex, u32)>,
+    inline_stack: &mut Vec<(ModuleAtomIndex, u32)>,
     budget: &mut usize,
     native: &HashSet<u32>,
     tailcall_recurse: bool,
@@ -15657,7 +15768,7 @@ fn region_inlinable(
                 return Err("Call-inline-budget");
             }
             *budget -= callee_slice.len();
-            inline_stack.push((callee.name.clone(), callee.arity));
+            inline_stack.push((callee.name, callee.arity));
             let res = region_inlinable(
                 module,
                 label_map,
@@ -15724,7 +15835,7 @@ fn region_inlinable(
                 }
                 let (s, e) = function_instruction_range(module, callee);
                 let callee_slice = &module.instructions[s..e];
-                inline_stack.push((callee.name.clone(), callee.arity));
+                inline_stack.push((callee.name, callee.arity));
                 let res = region_inlinable(
                     module,
                     label_map,
@@ -15741,16 +15852,18 @@ fn region_inlinable(
             } else {
                 return Err("CallOnly");
             }
-        } else if static_counters_add_tail_window(slice, index, bif_table).is_some_and(|window| {
-            inline_stack.len() == 1
-                && window.tail_arity == inline_stack[0].1
-                && label_map.get(&window.tail_label).is_some_and(|callee| {
-                    callee.name == inline_stack[0].0 && callee.arity == inline_stack[0].1
-                })
-        }) {
+        } else if static_counters_add_tail_window(module, slice, index, bif_table).is_some_and(
+            |window| {
+                inline_stack.len() == 1
+                    && window.tail_arity == inline_stack[0].1
+                    && label_map.get(&window.tail_label).is_some_and(|callee| {
+                        callee.name == inline_stack[0].0 && callee.arity == inline_stack[0].1
+                    })
+            },
+        ) {
             // The exact stateful tail window preflights every post-effect exit.
             // Its self-tail `CallOnly` is validated separately below.
-        } else if is_static_append_call_ext(instr) {
+        } else if is_static_append_call_ext(module, instr) {
             // Static `erlang:++/2` is a BIF call_ext shape, not a user-module
             // cross-module call. The emitter lowers it through the dedicated
             // append shim and deopts on error to preserve canonical CallExt
@@ -15771,7 +15884,7 @@ fn region_inlinable(
             // Outside ext-caller mode every cross-module call rejects (today's
             // behaviour), routed through `unsupported_name` for the exact name.
             if !(ext_caller && inline_stack.len() == 1) {
-                return Err(unsupported_name(instr, bif_table).unwrap_or("CallExt"));
+                return Err(unsupported_name(module, instr, bif_table).unwrap_or("CallExt"));
             }
         } else if let Instruction::Allocate { stack_need, .. }
         | Instruction::AllocateHeap { stack_need, .. } = instr
@@ -15779,7 +15892,7 @@ fn region_inlinable(
             y_open += *stack_need as usize;
         } else if let Instruction::Deallocate { n } = instr {
             y_open = y_open.saturating_sub(*n as usize);
-        } else if let Some(name) = unsupported_name(instr, bif_table) {
+        } else if let Some(name) = unsupported_name(module, instr, bif_table) {
             return Err(name);
         }
     }
@@ -15799,7 +15912,7 @@ fn plan_native_targets(
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
     slice: &[Instruction],
-    self_mfa: (&AtomIndex, u32),
+    self_mfa: (&ModuleAtomIndex, u32),
     policy: NativeLoweringPolicy,
     bif_table: &BifTable,
 ) -> Result<HashSet<u32>, &'static str> {
@@ -15862,7 +15975,7 @@ fn plan_tail_targets(
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
     slice: &[Instruction],
-    self_mfa: (&AtomIndex, u32),
+    self_mfa: (&ModuleAtomIndex, u32),
     self_entry: u32,
     policy: NativeLoweringPolicy,
     bif_table: &BifTable,
@@ -15906,15 +16019,12 @@ fn native_callable(
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
     callee: &FunctionIr,
-    ancestor: (&AtomIndex, u32),
+    ancestor: (&ModuleAtomIndex, u32),
     bif_table: &BifTable,
 ) -> Result<(), &'static str> {
     let (s, e) = function_instruction_range(module, callee);
     let callee_slice = &module.instructions[s..e];
-    let mut stack = vec![
-        (ancestor.0.clone(), ancestor.1),
-        (callee.name.clone(), callee.arity),
-    ];
+    let mut stack = vec![(*ancestor.0, ancestor.1), (callee.name, callee.arity)];
     let mut budget = usize::MAX;
     let empty = HashSet::new();
     // `tailcall_recurse = true`: a native-call target's transitive tree may
@@ -15988,6 +16098,7 @@ enum ExtPlan {
 /// before this compile), so the emitted guard deopts on any code load after
 /// compile time.
 fn plan_ext_caller(
+    module: &DreamModule,
     instrs: &[Instruction],
     ext_view: &ExtView,
     bif_table: &BifTable,
@@ -16000,12 +16111,14 @@ fn plan_ext_caller(
     let generation = code_load_epoch.load();
     for instr in instrs {
         match instr {
-            instr if is_static_append_call_ext(instr) => {}
+            instr if is_static_append_call_ext(module, instr) => {}
             // A never-returning erlang:error/1 / nif_error/1 call-out lowers to
             // an unconditional deopt jump (W3b) -- it needs no resolution here.
-            instr if is_never_returning_error_call(instr) => {}
+            instr if is_never_returning_error_call(module, instr) => {}
             Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
-                let key = dispatch_key(&dest.module, &dest.function, dest.arity);
+                let Ok(key) = dispatch_key_for_ext(module, dest) else {
+                    return ExtPlan::Reject;
+                };
                 // Every plain ext target resolves through its persistent
                 // dispatch slot -- admission no longer depends on the callee's
                 // compile state (an uncompiled or non-ext_callable callee routes
@@ -16040,7 +16153,7 @@ fn plan_ext_caller(
             // deopt path -- so ignoring it here is safe.
             Instruction::Call { .. } | Instruction::CallOnly { .. } => {}
             other => {
-                if unsupported_name(other, bif_table).is_some() {
+                if unsupported_name(module, other, bif_table).is_some() {
                     return ExtPlan::Reject;
                 }
             }
@@ -16056,13 +16169,14 @@ fn plan_ext_caller(
 }
 
 fn raw_ext_fixnum_for_instr<'a>(
+    module: &DreamModule,
     ext: &'a ExtCallCtx,
     instr: &Instruction,
 ) -> Option<&'a ExtRawFixnumOp> {
     let Instruction::CallExt { dest, .. } = instr else {
         return None;
     };
-    let key = dispatch_key(&dest.module, &dest.function, dest.arity);
+    let key = dispatch_key_for_ext(module, dest).ok()?;
     ext.raw_fixnum.get(&key)
 }
 
@@ -16078,7 +16192,7 @@ fn raw_ext_fixnum_for_instr<'a>(
 fn region_module_agnostic(module: &DreamModule, func_ir: &FunctionIr) -> bool {
     let label_map: HashMap<u32, &FunctionIr> =
         module.functions.iter().map(|f| (f.entry.0, f)).collect();
-    let mut stack: Vec<(AtomIndex, u32)> = Vec::new();
+    let mut stack: Vec<(ModuleAtomIndex, u32)> = Vec::new();
     module_agnostic_walk(module, &label_map, func_ir, &mut stack)
 }
 
@@ -16086,7 +16200,7 @@ fn module_agnostic_walk(
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
     func_ir: &FunctionIr,
-    stack: &mut Vec<(AtomIndex, u32)>,
+    stack: &mut Vec<(ModuleAtomIndex, u32)>,
 ) -> bool {
     if stack
         .iter()
@@ -16094,12 +16208,12 @@ fn module_agnostic_walk(
     {
         return true; // cycle edge: terminate (recursive => not ext_callable regardless)
     }
-    stack.push((func_ir.name.clone(), func_ir.arity));
+    stack.push((func_ir.name, func_ir.arity));
     let (s, e) = function_instruction_range(module, func_ir);
     let mut ok = true;
     for instr in &module.instructions[s..e] {
         if is_native_record_op(instr)
-            || (!is_static_append_call_ext(instr)
+            || (!is_static_append_call_ext(module, instr)
                 && matches!(
                     instr,
                     Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
@@ -16298,7 +16412,8 @@ fn recursion_scc(
     let mut result = Vec::with_capacity(order.len());
     for f in order {
         let (s, e) = function_instruction_range(module, f);
-        let y_depth = recursion_admit(&module.instructions[s..e], &members, bif_table).ok()?;
+        let y_depth =
+            recursion_admit(module, &module.instructions[s..e], &members, bif_table).ok()?;
         result.push(SccMember {
             func_ir: (*f).clone(),
             y_depth,
@@ -16377,13 +16492,13 @@ fn branch_target_labels(instr: &Instruction) -> Vec<u32> {
 /// emits: `Return` returns, `select_*` and the native-record guards jump away,
 /// `func_info` unwinds. (`func_info` never appears in a head slice -- the slice
 /// ends before the next function's prologue -- but is handled for safety.)
-fn recursion_terminates_block(instr: &Instruction) -> bool {
+fn recursion_terminates_block(module: &DreamModule, instr: &Instruction) -> bool {
     // W3b: a never-returning erlang:error/1 / nif_error/1 call-out jumps to the
     // unwind block and never falls through, so the textual fall-through is
     // unreachable (like `raise`). Marking it a terminator keeps the depth-join
     // check from spuriously rejecting the (dead) code after a base-clause error
     // tail.
-    if is_never_returning_error_call(instr) {
+    if is_never_returning_error_call(module, instr) {
         return true;
     }
     matches!(
@@ -16405,7 +16520,7 @@ fn recursion_terminates_block(instr: &Instruction) -> bool {
 /// inlined function shares one native Y-stack. Treating the total native stack
 /// length as the current frame would merge callers and callees into one BEAM
 /// activation when the interpreter reconstructs the call stack.
-fn leaf_y_depth(instrs: &[Instruction]) -> Result<Vec<usize>, &'static str> {
+fn leaf_y_depth(module: &DreamModule, instrs: &[Instruction]) -> Result<Vec<usize>, &'static str> {
     let mut depth = vec![0usize; instrs.len()];
     let mut label_depth: HashMap<u32, usize> = HashMap::new();
     let mut y_open = 0usize;
@@ -16456,7 +16571,7 @@ fn leaf_y_depth(instrs: &[Instruction]) -> Result<Vec<usize>, &'static str> {
             }
         }
 
-        reachable = !recursion_terminates_block(instr);
+        reachable = !recursion_terminates_block(module, instr);
     }
 
     Ok(depth)
@@ -16476,6 +16591,7 @@ fn leaf_y_depth(instrs: &[Instruction]) -> Result<Vec<usize>, &'static str> {
 /// lowers as a budget-checked native tail call that unwinds on budget exhaustion
 /// (spill length 0 at the call site -- the Y frame is empty there).
 fn recursion_admit(
+    module: &DreamModule,
     instrs: &[Instruction],
     members: &HashSet<(u32, u32)>,
     bif_table: &BifTable,
@@ -16548,7 +16664,7 @@ fn recursion_admit(
                 y_open = y_open.saturating_sub(*n as usize);
             }
             other => {
-                if let Some(name) = unsupported_name(other, bif_table) {
+                if let Some(name) = unsupported_name(module, other, bif_table) {
                     return Err(name);
                 }
                 for tgt in branch_target_labels(other) {
@@ -16569,7 +16685,7 @@ fn recursion_admit(
             }
         }
 
-        reachable = !recursion_terminates_block(instr);
+        reachable = !recursion_terminates_block(module, instr);
     }
 
     Ok(depth)
@@ -16604,6 +16720,7 @@ fn process_terminates_block(instr: &Instruction) -> bool {
 }
 
 fn process_unsupported_name(
+    module: &DreamModule,
     func_ir: &FunctionIr,
     instr: &Instruction,
     bif_table: &BifTable,
@@ -16634,11 +16751,12 @@ fn process_unsupported_name(
         }
         Instruction::WaitTimeout { .. } => Some("process-WaitTimeout"),
         Instruction::Timeout => Some("process-Timeout"),
-        other => unsupported_name(other, bif_table),
+        other => unsupported_name(module, other, bif_table),
     }
 }
 
 fn process_region_admit(
+    module: &DreamModule,
     func_ir: &FunctionIr,
     instrs: &[Instruction],
     bif_table: &BifTable,
@@ -16669,7 +16787,7 @@ fn process_region_admit(
 
         depth[idx] = y_open;
 
-        if let Some(name) = process_unsupported_name(func_ir, instr, bif_table, y_open) {
+        if let Some(name) = process_unsupported_name(module, func_ir, instr, bif_table, y_open) {
             return Err(name);
         }
 
@@ -16962,13 +17080,14 @@ fn emit_ext_unwind_deopt_guard(
 fn emit_move(
     builder: &mut FunctionBuilder<'_>,
     state: &mut State,
+    module: &DreamModule,
     helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
     src: &Operand,
     dst: Register,
-) {
+) -> Result<(), JitError> {
     match (src, dst) {
         (Operand::Register(Register::X(s)), Register::X(d)) => {
             let sv = builder.ins().iconst(I64, *s as i64);
@@ -17013,7 +17132,7 @@ fn emit_move(
             );
         }
         (Operand::Literal(value), Register::X(d)) => {
-            let ptr = state.pin_module_value(value);
+            let ptr = state.pin_module_value(module, value)?;
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, d as i64);
             call_helper!(
@@ -17028,7 +17147,7 @@ fn emit_move(
             );
         }
         (Operand::Literal(value), Register::Y(d)) => {
-            let ptr = state.pin_module_value(value);
+            let ptr = state.pin_module_value(module, value)?;
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, d as i64);
             call_helper!(
@@ -17069,6 +17188,7 @@ fn emit_move(
             );
         }
     }
+    Ok(())
 }
 
 fn emit_move_x_y_shim(
@@ -17458,12 +17578,20 @@ fn tighten_y_lower_bound(lattice: &mut UnboxedLattice, y: usize, lower: i64) {
 /// (`Return`, non-self tail calls, deopt-only labels) may write non-fixnum
 /// accumulator values because those values cannot feed the loop-header PHI.
 fn lattice_eligible(
+    module: &DreamModule,
     instrs: &[Instruction],
     self_loop: SelfLoop,
     bif_table: &BifTable,
     ext: &ExtCallCtx,
 ) -> bool {
-    lattice_eligible_for_ext(instrs, self_loop.label, self_loop.arity, bif_table, ext)
+    lattice_eligible_for_ext(
+        module,
+        instrs,
+        self_loop.label,
+        self_loop.arity,
+        bif_table,
+        ext,
+    )
 }
 
 fn leaf_lattice_eligible(instrs: &[Instruction], bif_table: &BifTable) -> bool {
@@ -17524,12 +17652,14 @@ fn fixnum_arith_write(
 
 #[cfg(test)]
 fn lattice_eligible_for(
+    module: &DreamModule,
     instrs: &[Instruction],
     loop_label: u32,
     loop_arity: u32,
     bif_table: &BifTable,
 ) -> bool {
     lattice_eligible_for_ext(
+        module,
         instrs,
         loop_label,
         loop_arity,
@@ -17545,6 +17675,7 @@ struct LatticeFacts {
 }
 
 fn lattice_eligible_for_ext(
+    module: &DreamModule,
     instrs: &[Instruction],
     loop_label: u32,
     loop_arity: u32,
@@ -17584,7 +17715,7 @@ fn lattice_eligible_for_ext(
 
         let instr = &instrs[idx];
         let before = facts.clone();
-        lattice_transfer(instr, &mut facts, bif_table, ext);
+        lattice_transfer(module, instr, &mut facts, bif_table, ext);
         let branch_facts = lattice_branch_known(instr, &before, &facts);
 
         if matches!(instr, Instruction::CallOnly { label, arity: a }
@@ -17659,6 +17790,7 @@ fn lattice_branch_known<'a>(
 }
 
 fn lattice_transfer(
+    module: &DreamModule,
     instr: &Instruction,
     facts: &mut LatticeFacts,
     bif_table: &BifTable,
@@ -17732,11 +17864,11 @@ fn lattice_transfer(
         | Instruction::Deallocate { .. } => {
             facts.y.clear();
         }
-        instr if is_static_append_call_ext(instr) => {
+        instr if is_static_append_call_ext(module, instr) => {
             facts.x.remove(&0);
         }
-        Instruction::CallExt { .. } if raw_ext_fixnum_for_instr(ext, instr).is_some() => {
-            let raw = raw_ext_fixnum_for_instr(ext, instr).expect("checked above");
+        Instruction::CallExt { .. } if raw_ext_fixnum_for_instr(module, ext, instr).is_some() => {
+            let raw = raw_ext_fixnum_for_instr(module, ext, instr).expect("checked above");
             facts.x.insert(raw.dst_x);
         }
         Instruction::GcBif1 { dst, .. }
@@ -18775,6 +18907,7 @@ fn emit_fixnum_cmp(
 /// Y-registers are never passed here: the pre-scan rejects them.
 fn materialize_two(
     state: &mut State,
+    module: &DreamModule,
     builder: &mut FunctionBuilder<'_>,
     helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
@@ -18782,7 +18915,7 @@ fn materialize_two(
     zero: cranelift_codegen::ir::Value,
     a: &Operand,
     b: &Operand,
-) -> (usize, usize) {
+) -> Result<(usize, usize), JitError> {
     let ai = match a {
         Operand::Register(Register::X(i)) => *i as usize,
         // Y-reg source: spill Y[i] into scratch X[1022] via `move_y_x` (the same
@@ -18804,7 +18937,7 @@ fn materialize_two(
             1022
         }
         Operand::Literal(value) => {
-            let ptr = state.pin_module_value(value);
+            let ptr = state.pin_module_value(module, value)?;
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, 1022i64);
             call_helper!(
@@ -18840,7 +18973,7 @@ fn materialize_two(
             1021
         }
         Operand::Literal(value) => {
-            let ptr = state.pin_module_value(value);
+            let ptr = state.pin_module_value(module, value)?;
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, 1021i64);
             call_helper!(
@@ -18856,19 +18989,20 @@ fn materialize_two(
             1021
         }
     };
-    (ai, bi)
+    Ok((ai, bi))
 }
 
 fn materialize_one(
     state: &mut State,
+    module: &DreamModule,
     builder: &mut FunctionBuilder<'_>,
     helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
     a: &Operand,
-) -> usize {
-    match a {
+) -> Result<usize, JitError> {
+    Ok(match a {
         Operand::Register(Register::X(i)) => *i as usize,
         // Y-reg source -> spill into scratch X[1022] via `move_y_x`.
         Operand::Register(Register::Y(i)) => {
@@ -18887,7 +19021,7 @@ fn materialize_one(
             1022
         }
         Operand::Literal(value) => {
-            let ptr = state.pin_module_value(value);
+            let ptr = state.pin_module_value(module, value)?;
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, 1022i64);
             call_helper!(
@@ -18902,7 +19036,7 @@ fn materialize_one(
             );
             1022
         }
-    }
+    })
 }
 
 /// Extract X-register index or use `scratch` for Y-registers.
@@ -19093,7 +19227,11 @@ fn reg_is_y(reg: Register) -> bool {
 ///   where Tier 1 codegen cannot handle it correctly (comparison source, BIF
 ///   argument, or Swap operand). These produce silent wrong results without the
 ///   deopt guard -- see Fix 1 in the C1 fix-pass.
-fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'static str> {
+fn unsupported_name(
+    module: &DreamModule,
+    instr: &Instruction,
+    bif_table: &BifTable,
+) -> Option<&'static str> {
     match instr {
         // --- Trim: REJECTED (latent Y-renumbering divergence) ---
         // The interpreter's `op_trim` LOWERS `y_top` by N, renumbering old
@@ -19429,11 +19567,11 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         // Unsupported: deopt to interpreter.
         Instruction::Call { .. } => Some("Call"),
         Instruction::CallOnly { .. } => Some("CallOnly"),
-        instr if is_static_append_call_ext(instr) => None,
+        instr if is_static_append_call_ext(module, instr) => None,
         // W3b: a never-returning call-out to erlang:error/1 / nif_error/1 is
         // admitted -- it lowers to a jump to the deopt/unwind block (interpreter
         // re-runs and raises). See `is_never_returning_error_call`.
-        instr if is_never_returning_error_call(instr) => None,
+        instr if is_never_returning_error_call(module, instr) => None,
         Instruction::CallExt { .. } => Some("CallExt"),
         Instruction::CallExtOnly { .. } => Some("CallExtOnly"),
         Instruction::Send => Some("Send"),
@@ -19558,11 +19696,11 @@ fn insert_compiled_with_siblings(
     if compiled.recursive {
         let members = compiled.scc_group.clone();
         let is_member =
-            |name: &AtomIndex, ar: u32| members.iter().any(|(mn, ma)| mn == name && *ma == ar);
+            |name: &Atom, ar: u32| members.iter().any(|(mn, ma)| mn == name && *ma == ar);
         let mut retained_callouts = Vec::new();
         for callee in std::mem::take(&mut compiled._native_callees) {
             if is_member(&callee.name, callee.arity) {
-                let k = cache_key(module, &callee.name, callee.arity);
+                let k = cache_key_for_atom(module, &callee.name, callee.arity);
                 cache.compiled.insert(k, callee);
             } else {
                 retained_callouts.push(callee);
@@ -19591,24 +19729,27 @@ fn insert_compiled_with_siblings(
 pub fn run_or_interpret(
     cache: &mut JitCache,
     compiler: &mut JitCompiler,
-    module: &DreamModule,
+    owner: &Arc<ActivatedExecutionModule>,
     function: AtomIndex,
     arity: u32,
     args: &[Term],
     bif_table: &BifTable,
 ) -> Result<Term, InterpError> {
+    let module = owner.module();
     let key = cache_key(module, &function, arity);
     match cache.lookup(&key) {
         JitCacheLookup::Compiled(_) => {}
-        JitCacheLookup::InterpreterOnly => return call_function(module, function, args, bif_table),
+        JitCacheLookup::InterpreterOnly => {
+            return call_function(owner, function, args, bif_table);
+        }
         JitCacheLookup::Unknown => {
-            match compiler.compile_function(module, function.clone(), arity) {
+            match compiler.compile_function(owner, function.clone(), arity) {
                 Ok(compiled) => {
                     insert_compiled_with_siblings(cache, module, &function, arity, compiled);
                 }
                 Err(_) => {
                     cache.mark_interpreter_only(module, &function, arity);
-                    return call_function(module, function, args, bif_table);
+                    return call_function(owner, function, args, bif_table);
                 }
             }
         }
@@ -19623,7 +19764,7 @@ pub fn run_or_interpret(
             .map(|c| (c.code_ptr, c.process_aware))
         {
             if process_aware {
-                return call_function(module, function, args, bif_table);
+                return call_function(owner, function, args, bif_table);
             }
             // Standalone entry (no live process): `execute_jit` now runs over a
             // caller-owned X bank, so allocate one here, seed the args, and run.
@@ -19646,10 +19787,7 @@ pub fn run_or_interpret(
                     code_ptr,
                     function.clone(),
                     arity,
-                    module,
-                    // Standalone entry: no shared process Arc, so the deopt
-                    // re-run keeps the deep-clone path (cold).
-                    None,
+                    owner,
                     &mut x_regs,
                     bif_table,
                     &mut fcalls,
@@ -19668,13 +19806,13 @@ pub fn run_or_interpret(
                     // interpreter from the original args -- sound because a
                     // recursion region is pure, and this is a test/bench-only path
                     // (the live seam reconstructs + resumes instead).
-                    _ => return call_function(module, function.clone(), args, bif_table),
+                    _ => return call_function(owner, function.clone(), args, bif_table),
                 }
             }
         }
     }
 
-    call_function(module, function, args, bif_table)
+    call_function(owner, function, args, bif_table)
 }
 
 /// A live [`dreamvm_interp::LeafJitHook`] backed by Cranelift.
@@ -20178,13 +20316,14 @@ impl CraneliftLeafJit {
     #[allow(clippy::too_many_arguments)]
     fn install_static_entry(
         &self,
-        module: &DreamModule,
+        owner: &Arc<ActivatedExecutionModule>,
         current: Option<&DreamModule>,
         func: &AtomIndex,
         arity: u32,
         bif_table: &BifTable,
         epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
     ) -> StaticEntryInstall {
+        let module = owner.module();
         #[cfg(feature = "test-observability")]
         self.compiler.borrow().observe_static_attempt();
         let Some(generation) = self
@@ -20201,7 +20340,7 @@ impl CraneliftLeafJit {
             return StaticEntryInstall::EpochChanged;
         };
         let graph = match self.static_catalog.bind_entry(
-            module,
+            owner,
             current,
             func,
             arity,
@@ -20245,7 +20384,7 @@ impl CraneliftLeafJit {
         }
 
         for entry in graph.into_entries() {
-            let entry_key = cache_key(module, entry.function(), entry.arity());
+            let entry_key = cache_key_for_atom(module, entry.function(), entry.arity());
             if entry.ext_callable() {
                 self.cache.borrow_mut().dispatch.install_target(
                     &entry_key.mfa(),
@@ -20281,7 +20420,7 @@ impl CraneliftLeafJit {
         module: &DreamModule,
         func: &AtomIndex,
         arity: u32,
-        scc_group: &[(AtomIndex, u32)],
+        scc_group: &[(Atom, u32)],
     ) {
         let root = cache_key(module, func, arity);
         let static_publication = self.static_entries.borrow().contains_key(&root);
@@ -20289,8 +20428,8 @@ impl CraneliftLeafJit {
             let mut entries = self.static_entries.borrow_mut();
             let mut fallbacks = self.static_fallbacks.borrow_mut();
             let cache = self.cache.borrow_mut();
-            let mut retire = |name: &AtomIndex, arity| {
-                let key = cache_key(module, name, arity);
+            let mut retire = |name: &Atom, arity| {
+                let key = cache_key_for_atom(module, name, arity);
                 if let Some(entry) = entries.remove(&key)
                     && entry.ext_callable()
                 {
@@ -20302,7 +20441,7 @@ impl CraneliftLeafJit {
                 fallbacks.insert(key, StaticEntryFallback::RuntimeDeopt);
             };
             if scc_group.is_empty() {
-                retire(func, arity);
+                retire(func.atom(), arity);
             } else {
                 for (name, arity) in scc_group {
                     retire(name, *arity);
@@ -20365,23 +20504,18 @@ impl CraneliftLeafJit {
         bif_table: &Arc<BifTable>,
         fcalls: &mut i32,
         allow_native_yield: bool,
-        owned_module: Option<&Arc<DreamModule>>,
+        owned_module: Option<&Arc<ActivatedExecutionModule>>,
         code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
         fast_resume_ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
     ) -> Option<LeafJitOutcome> {
+        let owner = owned_module?;
         let key = cache_key(module, func, arity);
         if !self.static_entries.borrow().contains_key(&key)
             && !self.candidate_fallbacks.borrow().contains_key(&key)
             && !self.static_fallbacks.borrow().contains_key(&key)
         {
-            match self.install_static_entry(
-                module,
-                current,
-                func,
-                arity,
-                bif_table,
-                code_load_epoch,
-            ) {
+            match self.install_static_entry(owner, current, func, arity, bif_table, code_load_epoch)
+            {
                 StaticEntryInstall::Absent => return None,
                 StaticEntryInstall::CandidateFallback(reason) => {
                     self.record_candidate_fallback(module, func, arity, reason);
@@ -20407,7 +20541,7 @@ impl CraneliftLeafJit {
         }
         Some(dreamvm_interp::LeafJitHook::try_call(
             self,
-            module,
+            owner,
             func,
             arity,
             x_regs,
@@ -20434,15 +20568,16 @@ fn demote_recursion_set(
     module: &DreamModule,
     func: &AtomIndex,
     arity: u32,
-    scc_group: &[(AtomIndex, u32)],
+    scc_group: &[(Atom, u32)],
 ) {
     if scc_group.is_empty() {
         cache.retire(module, func, arity);
         cache.mark_interpreter_only(module, func, arity);
     } else {
         for (n, a) in scc_group {
-            cache.retire(module, n, *a);
-            cache.mark_interpreter_only(module, n, *a);
+            let key = cache_key_for_atom(module, n, *a);
+            cache.retire_key(&key);
+            cache.interpreter_only.insert(key, ());
         }
     }
 }
@@ -20455,17 +20590,24 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
     #[allow(clippy::too_many_arguments)]
     fn try_call(
         &self,
-        module: &DreamModule,
+        activated: &ActivatedExecutionModule,
         func: &AtomIndex,
         arity: u32,
         x_regs: &mut Vec<Term>,
         bif_table: &Arc<BifTable>,
         fcalls: &mut i32,
         allow_native_yield: bool,
-        owned_module: Option<&Arc<DreamModule>>,
+        owned_module: Option<&Arc<ActivatedExecutionModule>>,
         code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
         fast_resume_ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
     ) -> LeafJitOutcome {
+        let Some(owner) = owned_module else {
+            return LeafJitOutcome::NotCompiled;
+        };
+        if !std::ptr::eq(activated, owner.as_ref()) {
+            return LeafJitOutcome::NotCompiled;
+        }
+        let module = activated.module();
         // Native-stack guard FIRST (before any work): a body-recursive callee
         // lowered as a `call_function` call-out bounces interp<->JIT on the
         // machine stack. When headroom is low, defer to the interpreter -- which
@@ -20502,16 +20644,12 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         {
             let current = fast_resume_ctx
                 .and_then(|ctx| ctx.module_table.as_ref())
-                .and_then(|module_table| module_table.get(&module.name))
-                .map(Arc::as_ref);
-            match self.install_static_entry(
-                module,
-                current,
-                func,
-                arity,
-                bif_table,
-                code_load_epoch,
-            ) {
+                .and_then(|module_table| {
+                    current_module_by_canonical(module_table, module.module_name())
+                })
+                .map(|owner| owner.module());
+            match self.install_static_entry(owner, current, func, arity, bif_table, code_load_epoch)
+            {
                 StaticEntryInstall::Absent => {}
                 StaticEntryInstall::CandidateFallback(reason) => {
                     self.record_candidate_fallback(module, func, arity, reason);
@@ -20635,7 +20773,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     let compiled = {
                         let mut compiler = self.compiler.borrow_mut();
                         compiler.compile_function_with_ext(
-                            module,
+                            owner,
                             func.clone(),
                             arity,
                             &ext_view,
@@ -20780,7 +20918,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 code,
                 func.clone(),
                 arity,
-                module,
+                activated,
                 owned_module,
                 x_regs,
                 bif_table.as_ref(),
@@ -20816,24 +20954,10 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             // keeps the context-free interpreter fallback.
             if LAST_RUN_BAILED.with(|b| b.get()) {
                 self.demote_entry_set(module, func, arity, &scc_group);
-                if owned_module.is_some() {
-                    for (i, arg) in saved_args.iter().enumerate() {
-                        x_regs[i] = arg.clone();
-                    }
-                    return LeafJitOutcome::NotCompiled;
+                for (i, arg) in saved_args.iter().enumerate() {
+                    x_regs[i] = arg.clone();
                 }
-                let module = owned_module
-                    .map(Arc::clone)
-                    .unwrap_or_else(|| Arc::new(module.clone()));
-                return LeafJitOutcome::Ran(
-                    dreamvm_interp::call_function_shared_with_epoch_and_bif_table(
-                        module,
-                        func.clone(),
-                        &saved_args,
-                        bif_table,
-                        Arc::clone(code_load_epoch),
-                    ),
-                );
+                return LeafJitOutcome::NotCompiled;
             }
 
             // Demotion: a NON-budget unwind (a specialisation miss / raise, so the
@@ -20845,7 +20969,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             // shares one counter and the whole set demotes together.
             if matches!(outcome, LeafJitOutcome::Unwound { .. }) && burst_fcalls > 0 {
                 let counter_key = match scc_group.first() {
-                    Some((n, a)) => cache_key(module, n, *a),
+                    Some((n, a)) => cache_key_for_atom(module, n, *a),
                     None => cache_key(module, func, arity),
                 };
                 let demote = {
@@ -20909,7 +21033,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 code,
                 func.clone(),
                 arity,
-                module,
+                activated,
                 owned_module,
                 x_regs,
                 bif_table.as_ref(),
@@ -20993,7 +21117,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
     #[allow(clippy::too_many_arguments)]
     fn try_process_call(
         &self,
-        module: &DreamModule,
+        activated: &ActivatedExecutionModule,
         func: &AtomIndex,
         arity: u32,
         x_regs: &mut Vec<Term>,
@@ -21001,8 +21125,15 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         proc_ctx: &mut dreamvm_interp::ProcessBifCtx<'_>,
         fcalls: &mut i32,
         allow_native_yield: bool,
-        owned_module: Option<&Arc<DreamModule>>,
+        owned_module: Option<&Arc<ActivatedExecutionModule>>,
     ) -> LeafJitOutcome {
+        let Some(owner) = owned_module else {
+            return LeafJitOutcome::NotCompiled;
+        };
+        if !std::ptr::eq(activated, owner.as_ref()) {
+            return LeafJitOutcome::NotCompiled;
+        }
+        let module = activated.module();
         // Native-stack guard: identical rationale to `try_call` -- defer a
         // machine-stack-bouncing recursive callee to the interpreter when
         // headroom is low. Covers the process-aware branch below; the
@@ -21019,7 +21150,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
 
         if !process_jit_ops_enabled() {
             return self.try_call(
-                module,
+                activated,
                 func,
                 arity,
                 x_regs,
@@ -21041,8 +21172,10 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         let current = proc_ctx
             .module_table
             .as_ref()
-            .and_then(|module_table| module_table.get(&module.name))
-            .map(Arc::as_ref);
+            .and_then(|module_table| {
+                current_module_by_canonical(module_table, module.module_name())
+            })
+            .map(|owner| owner.module());
         if let Some(outcome) = self.try_retained_process_call(
             module,
             current,
@@ -21096,7 +21229,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
 
                     let compiled = {
                         let mut compiler = self.compiler.borrow_mut();
-                        compiler.compile_process_function(module, func.clone(), arity)
+                        compiler.compile_process_function(owner, func.clone(), arity)
                     };
                     match compiled {
                         Ok(compiled) => {
@@ -21123,7 +21256,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             ProcessCallPlan::RunProcess(code) => code,
             ProcessCallPlan::RunPure => {
                 return self.try_call(
-                    module,
+                    activated,
                     func,
                     arity,
                     x_regs,
@@ -21164,7 +21297,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             code,
             func.clone(),
             arity,
-            module,
+            activated,
             owned_module,
             x_regs,
             bif_table.as_ref(),
@@ -21196,7 +21329,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
     #[allow(clippy::too_many_arguments)]
     fn resume_native_recursion(
         &self,
-        module: &DreamModule,
+        activated: &ActivatedExecutionModule,
         state: &NativeRecursionYieldState,
         x_regs: &mut Vec<Term>,
         bif_table: &Arc<BifTable>,
@@ -21205,6 +21338,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
         fast_resume_ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
     ) -> LeafJitOutcome {
+        let module = activated.module();
         self.sync_epoch(code_load_epoch);
         let key = cache_key(module, &state.function, state.arity);
         let static_code = self.static_entries.borrow().get(&key).and_then(|entry| {
@@ -21296,7 +21430,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 code,
                 resume_ref.function.clone(),
                 resume_ref.arity,
-                module,
+                activated,
                 // A native-recursion resume never reaches the same-module deopt
                 // re-run (its deopt restores args + returns NotCompiled), so no
                 // shared Arc is needed here.
@@ -21323,7 +21457,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
 
             if matches!(outcome, LeafJitOutcome::Unwound { .. }) && burst_fcalls > 0 {
                 let counter_key = match scc_group.first() {
-                    Some((n, a)) => cache_key(module, n, *a),
+                    Some((n, a)) => cache_key_for_atom(module, n, *a),
                     None => cache_key(module, &resume_ref.function, resume_ref.arity),
                 };
                 let demote = {
@@ -21464,7 +21598,10 @@ thread_local! {
 /// # Safety
 ///
 /// `code_ptr` must be a valid JIT-compiled function pointer produced by
-/// `JitCompiler::compile_function`. The function must have the signature:
+/// `JitCompiler::compile_function` and its compiled owner must remain alive.
+/// `owner` must be the same exact [`ActivatedExecutionModule`] used for that
+/// compilation; a different activation fails closed without entering native
+/// code. The function must have the signature
 /// `unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64`.
 ///
 /// This function is only available with the `unsafe-jit` feature enabled.
@@ -21480,11 +21617,7 @@ pub fn execute_jit(
     code_ptr: *const u8,
     name: AtomIndex,
     arity: u32,
-    module: &DreamModule,
-    // The caller's SHARED module `Arc` when it holds one (the live seam does;
-    // the standalone/bench entry passes `None`). `module` and `*owned_module`
-    // are the SAME module when both are present.
-    owned_module: Option<&Arc<DreamModule>>,
+    owner: &Arc<ActivatedExecutionModule>,
     x_regs: &mut [Term],
     bif_table: &BifTable,
     fcalls: &mut i32,
@@ -21494,14 +21627,15 @@ pub fn execute_jit(
     process_ctx: Option<&mut dreamvm_interp::ProcessBifCtx<'_>>,
 ) -> LeafJitOutcome {
     let term_abi = LegacyOwningTermAbi::claim();
-    let inert_binding = CodeBinding::inert();
-    let code_ctx = registered_code_ctx(code_ptr).unwrap_or_else(|| inert_binding.code_ctx());
+    let Some(code_ctx) = registered_code_ctx_for_owner(code_ptr, owner.as_ref()) else {
+        return LeafJitOutcome::InterpreterOnly;
+    };
     execute_jit_in_epoch(
         NativeCodeHandle { code_ptr, code_ctx },
         name,
         arity,
-        module,
-        owned_module,
+        owner.as_ref(),
+        Some(owner),
         x_regs,
         bif_table,
         None,
@@ -21525,8 +21659,8 @@ fn execute_jit_in_epoch(
     code: NativeCodeHandle,
     name: AtomIndex,
     arity: u32,
-    module: &DreamModule,
-    owned_module: Option<&Arc<DreamModule>>,
+    activated: &ActivatedExecutionModule,
+    owned_module: Option<&Arc<ActivatedExecutionModule>>,
     x_regs: &mut [Term],
     bif_table: &BifTable,
     shared_bif_table: Option<&Arc<BifTable>>,
@@ -21597,7 +21731,7 @@ fn execute_jit_in_epoch(
     let mut frame = JitFrame {
         header: JitFrame::abi_header(),
         bif_table: bif_table as *const BifTable,
-        module: module as *const DreamModule,
+        module: activated as *const ActivatedExecutionModule,
         call_stack: &mut scratch.call_stack as *mut Vec<usize>,
         unwind: &mut scratch.unwind as *mut Vec<dreamvm_interp::UnwoundFrame>,
         process_ctx: process_ctx
@@ -21809,9 +21943,8 @@ fn execute_jit_in_epoch(
             } else if let Some(owned) = owned_module {
                 // Same-module leaf / region: re-run from the saved args in the
                 // context-free interpreter (sound -- self-contained, no CallExt).
-                // The caller's shared module Arc makes the re-run a refcount bump
-                // instead of a full `DreamModule::clone` -- the per-level cost of
-                // the deep-recursion bounce (sieve).
+                // The caller's shared activated owner makes the re-run a
+                // refcount bump while preserving the exact lowered generation.
                 LeafJitOutcome::Ran(match (code_load_epoch, shared_bif_table) {
                     (Some(epoch), Some(shared)) => call_function_shared_with_epoch_and_bif_table(
                         Arc::clone(owned),
@@ -21838,29 +21971,10 @@ fn execute_jit_in_epoch(
                     }
                 })
             } else {
-                LeafJitOutcome::Ran(match (code_load_epoch, shared_bif_table) {
-                    (Some(epoch), Some(shared)) => call_function_shared_with_epoch_and_bif_table(
-                        Arc::new(module.clone()),
-                        name,
-                        &saved_args,
-                        shared,
-                        Arc::clone(epoch),
-                    ),
-                    (Some(epoch), None) => dreamvm_interp::call_function_shared_with_epoch(
-                        Arc::new(module.clone()),
-                        name,
-                        &saved_args,
-                        bif_table,
-                        Arc::clone(epoch),
-                    ),
-                    (None, Some(shared)) => call_function_shared_with_bif_table(
-                        Arc::new(module.clone()),
-                        name,
-                        &saved_args,
-                        shared,
-                    ),
-                    (None, None) => call_function(module, name, &saved_args, bif_table),
-                })
+                for (i, a) in saved_args.iter().enumerate() {
+                    x_regs[i] = a.clone();
+                }
+                LeafJitOutcome::NotCompiled
             }
         }
     };
@@ -22121,7 +22235,8 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_ir::lower;
+    use dreamvm_code_server::CodeServer;
+    use dreamvm_ir::{PortableModuleAtomImage, lower};
     use dreamvm_loader::parse_beam;
     #[cfg(feature = "unsafe-jit")]
     use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement};
@@ -22130,6 +22245,7 @@ mod tests {
         ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, CpuProfile, Endianness,
         Fingerprint, ObjectFormat, RuntimeIdentity, TEXT_ARTIFACT_UNAVAILABLE_COSTS, TargetSpec,
     };
+    use dreamvm_term::VmIdentityDomain;
 
     #[test]
     fn every_catalog_helper_lowers_indirectly_without_an_external_declaration() {
@@ -22233,33 +22349,44 @@ mod tests {
         Box::new(ModuleValue::Nil)
     }
 
-    fn atom_lit(name: &str) -> Box<ModuleValue> {
+    fn atom_lit(image: &PortableModuleAtomImage, name: &str) -> Box<ModuleValue> {
+        let atom = name.parse::<Atom>().expect("valid atom");
         Box::new(ModuleValue::Atom(
-            name.parse::<erly_symbols::Atom>().expect("valid atom"),
+            image.locus_of(&atom).expect("test atom belongs to image"),
         ))
-    }
-
-    fn atom_index(name: &str) -> AtomIndex {
-        let atom = name.parse::<erly_symbols::Atom>().expect("valid atom");
-        AtomIndex::pack(atom, 1, 0)
     }
 
     fn synthetic_module(
         module_name: &str,
         functions: Vec<(&str, u32, u32, Vec<Instruction>)>,
     ) -> DreamModule {
-        let module = atom_index(module_name);
+        let canonical_module = module_name.parse::<Atom>().expect("valid module atom");
+        let canonical_functions = functions
+            .iter()
+            .map(|(name, _, _, _)| name.parse::<Atom>().expect("valid function atom"))
+            .collect::<Vec<_>>();
+        let atom_image = PortableModuleAtomImage::deduplicated(
+            std::iter::once(canonical_module.clone()).chain(canonical_functions.iter().cloned()),
+        )
+        .expect("synthetic module atom image");
+        let module = atom_image
+            .locus_of(&canonical_module)
+            .expect("module locus belongs to image");
         let mut lowered = Vec::new();
         let mut function_irs = Vec::new();
         let mut offsets = dreamvm_ir::LabelOffsets::new();
         let mut info_label = 1u32;
-        for (name, arity, entry, body) in functions {
-            let function = atom_index(name);
+        for ((_, arity, entry, body), canonical_function) in
+            functions.into_iter().zip(canonical_functions)
+        {
+            let function = atom_image
+                .locus_of(&canonical_function)
+                .expect("function locus belongs to image");
             offsets.insert(Label(info_label), lowered.len());
             lowered.push(Instruction::Label { n: info_label });
             lowered.push(Instruction::FuncInfo {
-                module: module.clone(),
-                function: function.clone(),
+                module,
+                function,
                 arity,
             });
             offsets.insert(Label(entry), lowered.len());
@@ -22277,7 +22404,67 @@ mod tests {
             });
             info_label = info_label.max(entry).saturating_add(1);
         }
-        DreamModule::with_defaults(module, function_irs, lowered, offsets)
+        DreamModule::with_defaults(atom_image, module, function_irs, lowered, offsets)
+    }
+
+    fn activate_test_module(module: DreamModule) -> Arc<ActivatedExecutionModule> {
+        let atoms = Arc::new(AtomTable::default());
+        let mut code_server = CodeServer::new(VmIdentityDomain::new(), atoms);
+        code_server
+            .activate_default_direct(Arc::new(module))
+            .expect("synthetic module activates")
+    }
+
+    fn activated_function(
+        owner: &ActivatedExecutionModule,
+        function: ModuleAtomIndex,
+    ) -> AtomIndex {
+        owner
+            .atom(function)
+            .expect("function belongs to activated module")
+            .clone()
+    }
+
+    fn portable_function_named<'module>(
+        module: &'module DreamModule,
+        name: &str,
+        arity: u32,
+    ) -> &'module FunctionIr {
+        module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == arity
+                    && module
+                        .atom(function.name)
+                        .is_some_and(|atom| atom.as_str() == name)
+            })
+            .unwrap_or_else(|| panic!("missing {name}/{arity}"))
+    }
+
+    fn portable_atom_image<const N: usize>(
+        names: [&str; N],
+    ) -> (PortableModuleAtomImage, [ModuleAtomIndex; N]) {
+        let atoms = names.map(|name| name.parse::<Atom>().expect("valid test atom"));
+        let image =
+            PortableModuleAtomImage::deduplicated(atoms.iter().cloned()).expect("test atom image");
+        let loci = atoms.map(|atom| {
+            image
+                .locus_of(&atom)
+                .expect("test atom belongs to its image")
+        });
+        (image, loci)
+    }
+
+    fn empty_test_module(module_name: &str) -> DreamModule {
+        let (image, [module]) = portable_atom_image([module_name]);
+        DreamModule::with_defaults(
+            image,
+            module,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        )
     }
 
     #[test]
@@ -22309,11 +22496,13 @@ mod tests {
                 ],
             )],
         );
-        let function = &module.functions[0];
+        let owner = activate_test_module(module);
+        let function = &owner.module().functions[0];
+        let function_name = activated_function(&owner, function.name);
         let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("test compiler");
 
         compiler
-            .compile_function(&module, function.name.clone(), function.arity)
+            .compile_function(&owner, function_name, function.arity)
             .expect("operand-free failure marker remains native-admissible");
     }
 
@@ -22508,15 +22697,17 @@ mod tests {
         )
     }
 
-    fn capture_compile(module: &DreamModule, entry_label: u32) -> Vec<String> {
+    fn capture_compile(owner: &Arc<ActivatedExecutionModule>, entry_label: u32) -> Vec<String> {
+        let module = owner.module();
         let function = module
             .functions
             .iter()
             .find(|function| function.entry.0 == entry_label)
             .expect("test entry must exist");
         let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("test compiler");
+        let function_name = activated_function(owner, function.name);
         let (compiled, mut definitions) = with_shared_clif_capture(|| {
-            compiler.compile_function(module, function.name.clone(), function.arity)
+            compiler.compile_function(owner, function_name, function.arity)
         });
         compiled.expect("test shape must compile");
         definitions.sort();
@@ -22535,7 +22726,7 @@ mod tests {
             source,
             ArtifactDimensions {
                 product: NativeExecutionProduct::LegacyOwningAbi12,
-                schemas: ArtifactSchemaVersions::new(1, 2, 1, 1, 1, 1, 1, 1),
+                schemas: ArtifactSchemaVersions::new(1, 3, 1, 1, 1, 1, 1, 1),
                 compiler: CompilerIdentity {
                     backend: "cranelift".to_owned(),
                     version: cranelift_object::VERSION.to_owned(),
@@ -22559,7 +22750,6 @@ mod tests {
     }
 
     fn lowered_fixture_module(name: &str, bif_table: &BifTable) -> DreamModule {
-        let atoms = AtomTable::default();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("committed fixture must parse");
         lower(&repr, bif_table).expect("committed fixture must lower")
@@ -22618,23 +22808,23 @@ mod tests {
         // and material assertions below must remain stable.
         assert_eq!(
             digest(format!("{graph:#?}").as_bytes()).to_string(),
-            "9a39655f7a85fd7e1f7ac183081e28e87102e99ccafb942191fb050767b8d16f"
+            "457ea199010b2ea72a5631b31113953ca14bc65fd175429ad1ccf26851b33a18"
         );
         assert_eq!(
             digest(format!("{plan:#?}").as_bytes()).to_string(),
-            "afba2fc35612960ca8b70d1ed130ef6814ce5532a0da4f3c42c4d89949ab6b61"
+            "6fa89fdb34ffe89d5f5b6bd018215c8acdeed699b37a208740a00a3bfa470557"
         );
 
-        assert_eq!(product.object().len(), 6_464);
+        assert_eq!(product.object().len(), 6_440);
         assert_eq!(
             digest(product.object()).to_string(),
-            "1576b1dc647b64a0398c20cc5fe37faaf519c6ad55de70cf61eeca4e6e15eaa2"
+            "19290607d4a5273911c2591e4a1ababd9d146f1d7c693e1d35a024c6fc3c2f5f"
         );
         let manifest = product.manifest().canonical_bytes();
         assert_eq!(manifest.len(), 1_109);
         assert_eq!(
             digest(&manifest).to_string(),
-            "26646e8ed0b3958ea32ac13362f6c52cfb767edf5551724fa092e28e692fe828"
+            "ab2536a475af805eed1b8067402e61df44512730a8959bc7095e036f5ab3a0b9"
         );
 
         let materials = product
@@ -22669,8 +22859,8 @@ mod tests {
                 "db6d3c734add6932a6333ea6a3946a9169dcf24f346723715d4b0b6ad9ba7100\n",
                 "2:Entry:3:OperandEncoding:48:",
                 "8a63e339139f4b17cf0767326c81c3812427a69a4c29d0b828aff90af46ad845\n",
-                "19:Entry:0:LiteralEtf:48:",
-                "ddf98245adf05e5abeb7f2053d5cc2cf8913756c6410ad2ce237e0f2b53e282c\n",
+                "19:Entry:0:ModuleValueCoordinate:24:",
+                "61fc3bed9e561b4963738961f9010198c980c5b6dc3beff44386a7c939e0f9c1\n",
                 "19:Entry:1:LiteralEtf:26:",
                 "1080bff4461228086b3a07fc852baff749b7984448ce46e6491137953e1135ee\n",
                 "19:Entry:2:OperandEncoding:47:",
@@ -22686,15 +22876,10 @@ mod tests {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("jit_bitmatch", &bif_table);
         let key = persistent_test_key(module.metadata.source_identity);
-        let function = module
-            .functions
-            .iter()
-            .find(|function| {
-                function.entry.0 == 2
-                    && function.name.atom().as_str() == "sum32"
-                    && function.arity == 2
-            })
-            .expect("jit_bitmatch:sum32/2 has entry label 2");
+        let function = portable_function_named(&module, "sum32", 2);
+        assert_eq!(function.entry.0, 2);
+        let function_locus = function.name;
+        let function_arity = function.arity;
         let identity = NativeFunctionIdentity::new(2, NativeFunctionRole::Entry);
 
         let mut aot_batch = NativeDiagnosticBatch::new(identity, &key);
@@ -22708,12 +22893,14 @@ mod tests {
             .expect("observed artifact remains valid");
 
         let mut jit_batch = NativeDiagnosticBatch::new(identity, &key);
+        let owner = activate_test_module(module);
+        let function_name = activated_function(&owner, function_locus);
         let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("test compiler");
         let _compiled = compiler
             .compile_function_with_diagnostics(
-                &module,
-                function.name.clone(),
-                function.arity,
+                &owner,
+                function_name,
+                function_arity,
                 &mut jit_batch,
             )
             .expect("matched live JIT compilation");
@@ -22845,15 +23032,12 @@ mod tests {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("jit_bitmatch", &bif_table);
         let key = persistent_test_key(module.metadata.source_identity);
-        let function = module
-            .functions
-            .iter()
-            .find(|function| {
-                function.entry.0 == 2
-                    && function.name.atom().as_str() == "sum32"
-                    && function.arity == 2
-            })
-            .expect("jit_bitmatch:sum32/2 has entry label 2");
+        let function = portable_function_named(&module, "sum32", 2);
+        assert_eq!(function.entry.0, 2);
+        let function_locus = function.name;
+        let function_arity = function.arity;
+        let owner = activate_test_module(module);
+        let function_name = activated_function(&owner, function_locus);
         let identity = NativeFunctionIdentity::new(2, NativeFunctionRole::Entry);
         let epoch = NativeLiveCodeRunEpoch::new([0x5a; 16]).expect("nonzero capture epoch");
         let clock = NativeLiveCodeCaptureClock::start();
@@ -22868,9 +23052,9 @@ mod tests {
             let mut diagnostics = NativeDiagnosticBatch::new(identity, &key);
             compiler
                 .compile_function_with_diagnostics(
-                    &module,
-                    function.name.clone(),
-                    function.arity,
+                    &owner,
+                    function_name.clone(),
+                    function_arity,
                     &mut diagnostics,
                 )
                 .expect("observed live JIT compilation");
@@ -22919,15 +23103,12 @@ mod tests {
     fn live_code_recorder_ignores_unobserved_compilation() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("jit_bitmatch", &bif_table);
-        let function = module
-            .functions
-            .iter()
-            .find(|function| {
-                function.entry.0 == 2
-                    && function.name.atom().as_str() == "sum32"
-                    && function.arity == 2
-            })
-            .expect("jit_bitmatch:sum32/2 has entry label 2");
+        let function = portable_function_named(&module, "sum32", 2);
+        assert_eq!(function.entry.0, 2);
+        let function_locus = function.name;
+        let function_arity = function.arity;
+        let owner = activate_test_module(module);
+        let function_name = activated_function(&owner, function_locus);
         let epoch = NativeLiveCodeRunEpoch::new([0x6b; 16]).expect("nonzero capture epoch");
         let recorder = NativeLiveCodeRecorder::new(epoch, NativeLiveCodeCaptureClock::start());
         let mut compiler = JitCompiler::new(Arc::new(BifTable::new()))
@@ -22935,7 +23116,7 @@ mod tests {
             .with_live_code_recorder(recorder.clone());
 
         compiler
-            .compile_function(&module, function.name.clone(), function.arity)
+            .compile_function(&owner, function_name, function_arity)
             .expect("ordinary live JIT compilation");
 
         let index = recorder.snapshot().expect("empty recorder remains valid");
@@ -23073,7 +23254,6 @@ mod tests {
         }
 
         let bytes = std::fs::read(fixture).expect("child fixture bytes");
-        let atoms = AtomTable::default();
         let repr = parse_beam(&bytes).expect("copied committed fixture must parse");
         let mut module = lower(&repr, &bif_table).expect("fixture must lower");
         if reverse_roots {
@@ -23578,11 +23758,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "arith",
             key_bytes: 328,
-            key_sha256: "c2af82f4cfe12c41d6d5482d449770dac4a642972ae6b935f60c67966c599a44",
+            key_sha256: "998be9e4996b4896f856d9a8c9d0ce4c62e58ce113a4a4a3542c5c1e1d198cd7",
             object_bytes: 2_392,
-            object_sha256: "a9cd0e6f8022084dc2785cc017f23f218a46e508e652873fc1e36f4552b957d0",
+            object_sha256: "dca919f6830910a7ee06197d7b910a2bea982ec0a337e19e3f6a8e77f3541863",
             manifest_bytes: 668,
-            manifest_sha256: "e8ce1d94d66690017bc764c29e53d614eba41ced4b75be8e537df96233ca7019",
+            manifest_sha256: "3a2fba00c814549d9fde1c4942d32a36a3db503e38efc021b704228d2233f79f",
             definition_descriptor_count: 5,
             definition_descriptor_sha256: "27f5b435e8a7b2eb40f9fb58cd5fdf4411679519e031c5ee1a9714cc887a6a58",
             relocation_count: 0,
@@ -23592,11 +23772,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "rec_mutual",
             key_bytes: 328,
-            key_sha256: "fba9496e2dc537718572fd91329215a74b28429f46e3b1bb6a913bc359ab8ff2",
+            key_sha256: "a7a734bccabbc25daf6352f891faaca0318526082883b681cf7b1f21898842c4",
             object_bytes: 23_296,
-            object_sha256: "5f06cc81f6e35e9de5cde90d0aa67dab12698260eb08cb5f20088856dc831ad8",
+            object_sha256: "135c7f7eb7deb4217fc7a5da9b0d3c136a0c6ca26d7069d1635d4e299a2651e6",
             manifest_bytes: 1_611,
-            manifest_sha256: "fbcce7dd5c850f06b0904ce875fd7156ccbf40a521b984d17397f9fab6be37d6",
+            manifest_sha256: "958b319d57728fd3e161ddfa1ba74ff1877c3161e428efd74d03bf2c4109a2a3",
             definition_descriptor_count: 19,
             definition_descriptor_sha256: "8f61a9bdec8ba9f5a63f17865a557a588aedde31bc67d17a0d080e87c2d7b4ac",
             relocation_count: 13,
@@ -23606,11 +23786,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "sieve",
             key_bytes: 328,
-            key_sha256: "b37659894d4ef27f484659d6b82b5170b54f4f33e1b8d5fe4c6bf024498adfa1",
+            key_sha256: "bea3281c98fa886859b3b70ded1d51dabf78e13e77e72c37bd0fa2933040f496",
             object_bytes: 2_040,
-            object_sha256: "2fe7026ec3c7f8d2b0972441bde841b6970a326a6b487cf77a091fae2c8bba6b",
+            object_sha256: "a0c40788a6fe4e0b7f499ae98c5b3dcbc8fd0c096d77ad6834189b3ee8b989d1",
             manifest_bytes: 599,
-            manifest_sha256: "c10fd6a7a328d3069bf3d35a84eb77aaced532ea70f5d1742da6e1a5026c7091",
+            manifest_sha256: "450e588b74aad364f7dd2bb6cd2602facf477413f8358faeee144e1a59f8137e",
             definition_descriptor_count: 2,
             definition_descriptor_sha256: "147c4d98d9ec54809030e0de5a721d257cc7a45a5991311665ad9b22f8f697b7",
             relocation_count: 1,
@@ -23620,13 +23800,13 @@ mod tests {
         BaseArtifactGolden {
             fixture: "jit_shared_callout_literals",
             key_bytes: 328,
-            key_sha256: "84c141a03f32beaa2b63bf087459ab2e193b9533fc5e8ce6df774554bb1451cc",
-            object_bytes: 6_464,
-            object_sha256: "1576b1dc647b64a0398c20cc5fe37faaf519c6ad55de70cf61eeca4e6e15eaa2",
+            key_sha256: "5a2426d28184413174acdc71e5a2f2744d50042d931ce2a644a1b8e0171a7473",
+            object_bytes: 6_440,
+            object_sha256: "19290607d4a5273911c2591e4a1ababd9d146f1d7c693e1d35a024c6fc3c2f5f",
             manifest_bytes: 1_109,
-            manifest_sha256: "26646e8ed0b3958ea32ac13362f6c52cfb767edf5551724fa092e28e692fe828",
+            manifest_sha256: "ab2536a475af805eed1b8067402e61df44512730a8959bc7095e036f5ab3a0b9",
             definition_descriptor_count: 5,
-            definition_descriptor_sha256: "cdae55a0c0ab632052279071cfa8201350e6ee1f555a6e2d804fcc78e7a75aea",
+            definition_descriptor_sha256: "4d414cc522a383ea5b0e6b1b0280db24e84cd32682c304047996a5d95548cd06",
             relocation_count: 3,
             relocation_sha256: "942d224525a16e40b550ee8948433b460b438726e51865107a4f385b909d3662",
             rejected_entries: &[12, 15, 23, 25],
@@ -24110,7 +24290,7 @@ mod tests {
             local_binding_count: 3,
             recipe_member_count: 2,
             identity_heap_payload_bytes: 1_333,
-            object_bytes: 6_464,
+            object_bytes: 6_440,
             text: TextArtifactMapBudgetGolden {
                 content_bytes: 3_294,
                 logical_bytes: 3_296,
@@ -24120,11 +24300,11 @@ mod tests {
                 section_count: 5,
             },
             material: Some(TextArtifactMapBudgetGolden {
-                content_bytes: 278,
-                logical_bytes: 278,
+                content_bytes: 254,
+                logical_bytes: 254,
                 mapped_bytes: 4_096,
                 internal_padding_bytes: 0,
-                tail_padding_bytes: 3_818,
+                tail_padding_bytes: 3_842,
                 section_count: 1,
             }),
             canonical_descriptor_bytes: 1_109,
@@ -24135,11 +24315,11 @@ mod tests {
             retained_schema_bytes: 1_600,
             retained_heap_bytes: 3_141,
             retained_requested_bytes: 11_333,
-            material_payload_bytes: 278,
+            material_payload_bytes: 254,
             relocation_field_bytes: 12,
             p1_build_scratch_peak_bytes: 3_064,
             p2_seal_scratch_peak_bytes: 2_360,
-            transient_peak_bytes: 9_528,
+            transient_peak_bytes: 9_504,
         },
     ];
 
@@ -24999,11 +25179,7 @@ mod tests {
     fn fused_tail_artifact_raw_lattice_label_order_is_deterministic() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("jit_tailchain", &bif_table);
-        let ping = module
-            .functions
-            .iter()
-            .find(|function| function.name.atom().as_str() == "ping" && function.arity == 2)
-            .expect("jit_tailchain:ping/2 fixture function");
+        let ping = portable_function_named(&module, "ping", 2);
         let mut members =
             recursion_scc(&module, ping, &bif_table).expect("tailchain recursion SCC");
         members.sort_by_key(|member| member.func_ir.entry.0);
@@ -25037,11 +25213,7 @@ mod tests {
     fn fused_tail_artifact_block_param_order_is_deterministic() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("jit_tailchain", &bif_table);
-        let ping = module
-            .functions
-            .iter()
-            .find(|function| function.name.atom().as_str() == "ping" && function.arity == 2)
-            .expect("jit_tailchain:ping/2 fixture function");
+        let ping = portable_function_named(&module, "ping", 2);
         let mut members =
             recursion_scc(&module, ping, &bif_table).expect("tailchain recursion SCC");
         members.sort_by_key(|member| member.func_ir.entry.0);
@@ -25095,7 +25267,7 @@ mod tests {
     }
 
     #[test]
-    fn portable_image_literal_rejects_static_artifact_before_publication() {
+    fn portable_image_literal_is_retained_as_a_private_artifact_coordinate() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("bignum_literal", &bif_table);
         let key = persistent_test_key(module.metadata.source_identity);
@@ -25104,212 +25276,124 @@ mod tests {
         let plan =
             ArtifactConsumerPlan::from_plan(&graph).expect("literal plan must project exactly");
 
-        assert!(matches!(
-            emit_artifact_module_product(&plan, &module, &bif_table),
-            Err(JitError::UnsupportedOpcode {
-                name: "ModuleValue-Image"
-            })
-        ));
+        let product = emit_artifact_module_product(&plan, &module, &bif_table)
+            .expect("portable image artifact emission succeeds");
+        let kinds: Vec<_> = product
+            .manifest
+            .definitions()
+            .iter()
+            .flat_map(|definition| definition.materials())
+            .map(|material| material.kind())
+            .collect();
+        assert!(kinds.contains(&ArtifactMaterialKind::ModuleValueCoordinate));
     }
 
+    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
     #[test]
-    fn portable_image_select_case_is_rejected_by_body_admission() {
-        let module = lowered_fixture_module("bignum_literal", &BifTable::new());
-        let index = module
-            .literal_image
-            .indices()
-            .next()
-            .expect("bignum fixture has a portable image entry");
-        let instruction = Instruction::SelectVal {
-            src: Operand::Register(Register::X(0)),
-            fail: Label(1),
-            cases: vec![(ModuleValue::Image(index), Label(2))],
-        };
-
-        assert!(body_has_module_image(&module, &[instruction]));
-    }
-
-    #[test]
-    fn portable_image_tagged_tuple_source_is_rejected_before_lowering() {
-        let module = lowered_fixture_module("bignum_literal", &BifTable::new());
-        let index = module
-            .literal_image
-            .indices()
-            .next()
-            .expect("bignum fixture has a portable image entry");
-        let instruction = Instruction::IsTaggedTuple {
-            fail: Label(1),
-            src: Operand::Literal(Box::new(ModuleValue::Image(index))),
-            arity: 2,
-            tag: module.name,
-        };
-
-        assert!(matches!(
-            reject_body_module_images(&module, &[instruction]),
-            Err(JitError::UnsupportedOpcode {
-                name: "ModuleValue-Image"
-            })
-        ));
-    }
-
-    #[test]
-    fn portable_image_record_default_is_rejected_when_constructed() {
-        let mut module = lowered_fixture_module("bignum_literal", &BifTable::new());
-        let index = module
-            .literal_image
-            .indices()
-            .next()
-            .expect("bignum fixture has a portable image entry");
-        module.records.push(dreamvm_ir::RecordDef {
-            name: module.name,
-            is_exported: false,
-            fields: vec![dreamvm_ir::RecordFieldDef {
-                name: module.name,
-                default: Some(ModuleValue::Image(index)),
-            }],
-        });
-        let instruction = Instruction::PutRecord {
-            fail: Label::NO_FAIL,
-            id: Operand::Literal(Box::new(ModuleValue::Atom(module.module_name().clone()))),
-            src: Operand::Literal(Box::new(ModuleValue::Nil)),
-            dst: Register::X(0),
-            live: 0,
-            updates: Vec::new(),
-        };
-
-        assert!(body_has_module_image(&module, &[instruction]));
-    }
-
-    #[test]
-    fn portable_image_record_default_is_not_consulted_by_update() {
-        let mut module = lowered_fixture_module("bignum_literal", &BifTable::new());
-        let index = module
-            .literal_image
-            .indices()
-            .next()
-            .expect("bignum fixture has a portable image entry");
-        module.records.push(dreamvm_ir::RecordDef {
-            name: module.name,
-            is_exported: false,
-            fields: vec![dreamvm_ir::RecordFieldDef {
-                name: module.name,
-                default: Some(ModuleValue::Image(index)),
-            }],
-        });
-        let instruction = Instruction::PutRecord {
-            fail: Label::NO_FAIL,
-            id: Operand::Literal(Box::new(ModuleValue::Atom(module.module_name().clone()))),
-            src: Operand::Register(Register::X(0)),
-            dst: Register::X(1),
-            live: 1,
-            updates: Vec::new(),
-        };
-
-        assert!(!body_has_module_image(&module, &[instruction]));
-    }
-
-    #[test]
-    fn portable_image_record_default_is_not_used_when_statically_overridden() {
-        let mut module = lowered_fixture_module("bignum_literal", &BifTable::new());
-        let index = module
-            .literal_image
-            .indices()
-            .next()
-            .expect("bignum fixture has a portable image entry");
-        let record_name = module.module_name().clone();
-        module.records.push(dreamvm_ir::RecordDef {
-            name: module.name,
-            is_exported: false,
-            fields: vec![dreamvm_ir::RecordFieldDef {
-                name: module.name,
-                default: Some(ModuleValue::Image(index)),
-            }],
-        });
-        let instruction = Instruction::PutRecord {
-            fail: Label::NO_FAIL,
-            id: Operand::Literal(Box::new(ModuleValue::Atom(record_name.clone()))),
-            src: Operand::Literal(Box::new(ModuleValue::Nil)),
-            dst: Register::X(0),
-            live: 0,
-            updates: vec![(
-                Operand::Literal(Box::new(ModuleValue::Atom(record_name))),
-                Operand::Literal(Box::new(ModuleValue::Small(7))),
-            )],
-        };
-
-        assert!(!body_has_module_image(&module, &[instruction]));
-    }
-
-    #[test]
-    fn unrelated_portable_image_record_default_does_not_reject_creation() {
-        let mut module = lowered_fixture_module("bignum_literal", &BifTable::new());
-        let index = module
-            .literal_image
-            .indices()
-            .next()
-            .expect("bignum fixture has a portable image entry");
-        let unrelated_name = module
+    fn portable_image_literal_binds_through_the_exact_activated_owner() {
+        let bif_table = Arc::new(BifTable::new());
+        let module = lowered_fixture_module("bignum_literal", &bif_table);
+        let function = module
             .functions
             .first()
-            .expect("bignum fixture has a function")
-            .name;
-        assert_ne!(module.name, unrelated_name);
-        module.records.extend([
-            dreamvm_ir::RecordDef {
-                name: module.name,
-                is_exported: false,
-                fields: vec![dreamvm_ir::RecordFieldDef {
-                    name: module.name,
-                    default: Some(ModuleValue::Small(1)),
-                }],
-            },
-            dreamvm_ir::RecordDef {
-                name: unrelated_name,
-                is_exported: false,
-                fields: vec![dreamvm_ir::RecordFieldDef {
-                    name: unrelated_name,
-                    default: Some(ModuleValue::Image(index)),
-                }],
-            },
-        ]);
-        let instruction = Instruction::PutRecord {
-            fail: Label::NO_FAIL,
-            id: Operand::Literal(Box::new(ModuleValue::Atom(module.module_name().clone()))),
-            src: Operand::Literal(Box::new(ModuleValue::Nil)),
-            dst: Register::X(0),
-            live: 0,
-            updates: Vec::new(),
-        };
+            .expect("bignum fixture has a function");
+        let name = function.name;
+        let arity = function.arity;
+        let owner = activate_test_module(module);
+        let name = activated_function(&owner, name);
+        let mut compiler = JitCompiler::new(bif_table).expect("test compiler");
 
-        assert!(!body_has_module_image(&module, &[instruction]));
+        compiler
+            .compile_function(&owner, name, arity)
+            .expect("exact activated owner binds the portable literal");
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn portable_image_literal_fails_closed_without_a_selected_native_value_abi() {
+        let bif_table = Arc::new(BifTable::new());
+        let module = lowered_fixture_module("bignum_literal", &bif_table);
+        let function = module
+            .functions
+            .first()
+            .expect("bignum fixture has a function");
+        let name = function.name;
+        let arity = function.arity;
+        let owner = activate_test_module(module);
+        let name = activated_function(&owner, name);
+        let mut compiler = JitCompiler::new(bif_table).expect("test compiler");
+
+        assert!(matches!(
+            compiler.compile_function(&owner, name, arity),
+            Err(JitError::MaterialBinding(
+                MaterialBindingError::ResidentAuthorityUnavailable
+            ))
+        ));
     }
 
     #[test]
-    fn portable_image_record_default_rejects_dynamic_creation_id() {
-        let mut module = lowered_fixture_module("bignum_literal", &BifTable::new());
-        let index = module
+    fn foreign_portable_image_coordinate_is_rejected_before_artifact_publication() {
+        let left = lowered_fixture_module("bignum_literal", &BifTable::new());
+        let right = lowered_fixture_module("bignum_literal", &BifTable::new());
+        let foreign = right
             .literal_image
             .indices()
             .next()
-            .expect("bignum fixture has a portable image entry");
-        module.records.push(dreamvm_ir::RecordDef {
-            name: module.name,
-            is_exported: false,
-            fields: vec![dreamvm_ir::RecordFieldDef {
-                name: module.name,
-                default: Some(ModuleValue::Image(index)),
-            }],
-        });
-        let instruction = Instruction::PutRecord {
-            fail: Label::NO_FAIL,
-            id: Operand::Register(Register::X(0)),
-            src: Operand::Literal(Box::new(ModuleValue::Nil)),
-            dst: Register::X(1),
-            live: 1,
-            updates: Vec::new(),
-        };
+            .expect("foreign fixture has a portable image entry");
+        let mut materials = MaterializationStore::default();
+        materials.pin_module_value(ModuleValue::Image(foreign));
 
-        assert!(body_has_module_image(&module, &[instruction]));
+        assert!(matches!(
+            materials.serialize_artifact_materials(&left),
+            Err((
+                0,
+                ArtifactMaterialEncodingError::ForeignModuleValueCoordinate
+            ))
+        ));
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn raw_execution_rejects_a_foreign_activated_owner_before_native_entry() {
+        let bif_table = Arc::new(BifTable::new());
+        let module = lowered_fixture_module("arith", &bif_table);
+        let function = portable_function_named(&module, "add", 2);
+        let function_locus = function.name;
+        let arity = function.arity;
+        let foreign_module = lowered_fixture_module("arith", &bif_table);
+        let foreign_function = portable_function_named(&foreign_module, "add", 2).name;
+        let foreign_owner = activate_test_module(foreign_module);
+        let owner = activate_test_module(module);
+        let function = activated_function(&owner, function_locus);
+        let foreign_function = activated_function(&foreign_owner, foreign_function);
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("test compiler");
+        let compiled = compiler
+            .compile_function(&owner, function, arity)
+            .expect("arith:add/2 compiles");
+        let mut x_regs = vec![Term::nil(); X_REG_COUNT];
+        x_regs[0] = Term::int(20);
+        x_regs[1] = Term::int(22);
+        let before = x_regs[..2].to_vec();
+        let mut fcalls = 1_000;
+
+        assert!(matches!(
+            execute_jit(
+                compiled.code_ptr,
+                foreign_function,
+                arity,
+                &foreign_owner,
+                &mut x_regs,
+                &bif_table,
+                &mut fcalls,
+                false,
+                false,
+                None,
+                None,
+            ),
+            LeafJitOutcome::InterpreterOnly
+        ));
+        assert_eq!(&x_regs[..2], before.as_slice());
+        assert_eq!(fcalls, 1_000);
     }
 
     #[test]
@@ -25339,7 +25423,9 @@ mod tests {
         assert!(
             kinds.iter().all(|kind| matches!(
                 kind,
-                ArtifactMaterialKind::LiteralEtf | ArtifactMaterialKind::OperandEncoding
+                ArtifactMaterialKind::LiteralEtf
+                    | ArtifactMaterialKind::ModuleValueCoordinate
+                    | ArtifactMaterialKind::OperandEncoding
             )),
             "the real fixture must exercise only represented material families"
         );
@@ -25489,11 +25575,7 @@ mod tests {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("subsys_counters", &bif_table);
         let key = persistent_test_key(module.metadata.source_identity);
-        let function = module
-            .functions
-            .iter()
-            .find(|function| function.name.atom().as_str() == "add_loop" && function.arity == 2)
-            .expect("subsys_counters contains add_loop/2");
+        let function = portable_function_named(&module, "add_loop", 2);
         let projection = project_static_module_aot(&module, &key, &bif_table)
             .expect("counter fixture must project");
         let entry = projection
@@ -25526,15 +25608,15 @@ mod tests {
 
         let bif_table = Arc::new(BifTable::new());
         let module = lowered_fixture_module("subsys_counters", &bif_table);
-        let function = module
-            .functions
-            .iter()
-            .find(|function| function.name.atom().as_str() == "add_loop" && function.arity == 2)
-            .expect("subsys_counters contains add_loop/2");
+        let function = portable_function_named(&module, "add_loop", 2);
+        let function_locus = function.name;
+        let function_arity = function.arity;
+        let owner = activate_test_module(module);
+        let function_name = activated_function(&owner, function_locus);
         let before = static_bif_callext_lowerings();
         let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("test JIT compiler");
         let compiled = compiler
-            .compile_function(&module, function.name.clone(), function.arity)
+            .compile_function(&owner, function_name.clone(), function_arity)
             .expect("exact counters tail window compiles");
         assert!(
             !compiled.recursive,
@@ -25557,10 +25639,9 @@ mod tests {
         let mut fcalls = BUDGET;
         let outcome = execute_jit(
             compiled.code_ptr,
-            function.name.clone(),
-            function.arity,
-            &module,
-            None,
+            function_name,
+            function_arity,
+            &owner,
             &mut x_regs,
             &bif_table,
             &mut fcalls,
@@ -25962,7 +26043,7 @@ mod tests {
             })
         ));
 
-        let mut no_definitions = module.clone();
+        let mut no_definitions = lowered_fixture_module("arith", &bif_table);
         no_definitions.functions.clear();
         let error = emit_static_module_artifact(&no_definitions, &key, &bif_table)
             .expect_err("an empty plan must not bypass closed-schema validation");
@@ -26149,8 +26230,9 @@ mod tests {
             );
         }
 
-        let left_clif = capture_compile(&module, 2);
-        let repeated_clif = capture_compile(&module, 2);
+        let owner = activate_test_module(module);
+        let left_clif = capture_compile(&owner, 2);
+        let repeated_clif = capture_compile(&owner, 2);
         assert_eq!(left_clif, repeated_clif);
         assert_eq!(left_clif.len(), 3, "shared body plus two entry wrappers");
     }
@@ -26253,7 +26335,8 @@ mod tests {
         assert_eq!(specialized.identity.entry_label(), entry_label);
         assert_ne!(cost_pack, 0);
 
-        let definitions = capture_compile(&module, entry_label);
+        let owner = activate_test_module(module);
+        let definitions = capture_compile(&owner, entry_label);
         assert_eq!(
             definitions.len(),
             1,
@@ -26306,8 +26389,9 @@ mod tests {
                 [entry],
             );
             assert!(plan.rejected_entries.is_empty(), "{name} recipe graph");
-            let first = capture_compile(&module, entry);
-            let second = capture_compile(&module, entry);
+            let owner = activate_test_module(module);
+            let first = capture_compile(&owner, entry);
+            let second = capture_compile(&owner, entry);
             assert_eq!(
                 first, second,
                 "{name} CLIF changed across identical lowering"
@@ -26331,7 +26415,8 @@ mod tests {
             tail_plan.rejected_entries.is_empty(),
             "real fused-tail SCC recipe graph"
         );
-        let tail_clif = capture_compile(&tail_module, tail_entry);
+        let tail_owner = activate_test_module(tail_module);
+        let tail_clif = capture_compile(&tail_owner, tail_entry);
         assert_eq!(tail_clif.len(), 2, "real fused-tail SCC definition graph");
         assert_eq!(
             tail_clif.len(),
@@ -26342,16 +26427,14 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
-    fn constant_module(
-        module_name: AtomIndex,
-        function_name: AtomIndex,
-        value: i64,
-    ) -> DreamModule {
+    fn constant_module(module_name: &str, function_name: &str, value: i64) -> DreamModule {
+        let (atom_image, [module_name, function_name]) =
+            portable_atom_image([module_name, function_name]);
         let instructions = vec![
             Instruction::Label { n: 1 },
             Instruction::FuncInfo {
-                module: module_name.clone(),
-                function: function_name.clone(),
+                module: module_name,
+                function: function_name,
                 arity: 0,
             },
             Instruction::Label { n: 2 },
@@ -26365,6 +26448,7 @@ mod tests {
         offsets.insert(Label(1), 0);
         offsets.insert(Label(2), 2);
         DreamModule::with_defaults(
+            atom_image,
             module_name,
             vec![FunctionIr {
                 name: function_name,
@@ -26378,16 +26462,18 @@ mod tests {
 
     #[cfg(feature = "unsafe-jit")]
     fn ext_tail_caller_module(
-        module_name: AtomIndex,
-        function_name: AtomIndex,
-        target_module: AtomIndex,
-        target_function: AtomIndex,
+        module_name: &str,
+        function_name: &str,
+        target_module: &str,
+        target_function: &str,
     ) -> DreamModule {
+        let (atom_image, [module_name, function_name, target_module, target_function]) =
+            portable_atom_image([module_name, function_name, target_module, target_function]);
         let instructions = vec![
             Instruction::Label { n: 1 },
             Instruction::FuncInfo {
-                module: module_name.clone(),
-                function: function_name.clone(),
+                module: module_name,
+                function: function_name,
                 arity: 0,
             },
             Instruction::Label { n: 2 },
@@ -26405,6 +26491,7 @@ mod tests {
         offsets.insert(Label(1), 0);
         offsets.insert(Label(2), 2);
         DreamModule::with_defaults(
+            atom_image,
             module_name,
             vec![FunctionIr {
                 name: function_name,
@@ -26418,19 +26505,17 @@ mod tests {
 
     #[test]
     fn ext_slot_ordinals_follow_first_ir_encounter() {
-        let module_b = atom_index("ordinal_b");
-        let function_b = atom_index("fb");
-        let module_a = atom_index("ordinal_a");
-        let function_a = atom_index("fa");
+        let (atom_image, [caller, module_b, function_b, module_a, function_a]) =
+            portable_atom_image(["ordinal_caller", "ordinal_b", "fb", "ordinal_a", "fa"]);
         let dest_b = dreamvm_ir::ExtFunc {
-            module: module_b.clone(),
-            function: function_b.clone(),
+            module: module_b,
+            function: function_b,
             arity: 0,
             bif_slot: None,
         };
         let dest_a = dreamvm_ir::ExtFunc {
-            module: module_a.clone(),
-            function: function_a.clone(),
+            module: module_a,
+            function: function_a,
             arity: 0,
             bif_slot: None,
         };
@@ -26450,7 +26535,15 @@ mod tests {
         ];
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         let mut dispatch = DispatchTable::default();
+        let module = DreamModule::with_defaults(
+            atom_image,
+            caller,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
         let ExtPlan::Admitted(plan) = plan_ext_caller(
+            &module,
             &instructions,
             &ExtView::new(),
             &BifTable::new(),
@@ -26463,8 +26556,26 @@ mod tests {
         assert_eq!(
             plan.slot_order,
             vec![
-                dispatch_key(&module_b, &function_b, 0),
-                dispatch_key(&module_a, &function_a, 0),
+                dispatch_key_for_ext(
+                    &module,
+                    &dreamvm_ir::ExtFunc {
+                        module: module_b,
+                        function: function_b,
+                        arity: 0,
+                        bif_slot: None,
+                    }
+                )
+                .expect("first target belongs to caller image"),
+                dispatch_key_for_ext(
+                    &module,
+                    &dreamvm_ir::ExtFunc {
+                        module: module_a,
+                        function: function_a,
+                        arity: 0,
+                        bif_slot: None,
+                    }
+                )
+                .expect("second target belongs to caller image"),
             ]
         );
         assert_eq!(plan.slot_ordinal(&plan.slot_order[0]), Some(0));
@@ -26474,14 +26585,13 @@ mod tests {
 
     #[test]
     fn native_local_callee_uses_its_own_material_context() {
-        let module_name = atom_index("local_context_module");
-        let head = atom_index("head");
-        let leaf = atom_index("leaf");
+        let (atom_image, [module_name, head, leaf]) =
+            portable_atom_image(["local_context_module", "head", "leaf"]);
         let mut instructions = vec![
             Instruction::Label { n: 1 },
             Instruction::FuncInfo {
-                module: module_name.clone(),
-                function: head.clone(),
+                module: module_name,
+                function: head,
                 arity: 1,
             },
             Instruction::Label { n: 2 },
@@ -26498,8 +26608,8 @@ mod tests {
             Instruction::Return,
             Instruction::Label { n: 3 },
             Instruction::FuncInfo {
-                module: module_name.clone(),
-                function: leaf.clone(),
+                module: module_name,
+                function: leaf,
                 arity: 1,
             },
             Instruction::Label { n: 4 },
@@ -26523,10 +26633,11 @@ mod tests {
             }
         }
         let module = DreamModule::with_defaults(
+            atom_image,
             module_name,
             vec![
                 FunctionIr {
-                    name: head.clone(),
+                    name: head,
                     arity: 1,
                     entry: Label(2),
                 },
@@ -26539,8 +26650,10 @@ mod tests {
             instructions,
             offsets,
         );
+        let owner = activate_test_module(module);
+        let head = activated_function(&owner, head);
         let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).unwrap();
-        let compiled = compiler.compile_function(&module, head, 1).unwrap();
+        let compiled = compiler.compile_function(&owner, head, 1).unwrap();
 
         assert_eq!(compiled._native_callees.len(), 1);
         let callee = &compiled._native_callees[0];
@@ -26618,8 +26731,9 @@ mod tests {
     fn native_entry_receives_abi_headed_frame_direct_code_context_and_resume_state() {
         ABI_ENTRY_OBSERVATIONS.store(0, Ordering::Relaxed);
         let bif_table = BifTable::new();
-        let function = atom_index("resume_probe");
-        let module = constant_module(atom_index("abi_probe"), function.clone(), 1);
+        let owner = activate_test_module(constant_module("abi_probe", "resume_probe", 1));
+        let function_locus = portable_function_named(owner.module(), "resume_probe", 0).name;
+        let function = activated_function(&owner, function_locus);
         let resume = NativeRecursionYieldState {
             function: function.clone(),
             arity: 0,
@@ -26638,8 +26752,7 @@ mod tests {
             observe_native_entry_abi as *const () as *const u8,
             function,
             0,
-            &module,
-            None,
+            &owner,
             &mut x_regs,
             &bif_table,
             &mut fcalls,
@@ -26665,26 +26778,29 @@ mod tests {
     fn compiled_ext_caller_observes_a_rebound_code_binding() {
         let bif_table = Arc::new(BifTable::new());
         let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("JitCompiler::new");
-        let target_module = atom_index("rebound_target");
-        let target_function = atom_index("value");
-        let first_module = constant_module(target_module.clone(), target_function.clone(), 42);
-        let second_module = constant_module(target_module.clone(), target_function.clone(), 7);
+        let first_owner = activate_test_module(constant_module("rebound_target", "value", 42));
+        let second_owner = activate_test_module(constant_module("rebound_target", "value", 7));
+        let first_locus = portable_function_named(first_owner.module(), "value", 0).name;
+        let second_locus = portable_function_named(second_owner.module(), "value", 0).name;
+        let first_function = activated_function(&first_owner, first_locus);
+        let second_function = activated_function(&second_owner, second_locus);
         let first = compiler
-            .compile_function(&first_module, target_function.clone(), 0)
+            .compile_function(&first_owner, first_function.clone(), 0)
             .expect("compile first target");
         let second = compiler
-            .compile_function(&second_module, target_function.clone(), 0)
+            .compile_function(&second_owner, second_function.clone(), 0)
             .expect("compile rebound target");
         assert!(first.ext_callable && second.ext_callable);
 
-        let caller_name = atom_index("call");
-        let caller_module = ext_tail_caller_module(
-            atom_index("rebound_caller"),
-            caller_name.clone(),
-            target_module.clone(),
-            target_function.clone(),
-        );
-        let key = dispatch_key(&target_module, &target_function, 0);
+        let caller_owner = activate_test_module(ext_tail_caller_module(
+            "rebound_caller",
+            "call",
+            "rebound_target",
+            "value",
+        ));
+        let caller_locus = portable_function_named(caller_owner.module(), "call", 0).name;
+        let caller_name = activated_function(&caller_owner, caller_locus);
+        let key = dispatch_key(first_owner.module().module_name(), first_function.atom(), 0);
         let first_epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         let mut first_dispatch = DispatchTable::default();
         let mut ext_view = ExtView::new();
@@ -26694,7 +26810,7 @@ mod tests {
         );
         let caller = compiler
             .compile_function_with_ext(
-                &caller_module,
+                &caller_owner,
                 caller_name.clone(),
                 0,
                 &ext_view,
@@ -26735,8 +26851,8 @@ mod tests {
             },
             caller_name,
             0,
-            &caller_module,
-            None,
+            caller_owner.as_ref(),
+            Some(&caller_owner),
             &mut x_regs,
             bif_table.as_ref(),
             None,
@@ -26778,10 +26894,10 @@ mod tests {
                 code_ptr: caller.code_ptr,
                 code_ctx: rebound.code_ctx(),
             },
-            atom_index("call"),
+            activated_function(&caller_owner, caller_locus),
             0,
-            &caller_module,
-            None,
+            caller_owner.as_ref(),
+            Some(&caller_owner),
             &mut x_regs,
             bif_table.as_ref(),
             None,
@@ -26805,8 +26921,9 @@ mod tests {
         let mut module = JITModule::new(
             JITBuilder::new(cranelift_module::default_libcall_names()).expect("JIT builder"),
         );
+        let (_image, [function_name]) = portable_atom_image(["quote/fun?'λ"]);
         let function = FunctionIr {
-            name: atom_index("quote/fun?'λ"),
+            name: function_name,
             arity: 2,
             entry: Label(0x1020_3040),
         };
@@ -26875,17 +26992,16 @@ mod tests {
 
     #[test]
     fn fused_body_artifact_identity_is_independent_of_scc_member_order() {
-        fn member(entry_label: u32) -> SccMember {
-            SccMember {
-                func_ir: FunctionIr {
-                    name: atom_index("member"),
-                    arity: 0,
-                    entry: Label(entry_label),
-                },
-                y_depth: Vec::new(),
-                cache_guarded_x_operands: false,
-            }
-        }
+        let (_image, [member_name]) = portable_atom_image(["member"]);
+        let member = |entry_label: u32| SccMember {
+            func_ir: FunctionIr {
+                name: member_name,
+                arity: 0,
+                entry: Label(entry_label),
+            },
+            y_depth: Vec::new(),
+            cache_guarded_x_operands: false,
+        };
 
         let requested_head_first = [member(23), member(7), member(41)];
         let different_head_first = [member(41), member(23), member(7)];
@@ -26901,16 +27017,29 @@ mod tests {
         );
     }
 
-    fn static_append_ext() -> dreamvm_ir::ExtFunc {
+    fn static_append_ext(module: &DreamModule) -> dreamvm_ir::ExtFunc {
         let bif_table = BifTable::new();
-        let mut ext = dreamvm_ir::ExtFunc::new(atom_index("erlang"), atom_index("++"), 2);
+        let mut ext = dreamvm_ir::ExtFunc::new(
+            module
+                .atom_image
+                .locus_of(&"erlang".parse().expect("valid atom"))
+                .expect("erlang belongs to append image"),
+            module
+                .atom_image
+                .locus_of(&"++".parse().expect("valid atom"))
+                .expect("++ belongs to append image"),
+            2,
+        );
         if let Some(bif_ref) = bif_table.lookup("erlang", "++", 2) {
             ext.set_bif_ref(bif_ref);
         }
         ext
     }
 
-    fn append_nil_window_instrs(extra_after_restore: Vec<Instruction>) -> Vec<Instruction> {
+    fn append_nil_window_instrs(
+        module: &DreamModule,
+        extra_after_restore: Vec<Instruction>,
+    ) -> Vec<Instruction> {
         let mut instrs = vec![
             Instruction::Label { n: 2 },
             Instruction::Move {
@@ -26923,7 +27052,7 @@ mod tests {
             },
             Instruction::CallExt {
                 arity: 2,
-                dest: static_append_ext(),
+                dest: static_append_ext(module),
             },
             Instruction::Move {
                 src: Operand::Register(Register::X(0)),
@@ -26942,7 +27071,7 @@ mod tests {
         instrs
     }
 
-    fn append_nil_frame_window_instrs(tail_label: u32) -> Vec<Instruction> {
+    fn append_nil_frame_window_instrs(module: &DreamModule, tail_label: u32) -> Vec<Instruction> {
         vec![
             Instruction::Label { n: 2 },
             Instruction::Allocate {
@@ -26963,7 +27092,7 @@ mod tests {
             },
             Instruction::CallExt {
                 arity: 2,
-                dest: static_append_ext(),
+                dest: static_append_ext(module),
             },
             Instruction::Move {
                 src: Operand::Register(Register::X(0)),
@@ -26983,9 +27112,17 @@ mod tests {
 
     #[test]
     fn append_nil_rhs_window_is_cacheable_when_source_is_invariant() {
-        let instrs = append_nil_window_instrs(Vec::new());
-        let window =
-            static_append_nil_rhs_window(&instrs, 1).expect("append nil window should match");
+        let (image, [name, _, _]) = portable_atom_image(["append_window", "erlang", "++"]);
+        let module = DreamModule::with_defaults(
+            image,
+            name,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let instrs = append_nil_window_instrs(&module, Vec::new());
+        let window = static_append_nil_rhs_window(&module, &instrs, 1)
+            .expect("append nil window should match");
 
         assert_eq!(window.src_x, 1);
         assert!(
@@ -26996,12 +27133,24 @@ mod tests {
 
     #[test]
     fn append_nil_rhs_window_rejects_cache_when_source_is_written_later() {
-        let instrs = append_nil_window_instrs(vec![Instruction::Move {
-            src: Operand::Literal(atom_lit("changed")),
-            dst: Register::X(1),
-        }]);
-        let window =
-            static_append_nil_rhs_window(&instrs, 1).expect("append nil window should match");
+        let (image, [name, _, _, _]) =
+            portable_atom_image(["append_window", "erlang", "++", "changed"]);
+        let module = DreamModule::with_defaults(
+            image,
+            name,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let instrs = append_nil_window_instrs(
+            &module,
+            vec![Instruction::Move {
+                src: Operand::Literal(atom_lit(&module.atom_image, "changed")),
+                dst: Register::X(1),
+            }],
+        );
+        let window = static_append_nil_rhs_window(&module, &instrs, 1)
+            .expect("append nil window should match");
 
         assert!(
             !window.cacheable,
@@ -27011,8 +27160,16 @@ mod tests {
 
     #[test]
     fn append_nil_rhs_frame_window_matches_self_tail_save_restore() {
-        let instrs = append_nil_frame_window_instrs(2);
-        let window = static_append_nil_rhs_frame_window(&instrs, 1, 2, 2)
+        let (image, [name, _, _]) = portable_atom_image(["append_frame", "erlang", "++"]);
+        let module = DreamModule::with_defaults(
+            image,
+            name,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let instrs = append_nil_frame_window_instrs(&module, 2);
+        let window = static_append_nil_rhs_frame_window(&module, &instrs, 1, 2, 2)
             .expect("self-tail append frame window should match");
 
         assert_eq!(window.append_src_x, 1);
@@ -27021,10 +27178,18 @@ mod tests {
 
     #[test]
     fn append_nil_rhs_frame_window_requires_self_tail_backedge() {
-        let instrs = append_nil_frame_window_instrs(99);
+        let (image, [name, _, _]) = portable_atom_image(["append_frame", "erlang", "++"]);
+        let module = DreamModule::with_defaults(
+            image,
+            name,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let instrs = append_nil_frame_window_instrs(&module, 99);
 
         assert!(
-            static_append_nil_rhs_frame_window(&instrs, 1, 2, 2).is_none(),
+            static_append_nil_rhs_frame_window(&module, &instrs, 1, 2, 2).is_none(),
             "frame elision is only valid for the self-tail loop backedge"
         );
     }
@@ -27067,16 +27232,17 @@ mod tests {
 
     #[test]
     fn raw_ext_fixnum_summary_attaches_to_callext_fixture_add() {
-        let atoms = AtomTable::default();
         let bif = Arc::new(BifTable::new());
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_callext_b"))
             .expect("parse jit_callext_b");
         let module = lower(&repr, bif.as_ref()).expect("lower jit_callext_b");
-        let add = atoms.intern("add").expect("intern add");
+        let add_locus = portable_function_named(&module, "add", 2).name;
+        let owner = activate_test_module(module);
+        let add = activated_function(&owner, add_locus);
         let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
 
         let compiled = compiler
-            .compile_function(&module, add, 2)
+            .compile_function(&owner, add, 2)
             .expect("compile jit_callext_b:add/2");
         let raw = compiled
             .raw_ext_fixnum
@@ -27091,6 +27257,14 @@ mod tests {
     #[test]
     fn lattice_eligible_allows_nonfixnum_base_case_exit_write() {
         let bif_table = BifTable::new();
+        let (image, [module_name, _]) = portable_atom_image(["lattice_exit", "done"]);
+        let module = DreamModule::with_defaults(
+            image,
+            module_name,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
         let instrs = vec![
             Instruction::Label { n: 2 },
             Instruction::IsLt {
@@ -27099,7 +27273,7 @@ mod tests {
                 b: Operand::Literal(lit(1)),
             },
             Instruction::Move {
-                src: Operand::Literal(atom_lit("done")),
+                src: Operand::Literal(atom_lit(&module.atom_image, "done")),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -27127,7 +27301,7 @@ mod tests {
         ];
 
         assert!(
-            lattice_eligible_for(&instrs, 2, 2, &bif_table),
+            lattice_eligible_for(&module, &instrs, 2, 2, &bif_table),
             "an exit-only non-fixnum accumulator write must not poison the \
              recursive backedge"
         );
@@ -27136,6 +27310,14 @@ mod tests {
     #[test]
     fn lattice_eligible_rejects_nonfixnum_accumulator_write_reaching_backedge() {
         let bif_table = BifTable::new();
+        let (image, [module_name, _]) = portable_atom_image(["lattice_backedge", "done"]);
+        let module = DreamModule::with_defaults(
+            image,
+            module_name,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
         let instrs = vec![
             Instruction::Label { n: 2 },
             Instruction::IsLt {
@@ -27146,7 +27328,7 @@ mod tests {
             Instruction::Return,
             Instruction::Label { n: 100 },
             Instruction::Move {
-                src: Operand::Literal(atom_lit("done")),
+                src: Operand::Literal(atom_lit(&module.atom_image, "done")),
                 dst: Register::X(1),
             },
             Instruction::GcBif2 {
@@ -27164,7 +27346,7 @@ mod tests {
         ];
 
         assert!(
-            !lattice_eligible_for(&instrs, 2, 2, &bif_table),
+            !lattice_eligible_for(&module, &instrs, 2, 2, &bif_table),
             "a non-fixnum accumulator value that can reach the self-tail \
              backedge must keep the lattice inactive"
         );
@@ -27173,6 +27355,7 @@ mod tests {
     #[test]
     fn lattice_eligible_rejects_call_clobbered_accumulator_at_backedge() {
         let bif_table = BifTable::new();
+        let module = empty_test_module("lattice_call");
         let instrs = vec![
             Instruction::Label { n: 2 },
             Instruction::Call {
@@ -27197,69 +27380,40 @@ mod tests {
         ];
 
         assert!(
-            !lattice_eligible_for(&instrs, 2, 2, &bif_table),
+            !lattice_eligible_for(&module, &instrs, 2, 2, &bif_table),
             "a native non-tail call must invalidate accumulator facts for the \
              shared X bank unless every accumulator is rewritten before the \
              self-tail backedge"
         );
     }
 
-    /// Two `AtomIndex` values wrapping the same canonical atom but carrying
-    /// different packed bits (different table index and generation) must
-    /// produce the same `CacheKey` and therefore hit the same cache entry.
-    ///
-    /// This is the invariant broken by the old `(name.as_packed(), arity)` key:
-    /// `as_packed()` returns raw u64 bits that differ across module generations
-    /// and table-free `pack(a, 0, 0)` vs. intern-assigned `pack(a, N, G)`.
-    /// The fix keys on `AtomIndex` directly; its `Eq`/`Hash` delegate to the
-    /// canonical `erly_symbols::Atom` (see `dreamvm_term::AtomIndex`).
     #[test]
-    fn cache_key_is_canonical_not_packed() {
-        // Construct two AtomIndex values for the same atom name with different
-        // packed bits (index=1,gen=0 vs. index=99,gen=15).
-        let atom: erly_symbols::Atom = "my_func".parse().expect("valid atom");
-        let idx_a = AtomIndex::pack(atom.clone(), 1, 0);
-        let idx_b = AtomIndex::pack(atom.clone(), 99, 15);
-
-        // Sanity: packed bits differ, canonical equality holds.
-        assert_ne!(
-            idx_a.as_packed(),
-            idx_b.as_packed(),
-            "test requires different packed bits"
-        );
-        assert_eq!(idx_a, idx_b, "AtomIndex Eq must delegate to canonical atom");
-
-        let m: erly_symbols::Atom = "my_mod".parse().expect("valid atom");
-        let m_idx = AtomIndex::pack(m, 1, 0);
+    fn cache_key_is_stable_for_one_exact_activated_identity() {
+        let (image, [module_name, function_name]) = portable_atom_image(["my_mod", "my_func"]);
         let module = DreamModule::with_defaults(
-            m_idx,
+            image,
+            module_name,
             Vec::new(),
             Vec::new(),
             dreamvm_ir::LabelOffsets::new(),
         );
+        let owner = activate_test_module(module);
+        let function = activated_function(&owner, function_name);
 
-        let key_a = cache_key(&module, &idx_a, 2);
-        let key_b = cache_key(&module, &idx_b, 2);
+        let key_a = cache_key(owner.module(), &function, 2);
+        let key_b = cache_key(owner.module(), &function, 2);
 
-        assert_eq!(
-            key_a, key_b,
-            "cache_key must be equal for canonically-equal AtomIndex values \
-             regardless of packed bits (index/generation)"
-        );
+        assert_eq!(key_a, key_b);
 
-        // Verify HashMap deduplication: inserting under idx_a and looking up
-        // under idx_b must find the same entry.
         let mut map: HashMap<CacheKey, &'static str> = HashMap::new();
-        map.insert(cache_key(&module, &idx_a, 2), "compiled");
+        map.insert(cache_key(owner.module(), &function, 2), "compiled");
         assert_eq!(
-            map.get(&cache_key(&module, &idx_b, 2)).copied(),
+            map.get(&cache_key(owner.module(), &function, 2)).copied(),
             Some("compiled"),
-            "lookup under different-packed-bits AtomIndex must hit the same entry"
+            "one activated identity must hit the same cache entry"
         );
-
-        // Different arity still misses.
         assert!(
-            !map.contains_key(&cache_key(&module, &idx_b, 3)),
+            !map.contains_key(&cache_key(owner.module(), &function, 3)),
             "different arity must not collide"
         );
     }
@@ -27269,29 +27423,30 @@ mod tests {
     /// module must never satisfy a lookup for a different module.
     #[test]
     fn cache_key_distinguishes_modules() {
-        let func: erly_symbols::Atom = "foo".parse().expect("valid");
-        let func_idx = AtomIndex::pack(func, 1, 0);
-
-        let mod_a: erly_symbols::Atom = "mod_a".parse().expect("valid");
-        let mod_b: erly_symbols::Atom = "mod_b".parse().expect("valid");
-        let mod_a_idx = AtomIndex::pack(mod_a, 1, 0);
-        let mod_b_idx = AtomIndex::pack(mod_b, 1, 0);
+        let (image_a, [mod_a, func_a]) = portable_atom_image(["mod_a", "foo"]);
+        let (image_b, [mod_b, func_b]) = portable_atom_image(["mod_b", "foo"]);
         let module_a = DreamModule::with_defaults(
-            mod_a_idx,
+            image_a,
+            mod_a,
             Vec::new(),
             Vec::new(),
             dreamvm_ir::LabelOffsets::new(),
         );
         let module_b = DreamModule::with_defaults(
-            mod_b_idx,
+            image_b,
+            mod_b,
             Vec::new(),
             Vec::new(),
             dreamvm_ir::LabelOffsets::new(),
         );
+        let owner_a = activate_test_module(module_a);
+        let owner_b = activate_test_module(module_b);
+        let func_a = activated_function(&owner_a, func_a);
+        let func_b = activated_function(&owner_b, func_b);
 
         assert_ne!(
-            cache_key(&module_a, &func_idx, 1),
-            cache_key(&module_b, &func_idx, 1),
+            cache_key(owner_a.module(), &func_a, 1),
+            cache_key(owner_b.module(), &func_b, 1),
             "same function/arity in different modules must not collide"
         );
     }
@@ -27300,54 +27455,42 @@ mod tests {
     /// representations happen to collide (index and generation are the same).
     #[test]
     fn cache_key_distinguishes_different_atoms() {
-        let foo: erly_symbols::Atom = "foo".parse().expect("valid");
-        let bar: erly_symbols::Atom = "bar".parse().expect("valid");
-        // Give them the same index+generation to ensure only the atom name
-        // drives separation.
-        let idx_foo = AtomIndex::pack(foo, 1, 0);
-        let idx_bar = AtomIndex::pack(bar, 1, 0);
-
-        let m: erly_symbols::Atom = "m".parse().expect("valid");
-        let m_idx = AtomIndex::pack(m, 1, 0);
+        let (image, [module_locus, foo_locus, bar_locus]) =
+            portable_atom_image(["m", "foo", "bar"]);
         let module = DreamModule::with_defaults(
-            m_idx,
+            image,
+            module_locus,
             Vec::new(),
             Vec::new(),
             dreamvm_ir::LabelOffsets::new(),
         );
+        let owner = activate_test_module(module);
+        let idx_foo = activated_function(&owner, foo_locus);
+        let idx_bar = activated_function(&owner, bar_locus);
 
         assert_ne!(
-            cache_key(&module, &idx_foo, 1),
-            cache_key(&module, &idx_bar, 1),
+            cache_key(owner.module(), &idx_foo, 1),
+            cache_key(owner.module(), &idx_bar, 1),
             "different atoms must produce different cache keys"
         );
     }
 
     #[test]
-    fn cache_key_distinguishes_synthetic_generations_but_preserves_clones() {
-        let module_name = atom_index("synthetic_generation_target");
-        let function = atom_index("version");
-        let first = DreamModule::with_defaults(
-            module_name.clone(),
-            Vec::new(),
-            Vec::new(),
-            dreamvm_ir::LabelOffsets::new(),
-        );
-        let first_clone = first.clone();
-        let second = DreamModule::with_defaults(
-            module_name,
-            Vec::new(),
-            Vec::new(),
-            dreamvm_ir::LabelOffsets::new(),
-        );
+    fn cache_key_distinguishes_synthetic_generations_but_preserves_one_owner() {
+        let first = activate_test_module(empty_test_module("synthetic_generation_target"));
+        let second = activate_test_module(empty_test_module("synthetic_generation_target"));
+        let function_atom = "version".parse::<Atom>().expect("valid function atom");
+        let function = AtomTable::default()
+            .intern(function_atom.as_str())
+            .expect("test function atom activates");
 
         assert_eq!(
-            cache_key(&first, &function, 0),
-            cache_key(&first_clone, &function, 0)
+            cache_key(first.module(), &function, 0),
+            cache_key(first.module(), &function, 0)
         );
         assert_ne!(
-            cache_key(&first, &function, 0),
-            cache_key(&second, &function, 0)
+            cache_key(first.module(), &function, 0),
+            cache_key(second.module(), &function, 0)
         );
     }
 
@@ -27381,7 +27524,6 @@ mod tests {
     #[cfg(feature = "unsafe-jit")]
     #[test]
     fn static_publication_accepts_only_the_exact_current_raw_generation() {
-        let atoms = AtomTable::default();
         let bif = BifTable::new();
         let lower_fixture = |name| {
             let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
@@ -27441,7 +27583,7 @@ mod tests {
 
     #[cfg(feature = "unsafe-jit")]
     fn retained_bytecode_outcome(
-        module: &DreamModule,
+        owner: &ActivatedExecutionModule,
         function: &AtomIndex,
         arity: u32,
         args: &[Term],
@@ -27454,11 +27596,12 @@ mod tests {
         let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
         let mut process = dreamvm_interp::Process::new(pid);
         process.set_args(args);
-        process.ip = module
-            .resolve_function(function, arity)
+        process.ip = owner
+            .module()
+            .resolve_function(function.atom(), arity)
             .expect("fixture entry resolves");
         process.fcalls = budget;
-        let outcome = dreamvm_interp::Dispatcher::new(&mut process, module, bif_table, None)
+        let outcome = dreamvm_interp::Dispatcher::new(&mut process, owner, bif_table, None)
             .with_preemptible(true)
             .run();
         (outcome, budget - process.fcalls)
@@ -27466,7 +27609,7 @@ mod tests {
 
     #[cfg(feature = "unsafe-jit")]
     fn retained_bytecode_execution(
-        module: &DreamModule,
+        owner: &ActivatedExecutionModule,
         function: &AtomIndex,
         arity: u32,
         args: &[Term],
@@ -27474,7 +27617,7 @@ mod tests {
         budget: i32,
     ) -> (Term, i32) {
         let (outcome, reductions) =
-            retained_bytecode_outcome(module, function, arity, args, bif_table, budget);
+            retained_bytecode_outcome(owner, function, arity, args, bif_table, budget);
         (
             outcome.expect("fixture bytecode completes in one slot"),
             reductions,
@@ -27518,11 +27661,11 @@ mod tests {
     fn resume_retained_unwind(
         process: &mut dreamvm_interp::Process,
         frames: Vec<dreamvm_interp::UnwoundFrame>,
-        module: &DreamModule,
+        owner: &ActivatedExecutionModule,
         bif_table: &BifTable,
     ) -> Result<Term, dreamvm_interp::InterpError> {
         reconstruct_retained_unwind(process, frames);
-        dreamvm_interp::Dispatcher::new(process, module, bif_table, None)
+        dreamvm_interp::Dispatcher::new(process, owner, bif_table, None)
             .with_preemptible(true)
             .run()
     }
@@ -27530,7 +27673,7 @@ mod tests {
     #[cfg(feature = "unsafe-jit")]
     fn run_bytecode_slots(
         process: &mut dreamvm_interp::Process,
-        module: &DreamModule,
+        owner: &ActivatedExecutionModule,
         bif_table: &BifTable,
         slot_budget: i32,
         mut reductions: i32,
@@ -27538,7 +27681,7 @@ mod tests {
         let mut yields = 0;
         loop {
             let before = process.fcalls;
-            let outcome = dreamvm_interp::Dispatcher::new(process, module, bif_table, None)
+            let outcome = dreamvm_interp::Dispatcher::new(process, owner, bif_table, None)
                 .with_preemptible(true)
                 .run();
             reductions += before - process.fcalls;
@@ -27559,7 +27702,7 @@ mod tests {
         // memory.
         compiled: CompiledFunction,
         _compiler: JitCompiler,
-        module: Arc<DreamModule>,
+        module: Arc<ActivatedExecutionModule>,
         registration: &'static dreamvm_native_code::StaticArtifactRegistration,
         function: AtomIndex,
         arity: u32,
@@ -27583,7 +27726,6 @@ mod tests {
     ) -> RetainedAccountingFixture {
         let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(bif_table)
             .expect("dense test BIF table");
-        let atoms = AtomTable::default();
         let source_module = lower(
             &parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture_name))
                 .unwrap_or_else(|error| panic!("{fixture_name} fixture parses: {error}")),
@@ -27594,16 +27736,19 @@ mod tests {
             .functions
             .iter()
             .find(|function| {
-                function.name.atom().as_str() == function_name && function.arity == arity
+                source_module
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == function_name)
+                    && function.arity == arity
             })
             .unwrap_or_else(|| panic!("{fixture_name} contains {function_name}/{arity}"));
+        let source_function_locus = source_function.name;
+        let source_function_arity = source_function.arity;
+        let source_owner = activate_test_module(source_module);
+        let source_function = activated_function(&source_owner, source_function_locus);
         let mut compiler = JitCompiler::new(Arc::clone(bif_table)).expect("test JIT compiler");
         let compiled = compiler
-            .compile_function(
-                &source_module,
-                source_function.name.clone(),
-                source_function.arity,
-            )
+            .compile_function(&source_owner, source_function, source_function_arity)
             .unwrap_or_else(|error| {
                 panic!("{fixture_name}:{function_name}/{arity} compiles: {error}")
             });
@@ -27611,7 +27756,7 @@ mod tests {
         // exactly the persistent `NativeEntry` ABI, as enforced by
         // `JitCompiler::compile_function`.
         let entry: NativeEntry = unsafe { std::mem::transmute(compiled.code_ptr) };
-        let (module, registration, function, arity) =
+        let (module, registration, _function, arity) =
             crate::static_catalog::tests::fixture_artifact_with_entry(
                 bif_abi,
                 fixture_name,
@@ -27620,14 +27765,18 @@ mod tests {
                 entry,
             );
         assert_eq!(
-            module.metadata.source_identity, source_module.metadata.source_identity,
+            module.metadata.source_identity,
+            source_owner.module().metadata.source_identity,
             "retained text and bytecode must name the same complete raw BEAM"
         );
+        let function_locus = portable_function_named(&module, function_name, arity).name;
+        let module = activate_test_module(module);
+        let function = activated_function(&module, function_locus);
 
         RetainedAccountingFixture {
             compiled,
             _compiler: compiler,
-            module: Arc::new(module),
+            module,
             registration,
             function,
             arity,
@@ -27642,7 +27791,7 @@ mod tests {
         // executable memory.
         _compiled: CompiledFunction,
         _compiler: JitCompiler,
-        module: Arc<DreamModule>,
+        module: Arc<ActivatedExecutionModule>,
         registration: &'static dreamvm_native_code::StaticArtifactRegistration,
         function: AtomIndex,
         arity: u32,
@@ -27666,7 +27815,10 @@ mod tests {
             let function = module
                 .functions
                 .iter()
-                .find(|function| function.name == compiled.name && function.arity == compiled.arity)
+                .find(|function| {
+                    module.atom(function.name) == Some(&compiled.name)
+                        && function.arity == compiled.arity
+                })
                 .expect("compiled SCC member belongs to its source module");
             // SAFETY: every compiled pointer is a finalized `main_sig` entry
             // with the persistent `NativeEntry` ABI.
@@ -27683,7 +27835,6 @@ mod tests {
 
         let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(bif_table)
             .expect("dense test BIF table");
-        let atoms = AtomTable::default();
         let source_module = lower(
             &parse_beam(dreamvm_test_fixtures::fixture_bytes("rec_mutual"))
                 .expect("rec_mutual fixture parses"),
@@ -27694,27 +27845,30 @@ mod tests {
             .functions
             .iter()
             .find(|function| {
-                function.name.atom().as_str() == function_name && function.arity == arity
+                source_module
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == function_name)
+                    && function.arity == arity
             })
             .unwrap_or_else(|| panic!("rec_mutual contains {function_name}/{arity}"));
+        let source_function_locus = source_function.name;
+        let source_function_arity = source_function.arity;
+        let source_owner = activate_test_module(source_module);
+        let source_function = activated_function(&source_owner, source_function_locus);
         let mut compiler = JitCompiler::new(Arc::clone(bif_table)).expect("test JIT compiler");
         let compiled = compiler
-            .compile_function(
-                &source_module,
-                source_function.name.clone(),
-                source_function.arity,
-            )
+            .compile_function(&source_owner, source_function, source_function_arity)
             .unwrap_or_else(|error| panic!("rec_mutual:{function_name}/{arity} compiles: {error}"));
         assert!(compiled.recursive, "fixture entry compiles as an SCC");
         let mut entries = HashMap::new();
-        collect_entries(&source_module, &compiled, &mut entries);
+        collect_entries(source_owner.module(), &compiled, &mut entries);
         assert_eq!(
             entries.len(),
             compiled.scc_group.len(),
             "every retained SCC member has a real finalized wrapper"
         );
 
-        let (module, registration, function, arity) =
+        let (module, registration, _function, arity) =
             crate::static_catalog::tests::fixture_artifact_with_entries(
                 bif_abi,
                 "rec_mutual",
@@ -27723,7 +27877,8 @@ mod tests {
                 |identity| entries.get(&identity.entry_label()).copied(),
             );
         assert_eq!(
-            module.metadata.source_identity, source_module.metadata.source_identity,
+            module.metadata.source_identity,
+            source_owner.module().metadata.source_identity,
             "retained text and bytecode must name the same complete raw BEAM"
         );
         for (&entry_label, &entry) in &entries {
@@ -27738,10 +27893,11 @@ mod tests {
                 "each SCC descriptor must retain its real finalized wrapper"
             );
         }
+        let function_locus = portable_function_named(&module, function_name, arity).name;
         let entry_label = module
             .functions
             .iter()
-            .find(|candidate| candidate.name == function && candidate.arity == arity)
+            .find(|candidate| candidate.name == function_locus && candidate.arity == arity)
             .expect("retained function resolves")
             .entry
             .0;
@@ -27752,11 +27908,13 @@ mod tests {
             .expect("retained function has a catalog descriptor")
             .definition()
             .role();
+        let module = activate_test_module(module);
+        let function = activated_function(&module, function_locus);
 
         RetainedRecursiveAccountingFixture {
             _compiled: compiled,
             _compiler: compiler,
-            module: Arc::new(module),
+            module,
             registration,
             function,
             arity,
@@ -27778,8 +27936,8 @@ mod tests {
         retained_hook.sync_epoch(&epoch);
         assert_eq!(
             retained_hook.install_static_entry(
-                fixture.module.as_ref(),
-                Some(fixture.module.as_ref()),
+                &fixture.module,
+                Some(fixture.module.module()),
                 &fixture.function,
                 fixture.arity,
                 &bif_table,
@@ -27787,7 +27945,7 @@ mod tests {
             ),
             StaticEntryInstall::Installed,
         );
-        let retained_key = cache_key(fixture.module.as_ref(), &fixture.function, fixture.arity);
+        let retained_key = cache_key(fixture.module.module(), &fixture.function, fixture.arity);
         let retained_context = retained_hook
             .static_entries
             .borrow()
@@ -27827,7 +27985,7 @@ mod tests {
 
         let stale_bif_abi = Fingerprint::new([0xa5; 32]);
         assert_ne!(stale_bif_abi, fixture.bif_abi);
-        let (fallback_module, fallback_registration, fallback_function, fallback_arity) =
+        let (fallback_module, fallback_registration, _fallback_function, fallback_arity) =
             crate::static_catalog::tests::fixture_artifact_with_entry(
                 stale_bif_abi,
                 "trace_events",
@@ -27836,14 +27994,19 @@ mod tests {
                 fixture.entry,
             );
         assert_eq!(
-            fallback_module.metadata.source_identity, fixture.module.metadata.source_identity,
+            fallback_module.metadata.source_identity,
+            fixture.module.module().metadata.source_identity,
             "typed rejection must preserve the exact raw-BEAM generation"
         );
+        let fallback_function_locus =
+            portable_function_named(&fallback_module, "add", fallback_arity).name;
+        let fallback_module = activate_test_module(fallback_module);
+        let fallback_function = activated_function(&fallback_module, fallback_function_locus);
         let fallback_hook = retained_test_hook(&bif_table, fallback_registration);
         fallback_hook.sync_epoch(&epoch);
         let fallback = match fallback_hook.install_static_entry(
             &fallback_module,
-            Some(&fallback_module),
+            Some(fallback_module.module()),
             &fallback_function,
             fallback_arity,
             &bif_table,
@@ -27857,7 +28020,7 @@ mod tests {
             _ => panic!("BIF-incompatible retained artifact must be typed fallback"),
         };
         fallback_hook.record_candidate_fallback(
-            &fallback_module,
+            fallback_module.module(),
             &fallback_function,
             fallback_arity,
             fallback,
@@ -27867,14 +28030,14 @@ mod tests {
         assert!(matches!(
             dreamvm_interp::LeafJitHook::try_call(
                 &fallback_hook,
-                &fallback_module,
+                fallback_module.as_ref(),
                 &fallback_function,
                 fallback_arity,
                 &mut fallback_regs,
                 &bif_table,
                 &mut fallback_fcalls,
                 false,
-                None,
+                Some(&fallback_module),
                 &epoch,
                 None,
             ),
@@ -27886,7 +28049,7 @@ mod tests {
         );
 
         let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
-            &fallback_module,
+            fallback_module.as_ref(),
             &fallback_function,
             fallback_arity,
             &args,
@@ -27911,9 +28074,11 @@ mod tests {
         let bif_table = Arc::new(BifTable::new());
         let live_bif =
             crate::static_catalog::static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
-        let (module, exact, function, arity) =
+        let (module, exact, _function, arity) =
             crate::static_catalog::tests::fixture_artifact(live_bif, "trace_events", "add", 2);
-        let module = Arc::new(module);
+        let function_locus = portable_function_named(&module, "add", arity).name;
+        let module = activate_test_module(module);
+        let function = activated_function(&module, function_locus);
         let mut key_v1_manifest = exact.manifest_bytes().to_vec();
         key_v1_manifest[MANIFEST_KEY_VERSION_OFFSET..MANIFEST_KEY_VERSION_OFFSET + 2]
             .copy_from_slice(&1_u16.to_le_bytes());
@@ -27958,7 +28123,7 @@ mod tests {
                     );
                 }
             }
-            let key = cache_key(module.as_ref(), &function, arity);
+            let key = cache_key(module.module(), &function, arity);
             assert!(matches!(
                 hook.candidate_fallbacks.borrow().get(&key),
                 Some(CandidateFallback::InactiveKeyEncoding {
@@ -27970,7 +28135,7 @@ mod tests {
             assert!(
                 hook.cache
                     .borrow()
-                    .get_compiled(module.as_ref(), &function, arity)
+                    .get_compiled(module.module(), &function, arity)
                     .is_some(),
                 "candidate fallback must not mark the dynamic cache interpreter-only"
             );
@@ -27990,11 +28155,13 @@ mod tests {
         let bif_table = Arc::new(BifTable::new());
         let live_bif =
             crate::static_catalog::static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
-        let (module, registration, function, arity) =
+        let (module, registration, _function, arity) =
             crate::static_catalog::tests::fixture_artifact(live_bif, "trace_events", "add", 2);
-        let module = Arc::new(module);
+        let function_locus = portable_function_named(&module, "add", arity).name;
+        let module = activate_test_module(module);
+        let function = activated_function(&module, function_locus);
         let dreamvm_ir::BeamSourceIdentity::RawBeam(artifact_generation) =
-            module.metadata.source_identity
+            module.module().metadata.source_identity
         else {
             panic!("retained fixture must preserve raw BEAM identity");
         };
@@ -28030,7 +28197,7 @@ mod tests {
                     );
                 }
             }
-            let key = cache_key(module.as_ref(), &function, arity);
+            let key = cache_key(module.module(), &function, arity);
             assert!(matches!(
                 hook.candidate_fallbacks.borrow().get(&key),
                 Some(CandidateFallback::Generation {
@@ -28044,12 +28211,12 @@ mod tests {
                 !hook
                     .cache
                     .borrow()
-                    .is_interpreter_only(module.as_ref(), &function, arity,)
+                    .is_interpreter_only(module.module(), &function, arity,)
             );
             assert!(
                 hook.cache
                     .borrow()
-                    .get_compiled(module.as_ref(), &function, arity)
+                    .get_compiled(module.module(), &function, arity)
                     .is_some(),
                 "stale generation selection must preserve dynamic hotness"
             );
@@ -28074,8 +28241,8 @@ mod tests {
         hook.sync_epoch(&epoch);
         assert_eq!(
             hook.install_static_entry(
-                fixture.module.as_ref(),
-                Some(fixture.module.as_ref()),
+                &fixture.module,
+                Some(fixture.module.module()),
                 &fixture.function,
                 fixture.arity,
                 &bif_table,
@@ -28155,8 +28322,8 @@ mod tests {
         hook.sync_epoch(&epoch);
         assert_eq!(
             hook.install_static_entry(
-                fixture.module.as_ref(),
-                Some(fixture.module.as_ref()),
+                &fixture.module,
+                Some(fixture.module.module()),
                 &fixture.function,
                 fixture.arity,
                 &bif_table,
@@ -28229,8 +28396,8 @@ mod tests {
         hook.sync_epoch(&epoch);
         assert_eq!(
             hook.install_static_entry(
-                fixture.module.as_ref(),
-                Some(fixture.module.as_ref()),
+                &fixture.module,
+                Some(fixture.module.module()),
                 &fixture.function,
                 fixture.arity,
                 &bif_table,
@@ -28242,7 +28409,7 @@ mod tests {
             hook.cache.borrow().compiled.is_empty(),
             "retained map execution must not populate the dynamic cache"
         );
-        let retained_key = cache_key(fixture.module.as_ref(), &fixture.function, fixture.arity);
+        let retained_key = cache_key(fixture.module.module(), &fixture.function, fixture.arity);
         let retained_context = hook
             .static_entries
             .borrow()
@@ -28309,28 +28476,34 @@ mod tests {
         hook.sync_epoch(&epoch);
         let receive = fixture
             .module
+            .module()
             .functions
             .iter()
-            .find(|function| function.name.atom().as_str() == "recv_one" && function.arity == 0)
+            .find(|function| {
+                fixture
+                    .module
+                    .module()
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == "recv_one")
+                    && function.arity == 0
+            })
             .expect("trace_events contains recv_one/0");
+        let receive_locus = receive.name;
+        let receive_arity = receive.arity;
+        let receive = activated_function(&fixture.module, receive_locus);
 
         let fallback = match hook.install_static_entry(
-            fixture.module.as_ref(),
-            Some(fixture.module.as_ref()),
-            &receive.name,
-            receive.arity,
+            &fixture.module,
+            Some(fixture.module.module()),
+            &receive,
+            receive_arity,
             &bif_table,
             &epoch,
         ) {
             StaticEntryInstall::NonNative(reason @ StaticEntryFallback::NoCatalogEntry) => reason,
             outcome => panic!("retained recv_one/0 must be typed fallback: {outcome:?}"),
         };
-        hook.record_static_fallback(
-            fixture.module.as_ref(),
-            &receive.name,
-            receive.arity,
-            fallback,
-        );
+        hook.record_static_fallback(fixture.module.module(), &receive, receive_arity, fallback);
         assert!(hook.static_entries.borrow().is_empty());
 
         let mut receive_regs = Vec::new();
@@ -28339,8 +28512,8 @@ mod tests {
             dreamvm_interp::LeafJitHook::try_call(
                 &hook,
                 fixture.module.as_ref(),
-                &receive.name,
-                receive.arity,
+                &receive,
+                receive_arity,
                 &mut receive_regs,
                 &bif_table,
                 &mut receive_fcalls,
@@ -28359,8 +28532,8 @@ mod tests {
 
         let (receive_result, receive_reductions) = retained_bytecode_execution(
             fixture.module.as_ref(),
-            &receive.name,
-            receive.arity,
+            &receive,
+            receive_arity,
             &[],
             &bif_table,
             BUDGET,
@@ -28373,8 +28546,8 @@ mod tests {
 
         assert_eq!(
             hook.install_static_entry(
-                fixture.module.as_ref(),
-                Some(fixture.module.as_ref()),
+                &fixture.module,
+                Some(fixture.module.module()),
                 &fixture.function,
                 fixture.arity,
                 &bif_table,
@@ -28421,9 +28594,12 @@ mod tests {
             .functions
             .iter()
             .find(|function| {
-                function.name.atom().as_str() == "apply_badarity" && function.arity == 0
+                module
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == "apply_badarity")
+                    && function.arity == 0
             })
-            .map(|function| (function.name.clone(), function.arity, function.entry.0))
+            .map(|function| (function.name, function.arity, function.entry.0))
             .expect("fun_call_test contains apply_badarity/0");
         assert!(
             registration
@@ -28433,13 +28609,14 @@ mod tests {
             "fun construction must remain absent from the retained catalog"
         );
 
-        let module = Arc::new(module);
+        let module = activate_test_module(module);
+        let function = activated_function(&module, function);
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         let hook = retained_test_hook(&bif_table, registration);
         hook.sync_epoch(&epoch);
         let fallback = match hook.install_static_entry(
-            module.as_ref(),
-            Some(module.as_ref()),
+            &module,
+            Some(module.module()),
             &function,
             arity,
             &bif_table,
@@ -28448,7 +28625,7 @@ mod tests {
             StaticEntryInstall::NonNative(reason @ StaticEntryFallback::NoCatalogEntry) => reason,
             outcome => panic!("retained apply_badarity/0 must be typed fallback: {outcome:?}"),
         };
-        hook.record_static_fallback(module.as_ref(), &function, arity, fallback);
+        hook.record_static_fallback(module.module(), &function, arity, fallback);
         assert!(hook.static_entries.borrow().is_empty());
 
         let mut regs = Vec::new();
@@ -28494,8 +28671,8 @@ mod tests {
         let mut retained_regs = vec![Term::int(19), Term::int(23)];
         let mut retained_fcalls = BUDGET;
         match retained_hook.try_retained_process_call(
-            retained.module.as_ref(),
-            Some(retained.module.as_ref()),
+            retained.module.module(),
+            Some(retained.module.module()),
             &retained.function,
             retained.arity,
             &mut retained_regs,
@@ -28518,24 +28695,29 @@ mod tests {
             .expect("dense test BIF table");
         let (fallback_module, fallback_registration) =
             crate::static_catalog::tests::fixture_artifact_registration(bif_abi, "fun_call_test");
-        let fallback_module = Arc::new(fallback_module);
         let fallback_function = fallback_module
             .functions
             .iter()
             .find(|function| {
-                function.name.atom().as_str() == "apply_badarity" && function.arity == 0
+                fallback_module
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == "apply_badarity")
+                    && function.arity == 0
             })
-            .expect("fun_call_test contains apply_badarity/0");
+            .expect("fun_call_test contains apply_badarity/0")
+            .name;
+        let fallback_module = activate_test_module(fallback_module);
+        let fallback_function = activated_function(&fallback_module, fallback_function);
         let fallback_hook = retained_test_hook(&bif_table, fallback_registration);
         fallback_hook.sync_epoch(&epoch);
         let mut fallback_regs = Vec::new();
         let mut fallback_fcalls = BUDGET;
         assert!(matches!(
             fallback_hook.try_retained_process_call(
-                fallback_module.as_ref(),
-                Some(fallback_module.as_ref()),
-                &fallback_function.name,
-                fallback_function.arity,
+                fallback_module.module(),
+                Some(fallback_module.module()),
+                &fallback_function,
+                0,
                 &mut fallback_regs,
                 &bif_table,
                 &mut fallback_fcalls,
@@ -28566,15 +28748,13 @@ mod tests {
             bif_table.as_ref(),
         )
         .expect("replacement fixture lowers");
-        let mut replacement = retained.module.as_ref().clone();
-        replacement.metadata.source_identity = replacement_source.metadata.source_identity;
         let dreamvm_ir::BeamSourceIdentity::RawBeam(artifact_generation) =
-            retained.module.metadata.source_identity
+            retained.module.module().metadata.source_identity
         else {
             panic!("retained fixture must preserve raw BEAM identity");
         };
         let dreamvm_ir::BeamSourceIdentity::RawBeam(replacement_generation) =
-            replacement.metadata.source_identity
+            replacement_source.metadata.source_identity
         else {
             panic!("replacement fixture must preserve raw BEAM identity");
         };
@@ -28582,7 +28762,11 @@ mod tests {
 
         for (boundary, current, expected_current) in [
             ("staged", None, None),
-            ("replaced", Some(&replacement), Some(replacement_generation)),
+            (
+                "replaced",
+                Some(&replacement_source),
+                Some(replacement_generation),
+            ),
         ] {
             let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
             let hook = retained_test_hook(&bif_table, retained.registration);
@@ -28591,7 +28775,7 @@ mod tests {
             let mut fcalls = BUDGET;
             assert!(
                 hook.try_retained_process_call(
-                    retained.module.as_ref(),
+                    retained.module.module(),
                     current,
                     &retained.function,
                     retained.arity,
@@ -28606,7 +28790,7 @@ mod tests {
                 .is_none(),
                 "{boundary} retained process calls must continue ordinary tier selection"
             );
-            let key = cache_key(retained.module.as_ref(), &retained.function, retained.arity);
+            let key = cache_key(retained.module.module(), &retained.function, retained.arity);
             assert!(matches!(
                 hook.candidate_fallbacks.borrow().get(&key),
                 Some(CandidateFallback::Generation { artifact, current })
@@ -28616,7 +28800,7 @@ mod tests {
             assert!(hook.static_entries.borrow().is_empty());
             assert!(hook.static_fallbacks.borrow().is_empty());
             assert!(!hook.cache.borrow().is_interpreter_only(
-                retained.module.as_ref(),
+                retained.module.module(),
                 &retained.function,
                 retained.arity,
             ));
@@ -28651,8 +28835,8 @@ mod tests {
         let mut raced_fcalls = BUDGET;
         assert!(matches!(
             hook.try_retained_process_call(
-                retained.module.as_ref(),
-                Some(retained.module.as_ref()),
+                retained.module.module(),
+                Some(retained.module.module()),
                 &retained.function,
                 retained.arity,
                 &mut raced_regs,
@@ -28673,8 +28857,8 @@ mod tests {
         let mut retry_regs = vec![Term::int(19), Term::int(23)];
         let mut retry_fcalls = BUDGET;
         match hook.try_retained_process_call(
-            retained.module.as_ref(),
-            Some(retained.module.as_ref()),
+            retained.module.module(),
+            Some(retained.module.module()),
             &retained.function,
             retained.arity,
             &mut retry_regs,
@@ -28709,8 +28893,8 @@ mod tests {
         let mut first_regs = vec![Term::int(19), Term::int(23)];
         let mut first_fcalls = BUDGET;
         match hook.try_retained_process_call(
-            retained.module.as_ref(),
-            Some(retained.module.as_ref()),
+            retained.module.module(),
+            Some(retained.module.module()),
             &retained.function,
             retained.arity,
             &mut first_regs,
@@ -28725,7 +28909,7 @@ mod tests {
             _ => panic!("the first VM must execute retained add/2"),
         }
 
-        let key = cache_key(retained.module.as_ref(), &retained.function, retained.arity);
+        let key = cache_key(retained.module.module(), &retained.function, retained.arity);
         let first_target = hook
             .static_entries
             .borrow()
@@ -28756,8 +28940,8 @@ mod tests {
         let mut second_regs = vec![Term::int(19), Term::int(23)];
         let mut second_fcalls = BUDGET;
         match hook.try_retained_process_call(
-            retained.module.as_ref(),
-            Some(retained.module.as_ref()),
+            retained.module.module(),
+            Some(retained.module.module()),
             &retained.function,
             retained.arity,
             &mut second_regs,
@@ -28805,8 +28989,8 @@ mod tests {
         let mut raced_fcalls = BUDGET;
         assert!(matches!(
             hook.try_retained_process_call(
-                retained.module.as_ref(),
-                Some(retained.module.as_ref()),
+                retained.module.module(),
+                Some(retained.module.module()),
                 &retained.function,
                 retained.arity,
                 &mut raced_regs,
@@ -28836,8 +29020,8 @@ mod tests {
         let mut retry_regs = args.to_vec();
         let mut retry_fcalls = BUDGET;
         match hook.try_retained_process_call(
-            retained.module.as_ref(),
-            Some(retained.module.as_ref()),
+            retained.module.module(),
+            Some(retained.module.module()),
             &retained.function,
             retained.arity,
             &mut retry_regs,
@@ -28887,8 +29071,8 @@ mod tests {
         retained_hook.sync_epoch(&epoch);
         assert_eq!(
             retained_hook.install_static_entry(
-                fixture.module.as_ref(),
-                Some(fixture.module.as_ref()),
+                &fixture.module,
+                Some(fixture.module.module()),
                 &fixture.function,
                 fixture.arity,
                 &bif_table,
@@ -28923,7 +29107,7 @@ mod tests {
 
         let stale_bif_abi = Fingerprint::new([0xa5; 32]);
         assert_ne!(stale_bif_abi, fixture.bif_abi);
-        let (fallback_module, fallback_registration, fallback_function, fallback_arity) =
+        let (fallback_module, fallback_registration, _fallback_function, fallback_arity) =
             crate::static_catalog::tests::fixture_artifact_with_entries(
                 stale_bif_abi,
                 "rec_mutual",
@@ -28932,14 +29116,19 @@ mod tests {
                 |identity| fixture.entries.get(&identity.entry_label()).copied(),
             );
         assert_eq!(
-            fallback_module.metadata.source_identity, fixture.module.metadata.source_identity,
+            fallback_module.metadata.source_identity,
+            fixture.module.module().metadata.source_identity,
             "typed rejection must preserve the exact raw-BEAM generation"
         );
+        let fallback_function_locus =
+            portable_function_named(&fallback_module, function_name, fallback_arity).name;
+        let fallback_module = activate_test_module(fallback_module);
+        let fallback_function = activated_function(&fallback_module, fallback_function_locus);
         let fallback_hook = retained_test_hook(&bif_table, fallback_registration);
         fallback_hook.sync_epoch(&epoch);
         let fallback = match fallback_hook.install_static_entry(
             &fallback_module,
-            Some(&fallback_module),
+            Some(fallback_module.module()),
             &fallback_function,
             fallback_arity,
             &bif_table,
@@ -28953,7 +29142,7 @@ mod tests {
             outcome => panic!("BIF-incompatible retained SCC must be fallback: {outcome:?}"),
         };
         fallback_hook.record_candidate_fallback(
-            &fallback_module,
+            fallback_module.module(),
             &fallback_function,
             fallback_arity,
             fallback,
@@ -28963,14 +29152,14 @@ mod tests {
         assert!(matches!(
             dreamvm_interp::LeafJitHook::try_call(
                 &fallback_hook,
-                &fallback_module,
+                fallback_module.as_ref(),
                 &fallback_function,
                 fallback_arity,
                 &mut fallback_regs,
                 &bif_table,
                 &mut fallback_fcalls,
                 false,
-                None,
+                Some(&fallback_module),
                 &epoch,
                 None,
             ),
@@ -28982,7 +29171,7 @@ mod tests {
         );
 
         let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
-            &fallback_module,
+            fallback_module.as_ref(),
             &fallback_function,
             fallback_arity,
             args,
@@ -29034,8 +29223,8 @@ mod tests {
         hook.sync_epoch(&epoch);
         assert_eq!(
             hook.install_static_entry(
-                fixture.module.as_ref(),
-                Some(fixture.module.as_ref()),
+                &fixture.module,
+                Some(fixture.module.module()),
                 &fixture.function,
                 fixture.arity,
                 &bif_table,
@@ -29048,7 +29237,7 @@ mod tests {
             "{function_name}/{arity} must publish its complete retained SCC"
         );
         assert!(hook.cache.borrow().compiled.is_empty());
-        let key = cache_key(fixture.module.as_ref(), &fixture.function, fixture.arity);
+        let key = cache_key(fixture.module.module(), &fixture.function, fixture.arity);
         assert!(
             hook.static_entries
                 .borrow()
@@ -29129,7 +29318,8 @@ mod tests {
         bytecode_process.set_args(args);
         bytecode_process.ip = fixture
             .module
-            .resolve_function(&fixture.function, fixture.arity)
+            .module()
+            .resolve_function(fixture.function.atom(), fixture.arity)
             .expect("fixture entry resolves");
         bytecode_process.fcalls = SLOT_BUDGET;
         let (bytecode_outcome, bytecode_reductions, bytecode_yields) = run_bytecode_slots(
@@ -29227,8 +29417,8 @@ mod tests {
         hook.sync_epoch(&epoch);
         assert_eq!(
             hook.install_static_entry(
-                fixture.module.as_ref(),
-                Some(fixture.module.as_ref()),
+                &fixture.module,
+                Some(fixture.module.module()),
                 &fixture.function,
                 fixture.arity,
                 &bif_table,
@@ -29355,8 +29545,8 @@ mod tests {
         hook.sync_epoch(&epoch);
         assert_eq!(
             hook.install_static_entry(
-                fixture.module.as_ref(),
-                Some(fixture.module.as_ref()),
+                &fixture.module,
+                Some(fixture.module.module()),
                 &fixture.function,
                 fixture.arity,
                 &bif_table,
@@ -29480,8 +29670,8 @@ mod tests {
         );
         assert_eq!(
             hook.install_static_entry(
-                fixture.module.as_ref(),
-                Some(fixture.module.as_ref()),
+                &fixture.module,
+                Some(fixture.module.module()),
                 &fixture.function,
                 fixture.arity,
                 &bif_table,
@@ -29535,8 +29725,8 @@ mod tests {
         retained_hook.sync_epoch(&epoch);
         assert_eq!(
             retained_hook.install_static_entry(
-                fixture.module.as_ref(),
-                Some(fixture.module.as_ref()),
+                &fixture.module,
+                Some(fixture.module.module()),
                 &fixture.function,
                 fixture.arity,
                 &bif_table,
@@ -29594,13 +29784,16 @@ mod tests {
         let bif_table = Arc::new(BifTable::new());
         let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
             .expect("dense test BIF table");
-        let (module, registration, function, arity) =
+        let (module, registration, _function, arity) =
             crate::static_catalog::tests::fixture_artifact(
                 bif_abi,
                 "rec_mutual",
                 function_name,
                 arity,
             );
+        let function_locus = portable_function_named(&module, function_name, arity).name;
+        let module = activate_test_module(module);
+        let function = activated_function(&module, function_locus);
         let hook = retained_test_hook(&bif_table, registration);
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         hook.sync_epoch(&epoch);
@@ -29609,7 +29802,7 @@ mod tests {
             assert_eq!(
                 hook.install_static_entry(
                     &module,
-                    Some(&module),
+                    Some(module.module()),
                     &function,
                     arity,
                     &bif_table,
@@ -29635,7 +29828,6 @@ mod tests {
             );
         };
 
-        let atoms = AtomTable::default();
         let replacement_source = lower(
             &parse_beam(dreamvm_test_fixtures::fixture_bytes(
                 "delete_reload_target_v2",
@@ -29644,14 +29836,11 @@ mod tests {
             bif_table.as_ref(),
         )
         .expect("replacement fixture lowers");
-        let mut replacement = module.clone();
-        replacement.metadata.source_identity = replacement_source.metadata.source_identity;
-
         epoch.bump();
         assert_eq!(
             hook.install_static_entry(
                 &module,
-                Some(&module),
+                Some(module.module()),
                 &function,
                 arity,
                 &bif_table,
@@ -29667,7 +29856,7 @@ mod tests {
         assert!(matches!(
             hook.install_static_entry(
                 &module,
-                Some(&replacement),
+                Some(&replacement_source),
                 &function,
                 arity,
                 &bif_table,
@@ -29778,7 +29967,7 @@ mod tests {
         let bif_table = Arc::new(BifTable::new());
         let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
             .expect("dense test BIF table");
-        let (module, registration, function, arity) =
+        let (module, registration, _function, arity) =
             crate::static_catalog::tests::fixture_artifact_with_entry(
                 bif_abi,
                 "trace_events",
@@ -29790,8 +29979,9 @@ mod tests {
             module.metadata.source_identity,
             dreamvm_ir::BeamSourceIdentity::RawBeam(_)
         ));
-
-        let module = Arc::new(module);
+        let function_locus = portable_function_named(&module, "add", arity).name;
+        let module = activate_test_module(module);
+        let function = activated_function(&module, function_locus);
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         let phases = Arc::new(std::sync::Barrier::new(SCHEDULERS));
         let attempts_before =
@@ -29812,8 +30002,8 @@ mod tests {
                     phases.wait();
                     assert_eq!(
                         hook.install_static_entry(
-                            module.as_ref(),
-                            Some(module.as_ref()),
+                            &module,
+                            Some(module.module()),
                             &function,
                             arity,
                             &bif_table,
@@ -29822,7 +30012,7 @@ mod tests {
                         StaticEntryInstall::Installed,
                     );
 
-                    let key = cache_key(module.as_ref(), &function, arity);
+                    let key = cache_key(module.module(), &function, arity);
                     let (context_addr, target_addr) = {
                         let entries = hook.static_entries.borrow();
                         let entry = entries.get(&key).expect("retained entry is published");
@@ -29938,8 +30128,8 @@ mod tests {
                     phases.wait();
                     assert_eq!(
                         hook.install_static_entry(
-                            module.as_ref(),
-                            Some(module.as_ref()),
+                            &module,
+                            Some(module.module()),
                             &function,
                             arity,
                             &bif_table,
@@ -30056,7 +30246,7 @@ mod tests {
         let bif_table = Arc::new(BifTable::new());
         let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
             .expect("dense test BIF table");
-        let (module, registration, function, arity) =
+        let (module, registration, _function, arity) =
             crate::static_catalog::tests::fixture_artifact_with_entry(
                 bif_abi,
                 "rec_mutual",
@@ -30064,13 +30254,16 @@ mod tests {
                 arity,
                 retained_unwind_entry,
             );
+        let function_locus = portable_function_named(&module, function_name, arity).name;
+        let module = activate_test_module(module);
+        let function = activated_function(&module, function_locus);
         let hook = retained_test_hook(&bif_table, registration);
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         hook.sync_epoch(&epoch);
         assert_eq!(
             hook.install_static_entry(
                 &module,
-                Some(&module),
+                Some(module.module()),
                 &function,
                 arity,
                 &bif_table,
@@ -30084,7 +30277,6 @@ mod tests {
             "{function_name}/{arity} publishes its complete retained group"
         );
 
-        let owned_module = Arc::new(module.clone());
         let unwind_before = RETAINED_TEST_UNWINDS.load(std::sync::atomic::Ordering::Relaxed);
         for _ in 0..JIT_DEOPT_DEMOTE_THRESHOLD {
             let mut x_regs = vec![Term::int(1); arity as usize];
@@ -30092,14 +30284,14 @@ mod tests {
             assert!(matches!(
                 dreamvm_interp::LeafJitHook::try_call(
                     &hook,
-                    &module,
+                    module.as_ref(),
                     &function,
                     arity,
                     &mut x_regs,
                     &bif_table,
                     &mut fcalls,
                     false,
-                    Some(&owned_module),
+                    Some(&module),
                     &epoch,
                     None,
                 ),
@@ -30131,14 +30323,14 @@ mod tests {
             matches!(
                 dreamvm_interp::LeafJitHook::try_call(
                     &hook,
-                    &module,
+                    module.as_ref(),
                     &function,
                     arity,
                     &mut x_regs,
                     &bif_table,
                     &mut fcalls,
                     false,
-                    Some(&owned_module),
+                    Some(&module),
                     &epoch,
                     None,
                 ),
@@ -30158,7 +30350,7 @@ mod tests {
         assert_eq!(
             hook.install_static_entry(
                 &module,
-                Some(&module),
+                Some(module.module()),
                 &function,
                 arity,
                 &bif_table,
@@ -30187,7 +30379,7 @@ mod tests {
         let bif_table = Arc::new(BifTable::new());
         let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
             .expect("dense test BIF table");
-        let (module, registration, function, arity) =
+        let (module, registration, _function, arity) =
             crate::static_catalog::tests::fixture_artifact_with_entry(
                 bif_abi,
                 "rec_mutual",
@@ -30195,6 +30387,14 @@ mod tests {
                 arity,
                 retained_old_generation_entry,
             );
+        let function_locus = portable_function_named(&module, function_name, arity).name;
+        let dreamvm_ir::BeamSourceIdentity::RawBeam(artifact_generation) =
+            module.metadata.source_identity
+        else {
+            panic!("retained fixture must preserve raw BEAM identity");
+        };
+        let module = activate_test_module(module);
+        let function = activated_function(&module, function_locus);
         let hook = retained_test_hook(&bif_table, registration);
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         hook.sync_epoch(&epoch);
@@ -30207,15 +30407,8 @@ mod tests {
             bif_table.as_ref(),
         )
         .expect("replacement fixture lowers");
-        let mut current = module.clone();
-        current.metadata.source_identity = replacement_source.metadata.source_identity;
-        let dreamvm_ir::BeamSourceIdentity::RawBeam(artifact_generation) =
-            module.metadata.source_identity
-        else {
-            panic!("retained fixture must preserve raw BEAM identity");
-        };
         let dreamvm_ir::BeamSourceIdentity::RawBeam(current_generation) =
-            current.metadata.source_identity
+            replacement_source.metadata.source_identity
         else {
             panic!("replacement fixture must preserve raw BEAM identity");
         };
@@ -30226,7 +30419,7 @@ mod tests {
 
         let reason = match hook.install_static_entry(
             &module,
-            Some(&current),
+            Some(&replacement_source),
             &function,
             arity,
             &bif_table,
@@ -30240,23 +30433,22 @@ mod tests {
             ) if artifact == artifact_generation && current == current_generation => reason,
             other => panic!("old retained generation must stay a candidate, got {other:?}"),
         };
-        hook.record_candidate_fallback(&module, &function, arity, reason);
+        hook.record_candidate_fallback(module.module(), &function, arity, reason);
 
         let attempts = RETAINED_OLD_GENERATION_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed);
-        let owned_module = Arc::new(module);
         let mut x_regs = args.to_vec();
         let mut fcalls = 100;
         assert!(matches!(
             dreamvm_interp::LeafJitHook::try_call(
                 &hook,
-                &owned_module,
+                module.as_ref(),
                 &function,
                 arity,
                 &mut x_regs,
                 &bif_table,
                 &mut fcalls,
                 false,
-                Some(&owned_module),
+                Some(&module),
                 &epoch,
                 None,
             ),
@@ -30266,7 +30458,7 @@ mod tests {
             !hook
                 .cache
                 .borrow()
-                .is_interpreter_only(owned_module.as_ref(), &function, arity,)
+                .is_interpreter_only(module.module(), &function, arity,)
         );
         assert_eq!(
             RETAINED_OLD_GENERATION_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed),
@@ -30275,11 +30467,7 @@ mod tests {
         );
 
         let result = dreamvm_interp::call_function_shared_with_epoch_and_bif_table(
-            owned_module,
-            function,
-            args,
-            &bif_table,
-            epoch,
+            module, function, args, &bif_table, epoch,
         )
         .expect("the exact old generation remains executable as bytecode");
         assert_eq!(result, expected, "old bytecode must match pinned C BEAM");
@@ -30314,18 +30502,14 @@ mod tests {
     fn region_gate_rejects_a_transitively_impure_callee() {
         use dreamvm_ir::LabelOffsets;
 
-        let atom = |s: &str| AtomIndex::pack(s.parse::<erly_symbols::Atom>().expect("atom"), 1, 0);
-        let m = atom("puretree");
-        let head = atom("head");
-        let mid = atom("mid");
-        let bad = atom("bad");
+        let (image, [m, head, mid, bad]) = portable_atom_image(["puretree", "head", "mid", "bad"]);
 
         // head/0 -> Call mid/0 -> Call bad/0 -> Send (impure, two levels deep).
         let instrs = vec![
             Instruction::Label { n: 1 },
             Instruction::FuncInfo {
-                module: m.clone(),
-                function: head.clone(),
+                module: m,
+                function: head,
                 arity: 0,
             },
             Instruction::Label { n: 2 }, // head entry
@@ -30336,8 +30520,8 @@ mod tests {
             Instruction::Return,
             Instruction::Label { n: 3 },
             Instruction::FuncInfo {
-                module: m.clone(),
-                function: mid.clone(),
+                module: m,
+                function: mid,
                 arity: 0,
             },
             Instruction::Label { n: 4 }, // mid entry
@@ -30348,8 +30532,8 @@ mod tests {
             Instruction::Return,
             Instruction::Label { n: 5 },
             Instruction::FuncInfo {
-                module: m.clone(),
-                function: bad.clone(),
+                module: m,
+                function: bad,
                 arity: 0,
             },
             Instruction::Label { n: 6 }, // bad entry
@@ -30363,10 +30547,11 @@ mod tests {
             }
         }
         let module = DreamModule::with_defaults(
+            image,
             m,
             vec![
                 FunctionIr {
-                    name: head.clone(),
+                    name: head,
                     arity: 0,
                     entry: Label(2),
                 },
@@ -30389,7 +30574,7 @@ mod tests {
             module.functions.iter().map(|f| (f.entry.0, f)).collect();
         let head_ir = &module.functions[0];
         let (s, e) = function_instruction_range(&module, head_ir);
-        let mut stack = vec![(head_ir.name.clone(), head_ir.arity)];
+        let mut stack = vec![(head_ir.name, head_ir.arity)];
         // Unbounded budget == the S3d "native-callable" check (a native callee
         // may be any size, but must be pure + acyclic transitively).
         let mut budget = usize::MAX;
@@ -30419,7 +30604,8 @@ mod tests {
         assert!(matches!(instrs_ok[bad_send_ip], Instruction::Send));
         instrs_ok[bad_send_ip] = Instruction::Line { index: 0 };
         let module_ok = DreamModule::with_defaults(
-            module.name.clone(),
+            module.atom_image.clone(),
+            module.name,
             module.functions.clone(),
             instrs_ok,
             module.label_offsets.clone(),
@@ -30428,7 +30614,7 @@ mod tests {
             module_ok.functions.iter().map(|f| (f.entry.0, f)).collect();
         let head_ok = &module_ok.functions[0];
         let (s2, e2) = function_instruction_range(&module_ok, head_ok);
-        let mut stack2 = vec![(head_ok.name.clone(), head_ok.arity)];
+        let mut stack2 = vec![(head_ok.name, head_ok.arity)];
         let mut budget2 = usize::MAX;
         assert_eq!(
             region_inlinable(
@@ -30464,17 +30650,15 @@ mod tests {
             .lookup("erlang", "get", 1)
             .expect("erlang:get/1 is a registered BIF");
 
-        let atom = |s: &str| AtomIndex::pack(s.parse::<erly_symbols::Atom>().expect("atom"), 1, 0);
-        let m = atom("pdictleaf");
-        let f = atom("lookup");
+        let (image, [m, f]) = portable_atom_image(["pdictleaf", "lookup"]);
 
         // lookup/1: X0 = erlang:get(X0); return. A leaf (no Call), Tier-1 shaped
         // except the Bif1 targets a pdict BIF -- the gate must reject it.
         let instrs = vec![
             Instruction::Label { n: 1 },
             Instruction::FuncInfo {
-                module: m.clone(),
-                function: f.clone(),
+                module: m,
+                function: f,
                 arity: 1,
             },
             Instruction::Label { n: 2 }, // entry
@@ -30493,9 +30677,10 @@ mod tests {
             }
         }
         let module = DreamModule::with_defaults(
+            image,
             m,
             vec![FunctionIr {
-                name: f.clone(),
+                name: f,
                 arity: 1,
                 entry: Label(2),
             }],
@@ -30507,7 +30692,7 @@ mod tests {
             module.functions.iter().map(|f| (f.entry.0, f)).collect();
         let head = &module.functions[0];
         let (s, e) = function_instruction_range(&module, head);
-        let mut stack = vec![(head.name.clone(), head.arity)];
+        let mut stack = vec![(head.name, head.arity)];
         let mut budget = usize::MAX;
         let no_native = HashSet::new();
         assert_eq!(
@@ -30538,9 +30723,7 @@ mod tests {
     fn region_gate_rejects_a_trimming_region() {
         use dreamvm_ir::{LabelOffsets, Operand, Register};
 
-        let atom = |s: &str| AtomIndex::pack(s.parse::<erly_symbols::Atom>().expect("atom"), 1, 0);
-        let m = atom("trimleaf");
-        let f = atom("shifty");
+        let (image, [m, f]) = portable_atom_image(["trimleaf", "shifty"]);
 
         // shifty/1: allocate 2; Y1=X0; Y0=X0; trim 1; X0=Y0; deallocate 1;
         // return. Interp: after `trim 1`, Y0 IS the old Y1 -- the no-op JIT
@@ -30548,8 +30731,8 @@ mod tests {
         let instrs = vec![
             Instruction::Label { n: 1 },
             Instruction::FuncInfo {
-                module: m.clone(),
-                function: f.clone(),
+                module: m,
+                function: f,
                 arity: 1,
             },
             Instruction::Label { n: 2 }, // entry
@@ -30583,9 +30766,10 @@ mod tests {
             }
         }
         let module = DreamModule::with_defaults(
+            image,
             m,
             vec![FunctionIr {
-                name: f.clone(),
+                name: f,
                 arity: 1,
                 entry: Label(2),
             }],
@@ -30597,7 +30781,7 @@ mod tests {
             module.functions.iter().map(|f| (f.entry.0, f)).collect();
         let head = &module.functions[0];
         let (s, e) = function_instruction_range(&module, head);
-        let mut stack = vec![(head.name.clone(), head.arity)];
+        let mut stack = vec![(head.name, head.arity)];
         let mut budget = usize::MAX;
         let no_native = HashSet::new();
         assert_eq!(
@@ -30644,27 +30828,18 @@ mod tests {
         // Sanity: before poisoning, a compile of a non-existent function
         // fails with FunctionNotFound, NOT CompilerPoisoned -- the poison
         // gate is what we are testing, not the function-lookup.
-        let atom = AtomIndex::pack(
-            "no_such_function"
-                .parse::<erly_symbols::Atom>()
-                .expect("atom"),
-            1,
-            0,
-        );
-        let module_name = AtomIndex::pack(
-            "no_such_module"
-                .parse::<erly_symbols::Atom>()
-                .expect("atom"),
-            1,
-            0,
-        );
+        let (image, [module_name, function_name]) =
+            portable_atom_image(["no_such_module", "no_such_function"]);
         let module = DreamModule::with_defaults(
+            image,
             module_name,
             Vec::new(),
             Vec::new(),
             LabelOffsets::default(),
         );
-        match compiler.compile_function(&module, atom.clone(), 0) {
+        let owner = activate_test_module(module);
+        let function = activated_function(&owner, function_name);
+        match compiler.compile_function(&owner, function.clone(), 0) {
             Err(JitError::FunctionNotFound { .. }) => {}
             Err(other) => panic!("pre-poison failure must be FunctionNotFound, got {other:?}"),
             Ok(_) => panic!("pre-poison compile must fail on an empty module"),
@@ -30676,7 +30851,7 @@ mod tests {
 
         // Every subsequent compile must short-circuit with CompilerPoisoned,
         // WITHOUT touching the shared JITModule (which may now be corrupt).
-        match compiler.compile_function(&module, atom, 0) {
+        match compiler.compile_function(&owner, function, 0) {
             Err(JitError::CompilerPoisoned) => {}
             Err(other) => panic!("poisoned compiler must return CompilerPoisoned, got {other:?}"),
             Ok(_) => panic!("poisoned compiler must not compile"),

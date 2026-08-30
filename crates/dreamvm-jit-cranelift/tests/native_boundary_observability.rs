@@ -2,13 +2,15 @@
 
 #![cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;
-use dreamvm_ir::{DreamModule, Instruction, lower};
+use dreamvm_ir::{DreamModule, Instruction, ModuleAtomIndex, lower};
 use dreamvm_jit_cranelift::{
     JitCompiler, JitCurrentNativeUnavailable, JitNativeFrameField, JitNativePublicationKind,
     JitNativeReturnStatus, NativeDiagnosticBatch, static_artifact_key,
@@ -24,7 +26,7 @@ use dreamvm_term::{AtomIndex, Term};
 
 const ITERATIONS: i64 = 64;
 
-fn load_fixture(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+fn load_fixture(_atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("subsys_counters"))
         .expect("parse subsys_counters.beam");
     lower(&repr, bifs).expect("lower subsys_counters.beam")
@@ -46,11 +48,16 @@ fn observation_key(module: &DreamModule) -> dreamvm_native_code::PersistentArtif
     .expect("real fixture admits a persistent comparison key")
 }
 
-fn selected_site(module: &DreamModule) -> (AtomIndex, SharedNativeDefinitionIdentity, u64) {
+fn selected_site(module: &DreamModule) -> (ModuleAtomIndex, SharedNativeDefinitionIdentity, u64) {
     let function = module
         .functions
         .iter()
-        .find(|function| function.name.atom().as_str() == "add_loop" && function.arity == 2)
+        .find(|function| {
+            module
+                .atom(function.name)
+                .is_some_and(|name| name.as_str() == "add_loop")
+                && function.arity == 2
+        })
         .expect("fixture contains add_loop/2");
     let mut sites = module
         .instructions
@@ -61,8 +68,8 @@ fn selected_site(module: &DreamModule) -> (AtomIndex, SharedNativeDefinitionIden
                 && matches!(
                     instruction,
                     Instruction::CallExt { dest, .. }
-                        if dest.module.atom().as_str() == "counters"
-                            && dest.function.atom().as_str() == "add"
+                        if module.atom(dest.module).is_some_and(|name| name.as_str() == "counters")
+                            && module.atom(dest.function).is_some_and(|name| name.as_str() == "add")
                             && dest.arity == 3
                 )
         })
@@ -76,7 +83,7 @@ fn selected_site(module: &DreamModule) -> (AtomIndex, SharedNativeDefinitionIden
         module.metadata.source_identity,
         NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry),
     );
-    (function.name.clone(), definition, callsite)
+    (function.name, definition, callsite)
 }
 
 fn dispatch_return(bifs: &BifTable, module: &str, function: &str, args: &[Term]) -> Term {
@@ -89,7 +96,11 @@ fn dispatch_return(bifs: &BifTable, module: &str, function: &str, args: &[Term])
     }
 }
 
-fn run_add_loop(module: Arc<DreamModule>, function: AtomIndex, bifs: Arc<BifTable>) {
+fn run_add_loop(
+    module: Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    function: AtomIndex,
+    bifs: Arc<BifTable>,
+) {
     std::thread::spawn(move || {
         let counter = dispatch_return(&bifs, "counters", "new", &[Term::int(1), Term::nil()]);
         let result = dreamvm_interp::call_function_shared_with_epoch_and_bif_table(
@@ -153,12 +164,12 @@ fn exact_counters_site_distinguishes_direct_native_completion_from_warmup() {
 
     let atoms = AtomTable::default();
     let bifs = Arc::new(BifTable::new());
-    let module = Arc::new(load_fixture(&atoms, &bifs));
-    let (function, definition, callsite) = selected_site(&module);
+    let module = load_fixture(&atoms, &bifs);
+    let (function_locus, definition, callsite) = selected_site(&module);
     let function_ir = module
         .functions
         .iter()
-        .find(|candidate| candidate.name == function && candidate.arity == 2)
+        .find(|candidate| candidate.name == function_locus && candidate.arity == 2)
         .expect("selected add_loop/2 function remains present");
     let execution = module
         .analyze_function(function_ir)
@@ -166,6 +177,8 @@ fn exact_counters_site_distinguishes_direct_native_completion_from_warmup() {
         .compiler_execution_ir();
     let mut diagnostics =
         NativeDiagnosticBatch::new(definition.function(), &observation_key(&module));
+    let module = support::activate(module);
+    let function = support::activated_atom(&module, function_locus);
     let static_packet = {
         let mut compiler = JitCompiler::new(Arc::clone(&bifs)).expect("diagnostic JIT compiler");
         let _compiled = compiler
@@ -274,9 +287,11 @@ fn exact_counters_site_distinguishes_direct_native_completion_from_warmup() {
     {
         // Use a fresh runtime module so the next selector has independent
         // warmup state with identical durable definition and source identities.
-        let mismatch_module = Arc::new(load_fixture(&atoms, &bifs));
+        let mismatch_module = load_fixture(&atoms, &bifs);
         let (mismatch_function, mismatch_definition, mismatch_callsite) =
             selected_site(&mismatch_module);
+        let mismatch_module = support::activate(mismatch_module);
+        let mismatch_function = support::activated_atom(&mismatch_module, mismatch_function);
         assert_eq!(mismatch_definition, definition);
         assert_eq!(mismatch_callsite, callsite);
         let probe = NativeBoundaryProbe::install(NativeBoundarySelector::new(
@@ -296,9 +311,11 @@ fn exact_counters_site_distinguishes_direct_native_completion_from_warmup() {
     }
 
     {
-        let mismatch_module = Arc::new(load_fixture(&atoms, &bifs));
+        let mismatch_module = load_fixture(&atoms, &bifs);
         let (mismatch_function, reloaded_definition, mismatch_callsite) =
             selected_site(&mismatch_module);
+        let mismatch_module = support::activate(mismatch_module);
+        let mismatch_function = support::activated_atom(&mismatch_module, mismatch_function);
         assert_eq!(reloaded_definition, definition);
         assert_eq!(mismatch_callsite, callsite);
         let mismatched_definition = SharedNativeDefinitionIdentity::new(

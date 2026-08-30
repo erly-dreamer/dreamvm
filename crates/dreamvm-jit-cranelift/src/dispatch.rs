@@ -67,7 +67,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use dreamvm_native_code::{CodeCtx, NativeFrame, NativeTarget};
-use dreamvm_term::AtomIndex;
+use erly_symbols::Atom;
 
 use crate::context::{PublishedNativeTarget, registered_native_target};
 use crate::frame::JITFRAME_DEOPT;
@@ -281,17 +281,13 @@ impl DispatchSlot {
 /// install) and never removed; see the module-level lifetime invariant.
 #[derive(Default)]
 pub struct DispatchTable {
-    slots: HashMap<(AtomIndex, AtomIndex, u32), Arc<DispatchSlot>>,
+    slots: HashMap<(Atom, Atom, u32), Arc<DispatchSlot>>,
 }
 
 impl DispatchTable {
     /// Get-or-create the slot for `key`. A new slot starts on the trampoline
     /// under code generation `generation`.
-    pub fn slot(
-        &mut self,
-        key: &(AtomIndex, AtomIndex, u32),
-        generation: u64,
-    ) -> Arc<DispatchSlot> {
+    pub fn slot(&mut self, key: &(Atom, Atom, u32), generation: u64) -> Arc<DispatchSlot> {
         Arc::clone(
             self.slots
                 .entry(key.clone())
@@ -301,19 +297,14 @@ impl DispatchTable {
 
     /// Install a compiled native target for `key` under `generation`,
     /// creating the slot if no caller has referenced it yet.
-    pub fn install(
-        &mut self,
-        key: &(AtomIndex, AtomIndex, u32),
-        code_ptr: *const u8,
-        generation: u64,
-    ) {
+    pub fn install(&mut self, key: &(Atom, Atom, u32), code_ptr: *const u8, generation: u64) {
         self.slot(key, generation).install(code_ptr, generation);
     }
 
     #[cfg(feature = "unsafe-jit")]
     pub(crate) fn install_target(
         &mut self,
-        key: &(AtomIndex, AtomIndex, u32),
+        key: &(Atom, Atom, u32),
         target: Arc<PublishedNativeTarget>,
         generation: u64,
     ) {
@@ -322,15 +313,11 @@ impl DispatchTable {
     }
 
     /// The slot for `key`, if any caller or install has created it.
-    pub fn get(&self, key: &(AtomIndex, AtomIndex, u32)) -> Option<&Arc<DispatchSlot>> {
+    pub fn get(&self, key: &(Atom, Atom, u32)) -> Option<&Arc<DispatchSlot>> {
         self.slots.get(key)
     }
 
-    pub(crate) fn clear_target_ptr_if(
-        &self,
-        key: &(AtomIndex, AtomIndex, u32),
-        target: *const NativeTarget,
-    ) {
+    pub(crate) fn clear_target_ptr_if(&self, key: &(Atom, Atom, u32), target: *const NativeTarget) {
         if let Some(slot) = self.slots.get(key) {
             slot.clear_target_ptr_if(target);
         }
@@ -395,8 +382,8 @@ mod tests {
         ))
     }
 
-    fn atom(name: &str) -> AtomIndex {
-        AtomIndex::pack(name.parse().expect("atom"), 1, 0)
+    fn atom(name: &str) -> Atom {
+        name.parse().expect("atom")
     }
 
     #[test]

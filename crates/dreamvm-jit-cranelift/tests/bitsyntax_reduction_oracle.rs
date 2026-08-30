@@ -19,12 +19,15 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_ir::lower;
 use dreamvm_jit_cranelift::{JitCompiler, execute_jit};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Pid, Term};
+
+mod support;
+use support::{activate, activated_function, activated_named_atom};
 
 const REDUCTION_BUDGET: i32 = 1_000_000;
 const X_REG_SLAB: usize = 1024;
@@ -46,13 +49,17 @@ struct OracleCase {
     dream_reductions: i32,
 }
 
-fn load(atoms: &AtomTable, bif: &BifTable) -> DreamModule {
+fn load(bif: &BifTable) -> Arc<ActivatedExecutionModule> {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_bitmatch"))
         .expect("parse jit_bitmatch fixture");
-    lower(&repr, bif).expect("lower jit_bitmatch fixture")
+    activate(lower(&repr, bif).expect("lower jit_bitmatch fixture"))
 }
 
-fn interpreter_result(module: &DreamModule, case: &OracleCase, bif: &BifTable) -> (Term, i32) {
+fn interpreter_result(
+    module: &Arc<ActivatedExecutionModule>,
+    case: &OracleCase,
+    bif: &BifTable,
+) -> (Term, i32) {
     let node = "nonode@nohost"
         .parse::<erly_symbols::Atom>()
         .expect("node atom");
@@ -60,7 +67,8 @@ fn interpreter_result(module: &DreamModule, case: &OracleCase, bif: &BifTable) -
     let mut process = dreamvm_interp::Process::new(pid);
     process.set_args(&case.args);
     process.ip = module
-        .resolve_function(&case.function, case.args.len() as u32)
+        .module()
+        .resolve_function(case.function.atom(), case.args.len() as u32)
         .expect("resolve fixture function");
     process.fcalls = REDUCTION_BUDGET;
 
@@ -71,7 +79,11 @@ fn interpreter_result(module: &DreamModule, case: &OracleCase, bif: &BifTable) -
     (value, REDUCTION_BUDGET - process.fcalls)
 }
 
-fn native_result(module: &DreamModule, case: &OracleCase, bif: &BifTable) -> (Term, i32) {
+fn native_result(
+    module: &Arc<ActivatedExecutionModule>,
+    case: &OracleCase,
+    bif: &BifTable,
+) -> (Term, i32) {
     let arity = case.args.len() as u32;
     let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JIT compiler");
     let compiled = compiler
@@ -86,7 +98,6 @@ fn native_result(module: &DreamModule, case: &OracleCase, bif: &BifTable) -> (Te
         case.function.clone(),
         arity,
         module,
-        None,
         &mut x_regs,
         bif,
         &mut fcalls,
@@ -110,31 +121,28 @@ fn seeded_binary(len: usize) -> Term {
 
 #[test]
 fn bitmatch_paths_match_otp_values_and_charge_exact_tier_reductions() {
-    let atoms = AtomTable::default();
     let bif = BifTable::new();
-    let module = load(&atoms, &bif);
-    let failed = atoms.intern("failed").expect("failed atom");
+    let module = load(&bif);
+    let failed = activated_named_atom(&module, "failed");
     let rollback_subject = Term::binary(vec![1, 2, 0]);
     let cases = [
         OracleCase {
             name: "aligned_fields_and_empty_tail",
-            function: atoms.intern("sum32").expect("sum32 atom"),
+            function: activated_function(&module, "sum32", 2),
             args: vec![seeded_binary(40), Term::int(0)],
             otp_value: Term::int(3_032_402_130),
             dream_reductions: 11,
         },
         OracleCase {
             name: "aligned_fields_and_short_tail",
-            function: atoms.intern("sum32").expect("sum32 atom"),
+            function: activated_function(&module, "sum32", 2),
             args: vec![seeded_binary(42), Term::int(0)],
             otp_value: Term::int(3_032_402_130),
             dream_reductions: 11,
         },
         OracleCase {
             name: "rollback_after_deferred_writes",
-            function: atoms
-                .intern("rollback_commands")
-                .expect("rollback_commands atom"),
+            function: activated_function(&module, "rollback_commands", 3),
             args: vec![rollback_subject.clone(), Term::int(99), rollback_subject],
             otp_value: Term::tuple(vec![Term::atom_indexed(failed), Term::int(99)]),
             dream_reductions: 1,

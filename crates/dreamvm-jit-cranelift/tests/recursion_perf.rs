@@ -13,15 +13,18 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_ir::lower;
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::Term;
 
-fn load(name: &str, atoms: &AtomTable, bif: &BifTable) -> DreamModule {
+mod support;
+use support::{activate, activated_function};
+
+fn load(name: &str, bif: &BifTable) -> Arc<ActivatedExecutionModule> {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse_beam");
-    lower(&repr, bif).expect("lower")
+    activate(lower(&repr, bif).expect("lower"))
 }
 
 fn time<F: FnMut() -> Term>(iters: u32, mut f: F) -> std::time::Duration {
@@ -37,12 +40,11 @@ fn time<F: FnMut() -> Term>(iters: u32, mut f: F) -> std::time::Duration {
 #[test]
 #[ignore = "indicative timing; run in release with --nocapture"]
 fn recursion_perf_indicative() {
-    let atoms = AtomTable::default();
     let bif = Arc::new(BifTable::new());
-    let mut_mod = load("rec_mutual", &atoms, &bif);
-    let fib_mod = load("fib", &atoms, &bif);
-    let ev = atoms.intern("ev").expect("ev");
-    let fib = atoms.intern("fib").expect("fib");
+    let mut_mod = load("rec_mutual", &bif);
+    let fib_mod = load("fib", &bif);
+    let ev = activated_function(&mut_mod, "ev", 1);
+    let fib = activated_function(&fib_mod, "fib", 1);
 
     // ev(4000): deep LINEAR mutual recursion, realistic work per top-level call.
     let ev_n = [Term::int(4000)];

@@ -31,6 +31,10 @@
 //! shims. A generated function borrows the process's register banks, call-
 //! scoped services, and reduction budget through an ABI-headed `JitFrame`,
 //! while a separate immutable code context binds the exact module generation.
+//! Portable compound operands remain module-image coordinates during offline
+//! planning and artifact emission. Before any native binding is published,
+//! the JIT resolves them through that exact activated module. It never stores
+//! an owning term or module owner in portable artifact bytes.
 //!
 //! Compilation is a whole-region decision. A candidate is admitted only when
 //! every instruction in the region can preserve the required semantics; the
@@ -272,8 +276,8 @@ pub mod native_text_corpus_diagnostic {
 }
 
 pub use artifact_material::{
-    DecodedArtifactMaterial, DecodedArtifactOperand, StaticArtifactMaterialDecodeError,
-    decode_static_artifact_material,
+    DecodedArtifactMaterial, DecodedArtifactModuleValue, DecodedArtifactOperand,
+    StaticArtifactMaterialDecodeError, decode_static_artifact_material,
 };
 #[cfg(feature = "code-lifetime-tournament")]
 pub use code_lifetime_tournament::{

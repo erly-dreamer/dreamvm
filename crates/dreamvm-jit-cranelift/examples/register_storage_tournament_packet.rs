@@ -1,5 +1,7 @@
 //! Print the deterministic RA-6 register-storage shadow packet.
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -14,9 +16,8 @@ use dreamvm_loader::parse_beam;
 use dreamvm_native_code::{
     Fingerprint, NativeFunctionIdentity, NativeFunctionRole, RuntimeIdentity,
 };
-use dreamvm_term::AtomIndex;
 
-fn fixture_module(name: &str, atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+fn fixture_module(name: &str, _atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse fixture BEAM");
     lower(&repr, bifs).expect("lower fixture BEAM")
 }
@@ -54,20 +55,26 @@ fn main() {
             .functions
             .iter()
             .find(|function| {
-                function.name.atom().as_str() == function_name && function.arity == arity
+                module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == function_name)
+                    && function.arity == arity
             })
-            .expect("fixture function");
+            .expect("fixture function")
+            .clone();
         let execution = module
-            .analyze_function(function)
+            .analyze_function(&function)
             .expect("semantic function facts")
             .compiler_execution_ir();
         let selected = NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry);
         let mut diagnostics = NativeDiagnosticBatch::new(selected, &observation_key(&module));
+        let module = support::activate(module);
+        let function_name_atom = support::activated_atom(&module, function.name);
         let mut compiler = JitCompiler::new(Arc::clone(&bifs)).expect("JIT compiler");
         let _compiled = compiler
             .compile_function_with_diagnostics(
                 &module,
-                function.name.clone(),
+                function_name_atom,
                 function.arity,
                 &mut diagnostics,
             )
@@ -75,7 +82,7 @@ fn main() {
         let current = diagnostics
             .current_native_observation_packet(&module, &execution)
             .expect("current-native packet");
-        let packet = run_register_storage_tournament(&module, &execution, &current, 1)
+        let packet = run_register_storage_tournament(module.module(), &execution, &current, 1)
             .expect("register-storage tournament");
 
         println!(

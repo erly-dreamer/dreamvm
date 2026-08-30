@@ -29,12 +29,15 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower};
 use dreamvm_jit_cranelift::{JitCompiler, execute_jit};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
+
+mod support;
+use support::{activate, activated_atom, activated_function, portable_atom_image};
 
 macro_rules! lit {
     ($value:expr) => {
@@ -50,20 +53,15 @@ const X_REG_SLAB: usize = 1024;
 /// `X0 = X0 + 1` (`erlang:+/2`) increments, then `Return`. No branches: the one
 /// executed path is the whole region, so the interpreter's per-op charge equals
 /// the JIT's per-block charge over the same single path.
-fn straight_line_leaf(
-    table: &AtomTable,
-    bif: &BifTable,
-    n: usize,
-) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_atom = table.intern("redmod").expect("intern module");
-    let func_atom = table.intern("leaf").expect("intern func");
+fn straight_line_leaf(bif: &BifTable, n: usize) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let (image, [module_atom, func_atom]) = portable_atom_image(["redmod", "leaf"]);
     let plus = bif.lookup("erlang", "+", 2).expect("erlang:+/2 registered");
 
     let mut instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -83,15 +81,18 @@ fn straight_line_leaf(
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
     (module, func_atom)
 }
 
@@ -100,8 +101,8 @@ fn straight_line_leaf(
 /// `budget`. The interpreter is the oracle: it charges `StandardCost::cost`
 /// against `fcalls` for every instruction it dispatches on the taken path.
 fn interp_reductions(
-    module: &DreamModule,
-    func: &dreamvm_term::AtomIndex,
+    module: &Arc<ActivatedExecutionModule>,
+    func: &AtomIndex,
     args: &[Term],
     arity: u32,
     bif: &BifTable,
@@ -113,7 +114,10 @@ fn interp_reductions(
     let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
     let mut process = dreamvm_interp::Process::new(pid);
     process.set_args(args);
-    process.ip = module.resolve_function(func, arity).expect("resolve entry");
+    process.ip = module
+        .module()
+        .resolve_function(func.atom(), arity)
+        .expect("resolve entry");
     process.fcalls = budget;
     let r = dreamvm_interp::Dispatcher::new(&mut process, module, bif, None)
         .with_preemptible(true)
@@ -127,8 +131,8 @@ fn interp_reductions(
 /// did not run natively (a `LeafJitOutcome::Ran`), so a regression that stops it
 /// compiling surfaces here instead of degrading the differential to interp-only.
 fn jit_reductions(
-    module: &DreamModule,
-    func: &dreamvm_term::AtomIndex,
+    module: &Arc<ActivatedExecutionModule>,
+    func: &AtomIndex,
     args: &[Term],
     arity: u32,
     bif: &BifTable,
@@ -149,7 +153,6 @@ fn jit_reductions(
         func.clone(),
         arity,
         module,
-        None,
         &mut x_regs,
         bif,
         &mut fcalls,
@@ -167,7 +170,6 @@ fn jit_reductions(
 
 #[test]
 fn jit_leaf_charges_same_reductions_as_interpreter() {
-    let table = AtomTable::default();
     let bif = BifTable::new();
     let budget = 4000;
 
@@ -175,7 +177,7 @@ fn jit_leaf_charges_same_reductions_as_interpreter() {
     // size, and (since reductions are charged per call, not per instruction) must
     // be the SAME at every size.
     for n in [1usize, 3, 8, 32] {
-        let (module, func) = straight_line_leaf(&table, &bif, n);
+        let (module, func) = straight_line_leaf(&bif, n);
         let args = [Term::int(10)];
 
         let (interp_val, interp_reds) = interp_reductions(&module, &func, &args, 1, &bif, budget);
@@ -243,13 +245,11 @@ fn offsets_by_scan(instrs: &[Instruction]) -> dreamvm_ir::LabelOffsets {
 ///
 /// `is_lt` takes the pass path (fall-through) when `a < b`, else branches to L4.
 fn branchy_fn(
-    table: &AtomTable,
     bif: &BifTable,
     pass_incs: usize,
     fail_incs: usize,
-) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_atom = table.intern("redmod_branchy").expect("intern module");
-    let func_atom = table.intern("branchy").expect("intern func");
+) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let (image, [module_atom, func_atom]) = portable_atom_image(["redmod_branchy", "branchy"]);
     let plus = bif.lookup("erlang", "+", 2).expect("erlang:+/2 registered");
     let inc = |instrs: &mut Vec<Instruction>, count: usize| {
         for _ in 0..count {
@@ -266,8 +266,8 @@ fn branchy_fn(
     let mut instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 2,
         },
         Instruction::Label { n: 2 },
@@ -285,15 +285,18 @@ fn branchy_fn(
 
     let offsets = offsets_by_scan(&instrs);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 2,
             entry: Label(2),
         }],
         instrs,
         offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
     (module, func_atom)
 }
 
@@ -306,12 +309,11 @@ fn branchy_fn(
 fn jit_branchy_charges_only_the_taken_arm() {
     use dreamvm_interp::{CostModel, StandardCost};
 
-    let table = AtomTable::default();
     let bif = BifTable::new();
     let budget = 4000;
     // Long pass arm (5 increments) vs short fail arm (1 increment): a real
     // asymmetry the un-taken-arm over-charge would smear across both branches.
-    let (module, func) = branchy_fn(&table, &bif, 5, 1);
+    let (module, func) = branchy_fn(&bif, 5, 1);
 
     // a < b -> PASS arm (the 5-increment path). a = 3, b = 100.
     let pass_args = [Term::int(3), Term::int(100)];
@@ -347,6 +349,7 @@ fn jit_branchy_charges_only_the_taken_arm() {
     let (_, pass_reds) = jit_reductions(&module, &func, &pass_args, 2, &bif, budget);
     let (_, fail_reds) = jit_reductions(&module, &func, &fail_args, 2, &bif, budget);
     let static_both_arms: i32 = module
+        .module()
         .instructions
         .iter()
         .map(|i| StandardCost::cost(i) as i32)
@@ -370,21 +373,19 @@ fn jit_branchy_charges_only_the_taken_arm() {
 ///   head/1:  L2: Call callee/1 (L4); Return
 ///   callee/1: L4: Bif2 + x0,1 -> x0  (x `callee_incs`);  Return
 fn inlined_callee_fn(
-    table: &AtomTable,
     bif: &BifTable,
     callee_incs: usize,
-) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_atom = table.intern("redmod_inline").expect("intern module");
-    let head_atom = table.intern("head").expect("intern head");
-    let callee_atom = table.intern("callee").expect("intern callee");
+) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let (image, [module_atom, head_atom, callee_atom]) =
+        portable_atom_image(["redmod_inline", "head", "callee"]);
     let plus = bif.lookup("erlang", "+", 2).expect("erlang:+/2 registered");
 
     let mut instrs = vec![
         // head/1: call callee/1 (arg already in X0), return its result.
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: head_atom.clone(),
+            module: module_atom,
+            function: head_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -396,8 +397,8 @@ fn inlined_callee_fn(
         // callee/1: X0 = X0 + callee_incs.
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: callee_atom.clone(),
+            module: module_atom,
+            function: callee_atom,
             arity: 1,
         },
         Instruction::Label { n: 4 },
@@ -415,10 +416,11 @@ fn inlined_callee_fn(
 
     let offsets = offsets_by_scan(&instrs);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![
             FunctionIr {
-                name: head_atom.clone(),
+                name: head_atom,
                 arity: 1,
                 entry: Label(2),
             },
@@ -431,6 +433,8 @@ fn inlined_callee_fn(
         instrs,
         offsets,
     );
+    let module = activate(module);
+    let head_atom = activated_atom(&module, head_atom);
     (module, head_atom)
 }
 
@@ -461,14 +465,12 @@ fn inlined_callee_fn(
 ///                Bif2 - counter,1 -> counter
 ///                CallOnly loop/2 (L2)                   ; backedge
 fn branchy_loop_fn(
-    table: &AtomTable,
     bif: &BifTable,
     long_incs: usize,
     short_incs: usize,
     threshold: i64,
-) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_atom = table.intern("redmod_loop").expect("intern module");
-    let func_atom = table.intern("loop").expect("intern func");
+) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let (image, [module_atom, func_atom]) = portable_atom_image(["redmod_loop", "loop"]);
     let plus = bif.lookup("erlang", "+", 2).expect("erlang:+/2 registered");
     let minus = bif.lookup("erlang", "-", 2).expect("erlang:-/2 registered");
     // acc (X1) += 1, `count` times.
@@ -501,8 +503,8 @@ fn branchy_loop_fn(
     let mut instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 2,
         },
         // L2: loop header. counter == 0 -> base case (fall-through); else L3.
@@ -533,15 +535,18 @@ fn branchy_loop_fn(
 
     let offsets = offsets_by_scan(&instrs);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 2,
             entry: Label(2),
         }],
         instrs,
         offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
     (module, func_atom)
 }
 
@@ -564,7 +569,6 @@ fn branchy_loop_fn(
 fn jit_branchy_loop_body_charges_only_the_taken_arm_each_iteration() {
     use dreamvm_interp::{CostModel, StandardCost};
 
-    let table = AtomTable::default();
     let bif = BifTable::new();
     // Large budget: the loop runs to completion (no yield), so the consumed
     // reductions are the full per-iteration taken-path sum over all iterations.
@@ -572,7 +576,7 @@ fn jit_branchy_loop_body_charges_only_the_taken_arm_each_iteration() {
     let long_incs = 5;
     let short_incs = 1;
     let threshold = 3;
-    let (module, func) = branchy_loop_fn(&table, &bif, long_incs, short_incs, threshold);
+    let (module, func) = branchy_loop_fn(&bif, long_incs, short_incs, threshold);
 
     // counter = 6 down to 0 (6 iterations, then the base case).
     let args = [Term::int(6), Term::int(0)];
@@ -604,6 +608,7 @@ fn jit_branchy_loop_body_charges_only_the_taken_arm_each_iteration() {
     // MORE than the CFG-exact taken-arm-only charge. If they were equal the test
     // would prove nothing.
     let iter_cost: i32 = module
+        .module()
         .instructions
         .iter()
         .map(|i| StandardCost::cost(i) as i32)
@@ -625,12 +630,11 @@ fn jit_branchy_loop_body_charges_only_the_taken_arm_each_iteration() {
 /// under-charged by the callee body; this pins the exact match.
 #[test]
 fn jit_inlined_callee_charges_the_spliced_body() {
-    let table = AtomTable::default();
     let bif = BifTable::new();
     let budget = 4000;
 
     for m in [1usize, 4, 16] {
-        let (module, head) = inlined_callee_fn(&table, &bif, m);
+        let (module, head) = inlined_callee_fn(&bif, m);
         let args = [Term::int(10)];
 
         let (i_val, i_reds) = interp_reductions(&module, &head, &args, 1, &bif, budget);
@@ -680,9 +684,9 @@ fn jit_inlined_callee_charges_the_spliced_body() {
 // fix (restore the flat `iter_cost`-per-call charge) and `assert_eq!` FAILS.
 // ---------------------------------------------------------------------------
 
-fn load_fixture(name: &str, atoms: &AtomTable, bif: &BifTable) -> DreamModule {
+fn load_fixture(name: &str, bif: &BifTable) -> Arc<ActivatedExecutionModule> {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse_beam");
-    lower(&repr, bif).expect("lower")
+    activate(lower(&repr, bif).expect("lower"))
 }
 
 /// A JIT'd NON-TAIL RECURSION charges EXACTLY the interpreter's reductions when it
@@ -695,14 +699,13 @@ fn load_fixture(name: &str, atoms: &AtomTable, bif: &BifTable) -> DreamModule {
 /// range (no spec-miss unwind), so the run is a clean native completion.
 #[test]
 fn jit_recursion_charges_same_reductions_as_interpreter() {
-    let atoms = AtomTable::default();
     let bif = BifTable::new();
     let budget = 100_000_000; // huge: complete natively in one burst, no yield
 
-    let fib_mod = load_fixture("fib", &atoms, &bif);
-    let fib = atoms.intern("fib").expect("fib");
-    let fact_mod = load_fixture("factorial", &atoms, &bif);
-    let fact = atoms.intern("fact").expect("fact");
+    let fib_mod = load_fixture("fib", &bif);
+    let fib = activated_function(&fib_mod, "fib", 1);
+    let fact_mod = load_fixture("factorial", &bif);
+    let fact = activated_function(&fact_mod, "fact", 1);
 
     // fib(N): N <= 20 keeps every intermediate in fixnum/i64 range and depth
     // <= 20 (< the 256 slab bound), so it completes natively.

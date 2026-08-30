@@ -58,13 +58,29 @@ is boxed so it does not determine the size of every instruction.
 Source operands use `Operand`:
 
 - `Literal(Box<ModuleValue>)` contains an inline portable scalar or an exact
-  index into the module's complete portable term image; and
+  coordinate in the module's portable atom or term image; and
 - `Register(Register)` names an X or Y register.
 
-`ModuleValue` keeps small integers, atoms, and nil inline. Every other literal
-form is `ModuleValue::Image(ModuleTermIndex)`. `ModuleTermIndex` belongs to the
-complete `PortableModuleTermImage`, not merely to source `LitT`, so it is
-deliberately distinct from the loader's source `LiteralIndex`.
+`ModuleValue` keeps small integers and nil inline. An atom is
+`ModuleValue::Atom(ModuleAtomIndex)`, an exact coordinate in this module's
+portable atom image. Every other literal form is
+`ModuleValue::Image(ModuleTermIndex)`, an exact coordinate in the complete
+`PortableModuleTermImage`. `ModuleTermIndex` is not merely a source `LitT`
+index, so it is deliberately distinct from the loader's `LiteralIndex`.
+
+`ModuleAtomIndex` and `ModuleTermIndex` each contain a private image identity
+as well as an ordinal. The ordinal alone is not a value coordinate. An index
+from another module is rejected even when both images have an entry at the
+same ordinal. The image's `get` methods recover portable source data, while
+`project_dense` joins a coordinate to an equally sized activated value image
+only after checking the exact image identity. Runtime code must use those
+projections rather than extracting or reconstructing an ordinal.
+
+The same rule covers `select_val`: every case key is a `ModuleValue`, so atom
+and image-backed cases remain portable coordinates rather than VM values or
+detached snapshots. Lowering, semantic analysis, relocation, and native
+material collection resolve a coordinate against its containing module. They
+never treat an equal ordinal from another module as interchangeable.
 
 `Register` and `FReg` remain distinct because BEAM float registers hold raw
 doubles and are not process-heap roots. `Label` similarly separates control
@@ -515,6 +531,14 @@ chunk inventories to be complete. Artifact encoding and decoding validate the
 same closure, and attributes and compile-information selectors must name ETF
 roots rather than local-fun entries.
 
+Executable atom fields and `ModuleValue::Atom` store branded
+`ModuleAtomIndex` coordinates. Image-backed values store branded
+`ModuleTermIndex` coordinates. Activation projects each coordinate through
+the exact image that minted it and a complete dense destination image. A
+foreign coordinate or mismatched destination extent fails before indexing,
+so an activated generation cannot obtain a value from another portable
+module merely because the ordinals agree.
+
 ## Reflection and source metadata
 
 `ModuleMetadata` carries the exports, portable-image indices for attributes and
@@ -578,6 +602,15 @@ version-prefixed ETF whose complete nested atom closure is checked against the
 module image. Executable atom fields, inline atom values, and portable local-fun
 identities use ordinals into that canonical UTF-8 name table. Direct BIF
 operands use stable MFAs and are resolved against the destination registry.
+
+The wire format records atom and term-image ordinals only inside the complete
+module payload that defines their image. Decoding first constructs that
+payload's images, then mints every `ModuleAtomIndex`, `ModuleTermIndex`, and
+`ModuleValue` coordinate against those exact images. The current Rust
+representation therefore does not make an ordinal globally meaningful and
+does not change schema 10's bytes. A future change that alters the encoded
+meaning or omits the containing image requires a schema-version change rather
+than a compatibility inference.
 
 Schema 10 carries the exact source `LitT` prefix, every deterministic appended
 ETF or local-fun root, and all complete-image indices used by operands,

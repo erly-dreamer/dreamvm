@@ -58,6 +58,9 @@
 //!   closed definition graph, runtime materials, ABI requirements, fallback
 //!   entries, dense context bindings, and the distinct local relocations that
 //!   remain at actual call sites in the finished object.
+//!   Its typed material kinds can identify portable module-value coordinates
+//!   without serializing a runtime term, activated module, or address. The
+//!   backend owns the coordinate payload codec and exact-owner binding.
 //! - [`ArtifactFunctionSymbol`] derives a deterministic, portable linker name
 //!   from an exact artifact digest and stable local function identity.
 //! - [`TextArtifactDescriptor`] validates the pointer-free declared value and

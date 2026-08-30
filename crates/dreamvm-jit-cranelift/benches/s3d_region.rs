@@ -27,16 +27,22 @@
 #![allow(missing_docs)]
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{
     DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register, lower,
 };
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, BifRef, Term};
 use std::hint::black_box;
+use std::sync::Arc;
 
-fn plus_bif_ref(atom_table: &AtomTable, bif_table: &BifTable) -> BifRef {
+mod support;
+#[cfg(feature = "unsafe-jit")]
+use support::activated_named_atom;
+use support::{activate, activated_atom, portable_atom_image};
+
+fn plus_bif_ref(bif_table: &BifTable) -> BifRef {
     let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let repr = parse_beam(bytes).expect("parse arith.beam");
     let module = lower(&repr, bif_table).expect("lower arith");
@@ -51,24 +57,20 @@ fn plus_bif_ref(atom_table: &AtomTable, bif_table: &BifTable) -> BifRef {
 /// Build `driver/0 -> outer/0 -> head/0 (xN native) -> leaf/2 (xK)`.
 /// Labels: 1/2 driver, 3/4 outer, 5/6 head, 7/8 leaf.
 fn driver_outer_head_leaf(
-    atom_table: &AtomTable,
     plus: BifRef,
     n_head_calls: usize,
     k: usize,
     n_ops: usize,
-) -> (DreamModule, AtomIndex) {
-    let modname = atom_table.intern("s3dmod").expect("intern module");
-    let driver = atom_table.intern("driver").expect("intern driver");
-    let outer = atom_table.intern("outer").expect("intern outer");
-    let head = atom_table.intern("head").expect("intern head");
-    let leaf = atom_table.intern("leaf").expect("intern leaf");
+) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let (image, [modname, driver, outer, head, leaf]) =
+        portable_atom_image(["s3dmod", "driver", "outer", "head", "leaf"]);
 
     let mut instrs = vec![
         // driver/0: one op_call to outer (the sole seam entry).
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: modname.clone(),
-            function: driver.clone(),
+            module: modname,
+            function: driver,
             arity: 0,
         },
         Instruction::Label { n: 2 }, // driver entry
@@ -80,8 +82,8 @@ fn driver_outer_head_leaf(
         // outer/0: N sequential Call head/0 (>=2 -> head is native-called).
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: modname.clone(),
-            function: outer.clone(),
+            module: modname,
+            function: outer,
             arity: 0,
         },
         Instruction::Label { n: 4 }, // outer entry
@@ -97,8 +99,8 @@ fn driver_outer_head_leaf(
     // head/0: K blocks of (set args, call leaf/2); return last.
     instrs.push(Instruction::Label { n: 5 });
     instrs.push(Instruction::FuncInfo {
-        module: modname.clone(),
-        function: head.clone(),
+        module: modname,
+        function: head,
         arity: 0,
     });
     instrs.push(Instruction::Label { n: 6 }); // head entry
@@ -121,8 +123,8 @@ fn driver_outer_head_leaf(
     // leaf/2: n_ops adds.
     instrs.push(Instruction::Label { n: 7 });
     instrs.push(Instruction::FuncInfo {
-        module: modname.clone(),
-        function: leaf.clone(),
+        module: modname,
+        function: leaf,
         arity: 2,
     });
     instrs.push(Instruction::Label { n: 8 }); // leaf entry
@@ -145,10 +147,11 @@ fn driver_outer_head_leaf(
         }
     }
     let module = DreamModule::with_defaults(
+        image,
         modname,
         vec![
             FunctionIr {
-                name: driver.clone(),
+                name: driver,
                 arity: 0,
                 entry: Label(2),
             },
@@ -171,15 +174,17 @@ fn driver_outer_head_leaf(
         instrs,
         offsets,
     );
-    (module, driver)
+    let owner = activate(module);
+    let driver = activated_atom(&owner, driver);
+    (owner, driver)
 }
 
 /// Fail loudly if `outer/0` does NOT compile AND native-call `head/0`; otherwise
 /// the JIT leg is not measuring the caller-fold.
 #[cfg(feature = "unsafe-jit")]
-fn assert_outer_native_calls_head(module: &DreamModule, atom_table: &AtomTable, bif: &BifTable) {
+fn assert_outer_native_calls_head(module: &Arc<ActivatedExecutionModule>, bif: &BifTable) {
     use dreamvm_jit_cranelift::{JitCache, JitCompiler};
-    let outer = atom_table.intern("outer").expect("intern outer");
+    let outer = activated_named_atom(module, "outer");
     let mut cache = JitCache::new();
     let mut compiler =
         JitCompiler::new(std::sync::Arc::new(BifTable::new())).expect("create JitCompiler");
@@ -193,7 +198,7 @@ fn assert_outer_native_calls_head(module: &DreamModule, atom_table: &AtomTable, 
         bif,
     );
     assert!(
-        cache.get_compiled(module, &outer, 0).is_some(),
+        cache.get_compiled(module.module(), &outer, 0).is_some(),
         "S3d must compile outer/0 (which native-calls head/0) -- else the JIT leg \
          is not measuring the caller-fold"
     );
@@ -202,7 +207,7 @@ fn assert_outer_native_calls_head(module: &DreamModule, atom_table: &AtomTable, 
 /// Drive one full workload through the SAME invocation path for both legs.
 ///
 /// The interp and JIT legs must differ ONLY by whether the leaf-JIT factory is
-/// registered -- not by the call entry. Both share one `Arc<DreamModule>` (a
+/// registered, not by the call entry. Both share one exact activated owner (a
 /// refcount bump, not a per-call deep clone) and a PER-MODULE `Arc<CodeLoadEpoch>`.
 ///
 /// The shared epoch is load-bearing: `call_function` mints a FRESH
@@ -219,7 +224,7 @@ fn assert_outer_native_calls_head(module: &DreamModule, atom_table: &AtomTable, 
 /// body; within a K leg the epoch is stable so the cache stays warm.
 #[inline]
 fn drive(
-    module: &std::sync::Arc<DreamModule>,
+    module: &Arc<ActivatedExecutionModule>,
     entry: &AtomIndex,
     bif_table: &std::sync::Arc<BifTable>,
     _epoch: &std::sync::Arc<dreamvm_interp::CodeLoadEpoch>,
@@ -246,9 +251,8 @@ fn drive(
 }
 
 fn bench_s3d(c: &mut Criterion) {
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let plus = plus_bif_ref(&atom_table, &bif_table);
+    let plus = plus_bif_ref(&bif_table);
 
     let n_head_calls = 50usize;
     let n_ops = 4usize;
@@ -258,17 +262,16 @@ fn bench_s3d(c: &mut Criterion) {
     let bif_table = std::sync::Arc::new(bif_table);
     let modules: Vec<(
         usize,
-        std::sync::Arc<DreamModule>,
+        Arc<ActivatedExecutionModule>,
         AtomIndex,
         std::sync::Arc<dreamvm_interp::CodeLoadEpoch>,
     )> = ks
         .iter()
         .map(|&k| {
-            let t = AtomTable::default();
-            let (m, driver) = driver_outer_head_leaf(&t, plus, n_head_calls, k, n_ops);
+            let (module, driver) = driver_outer_head_leaf(plus, n_head_calls, k, n_ops);
             (
                 k,
-                std::sync::Arc::new(m),
+                module,
                 driver,
                 std::sync::Arc::new(dreamvm_interp::CodeLoadEpoch::new()),
             )
@@ -293,7 +296,7 @@ fn bench_s3d(c: &mut Criterion) {
     // JIT legs: the seam JITs outer/0, which native-calls head/0.
     for (k, module, driver, epoch) in &modules {
         #[cfg(feature = "unsafe-jit")]
-        assert_outer_native_calls_head(module, &atom_table, &bif_table);
+        assert_outer_native_calls_head(module, &bif_table);
         let expected = Term::int(3 + 4 * n_ops as i64);
         c.bench_function(&format!("s3d/K{k}/jit"), |b| {
             b.iter(|| {

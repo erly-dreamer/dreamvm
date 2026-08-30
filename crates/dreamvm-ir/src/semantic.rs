@@ -1122,7 +1122,11 @@ impl Instruction {
     ///
     /// Effects describe BEAM semantics and remain independent of physical term
     /// storage, root placement, compiler actions, and statepoint layouts.
-    pub fn visit_semantic_effects(&self, visit: &mut impl FnMut(SemanticEffect)) {
+    pub fn visit_semantic_effects(
+        &self,
+        module: &DreamModule,
+        visit: &mut impl FnMut(SemanticEffect),
+    ) {
         let mut emit = |kind| visit(whole_instruction_effect(kind));
         match self {
             Instruction::Allocate { stack_need, .. } => {
@@ -1258,7 +1262,7 @@ impl Instruction {
             Instruction::WaitTimeout { timeout, .. } => {
                 emit(SemanticEffectKind::Mailbox(MailboxEffect::Reset));
                 emit(SemanticEffectKind::Suspend);
-                if timeout_can_raise(timeout) {
+                if timeout_can_raise(Some(module), timeout) {
                     emit(SemanticEffectKind::Raise(RaiseEffect::May));
                 }
             }
@@ -1716,12 +1720,18 @@ enum TimeoutOutcomes {
     MessageTimeoutAndException,
 }
 
-fn timeout_outcomes(timeout: &Operand) -> TimeoutOutcomes {
+fn timeout_outcomes(module: Option<&DreamModule>, timeout: &Operand) -> TimeoutOutcomes {
     let Operand::Literal(timeout) = timeout else {
         return TimeoutOutcomes::MessageTimeoutAndException;
     };
     match timeout.as_ref() {
-        crate::ModuleValue::Atom(atom) if atom.as_str() == "infinity" => TimeoutOutcomes::Message,
+        crate::ModuleValue::Atom(atom)
+            if module
+                .and_then(|module| module.atom(*atom))
+                .is_some_and(|atom| atom.as_str() == "infinity") =>
+        {
+            TimeoutOutcomes::Message
+        }
         crate::ModuleValue::Small(value)
             if (0..=crate::MAX_RECEIVE_TIMEOUT_MS as i64).contains(value) =>
         {
@@ -1731,9 +1741,9 @@ fn timeout_outcomes(timeout: &Operand) -> TimeoutOutcomes {
     }
 }
 
-fn timeout_can_raise(timeout: &Operand) -> bool {
+fn timeout_can_raise(module: Option<&DreamModule>, timeout: &Operand) -> bool {
     matches!(
-        timeout_outcomes(timeout),
+        timeout_outcomes(module, timeout),
         TimeoutOutcomes::MessageAndException | TimeoutOutcomes::MessageTimeoutAndException
     )
 }
@@ -2698,7 +2708,8 @@ impl DreamModule {
             self.instructions[offset]
                 .visit_float_register_defs(&mut |register| float_definitions.push(register));
             let mut effects = Vec::new();
-            self.instructions[offset].visit_semantic_effects(&mut |effect| effects.push(effect));
+            self.instructions[offset]
+                .visit_semantic_effects(self, &mut |effect| effects.push(effect));
             let mut liveness_inputs = Vec::new();
             self.instructions[offset]
                 .visit_liveness_inputs(&mut |input| liveness_inputs.push(input));
@@ -3212,7 +3223,7 @@ fn analyze_instruction(
                 },
                 target_state: Some(post_state.into()),
             });
-            if instruction_may_raise(instruction) {
+            if instruction_may_raise(module, instruction) {
                 outcomes.push(exception_outcome(instruction, source, state)?);
             }
             Ok(outcomes)
@@ -3638,7 +3649,7 @@ fn analyze_suspend(
                 resume_transfer.clone(),
                 state.clone(),
             )?];
-            match timeout_outcomes(timeout) {
+            match timeout_outcomes(Some(module), timeout) {
                 TimeoutOutcomes::Message => {}
                 TimeoutOutcomes::MessageAndTimeout => {
                     let target = next_offset(range, source)?;
@@ -4335,7 +4346,7 @@ fn runtime_completion_edge(instruction: &Instruction) -> bool {
     )
 }
 
-fn instruction_may_raise(instruction: &Instruction) -> bool {
+fn instruction_may_raise(module: &DreamModule, instruction: &Instruction) -> bool {
     match instruction {
         Instruction::Call { .. }
         | Instruction::CallExt { .. }
@@ -4346,7 +4357,7 @@ fn instruction_may_raise(instruction: &Instruction) -> bool {
         | Instruction::BsInitWritable
         | Instruction::Fconv { .. }
         | Instruction::RawRaise => true,
-        Instruction::WaitTimeout { timeout, .. } => timeout_can_raise(timeout),
+        Instruction::WaitTimeout { timeout, .. } => timeout_can_raise(Some(module), timeout),
         _ => false,
     }
 }
@@ -4477,17 +4488,17 @@ mod tests {
     fn receive_timeout_literal_outcomes_share_the_runtime_bound() {
         let maximum = crate::MAX_RECEIVE_TIMEOUT_MS as i64;
         assert_eq!(
-            timeout_outcomes(&literal_int(maximum)),
+            timeout_outcomes(None, &literal_int(maximum)),
             TimeoutOutcomes::MessageAndTimeout
         );
-        assert!(!timeout_can_raise(&literal_int(maximum)));
+        assert!(!timeout_can_raise(None, &literal_int(maximum)));
 
         let above = literal_int(maximum + 1);
         assert_eq!(
-            timeout_outcomes(&above),
+            timeout_outcomes(None, &above),
             TimeoutOutcomes::MessageAndException
         );
-        assert!(timeout_can_raise(&above));
+        assert!(timeout_can_raise(None, &above));
     }
 
     fn catch_end_module(initialize_frame: bool, may_raise: bool) -> (DreamModule, usize) {

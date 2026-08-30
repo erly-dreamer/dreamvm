@@ -61,6 +61,19 @@ fn test_atom_image(names: &[&str]) -> (PortableModuleAtomImage, Vec<ModuleAtomIn
     (image, loci)
 }
 
+#[test]
+fn module_atom_loci_project_only_through_the_exact_dense_image() {
+    let (first, first_loci) = test_atom_image(&["dense_a", "dense_b"]);
+    let (second, second_loci) = test_atom_image(&["dense_a", "dense_b"]);
+    let activated = [11_u8, 29_u8];
+
+    assert_eq!(first.project_dense(first_loci[1], &activated), Some(&29));
+    assert_eq!(first.project_dense(second_loci[1], &activated), None);
+    assert_eq!(second.project_dense(first_loci[1], &activated), None);
+    assert_eq!(first.project_dense(first_loci[0], &[11_u8]), None);
+    assert_eq!(first.get(second_loci[0]), None);
+}
+
 // ---------------------------------------------------------------------------
 // Helper: build a minimal ModuleRepr shell for constructed-input tests.
 //
@@ -540,9 +553,12 @@ fn atom_operand_lowers_to_literal_atom() {
         .find(|i| matches!(i, Instruction::Move { .. }))
         .unwrap();
     if let Instruction::Move { src, .. } = move_instr {
+        let ok = Atom::from_str("ok").unwrap();
         assert_eq!(
             *src,
-            Operand::Literal(Box::new(ModuleValue::Atom(Atom::from_str("ok").unwrap())))
+            Operand::Literal(Box::new(ModuleValue::Atom(
+                dm.atom_image.locus_of(&ok).expect("lowered ok atom locus")
+            )))
         );
     }
 }
@@ -1882,7 +1898,7 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
     fn module_value_str(value: &ModuleValue, module: &DreamModule, table: &AtomTable) -> String {
         match value {
             ModuleValue::Small(value) => value.to_string(),
-            ModuleValue::Atom(atom) => format!("atom({:?})", atom.as_str()),
+            ModuleValue::Atom(atom) => atom_str(*atom, module),
             ModuleValue::Nil => "nil".to_owned(),
             ModuleValue::Image(index) => match module.literal_image.get(*index) {
                 Some(PortableModuleTermRef::Etf(term)) => etf_str(term, table),

@@ -47,12 +47,28 @@ use dreamvm_jit_cranelift::{
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 
+mod support;
+use support::{activate, activated_atom, activated_function, portable_atom_image};
+
 macro_rules! lit {
     (nil) => {
         Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Nil))
     };
     ($value:expr) => {
         Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small($value)))
+    };
+}
+
+macro_rules! portable_atoms {
+    ($image:ident; $($atom:ident),+ $(,)?) => {
+        let identities = [$($atom.atom().clone()),+];
+        let $image = dreamvm_ir::PortableModuleAtomImage::deduplicated(
+            identities.iter().cloned(),
+        )
+        .expect("constructed module atom image");
+        $(let $atom = $image
+            .locus_of(&$atom.atom().clone())
+            .expect("constructed atom belongs to image");)+
     };
 }
 
@@ -65,20 +81,25 @@ fn load_module(
     bytes: &[u8],
     _atom_table: &AtomTable,
     bif_table: &BifTable,
-) -> dreamvm_ir::DreamModule {
+) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
     let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
-    lower(&module_repr, bif_table).expect("lower must succeed")
+    activate(lower(&module_repr, bif_table).expect("lower must succeed"))
 }
 
 #[cfg(feature = "unsafe-jit")]
-fn heap_check_leaf(atom_table: &AtomTable, heap_need: u32) -> (DreamModule, AtomIndex) {
-    let module = atom_table.intern("heap_check_leaf").expect("intern module");
-    let run = atom_table.intern("run").expect("intern run");
+fn heap_check_leaf(
+    _atom_table: &AtomTable,
+    heap_need: u32,
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    let (image, [module, run]) = portable_atom_image(["heap_check_leaf", "run"]);
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module.clone(),
-            function: run.clone(),
+            module,
+            function: run,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -92,32 +113,35 @@ fn heap_check_leaf(atom_table: &AtomTable, heap_need: u32) -> (DreamModule, Atom
     let mut offsets = dreamvm_ir::LabelOffsets::new();
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
-    (
-        DreamModule::with_defaults(
-            module,
-            vec![FunctionIr {
-                name: run.clone(),
-                arity: 1,
-                entry: Label(2),
-            }],
-            instructions,
-            offsets,
-        ),
-        run,
-    )
+    let module = activate(DreamModule::with_defaults(
+        image,
+        module,
+        vec![FunctionIr {
+            name: run,
+            arity: 1,
+            entry: Label(2),
+        }],
+        instructions,
+        offsets,
+    ));
+    let run = activated_atom(&module, run);
+    (module, run)
 }
 
 #[cfg(feature = "unsafe-jit")]
-fn allocate_heap_leaf(atom_table: &AtomTable, heap_need: u32) -> (DreamModule, AtomIndex) {
-    let module = atom_table
-        .intern("allocate_heap_leaf")
-        .expect("intern module");
-    let run = atom_table.intern("run").expect("intern run");
+fn allocate_heap_leaf(
+    _atom_table: &AtomTable,
+    heap_need: u32,
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    let (image, [module, run]) = portable_atom_image(["allocate_heap_leaf", "run"]);
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module.clone(),
-            function: run.clone(),
+            module,
+            function: run,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -136,27 +160,29 @@ fn allocate_heap_leaf(atom_table: &AtomTable, heap_need: u32) -> (DreamModule, A
     let mut offsets = dreamvm_ir::LabelOffsets::new();
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
-    (
-        DreamModule::with_defaults(
-            module,
-            vec![FunctionIr {
-                name: run.clone(),
-                arity: 1,
-                entry: Label(2),
-            }],
-            instructions,
-            offsets,
-        ),
-        run,
-    )
+    let module = activate(DreamModule::with_defaults(
+        image,
+        module,
+        vec![FunctionIr {
+            name: run,
+            arity: 1,
+            entry: Label(2),
+        }],
+        instructions,
+        offsets,
+    ));
+    let run = activated_atom(&module, run);
+    (module, run)
 }
 
 #[cfg(all(feature = "unsafe-jit", feature = "unsafe-arena"))]
-fn allocating_then_allocate_leaf(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let module = atom_table
-        .intern("allocating_then_allocate_leaf")
-        .expect("intern module");
-    let run = atom_table.intern("run").expect("intern run");
+fn allocating_then_allocate_leaf(
+    _atom_table: &AtomTable,
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    let (image, [module, run]) = portable_atom_image(["allocating_then_allocate_leaf", "run"]);
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
@@ -180,33 +206,36 @@ fn allocating_then_allocate_leaf(atom_table: &AtomTable) -> (DreamModule, AtomIn
     let mut offsets = dreamvm_ir::LabelOffsets::new();
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
-    (
-        DreamModule::with_defaults(
-            module,
-            vec![FunctionIr {
-                name: run.clone(),
-                arity: 1,
-                entry: Label(2),
-            }],
-            instructions,
-            offsets,
-        ),
-        run,
-    )
+    let module = activate(DreamModule::with_defaults(
+        image,
+        module,
+        vec![FunctionIr {
+            name: run.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instructions,
+        offsets,
+    ));
+    let run = activated_atom(&module, run);
+    (module, run)
 }
 
 #[cfg(feature = "unsafe-jit")]
-fn heap_check_local_call(atom_table: &AtomTable, call_count: usize) -> (DreamModule, AtomIndex) {
-    let module = atom_table
-        .intern("heap_check_local_call")
-        .expect("intern module");
-    let run = atom_table.intern("run").expect("intern run");
-    let child = atom_table.intern("child").expect("intern child");
+fn heap_check_local_call(
+    _atom_table: &AtomTable,
+    call_count: usize,
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    let (image, [module, run, child]) =
+        portable_atom_image(["heap_check_local_call", "run", "child"]);
     let mut instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module.clone(),
-            function: run.clone(),
+            module,
+            function: run,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -232,8 +261,8 @@ fn heap_check_local_call(atom_table: &AtomTable, call_count: usize) -> (DreamMod
         Instruction::Return,
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: module.clone(),
-            function: child.clone(),
+            module,
+            function: child,
             arity: 1,
         },
         Instruction::Label { n: 4 },
@@ -262,26 +291,26 @@ fn heap_check_local_call(atom_table: &AtomTable, call_count: usize) -> (DreamMod
             offsets.insert(Label(*n), ip);
         }
     }
-    (
-        DreamModule::with_defaults(
-            module,
-            vec![
-                FunctionIr {
-                    name: run.clone(),
-                    arity: 1,
-                    entry: Label(2),
-                },
-                FunctionIr {
-                    name: child,
-                    arity: 1,
-                    entry: Label(4),
-                },
-            ],
-            instructions,
-            offsets,
-        ),
-        run,
-    )
+    let module = activate(DreamModule::with_defaults(
+        image,
+        module,
+        vec![
+            FunctionIr {
+                name: run,
+                arity: 1,
+                entry: Label(2),
+            },
+            FunctionIr {
+                name: child,
+                arity: 1,
+                entry: Label(4),
+            },
+        ],
+        instructions,
+        offsets,
+    ));
+    let run = activated_atom(&module, run);
+    (module, run)
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +328,7 @@ fn compile_arith_add_succeeds() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let add_atom = atom_table.intern("add").expect("intern add");
+    let add_atom = activated_function(&module, "add", 2);
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
 
@@ -330,7 +359,6 @@ fn leaf_heap_check_exact_fit_runs_and_shortfall_resumes_at_the_check() {
         exact_run,
         1,
         &exact_module,
-        None,
         &mut x_regs,
         bif_table.as_ref(),
         &mut fcalls,
@@ -362,7 +390,6 @@ fn leaf_heap_check_exact_fit_runs_and_shortfall_resumes_at_the_check() {
         short_run,
         1,
         &short_module,
-        None,
         &mut x_regs,
         bif_table.as_ref(),
         &mut fcalls,
@@ -378,7 +405,7 @@ fn leaf_heap_check_exact_fit_runs_and_shortfall_resumes_at_the_check() {
     };
     assert_eq!(frames.len(), 1);
     assert!(matches!(
-        short_module.instructions.get(frames[0].resume_ip),
+        short_module.module().instructions.get(frames[0].resume_ip),
         Some(Instruction::TestHeap { heap_need: 9, .. })
     ));
     assert_eq!(
@@ -399,7 +426,7 @@ fn recursive_heap_shortfall_spills_the_live_y_frame_at_test_heap() {
         &atom_table,
         bif_table.as_ref(),
     );
-    let copy = atom_table.intern("copy").expect("intern copy");
+    let copy = activated_function(&module, "copy", 1);
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
     let compiled = compiler
         .compile_function(&module, copy.clone(), 1)
@@ -418,7 +445,6 @@ fn recursive_heap_shortfall_spills_the_live_y_frame_at_test_heap() {
         copy,
         1,
         &module,
-        None,
         &mut x_regs,
         bif_table.as_ref(),
         &mut fcalls,
@@ -435,7 +461,7 @@ fn recursive_heap_shortfall_spills_the_live_y_frame_at_test_heap() {
     };
     let inner = frames.first().expect("the live activation must be spilled");
     assert!(matches!(
-        module.instructions.get(inner.resume_ip),
+        module.module().instructions.get(inner.resume_ip),
         Some(Instruction::TestHeap { heap_need: 2, .. })
     ));
     assert_eq!(inner.y_frame, vec![Term::int(7)]);
@@ -545,7 +571,6 @@ fn allocate_heap_shortfall_unwinds_before_opening_the_y_frame() {
         run,
         1,
         &module,
-        None,
         &mut x_regs,
         bif_table.as_ref(),
         &mut fcalls,
@@ -561,7 +586,7 @@ fn allocate_heap_shortfall_unwinds_before_opening_the_y_frame() {
     };
     assert_eq!(frames.len(), 1);
     assert!(matches!(
-        module.instructions.get(frames[0].resume_ip),
+        module.module().instructions.get(frames[0].resume_ip),
         Some(Instruction::AllocateHeap { heap_need: 9, .. })
     ));
     assert!(
@@ -595,7 +620,6 @@ fn allocating_region_rechecks_live_occupancy_before_plain_allocate() {
         run,
         1,
         &module,
-        None,
         &mut x_regs,
         bif_table.as_ref(),
         &mut fcalls,
@@ -610,7 +634,7 @@ fn allocating_region_rechecks_live_occupancy_before_plain_allocate() {
         panic!("the post-allocation stack check must see live arena occupancy");
     };
     assert!(matches!(
-        module.instructions.get(frames[0].resume_ip),
+        module.module().instructions.get(frames[0].resume_ip),
         Some(Instruction::Allocate { .. })
     ));
     assert_eq!(
@@ -652,7 +676,6 @@ fn assert_local_call_heap_unwind(call_count: usize) {
         run,
         1,
         &module,
-        None,
         &mut x_regs,
         bif_table.as_ref(),
         &mut fcalls,
@@ -669,7 +692,7 @@ fn assert_local_call_heap_unwind(call_count: usize) {
     };
     assert_eq!(frames.len(), 2, "callee and caller remain distinct");
     assert!(matches!(
-        module.instructions.get(frames[0].resume_ip),
+        module.module().instructions.get(frames[0].resume_ip),
         Some(Instruction::TestHeap { heap_need: 9, .. })
     ));
     assert_eq!(frames[0].y_frame, vec![Term::int(99)]);
@@ -697,7 +720,6 @@ fn process_region_heap_shortfall_exits_at_the_check_without_replay() {
         run,
         1,
         &module,
-        None,
         &mut x_regs,
         bif_table.as_ref(),
         &mut fcalls,
@@ -714,7 +736,7 @@ fn process_region_heap_shortfall_exits_at_the_check_without_replay() {
     assert!(matches!(result, Ok(dreamvm_interp::DispatchStep::Continue)));
     assert_eq!(frames.len(), 1);
     assert!(matches!(
-        module.instructions.get(frames[0].resume_ip),
+        module.module().instructions.get(frames[0].resume_ip),
         Some(Instruction::TestHeap { heap_need: 9, .. })
     ));
     assert_eq!(
@@ -736,7 +758,7 @@ fn run_or_interpret_arith_add_matches_interpreter() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let add_atom = atom_table.intern("add").expect("intern add");
+    let add_atom = activated_function(&module, "add", 2);
 
     // Reference result via interpreter.
     let interp_result = dreamvm_interp::call_function(
@@ -782,7 +804,7 @@ fn factorial_compiles_in_recursion_mode_and_matches_interpreter() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let fact_atom = atom_table.intern("fact").expect("intern fact");
+    let fact_atom = activated_function(&module, "fact", 1);
 
     let mut cache = JitCache::new();
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
@@ -808,11 +830,11 @@ fn factorial_compiles_in_recursion_mode_and_matches_interpreter() {
     // fact/1 now compiles in recursion mode -- it is in the compiled cache and
     // NOT marked interpreter-only.
     assert!(
-        !cache.is_interpreter_only(&module, &fact_atom, 1),
+        !cache.is_interpreter_only(module.module(), &fact_atom, 1),
         "factorial/1 compiles in recursion mode, not interpreter-only"
     );
     let compiled = cache
-        .get_compiled(&module, &fact_atom, 1)
+        .get_compiled(module.module(), &fact_atom, 1)
         .expect("factorial/1 must appear in the compiled cache (recursion mode)");
     assert!(
         compiled.recursive,
@@ -841,7 +863,7 @@ fn recursion_mode_fib_matches_interpreter_across_depths() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("fib");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let fib = atom_table.intern("fib").expect("intern fib");
+    let fib = activated_function(&module, "fib", 1);
 
     for n in 0..=27i64 {
         let interp = dreamvm_interp::call_function(
@@ -880,7 +902,7 @@ fn recursion_mode_saved_y_cons_compiles_and_matches_interpreter() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("rec_saved_y");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let copy = atom_table.intern("copy").expect("intern copy");
+    let copy = activated_function(&module, "copy", 1);
 
     let int_list = |len: i64| -> Term {
         (1..=len)
@@ -917,11 +939,11 @@ fn recursion_mode_saved_y_cons_compiles_and_matches_interpreter() {
         );
         assert_eq!(jit, input, "copy(len={len}) is identity");
         assert!(
-            cache.get_compiled(&module, &copy, 1).is_some(),
+            cache.get_compiled(module.module(), &copy, 1).is_some(),
             "copy/1 must JIT-compile in recursion mode (Y-register get_list/put_list)"
         );
         assert!(
-            !cache.is_interpreter_only(&module, &copy, 1),
+            !cache.is_interpreter_only(module.module(), &copy, 1),
             "copy/1 must not be marked interpreter-only"
         );
     }
@@ -938,7 +960,7 @@ fn recursion_mode_sieve_call_out_compiles_and_matches_interpreter() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("sieve");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let sieve = atom_table.intern("sieve").expect("intern sieve");
+    let sieve = activated_function(&module, "sieve", 1);
 
     // Candidates [2, 3, ..., n] -- what `run/1` passes to `sieve/1`.
     let candidates = |n: i64| -> Term {
@@ -977,11 +999,11 @@ fn recursion_mode_sieve_call_out_compiles_and_matches_interpreter() {
 
         assert_eq!(jit, interp, "JIT sieve ({case}) must equal the interpreter");
         assert!(
-            cache.get_compiled(&module, &sieve, 1).is_some(),
+            cache.get_compiled(module.module(), &sieve, 1).is_some(),
             "sieve/1 must JIT-compile in recursion mode with the helper call-out"
         );
         assert!(
-            !cache.is_interpreter_only(&module, &sieve, 1),
+            !cache.is_interpreter_only(module.module(), &sieve, 1),
             "sieve/1 must not be marked interpreter-only"
         );
     }
@@ -1011,7 +1033,7 @@ fn recursion_mode_fib_activates_segment_lattice() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("fib");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let fib = atom_table.intern("fib").expect("intern fib");
+    let fib = activated_function(&module, "fib", 1);
 
     let before = lattice_activations();
     let mut cache = JitCache::new();
@@ -1030,7 +1052,7 @@ fn recursion_mode_fib_activates_segment_lattice() {
 
     assert_eq!(jit, Term::int(144), "fib(12) sanity check");
     assert!(
-        cache.get_compiled(&module, &fib, 1).is_some(),
+        cache.get_compiled(module.module(), &fib, 1).is_some(),
         "fib/1 must compile in recursion mode"
     );
     assert!(
@@ -1045,12 +1067,8 @@ fn recursion_mode_fib_activates_segment_lattice() {
 /// read stale `X1` for the following `Move X1 -> X0`.
 #[test]
 fn recursion_segment_lattice_flushes_before_allocate_deopt() {
-    let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
-    let module_atom = atom_table
-        .intern("alloc_deopt_lattice")
-        .expect("intern module");
-    let f = atom_table.intern("f").expect("intern f");
+    let (image, [module_atom, f]) = portable_atom_image(["alloc_deopt_lattice", "f"]);
     let minus = bif_table
         .lookup("erlang", "-", 2)
         .expect("erlang:-/2 must be present in BifTable");
@@ -1058,8 +1076,8 @@ fn recursion_segment_lattice_flushes_before_allocate_deopt() {
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: f.clone(),
+            module: module_atom,
+            function: f,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -1100,15 +1118,18 @@ fn recursion_segment_lattice_flushes_before_allocate_deopt() {
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(3), 5);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: f.clone(),
+            name: f,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let f = activated_atom(&module, f);
 
     let args = [Term::int(3)];
     let interp = dreamvm_interp::call_function(&module, f.clone(), &args, bif_table.as_ref())
@@ -1132,7 +1153,7 @@ fn recursion_segment_lattice_flushes_before_allocate_deopt() {
         "allocate-deopt must flush raw X values before interpreter resume"
     );
     assert!(
-        cache.get_compiled(&module, &f, 1).is_some(),
+        cache.get_compiled(module.module(), &f, 1).is_some(),
         "the recursion function should compile before taking the allocate deopt"
     );
 }
@@ -1147,7 +1168,7 @@ fn recursion_mode_deep_raise_matches_interpreter() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("rec_raise");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let r = atom_table.intern("r").expect("intern r");
+    let r = activated_function(&module, "r", 2);
     let bad = atom_table.intern("not_a_number").expect("intern atom");
     let args = [Term::int(20), Term::atom_indexed(bad)];
 
@@ -1184,7 +1205,7 @@ fn recursion_mode_heap_in_y_survives() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("rec_hold");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let hold = atom_table.intern("hold").expect("intern hold");
+    let hold = activated_function(&module, "hold", 2);
     let a = atom_table.intern("alpha").expect("intern alpha");
     let heap = Term::tuple(vec![Term::atom_indexed(a), Term::int(1), Term::int(2)]);
     let args = [Term::int(25), heap.clone()];
@@ -1220,7 +1241,10 @@ fn recursion_mode_heap_in_y_survives() {
 // ---------------------------------------------------------------------------
 
 /// Load `rec_mutual` once for the SCC tests.
-fn load_rec_mutual(atoms: &AtomTable, bif: &BifTable) -> DreamModule {
+fn load_rec_mutual(
+    atoms: &AtomTable,
+    bif: &BifTable,
+) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
     load_module(
         dreamvm_test_fixtures::fixture_bytes("rec_mutual"),
         atoms,
@@ -1240,10 +1264,10 @@ fn mutual_recursion_matches_interpreter_and_registers_the_scc() {
     let bif = Arc::new(BifTable::new());
     let module = load_rec_mutual(&atoms, bif.as_ref());
 
-    let ev = atoms.intern("ev").expect("ev");
-    let od = atoms.intern("od").expect("od");
-    let ta = atoms.intern("ta").expect("ta");
-    let mf = atoms.intern("mf").expect("mf");
+    let ev = activated_function(&module, "ev", 1);
+    let od = activated_function(&module, "od", 1);
+    let ta = activated_function(&module, "ta", 1);
+    let mf = activated_function(&module, "mf", 1);
 
     // One cache/compiler across the whole test so the sibling-registration path
     // (a compile of `ev` also caches `od`) is exercised.
@@ -1270,16 +1294,22 @@ fn mutual_recursion_matches_interpreter_and_registers_the_scc() {
 
     // The SCC {ev, od} is registered: both members compiled + recursive, and the
     // scc_group lists both (entry first).
-    let ev_c = cache.get_compiled(&module, &ev, 1).expect("ev compiled");
+    let ev_c = cache
+        .get_compiled(module.module(), &ev, 1)
+        .expect("ev compiled");
     assert!(ev_c.recursive, "ev is a recursion-mode compile");
     assert_eq!(ev_c.scc_group.len(), 2, "ev's SCC has two members");
-    assert_eq!(ev_c.scc_group[0], (ev.clone(), 1), "entry (ev) is first");
+    assert_eq!(
+        ev_c.scc_group[0],
+        (ev.atom().clone(), 1),
+        "entry (ev) is first"
+    );
     assert!(
-        ev_c.scc_group.contains(&(od.clone(), 1)),
+        ev_c.scc_group.contains(&(od.atom().clone(), 1)),
         "od is a member of ev's SCC"
     );
     assert!(
-        cache.get_compiled(&module, &od, 1).is_some(),
+        cache.get_compiled(module.module(), &od, 1).is_some(),
         "od (a non-head member) was registered by the ev compile -- no recompile needed"
     );
     // A direct call to the sibling `od` resolves against the cached SCC.
@@ -1316,7 +1346,9 @@ fn mutual_recursion_matches_interpreter_and_registers_the_scc() {
         .expect("JIT ta");
         assert_eq!(jit, interp, "JIT ta({n}) (3-cycle) must match interp");
     }
-    let ta_c = cache3.get_compiled(&module, &ta, 1).expect("ta compiled");
+    let ta_c = cache3
+        .get_compiled(module.module(), &ta, 1)
+        .expect("ta compiled");
     assert_eq!(ta_c.scc_group.len(), 3, "ta's SCC has three members");
 
     // Mixed self + cross SCC (fib-like): mf self-calls AND cross-calls mg.
@@ -1339,7 +1371,9 @@ fn mutual_recursion_matches_interpreter_and_registers_the_scc() {
             "JIT mf({n}) (mixed self+cross) must match interp"
         );
     }
-    let mf_c = cachem.get_compiled(&module, &mf, 1).expect("mf compiled");
+    let mf_c = cachem
+        .get_compiled(module.module(), &mf, 1)
+        .expect("mf compiled");
     assert_eq!(
         mf_c.scc_group.len(),
         2,
@@ -1355,7 +1389,7 @@ fn mutual_recursion_deep_raise_matches_interpreter() {
     let atoms = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     let module = load_rec_mutual(&atoms, bif.as_ref());
-    let rev = atoms.intern("rev").expect("rev");
+    let rev = activated_function(&module, "rev", 2);
     let bad = atoms.intern("not_a_number").expect("atom");
     let args = [Term::int(21), Term::atom_indexed(bad)];
 
@@ -1389,7 +1423,7 @@ fn mutual_recursion_heap_in_y_survives() {
     let atoms = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     let module = load_rec_mutual(&atoms, bif.as_ref());
-    let hev = atoms.intern("hev").expect("hev");
+    let hev = activated_function(&module, "hev", 2);
     let tag = atoms.intern("carried").expect("carried");
     let heap = Term::tuple(vec![Term::atom_indexed(tag), Term::int(3), Term::int(9)]);
     let args = [Term::int(40), heap.clone()];
@@ -1423,14 +1457,14 @@ fn jit_cache_tracks_compiled_and_interpreter_only() {
     // Load arith module.
     let arith_bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let arith_module = load_module(arith_bytes, &atom_table, bif_table.as_ref());
-    let add_atom = atom_table.intern("add").expect("intern add");
+    let add_atom = activated_function(&arith_module, "add", 2);
 
     let mut cache = JitCache::new();
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
 
     // First call: arith:add/2 is not yet known.
     assert!(
-        !cache.is_known(&arith_module, &add_atom, 2),
+        !cache.is_known(arith_module.module(), &add_atom, 2),
         "initially not known"
     );
 
@@ -1447,11 +1481,13 @@ fn jit_cache_tracks_compiled_and_interpreter_only() {
 
     assert_eq!(add_result, Term::int(42), "add(10, 32) must equal 42");
     assert!(
-        cache.get_compiled(&arith_module, &add_atom, 2).is_some(),
+        cache
+            .get_compiled(arith_module.module(), &add_atom, 2)
+            .is_some(),
         "arith:add/2 must be in the compiled cache"
     );
     assert!(
-        !cache.is_interpreter_only(&arith_module, &add_atom, 2),
+        !cache.is_interpreter_only(arith_module.module(), &add_atom, 2),
         "arith:add/2 must not be interpreter-only"
     );
 
@@ -1506,6 +1542,7 @@ fn is_eq_exact_with_y_reg_operand_deopts() {
     let bif_table = Arc::new(BifTable::new());
     let func_atom = atom_table.intern("y_eq_test").expect("intern");
     let module_atom = atom_table.intern("test_module").expect("intern");
+    portable_atoms!(image; module_atom, func_atom);
 
     // Build: Label(1) FuncInfo Label(2) IsEqExact{a=Y(0),b=Lit(42)} Return
     // Per the DREAM IR contract the entry label is the one AFTER FuncInfo
@@ -1514,8 +1551,8 @@ fn is_eq_exact_with_y_reg_operand_deopts() {
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -1532,15 +1569,18 @@ fn is_eq_exact_with_y_reg_operand_deopts() {
     label_offsets.insert(Label(2), 2);
 
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
 
@@ -1563,12 +1603,13 @@ fn is_integer_with_y_reg_src_deopts() {
     let bif_table = Arc::new(BifTable::new());
     let func_atom = atom_table.intern("y_is_int_test").expect("intern");
     let module_atom = atom_table.intern("test_module2").expect("intern");
+    portable_atoms!(image; module_atom, func_atom);
 
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -1584,15 +1625,18 @@ fn is_integer_with_y_reg_src_deopts() {
     label_offsets.insert(Label(2), 2);
 
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
 
@@ -1618,12 +1662,13 @@ fn swap_with_y_reg_operand_compiles() {
     let bif_table = Arc::new(BifTable::new());
     let func_atom = atom_table.intern("y_swap_test").expect("intern");
     let module_atom = atom_table.intern("test_module3").expect("intern");
+    portable_atoms!(image; module_atom, func_atom);
 
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -1644,15 +1689,18 @@ fn swap_with_y_reg_operand_compiles() {
     label_offsets.insert(Label(2), 2);
 
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
     let compiled = compiler
@@ -1668,12 +1716,13 @@ fn is_atom_with_y_reg_src_deopts() {
     let bif_table = Arc::new(BifTable::new());
     let func_atom = atom_table.intern("y_is_atom_test").expect("intern");
     let module_atom = atom_table.intern("test_module4").expect("intern");
+    portable_atoms!(image; module_atom, func_atom);
 
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -1689,15 +1738,18 @@ fn is_atom_with_y_reg_src_deopts() {
     label_offsets.insert(Label(2), 2);
 
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
 
@@ -1723,11 +1775,13 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
     // IsGe with Y(0) as first operand.
     {
         let func_atom = atom_table.intern("y_is_ge_test").expect("intern");
+        let module_atom = module_atom.clone();
+        portable_atoms!(image; module_atom, func_atom);
         let instrs = vec![
             Instruction::Label { n: 1 },
             Instruction::FuncInfo {
-                module: module_atom.clone(),
-                function: func_atom.clone(),
+                module: module_atom,
+                function: func_atom,
                 arity: 1,
             },
             Instruction::Label { n: 2 },
@@ -1742,15 +1796,18 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
         label_offsets.insert(Label(1), 0);
         label_offsets.insert(Label(2), 2);
         let module = DreamModule::with_defaults(
-            module_atom.clone(),
+            image,
+            module_atom,
             vec![FunctionIr {
-                name: func_atom.clone(),
+                name: func_atom,
                 arity: 1,
                 entry: Label(2),
             }],
             instrs,
             label_offsets,
         );
+        let module = activate(module);
+        let func_atom = activated_atom(&module, func_atom);
         let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
         match compiler.compile_function(&module, func_atom, 1) {
             Err(JitError::UnsupportedOpcode { name }) => {
@@ -1764,11 +1821,13 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
     // IsLt with Y(0) as second operand.
     {
         let func_atom = atom_table.intern("y_is_lt_test").expect("intern");
+        let module_atom = module_atom.clone();
+        portable_atoms!(image; module_atom, func_atom);
         let instrs = vec![
             Instruction::Label { n: 3 },
             Instruction::FuncInfo {
-                module: module_atom.clone(),
-                function: func_atom.clone(),
+                module: module_atom,
+                function: func_atom,
                 arity: 1,
             },
             Instruction::Label { n: 4 },
@@ -1783,15 +1842,18 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
         label_offsets.insert(Label(3), 0);
         label_offsets.insert(Label(4), 2);
         let module = DreamModule::with_defaults(
-            module_atom.clone(),
+            image,
+            module_atom,
             vec![FunctionIr {
-                name: func_atom.clone(),
+                name: func_atom,
                 arity: 1,
                 entry: Label(4),
             }],
             instrs,
             label_offsets,
         );
+        let module = activate(module);
+        let func_atom = activated_atom(&module, func_atom);
         let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
         match compiler.compile_function(&module, func_atom, 1) {
             Err(JitError::UnsupportedOpcode { name }) => {
@@ -1816,14 +1878,15 @@ fn y_reg_deopt_routes_to_interpreter_only() {
     let bif_table = Arc::new(BifTable::new());
     let module_atom = atom_table.intern("test_deopt_route").expect("intern");
     let func_atom = atom_table.intern("y_deopt_fn").expect("intern");
+    portable_atoms!(image; module_atom, func_atom);
 
     // A function that has Y-reg in IsInteger: unsupported at Tier 1.
     // We use SelectVal with Y-reg src as the trigger.
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -1840,15 +1903,18 @@ fn y_reg_deopt_routes_to_interpreter_only() {
     label_offsets.insert(Label(2), 2);
 
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     let mut cache = JitCache::new();
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
@@ -1867,11 +1933,11 @@ fn y_reg_deopt_routes_to_interpreter_only() {
     );
 
     assert!(
-        cache.is_interpreter_only(&module, &func_atom, 1),
+        cache.is_interpreter_only(module.module(), &func_atom, 1),
         "Y-reg SelectVal function must be marked interpreter-only after failed compile"
     );
     assert!(
-        cache.get_compiled(&module, &func_atom, 1).is_none(),
+        cache.get_compiled(module.module(), &func_atom, 1).is_none(),
         "Y-reg SelectVal function must not appear in the compiled cache"
     );
 }
@@ -1899,7 +1965,7 @@ fn unguarded_bif_failure_propagates_exception() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let div_atom = atom_table.intern("div_").expect("intern div_");
+    let div_atom = activated_function(&module, "div_", 2);
 
     let mut cache = JitCache::new();
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
@@ -1956,6 +2022,7 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
     let bif_table = Arc::new(BifTable::new());
     let module_atom = atom_table.intern("scratch_test").expect("intern module");
     let func_atom = atom_table.intern("two_adds").expect("intern func");
+    portable_atoms!(image; module_atom, func_atom);
 
     // The `#[bif]` inventory migration deleted the static `BIF_REGISTRY`;
     // resolve `erlang:+/2` semantically against the live `BifTable`. The
@@ -1976,8 +2043,8 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 4,
         },
         Instruction::Label { n: 2 },
@@ -2014,9 +2081,10 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
     label_offsets.insert(Label(2), 2);
 
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 4,
             // Entry is the label AFTER FuncInfo (BEAM convention): Label(2).
             entry: Label(2),
@@ -2024,6 +2092,8 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     let args = [Term::int(1), Term::int(2), Term::int(3), Term::int(4)];
 
@@ -2090,7 +2160,6 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
 /// comparison through interpreter fallback.
 #[test]
 fn select_val_float_key_does_not_match_int_scrutinee() {
-    let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
     let mut module_repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
         .expect("parse fixture for a real module shell");
@@ -2171,12 +2240,11 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
         instruction(opcode("return", 19, 0), Vec::new()),
     ];
     module_repr.literal_image = dreamvm_loader::PortableModuleLiteralImage::new(vec![float]);
-    let module = lower(&module_repr, bif_table.as_ref()).expect("lower float select_val");
-    let func_atom = atom_table
-        .intern(&function_name.to_string())
-        .expect("intern fixture function");
+    let module = activate(lower(&module_repr, bif_table.as_ref()).expect("lower float select_val"));
+    let func_atom = activated_function(&module, function_name.as_str(), 1);
 
     let case = module
+        .module()
         .instructions
         .iter()
         .find_map(|instruction| match instruction {
@@ -2265,6 +2333,7 @@ fn leaf_function_does_not_absorb_following_function() {
     let early_atom = atom_table.intern("early").expect("intern early");
     let late_atom = atom_table.intern("late").expect("intern late");
     let callee_atom = atom_table.intern("callee").expect("intern callee");
+    portable_atoms!(image; module_atom, early_atom, late_atom, callee_atom);
 
     // Real BEAM per-function layout: info-label, FuncInfo, entry-label, body.
     //   early/0:  Label(1) FuncInfo Label(2) Return
@@ -2275,23 +2344,23 @@ fn leaf_function_does_not_absorb_following_function() {
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: early_atom.clone(),
+            module: module_atom,
+            function: early_atom,
             arity: 0,
         },
         Instruction::Label { n: 2 },
         Instruction::Return,
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: late_atom.clone(),
+            module: module_atom,
+            function: late_atom,
             arity: 0,
         },
         Instruction::Label { n: 4 },
         Instruction::CallExtOnly {
             arity: 0,
             dest: ExtFunc {
-                module: module_atom.clone(),
+                module: module_atom,
                 function: callee_atom,
                 arity: 0,
                 bif_slot: None,
@@ -2307,10 +2376,11 @@ fn leaf_function_does_not_absorb_following_function() {
     label_offsets.insert(Label(4), 6);
 
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![
             FunctionIr {
-                name: early_atom.clone(),
+                name: early_atom,
                 arity: 0,
                 entry: Label(2),
             },
@@ -2323,6 +2393,8 @@ fn leaf_function_does_not_absorb_following_function() {
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let early_atom = activated_atom(&module, early_atom);
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
 
@@ -2359,20 +2431,15 @@ fn leaf_function_does_not_absorb_following_function() {
 fn cache_keys_on_module_identity_not_just_name_arity() {
     use dreamvm_ir::ExtFunc;
 
-    let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
-    let mod_a_atom = atom_table.intern("mod_a").expect("intern mod_a");
-    let mod_b_atom = atom_table.intern("mod_b").expect("intern mod_b");
-    let foo_atom = atom_table.intern("foo").expect("intern foo");
-    let callee_atom = atom_table.intern("callee").expect("intern callee");
-
     // mod_a:foo/0 -- JIT-safe leaf: Move Lit(1) -> X0, Return.
-    let build_leaf = |module_atom: &AtomIndex| {
+    let build_leaf = |module_name: &str| {
+        let (image, [module_atom, foo_atom]) = portable_atom_image([module_name, "foo"]);
         let instrs = vec![
             Instruction::Label { n: 1 },
             Instruction::FuncInfo {
-                module: module_atom.clone(),
-                function: foo_atom.clone(),
+                module: module_atom,
+                function: foo_atom,
                 arity: 0,
             },
             Instruction::Label { n: 2 },
@@ -2385,34 +2452,40 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
         let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0);
         label_offsets.insert(Label(2), 2);
-        DreamModule::with_defaults(
-            module_atom.clone(),
+        let module = DreamModule::with_defaults(
+            image,
+            module_atom,
             vec![FunctionIr {
-                name: foo_atom.clone(),
+                name: foo_atom,
                 arity: 0,
                 entry: Label(2),
             }],
             instrs,
             label_offsets,
-        )
+        );
+        let module = activate(module);
+        let foo_atom = activated_atom(&module, foo_atom);
+        (module, foo_atom)
     };
 
-    let mod_a = build_leaf(&mod_a_atom);
+    let (mod_a, foo_a) = build_leaf("mod_a");
 
     // mod_b:foo/0 -- contains an unsupported CallExtOnly: interpreter-only.
     let mod_b = {
+        let (image, [mod_b_atom, foo_atom, callee_atom]) =
+            portable_atom_image(["mod_b", "foo", "callee"]);
         let instrs = vec![
             Instruction::Label { n: 1 },
             Instruction::FuncInfo {
-                module: mod_b_atom.clone(),
-                function: foo_atom.clone(),
+                module: mod_b_atom,
+                function: foo_atom,
                 arity: 0,
             },
             Instruction::Label { n: 2 },
             Instruction::CallExtOnly {
                 arity: 0,
                 dest: ExtFunc {
-                    module: mod_b_atom.clone(),
+                    module: mod_b_atom,
                     function: callee_atom,
                     arity: 0,
                     bif_slot: None,
@@ -2422,17 +2495,22 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
         let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0);
         label_offsets.insert(Label(2), 2);
-        DreamModule::with_defaults(
-            mod_b_atom.clone(),
+        let module = DreamModule::with_defaults(
+            image,
+            mod_b_atom,
             vec![FunctionIr {
-                name: foo_atom.clone(),
+                name: foo_atom,
                 arity: 0,
                 entry: Label(2),
             }],
             instrs,
             label_offsets,
-        )
+        );
+        let module = activate(module);
+        let foo_atom = activated_atom(&module, foo_atom);
+        (module, foo_atom)
     };
+    let (mod_b, foo_b) = mod_b;
 
     let mut cache = JitCache::new();
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
@@ -2444,7 +2522,7 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
         &mut cache,
         &mut compiler,
         &mod_b,
-        foo_atom.clone(),
+        foo_b.clone(),
         0,
         &[],
         bif_table.as_ref(),
@@ -2456,7 +2534,7 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
         &mut cache,
         &mut compiler,
         &mod_a,
-        foo_atom.clone(),
+        foo_a.clone(),
         0,
         &[],
         bif_table.as_ref(),
@@ -2469,15 +2547,15 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
         "mod_a:foo/0 must return its own body's result (1)"
     );
     assert!(
-        cache.get_compiled(&mod_a, &foo_atom, 0).is_some(),
+        cache.get_compiled(mod_a.module(), &foo_a, 0).is_some(),
         "the compiled cache must hold a foo/0 entry for mod_a"
     );
     assert!(
-        !cache.is_interpreter_only(&mod_a, &foo_atom, 0),
+        !cache.is_interpreter_only(mod_a.module(), &foo_a, 0),
         "mod_a:foo/0 must not be interpreter-only: that mark belongs to mod_b:foo/0"
     );
     assert!(
-        cache.is_interpreter_only(&mod_b, &foo_atom, 0),
+        cache.is_interpreter_only(mod_b.module(), &foo_b, 0),
         "mod_b:foo/0 must remain interpreter-only"
     );
 }
@@ -2509,13 +2587,14 @@ fn heap_term_survives_register_move_chain() {
     let bif_table = Arc::new(BifTable::new());
     let module_atom = atom_table.intern("heap_move_test").expect("intern module");
     let func_atom = atom_table.intern("shuffle").expect("intern func");
+    portable_atoms!(image; module_atom, func_atom);
 
     // shuffle/1: Move X0->X1, X1->X2, X2->X0, Return.
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -2539,15 +2618,18 @@ fn heap_term_survives_register_move_chain() {
     label_offsets.insert(Label(2), 2);
 
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     // A heap-owning argument: the cons cell [42].
     let heap_arg = Term::cons(Term::int(42), Term::nil());
@@ -2599,7 +2681,7 @@ fn s3b_self_tail_loop_jit_compiles_and_matches_interpreter() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let run = atom_table.intern("run").expect("intern run");
+    let run = activated_function(&module, "run", 2);
 
     // Large N so the loop crosses many SLOT_BUDGET (4000-reduction) boundaries.
     let args = [Term::int(100_000), Term::int(0)];
@@ -2622,11 +2704,11 @@ fn s3b_self_tail_loop_jit_compiles_and_matches_interpreter() {
 
     // (a) S3b: the self-tail loop must form a region, NOT stay interpreter_only.
     assert!(
-        cache.get_compiled(&module, &run, 2).is_some(),
+        cache.get_compiled(module.module(), &run, 2).is_some(),
         "S3b: a self-tail-recursive loop must JIT-compile as a native loop"
     );
     assert!(
-        !cache.is_interpreter_only(&module, &run, 2),
+        !cache.is_interpreter_only(module.module(), &run, 2),
         "S3b: the self-tail loop must not be marked interpreter_only"
     );
     // (b) The JIT native-loop result must equal the interpreter (differential).
@@ -2646,7 +2728,7 @@ fn static_append_callext_self_tail_loop_jit_compiles() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("callext_bif_loop");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let run = atom_table.intern("run").expect("intern run");
+    let run = activated_function(&module, "run", 2);
 
     let args = [Term::int(10_000), Term::cons(Term::int(0), Term::nil())];
     let interp = dreamvm_interp::call_function(&module, run.clone(), &args, bif_table.as_ref())
@@ -2668,12 +2750,12 @@ fn static_append_callext_self_tail_loop_jit_compiles() {
     let after = static_bif_callext_lowerings();
 
     assert!(
-        cache.get_compiled(&module, &run, 2).is_some(),
+        cache.get_compiled(module.module(), &run, 2).is_some(),
         "static append call_ext loop must JIT-compile"
     );
     assert!(
         !cache
-            .get_compiled(&module, &run, 2)
+            .get_compiled(module.module(), &run, 2)
             .expect("compiled static append loop")
             .ext_callable,
         "self-tail loops may yield, so they must not be native CallExt targets"
@@ -2726,7 +2808,7 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let run = atom_table.intern("run").expect("intern run");
+    let run = activated_function(&module, "run", 2);
 
     let hook = dreamvm_jit_cranelift::leaf_jit_factory()
         .expect("the Cranelift leaf JIT must be available in its own backend test");
@@ -2796,7 +2878,7 @@ fn assert_arith_leaf_matches_interp(func: &str, a: i64, b: i64) -> Term {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let f = atom_table.intern(func).expect("intern arith function");
+    let f = activated_function(&module, func, 2);
     let args = [Term::int(a), Term::int(b)];
 
     let interp = dreamvm_interp::call_function(&module, f.clone(), &args, bif_table.as_ref())
@@ -2816,7 +2898,7 @@ fn assert_arith_leaf_matches_interp(func: &str, a: i64, b: i64) -> Term {
     .expect("run_or_interpret must compute the arith leaf");
 
     assert!(
-        cache.get_compiled(&module, &f, 2).is_some(),
+        cache.get_compiled(module.module(), &f, 2).is_some(),
         "arith:{func}/2 must JIT-compile so the fixnum fast path is exercised"
     );
     assert_eq!(
@@ -2827,17 +2909,19 @@ fn assert_arith_leaf_matches_interp(func: &str, a: i64, b: i64) -> Term {
 }
 
 fn chain_add_module(
-    atom_table: &AtomTable,
+    _atom_table: &AtomTable,
     plus: dreamvm_term::BifRef,
     n_ops: usize,
-) -> (DreamModule, AtomIndex) {
-    let module_atom = atom_table.intern("leaf_chain_test").expect("intern module");
-    let function_atom = atom_table.intern("chain").expect("intern function");
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    let (image, [module_atom, function_atom]) = portable_atom_image(["leaf_chain_test", "chain"]);
     let mut instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: function_atom.clone(),
+            module: module_atom,
+            function: function_atom,
             arity: 2,
         },
         Instruction::Label { n: 2 },
@@ -2857,15 +2941,18 @@ fn chain_add_module(
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: function_atom.clone(),
+            name: function_atom,
             arity: 2,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let function_atom = activated_atom(&module, function_atom);
     (module, function_atom)
 }
 
@@ -2910,7 +2997,7 @@ fn leaf_lattice_activates_and_flushes_bignum_range_result() {
         "the straight-line arithmetic chain must activate the leaf lattice"
     );
     assert!(
-        cache.get_compiled(&module, &chain, 2).is_some(),
+        cache.get_compiled(module.module(), &chain, 2).is_some(),
         "chain/2 must JIT-compile so the leaf lattice is exercised"
     );
     assert_eq!(
@@ -3012,9 +3099,7 @@ fn tier2_fixnum_guard_miss_deopts_to_interpreter() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("bignum_arith");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let f = atom_table
-        .intern("big_plus_sq")
-        .expect("intern big_plus_sq");
+    let f = activated_function(&module, "big_plus_sq", 2);
     // 3e9^2 = 9e18 and 4e9^2 = 1.6e19, both > i61 max (~1.15e18): each square is a
     // bignum, so both operands of the outer `+` fail the fixnum guard.
     let args = [Term::int(3_000_000_000), Term::int(4_000_000_000)];
@@ -3040,7 +3125,7 @@ fn tier2_fixnum_guard_miss_deopts_to_interpreter() {
     .expect("run_or_interpret must compute big_plus_sq (via deopt under unsafe-jit)");
 
     assert!(
-        cache.get_compiled(&module, &f, 2).is_some(),
+        cache.get_compiled(module.module(), &f, 2).is_some(),
         "big_plus_sq must JIT-compile as a leaf (the fixnum-guard miss deopts at RUNTIME)"
     );
     assert_eq!(
@@ -3064,7 +3149,7 @@ fn tier2_fixnum_is_lt_matches_interpreter() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("dbg_trace_smoke");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let step = atom_table.intern("step").expect("intern step");
+    let step = activated_function(&module, "step", 1);
 
     for n in [5i64, 1, 0, -1, -7, FIXNUM_MAX, FIXNUM_MIN] {
         let args = [Term::int(n)];
@@ -3086,7 +3171,7 @@ fn tier2_fixnum_is_lt_matches_interpreter() {
         .expect("run_or_interpret must compute step/1");
 
         assert!(
-            cache.get_compiled(&module, &step, 1).is_some(),
+            cache.get_compiled(module.module(), &step, 1).is_some(),
             "step/1 must JIT-compile so the is_lt fast path is exercised"
         );
         assert_eq!(
@@ -3108,7 +3193,7 @@ fn tier2_fixnum_is_lt_deopts_on_a_float_operand() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("dbg_trace_smoke");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let step = atom_table.intern("step").expect("intern step");
+    let step = activated_function(&module, "step", 1);
     let args = [Term::float(2.5)];
 
     let interp = dreamvm_interp::call_function(&module, step.clone(), &args, bif_table.as_ref())
@@ -3140,21 +3225,24 @@ fn bool_term(value: bool) -> Term {
 }
 
 fn bif2_cmp_module(
-    atom_table: &AtomTable,
+    _atom_table: &AtomTable,
     bif_table: &BifTable,
     bif_name: &str,
     function_name: &str,
-) -> (DreamModule, AtomIndex) {
-    let module_atom = atom_table.intern("bif2_cmp_test").expect("intern module");
-    let function_atom = atom_table.intern(function_name).expect("intern function");
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    let (image, [module_atom, function_atom]) =
+        portable_atom_image(["bif2_cmp_test", function_name]);
     let bif = bif_table
         .lookup("erlang", bif_name, 2)
         .expect("comparison BIF must be present");
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: function_atom.clone(),
+            module: module_atom,
+            function: function_atom,
             arity: 2,
         },
         Instruction::Label { n: 2 },
@@ -3175,15 +3263,18 @@ fn bif2_cmp_module(
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: function_atom.clone(),
+            name: function_atom,
             arity: 2,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let function_atom = activated_atom(&module, function_atom);
     (module, function_atom)
 }
 
@@ -3231,7 +3322,7 @@ fn tier2_fixnum_bif2_comparisons_return_booleans() {
         .expect("run_or_interpret must compute comparison BIF");
 
         assert!(
-            cache.get_compiled(&module, &f, 2).is_some(),
+            cache.get_compiled(module.module(), &f, 2).is_some(),
             "{function_name}/2 must JIT-compile so the Bif2 comparison fast path is exercised"
         );
         assert_eq!(
@@ -3270,7 +3361,7 @@ fn tier2_fixnum_bif2_comparison_deopts_on_float_operand() {
     .expect("run_or_interpret must compute mixed numeric comparison");
 
     assert!(
-        cache.get_compiled(&module, &f, 2).is_some(),
+        cache.get_compiled(module.module(), &f, 2).is_some(),
         "lt_float/2 must JIT-compile so the runtime specialization miss is exercised"
     );
     assert_eq!(
@@ -3297,7 +3388,7 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let add = atom_table.intern("add").expect("intern add");
+    let add = activated_function(&module, "add", 2);
 
     let hook = dreamvm_jit_cranelift::leaf_jit_factory()
         .expect("the Cranelift leaf JIT must be available in its own backend test");
@@ -3469,7 +3560,7 @@ fn lattice_activates_for_lattice_loop_run() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let run = atom_table.intern("run").expect("intern run");
+    let run = activated_function(&module, "run", 2);
 
     let before = lattice_activations();
     let args = [Term::int(10), Term::int(0)];
@@ -3510,7 +3601,7 @@ fn lattice_activates_for_gc_stress_is_eq_exact_header() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let run = atom_table.intern("run").expect("intern run");
+    let run = activated_function(&module, "run", 2);
 
     let before = lattice_activations();
     let args = [Term::int(10), Term::int(0)];
@@ -3556,7 +3647,7 @@ fn unboxed_lattice_carries_bignum_range_accumulator_across_backedge() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let sum = atom_table.intern("sum").expect("intern sum");
+    let sum = activated_function(&module, "sum", 3);
 
     // 100 iterations adding 1 each; Acc ends at FIXNUM_MAX+50 (beyond i61,
     // within i64). ~500 reductions, no yield.
@@ -3584,7 +3675,7 @@ fn unboxed_lattice_carries_bignum_range_accumulator_across_backedge() {
     .expect("run_or_interpret lattice_loop:sum/3");
 
     assert!(
-        cache.get_compiled(&module, &sum, 3).is_some(),
+        cache.get_compiled(module.module(), &sum, 3).is_some(),
         "the self-tail loop must JIT-compile (the lattice is active)"
     );
     assert_eq!(
@@ -3616,7 +3707,7 @@ fn unboxed_lattice_overflow_deopts_to_bignum() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let sum = atom_table.intern("sum").expect("intern sum");
+    let sum = activated_function(&module, "sum", 3);
 
     // 10 iterations of +FIXNUM_MAX: overflows i64 at iter 8.
     let args = [Term::int(10), Term::int(FIXNUM_MAX), Term::int(FIXNUM_MAX)];
@@ -3661,7 +3752,7 @@ fn unboxed_lattice_deopts_on_non_fixnum_entry() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let sum = atom_table.intern("sum").expect("intern sum");
+    let sum = activated_function(&module, "sum", 3);
 
     // Float Acc: the entry guard checks x[1] is fixnum; a float deopts.
     let args = [Term::int(5), Term::float(2.5), Term::int(1)];
@@ -3704,7 +3795,7 @@ fn unboxed_lattice_yields_then_deopts_on_resume_with_bignum_acc() {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let sum = atom_table.intern("sum").expect("intern sum");
+    let sum = activated_function(&module, "sum", 3);
 
     // Large N (many yield boundaries) + Acc starting at FIXNUM_MAX + Step=1.
     // After iteration 1 Acc exceeds i61; the next yield flushes a bignum; on
@@ -3749,9 +3840,9 @@ fn unboxed_lattice_yields_then_deopts_on_resume_with_bignum_acc() {
 /// that the native lowering is byte-identical.
 #[test]
 fn native_bitwise_ops_match_interpreter_edge_vectors() {
-    let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
-    let module_atom = atom_table.intern("bitwise_leaf").expect("intern module");
+    let (image, [module_atom, band, bor, bxor]) =
+        portable_atom_image(["bitwise_leaf", "b_and", "b_or", "b_xor"]);
 
     // One leaf per op: f(X0, X1) = X0 <op> X1.
     let mut funcs = Vec::new();
@@ -3759,16 +3850,18 @@ fn native_bitwise_ops_match_interpreter_edge_vectors() {
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     let mut label_n = 1u32;
     let mut off = 0usize;
-    for (name, bif_name) in [("b_and", "band"), ("b_or", "bor"), ("b_xor", "bxor")] {
-        let f = atom_table.intern(name).expect("intern fn");
+    for ((_name, bif_name), f) in [("b_and", "band"), ("b_or", "bor"), ("b_xor", "bxor")]
+        .into_iter()
+        .zip([band, bor, bxor])
+    {
         let bif = bif_table
             .lookup("erlang", bif_name, 2)
             .unwrap_or_else(|| panic!("erlang:{bif_name}/2 must exist"));
         label_offsets.insert(Label(label_n), off);
         instrs.push(Instruction::Label { n: label_n });
         instrs.push(Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: f.clone(),
+            module: module_atom,
+            function: f,
             arity: 2,
         });
         let body_label = label_n + 1;
@@ -3791,7 +3884,13 @@ fn native_bitwise_ops_match_interpreter_edge_vectors() {
         off += 5;
         label_n += 2;
     }
-    let module = DreamModule::with_defaults(module_atom, funcs, instrs, label_offsets);
+    let module = activate(DreamModule::with_defaults(
+        image,
+        module_atom,
+        funcs,
+        instrs,
+        label_offsets,
+    ));
 
     // Sign/width edge vectors: small positives, negatives (sign extension),
     // masks, and large near-fixnum-boundary magnitudes.
@@ -3806,7 +3905,7 @@ fn native_bitwise_ops_match_interpreter_edge_vectors() {
         (0, -1),
     ];
     for name in ["b_and", "b_or", "b_xor"] {
-        let f = atom_table.intern(name).expect("intern fn");
+        let f = activated_function(&module, name, 2);
         for (x, y) in vectors {
             let args = [Term::int(x), Term::int(y)];
             let interp =
@@ -3830,7 +3929,7 @@ fn native_bitwise_ops_match_interpreter_edge_vectors() {
                 "{name}({x}, {y}): JIT native bitwise must equal interpreter"
             );
             assert!(
-                cache.get_compiled(&module, &f, 2).is_some(),
+                cache.get_compiled(module.module(), &f, 2).is_some(),
                 "{name}/2 must be JIT-compiled so the native bitwise path is exercised"
             );
         }

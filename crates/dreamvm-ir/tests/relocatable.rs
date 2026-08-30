@@ -734,6 +734,23 @@ fn pinned_beam_roundtrips_deterministically_with_a_portable_atom_image() {
     let decoded = prepared.bind(&bifs).expect("bind fixture BIF references");
 
     assert_eq!(decoded.module_name(), module.module_name());
+    assert_eq!(module.atom(decoded.name), None);
+    assert_eq!(decoded.atom(module.name), None);
+    assert_eq!(
+        module.atom(module.functions.first().unwrap().name),
+        decoded.atom(decoded.functions.first().unwrap().name)
+    );
+    let source_dense = vec![0_u8; module.atom_image.len()];
+    assert!(
+        module
+            .atom_image
+            .project_dense(module.name, &source_dense)
+            .is_some()
+    );
+    assert_eq!(
+        module.atom_image.project_dense(decoded.name, &source_dense),
+        None
+    );
     assert!(
         decoded.literal_image.iter().eq(module.literal_image.iter()),
         "wire decoding preserves term-image content while minting a fresh identity"
@@ -875,7 +892,7 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
         instructions,
         labels,
     );
-    let literal_atom = atom("literal_atom");
+    let literal_atom = indexed(&atom_image, "literal_atom");
     module.imports = vec![(
         indexed(&atom_image, "import_mod"),
         indexed(&atom_image, "import_fun"),

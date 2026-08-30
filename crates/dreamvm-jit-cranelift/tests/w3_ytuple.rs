@@ -22,18 +22,20 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower};
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 
+mod support;
+use support::{activate, activated_atom, activated_function, portable_atom_image};
+
 /// Run `func(args)` through both the interpreter and `run_or_interpret`, assert
 /// the results match, and assert the JIT compiled the function (so the
 /// differential is JIT-vs-interp and W3 admission actually fired).
 fn assert_admits_and_matches(
-    module: &DreamModule,
+    module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     func: &AtomIndex,
     arity: u32,
     args: &[Term],
@@ -58,8 +60,8 @@ fn assert_admits_and_matches(
         "{func:?}/{arity}({args:?}): JIT must equal interpreter"
     );
     assert!(
-        cache.get_compiled(module, func, arity).is_some()
-            && !cache.is_interpreter_only(module, func, arity),
+        cache.get_compiled(module.module(), func, arity).is_some()
+            && !cache.is_interpreter_only(module.module(), func, arity),
         "{func:?}/{arity} must be JIT-compiled (W3 admission): the differential is \
          only meaningful when the JIT side compiled"
     );
@@ -78,15 +80,14 @@ fn pairs(kvs: &[(i64, &str)]) -> Term {
 
 #[test]
 fn w3_ytuple_fixture_shapes_admit_and_match_interpreter() {
-    let atoms = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_ytuple")).expect("parse_beam");
-    let module = lower(&repr, bif.as_ref()).expect("lower");
+    let module = activate(lower(&repr, bif.as_ref()).expect("lower"));
 
-    let firstsum = atoms.intern("firstsum").expect("firstsum");
-    let pairbuild = atoms.intern("pairbuild").expect("pairbuild");
-    let nest = atoms.intern("nest").expect("nest");
-    let keywalk = atoms.intern("keywalk").expect("keywalk");
+    let firstsum = activated_function(&module, "firstsum", 1);
+    let pairbuild = activated_function(&module, "pairbuild", 1);
+    let nest = activated_function(&module, "nest", 1);
+    let keywalk = activated_function(&module, "keywalk", 1);
 
     // firstsum: get_tuple_element Y-src. Sum of the first tuple element.
     let list = pairs(&[(3, "a"), (5, "b"), (7, "c")]);
@@ -140,21 +141,22 @@ fn w3_ytuple_fixture_shapes_admit_and_match_interpreter() {
 ///   Allocate N; <moves that seed the Y frame>; Swap a b; Move ret->X0;
 ///   Deallocate N; Return
 fn swap_module(
-    atoms: &AtomTable,
     name: &str,
     stack: u16,
     seed: &[(Operand, Register)],
     a: Register,
     b: Register,
     ret: Register,
-) -> (DreamModule, AtomIndex) {
-    let module_atom = atoms.intern(name).expect("intern module");
-    let func_atom = atoms.intern("f").expect("intern f");
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    let (image, [module_atom, func_atom]) = portable_atom_image([name, "f"]);
     let mut instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 2,
         },
         Instruction::Label { n: 2 },
@@ -181,26 +183,27 @@ fn swap_module(
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 2,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
-    (module, func_atom)
+    let module = activate(module);
+    let function = activated_atom(&module, func_atom);
+    (module, function)
 }
 
 #[test]
 fn w3_swap_with_y_operands_matches_interpreter() {
-    let atoms = AtomTable::default();
     let bif = BifTable::new();
 
     // X<->Y swap: seed Y0 = X0(A), swap Y0 with X1(B) -> Y0=B; return Y0 (=B).
     let (m, f) = swap_module(
-        &atoms,
         "swap_xy",
         1,
         &[(Operand::Register(Register::X(0)), Register::Y(0))],
@@ -217,13 +220,13 @@ fn w3_swap_with_y_operands_matches_interpreter() {
     assert_eq!(interp, Term::int(22), "X<->Y swap returns B");
     assert_eq!(jit, interp, "JIT X<->Y swap must match interpreter");
     assert!(
-        cache.get_compiled(&m, &f, 2).is_some() && !cache.is_interpreter_only(&m, &f, 2),
+        cache.get_compiled(m.module(), &f, 2).is_some()
+            && !cache.is_interpreter_only(m.module(), &f, 2),
         "swap with a Y operand must be JIT-compiled (W3)"
     );
 
     // Y<->Y swap: seed Y0=A, Y1=B, swap Y0<->Y1 -> Y1=A; return Y1 (=A).
     let (m, f) = swap_module(
-        &atoms,
         "swap_yy",
         2,
         &[
@@ -242,7 +245,8 @@ fn w3_swap_with_y_operands_matches_interpreter() {
     assert_eq!(interp, Term::int(11), "Y<->Y swap returns A");
     assert_eq!(jit, interp, "JIT Y<->Y swap must match interpreter");
     assert!(
-        cache.get_compiled(&m, &f, 2).is_some() && !cache.is_interpreter_only(&m, &f, 2),
+        cache.get_compiled(m.module(), &f, 2).is_some()
+            && !cache.is_interpreter_only(m.module(), &f, 2),
         "Y<->Y swap must be JIT-compiled (W3)"
     );
 }

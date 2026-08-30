@@ -83,7 +83,11 @@ native code.
   decoder, finished-object identity, runtime ABI requirements, complete closed
   definition graph, dense catalog ordinals, rejected BEAM entries, typed
   serialized-material identities and deterministic data symbols, and
-  normalized artifact-local relocations.
+  normalized artifact-local relocations. The material-kind inventory includes
+  pointer-free module-value and module-select coordinate blobs. It classifies
+  their bytes without storing a runtime term, module owner, or executable
+  address; the producing backend owns their payload codec and exact activated
+  binding.
 - `TextArtifactDescriptor` and its private-field value records: canonical
   manifest and separately boxed canonical key bytes, artifact, object, and ABI
   values, dense source-section, definition, material, and relocation ordinals,

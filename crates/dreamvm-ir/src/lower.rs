@@ -4023,8 +4023,7 @@ fn portable_atom_value(
     atom_table: &impl PortableValueLowerer,
     atom: &Atom,
 ) -> Result<ModuleValue, IrError> {
-    atom_table.intern_atom(atom)?;
-    Ok(ModuleValue::Atom(atom.clone()))
+    atom_table.intern_atom(atom).map(ModuleValue::Atom)
 }
 
 fn append_etf_value(

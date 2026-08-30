@@ -1611,8 +1611,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    use dreamvm_atom_table::AtomTable;
+    use dreamvm_ir::PortableModuleAtomImage;
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     use dreamvm_ir::lower;
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
@@ -1621,7 +1620,6 @@ mod tests {
         Fingerprint, RuntimeIdentity, VmNativeTextArtifactLimits, VmNativeTextCapacityLimits,
         VmNativeTextMemoryLimits, VmNativeTextPlanExpectation,
     };
-    use dreamvm_term::AtomIndex;
     use erly_symbols::Atom;
 
     use super::*;
@@ -1670,7 +1668,6 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     fn lowered_fixture_module(name: &str, bif_table: &BifTable) -> Arc<DreamModule> {
-        let atoms = AtomTable::default();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("committed fixture must parse");
         Arc::new(lower(&repr, bif_table).expect("committed fixture must lower"))
@@ -1727,13 +1724,17 @@ mod tests {
     }
 
     fn empty_module(source_identity: BeamSourceIdentity) -> Arc<DreamModule> {
-        let name = AtomIndex::pack(
-            Atom::from_utf8(b"native_store_empty").expect("test atom is valid"),
-            0,
-            0,
+        let name = Atom::from_utf8(b"native_store_empty").expect("test atom is valid");
+        let image = PortableModuleAtomImage::new(vec![name.clone()])
+            .expect("test module atom image is valid");
+        let module_name = image.locus_of(&name).expect("module belongs to its image");
+        let mut module = DreamModule::with_defaults(
+            image,
+            module_name,
+            Vec::new(),
+            Vec::new(),
+            Default::default(),
         );
-        let mut module =
-            DreamModule::with_defaults(name, Vec::new(), Vec::new(), Default::default());
         module.metadata.source_identity = source_identity;
         Arc::new(module)
     }

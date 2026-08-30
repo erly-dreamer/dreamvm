@@ -1003,7 +1003,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
             }
             ModuleValue::Atom(atom) => {
                 self.u8(1);
-                self.atom_name(atom)?;
+                self.atom(*atom)?;
             }
             ModuleValue::Nil => self.u8(2),
             ModuleValue::Image(index) => {
@@ -2587,7 +2587,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
     fn module_value(&mut self) -> Result<ModuleValue, RelocatableCodecError> {
         match self.u8()? {
             0 => Ok(ModuleValue::Small(self.i64()?)),
-            1 => Ok(ModuleValue::Atom(self.atom_value()?)),
+            1 => Ok(ModuleValue::Atom(self.atom()?)),
             2 => Ok(ModuleValue::Nil),
             3 => Ok(ModuleValue::Image(self.module_term_index()?)),
             tag => Err(RelocatableCodecError::UnknownTag {

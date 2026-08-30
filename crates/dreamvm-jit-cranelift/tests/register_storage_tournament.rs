@@ -2,10 +2,11 @@
 
 #![cfg(feature = "register-storage-tournament")]
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{CompilerExecutionIr, DreamModule, Register, StatepointRoots, lower};
 use dreamvm_jit_cranelift::{
@@ -21,7 +22,7 @@ use dreamvm_native_code::{
 use dreamvm_term::{AtomIndex, Term};
 
 struct TournamentFixture {
-    module: DreamModule,
+    module: Arc<dreamvm_code_server::ActivatedExecutionModule>,
     function: AtomIndex,
     bifs: Arc<BifTable>,
     execution: CompilerExecutionIr,
@@ -97,22 +98,28 @@ fn observation_key(module: &DreamModule) -> dreamvm_native_code::PersistentArtif
 }
 
 fn fixture(name: &str, function_name: &str, arity: u32, vm_domain: u64) -> TournamentFixture {
-    let atoms = AtomTable::default();
     let bifs = Arc::new(BifTable::new());
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse fixture BEAM");
     let module = lower(&repr, bifs.as_ref()).expect("lower fixture BEAM");
     let function = module
         .functions
         .iter()
-        .find(|function| function.name.atom().as_str() == function_name && function.arity == arity)
-        .expect("fixture function");
-    let function_atom = function.name.clone();
+        .find(|function| {
+            module
+                .atom(function.name)
+                .is_some_and(|name| name.as_str() == function_name)
+                && function.arity == arity
+        })
+        .expect("fixture function")
+        .clone();
     let execution = module
-        .analyze_function(function)
+        .analyze_function(&function)
         .expect("semantic function facts")
         .compiler_execution_ir();
     let selected = NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry);
     let mut diagnostics = NativeDiagnosticBatch::new(selected, &observation_key(&module));
+    let module = support::activate(module);
+    let function_atom = support::activated_atom(&module, function.name);
     let mut compiler = JitCompiler::new(Arc::clone(&bifs)).expect("JIT compiler");
     let _compiled = compiler
         .compile_function_with_diagnostics(&module, function_atom.clone(), arity, &mut diagnostics)
@@ -120,7 +127,7 @@ fn fixture(name: &str, function_name: &str, arity: u32, vm_domain: u64) -> Tourn
     let current = diagnostics
         .current_native_observation_packet(&module, &execution)
         .expect("current-native packet");
-    let packet = run_register_storage_tournament(&module, &execution, &current, vm_domain)
+    let packet = run_register_storage_tournament(module.module(), &execution, &current, vm_domain)
         .expect("register-storage tournament");
     TournamentFixture {
         module,
@@ -651,7 +658,7 @@ fn vm_domain_zero_is_rejected_before_shadow_storage_runs() {
     let observed = fixture("register_storage_pressure", "over8", 9, 1);
     assert!(
         run_register_storage_tournament(
-            &observed.module,
+            observed.module.module(),
             &observed.execution,
             &observed.current,
             0,

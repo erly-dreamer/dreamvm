@@ -53,15 +53,27 @@ use dreamvm_interp::map_update_observation::{
     MapUpdateBackend, MapUpdateOperation, MapUpdateSource, reset_map_update_observation,
     take_map_update_observation,
 };
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, ModuleValue, Operand, Register};
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_jit_cranelift::lattice_activations;
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
 use dreamvm_term::Term;
 
+mod support;
+use support::{
+    activate, activated_atom, activated_named_atom, portable_atom_image,
+    portable_atom_image_from_indices,
+};
+
 macro_rules! lit {
     ($term:expr) => {
-        Operand::Literal(Box::new(inline_module_value(&$term)))
+        Operand::Literal(Box::new(crate::inline_module_value(&$term)))
+    };
+}
+
+macro_rules! portable_atoms {
+    ($image:ident; $($atom:ident),+ $(,)?) => {
+        let ($image, [$($atom),+]) = portable_atom_image_from_indices([$(&$atom),+]);
     };
 }
 
@@ -69,9 +81,22 @@ macro_rules! lit {
 fn inline_module_value(term: &Term) -> dreamvm_ir::ModuleValue {
     match term.view() {
         dreamvm_term::ReprView::Int(value) => dreamvm_ir::ModuleValue::Small(value),
-        dreamvm_term::ReprView::Atom(index) => dreamvm_ir::ModuleValue::Atom(index.atom().clone()),
         dreamvm_term::ReprView::Nil => dreamvm_ir::ModuleValue::Nil,
-        _ => panic!("a constructed IR literal must be a fixnum, an atom, or nil"),
+        _ => panic!("a scalar constructed IR literal must be a fixnum or nil"),
+    }
+}
+
+fn inline_module_value_with_image(
+    image: &dreamvm_ir::PortableModuleAtomImage,
+    term: &Term,
+) -> dreamvm_ir::ModuleValue {
+    match term.view() {
+        dreamvm_term::ReprView::Atom(index) => dreamvm_ir::ModuleValue::Atom(
+            image
+                .locus_of(index.atom())
+                .expect("literal atom belongs to the constructed module image"),
+        ),
+        _ => inline_module_value(term),
     }
 }
 
@@ -86,7 +111,7 @@ fn inline_module_value(term: &Term) -> dreamvm_ir::ModuleValue {
 /// BEAM convention). Returns the (identical) result so callers can additionally
 /// assert on the concrete value.
 fn assert_jit_matches_interp(
-    module: &DreamModule,
+    module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     func: dreamvm_term::AtomIndex,
     arity: u32,
     args: &[Term],
@@ -115,12 +140,12 @@ fn assert_jit_matches_interp(
     // back to the interpreter and the test would degrade to interp-vs-interp,
     // passing while the JIT codegen was broken.
     assert!(
-        cache.get_compiled(module, &func, arity).is_some(),
+        cache.get_compiled(module.module(), &func, arity).is_some(),
         "function must be JIT-compiled (not interpreter-only): the equivalence \
          check is only meaningful when the JIT side actually compiled"
     );
     assert!(
-        !cache.is_interpreter_only(module, &func, arity),
+        !cache.is_interpreter_only(module.module(), &func, arity),
         "function must not be marked interpreter-only"
     );
 
@@ -143,34 +168,74 @@ fn assert_jit_matches_interp(
 /// The `test` closure receives the fail label (L4) and returns the test
 /// instruction.
 fn branch_module(
-    atom_table: &AtomTable,
+    _atom_table: &AtomTable,
     module_name: &str,
     func_name: &str,
     arity: u32,
     pass_val: Term,
     fail_val: Term,
-    test: impl Fn(Label) -> Instruction,
-) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_atom = atom_table.intern(module_name).expect("intern module");
-    let func_atom = atom_table.intern(func_name).expect("intern func");
+    test: impl Fn(&dreamvm_ir::PortableModuleAtomImage, Label) -> Instruction,
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    dreamvm_term::AtomIndex,
+) {
+    let (module, func_atom) =
+        branch_module_raw(module_name, func_name, arity, pass_val, fail_val, &[], test);
+    let module = activate(module);
+    let function = activated_atom(&module, func_atom);
+    (module, function)
+}
+
+fn branch_module_raw(
+    module_name: &str,
+    func_name: &str,
+    arity: u32,
+    pass_val: Term,
+    fail_val: Term,
+    test_atoms: &[dreamvm_term::AtomIndex],
+    test: impl Fn(&dreamvm_ir::PortableModuleAtomImage, Label) -> Instruction,
+) -> (DreamModule, dreamvm_ir::ModuleAtomIndex) {
+    let module_identity: erly_symbols::Atom = module_name.parse().expect("valid module atom");
+    let function_identity: erly_symbols::Atom = func_name.parse().expect("valid function atom");
+    let mut identities = vec![module_identity.clone(), function_identity.clone()];
+    for term in [&pass_val, &fail_val] {
+        if let dreamvm_term::ReprView::Atom(index) = term.view()
+            && !identities.contains(index.atom())
+        {
+            identities.push(index.atom().clone());
+        }
+    }
+    for atom in test_atoms {
+        if !identities.contains(atom.atom()) {
+            identities.push(atom.atom().clone());
+        }
+    }
+    let image = dreamvm_ir::PortableModuleAtomImage::deduplicated(identities)
+        .expect("constructed module atom image");
+    let module_atom = image
+        .locus_of(&module_identity)
+        .expect("module belongs to its image");
+    let func_atom = image
+        .locus_of(&function_identity)
+        .expect("function belongs to its image");
 
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity,
         },
         Instruction::Label { n: 2 },
-        test(Label(4)),
+        test(&image, Label(4)),
         Instruction::Move {
-            src: lit!(pass_val),
+            src: Operand::Literal(Box::new(inline_module_value_with_image(&image, &pass_val))),
             dst: Register::X(0),
         },
         Instruction::Return,
         Instruction::Label { n: 4 },
         Instruction::Move {
-            src: lit!(fail_val),
+            src: Operand::Literal(Box::new(inline_module_value_with_image(&image, &fail_val))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -182,9 +247,10 @@ fn branch_module(
     label_offsets.insert(Label(4), 6);
 
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity,
             entry: Label(2),
         }],
@@ -214,7 +280,7 @@ fn is_eq_exact_equivalence() {
         2,
         Term::int(1), // pass: equal
         Term::int(0), // fail: not equal
-        |fail| Instruction::IsEqExact {
+        |_, fail| Instruction::IsEqExact {
             fail,
             a: Operand::Register(Register::X(0)),
             b: Operand::Register(Register::X(1)),
@@ -262,7 +328,7 @@ fn is_ge_equivalence() {
         2,
         Term::int(1),
         Term::int(0),
-        |fail| Instruction::IsGe {
+        |_, fail| Instruction::IsGe {
             fail,
             a: Operand::Register(Register::X(0)),
             b: Operand::Register(Register::X(1)),
@@ -297,7 +363,7 @@ fn is_lt_equivalence() {
         2,
         Term::int(1),
         Term::int(0),
-        |fail| Instruction::IsLt {
+        |_, fail| Instruction::IsLt {
             fail,
             a: Operand::Register(Register::X(0)),
             b: Operand::Register(Register::X(1)),
@@ -332,7 +398,7 @@ fn is_integer_equivalence() {
         1,
         Term::int(1),
         Term::int(0),
-        |fail| Instruction::IsInteger {
+        |_, fail| Instruction::IsInteger {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -363,16 +429,15 @@ fn is_integer_equivalence() {
 fn is_integer_proven_fact_elides_and_matches_interp() {
     use dreamvm_ir::{FactBound, OperandRole, OperandTypeFact, TypeFactKind};
 
-    let table = AtomTable::default();
     let bif = BifTable::new();
-    let (mut module, func) = branch_module(
-        &table,
+    let (mut module, func) = branch_module_raw(
         "isint_fact_mod",
         "isint_fact_fn",
         1,
         Term::int(1),
         Term::int(0),
-        |fail| Instruction::IsInteger {
+        &[],
+        |_, fail| Instruction::IsInteger {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -394,6 +459,8 @@ fn is_integer_proven_fact_elides_and_matches_interp() {
             high: FactBound::Finite(255),
         },
     );
+    let module = activate(module);
+    let func = activated_atom(&module, func);
 
     // Truthful fact (integer arg): the elided test must still take the pass path
     // and equal the interpreter, which ignores facts and runs the real guard.
@@ -421,7 +488,7 @@ fn is_atom_equivalence() {
         1,
         Term::int(1),
         Term::int(0),
-        |fail| Instruction::IsAtom {
+        |_, fail| Instruction::IsAtom {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -448,17 +515,15 @@ fn is_atom_equivalence() {
 /// which the interpreter never does -- so the differential catches it.
 #[test]
 fn swap_equivalence() {
-    let table = AtomTable::default();
     let bif = BifTable::new();
-    let module_atom = table.intern("swap_mod").expect("intern module");
-    let func_atom = table.intern("swap_fn").expect("intern func");
+    let (image, [module_atom, func_atom]) = portable_atom_image(["swap_mod", "swap_fn"]);
 
     // L1 FuncInfo L2 Swap{X0,X1} Return  (returns X0, which is the old X1).
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 2,
         },
         Instruction::Label { n: 2 },
@@ -472,15 +537,18 @@ fn swap_equivalence() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 2,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     // X0=11, X1=22 -> after swap X0=22 -> return 22.
     let r = assert_jit_matches_interp(&module, func_atom, 2, &[Term::int(11), Term::int(22)], &bif);
@@ -506,16 +574,14 @@ fn swap_equivalence() {
 ///   L4 Move Lit(0) -> X0; Return        (either failed)
 #[test]
 fn chained_is_integer_then_is_ge_equivalence() {
-    let table = AtomTable::default();
     let bif = BifTable::new();
-    let module_atom = table.intern("chain_mod").expect("intern module");
-    let func_atom = table.intern("chain_fn").expect("intern func");
+    let (image, [module_atom, func_atom]) = portable_atom_image(["chain_mod", "chain_fn"]);
 
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -545,15 +611,18 @@ fn chained_is_integer_then_is_ge_equivalence() {
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(4), 7);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     // 15 is an integer >= 10 -> 1.
     let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, &[Term::int(15)], &bif);
@@ -610,7 +679,7 @@ fn assert_type_test(
     bif: &BifTable,
     module_name: &str,
     func_name: &str,
-    make: impl Fn(Label) -> Instruction,
+    make: impl Fn(&dreamvm_ir::PortableModuleAtomImage, Label) -> Instruction,
     cases: &[(Term, bool)],
 ) {
     let (module, func) = branch_module(
@@ -645,7 +714,7 @@ fn is_pid_equivalence() {
         &bif,
         "ispid_mod",
         "ispid_fn",
-        |fail| Instruction::IsPid {
+        |_, fail| Instruction::IsPid {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -667,7 +736,7 @@ fn is_nil_equivalence() {
         &bif,
         "isnil_mod",
         "isnil_fn",
-        |fail| Instruction::IsNil {
+        |_, fail| Instruction::IsNil {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -689,7 +758,7 @@ fn is_list_equivalence() {
         &bif,
         "islist_mod",
         "islist_fn",
-        |fail| Instruction::IsList {
+        |_, fail| Instruction::IsList {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -712,7 +781,7 @@ fn is_nonempty_list_equivalence() {
         &bif,
         "isnel_mod",
         "isnel_fn",
-        |fail| Instruction::IsNonemptyList {
+        |_, fail| Instruction::IsNonemptyList {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -733,7 +802,7 @@ fn is_tuple_equivalence() {
         &bif,
         "istuple_mod",
         "istuple_fn",
-        |fail| Instruction::IsTuple {
+        |_, fail| Instruction::IsTuple {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -756,7 +825,7 @@ fn is_map_equivalence() {
         &bif,
         "ismap_mod",
         "ismap_fn",
-        |fail| Instruction::IsMap {
+        |_, fail| Instruction::IsMap {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -778,7 +847,7 @@ fn is_float_equivalence() {
         &bif,
         "isfloat_mod",
         "isfloat_fn",
-        |fail| Instruction::IsFloat {
+        |_, fail| Instruction::IsFloat {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -799,7 +868,7 @@ fn is_number_equivalence() {
         &bif,
         "isnum_mod",
         "isnum_fn",
-        |fail| Instruction::IsNumber {
+        |_, fail| Instruction::IsNumber {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -821,7 +890,7 @@ fn is_binary_equivalence() {
         &bif,
         "isbin_mod",
         "isbin_fn",
-        |fail| Instruction::IsBinary {
+        |_, fail| Instruction::IsBinary {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -883,7 +952,7 @@ fn is_reference_equivalence() {
         &bif,
         "isref_mod",
         "isref_fn",
-        |fail| Instruction::IsReference {
+        |_, fail| Instruction::IsReference {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -905,7 +974,7 @@ fn is_port_equivalence() {
         &bif,
         "isport_mod",
         "isport_fn",
-        |fail| Instruction::IsPort {
+        |_, fail| Instruction::IsPort {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -927,7 +996,7 @@ fn is_function_equivalence() {
         &bif,
         "isfun_mod",
         "isfun_fn",
-        |fail| Instruction::IsFunction {
+        |_, fail| Instruction::IsFunction {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -952,7 +1021,7 @@ fn is_function2_equivalence() {
         &bif,
         "isfun2_mod",
         "isfun2_fn",
-        |fail| Instruction::IsFunction2 {
+        |_, fail| Instruction::IsFunction2 {
             fail,
             src: Operand::Register(Register::X(0)),
             arity: lit!(Term::int(1)),
@@ -978,7 +1047,7 @@ fn test_arity_equivalence() {
         &bif,
         "testarity_mod",
         "testarity_fn",
-        |fail| Instruction::TestArity {
+        |_, fail| Instruction::TestArity {
             fail,
             src: Operand::Register(Register::X(0)),
             arity: 2,
@@ -1001,15 +1070,13 @@ fn select_tuple_arity_equivalence() {
     // A multi-way branch on a tuple's arity. cases = [(2 -> L4), (3 -> L6)],
     // default L8; each target returns a distinct value so a mis-routed branch
     // surfaces as an inequality. {1,2} -> 2, {1,2,3} -> 3, {1} / non-tuple -> 0.
-    let table = AtomTable::default();
     let bif = BifTable::new();
-    let module_atom = table.intern("seltup_mod").expect("intern module");
-    let func_atom = table.intern("seltup_fn").expect("intern func");
+    let (image, [module_atom, func_atom]) = portable_atom_image(["seltup_mod", "seltup_fn"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -1044,15 +1111,18 @@ fn select_tuple_arity_equivalence() {
     label_offsets.insert(Label(6), 7);
     label_offsets.insert(Label(8), 10);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     for (arg, want) in [
         (Term::tuple(vec![Term::int(1), Term::int(2)]), 2),
@@ -1084,18 +1154,20 @@ fn select_tuple_arity_equivalence() {
 
 /// Build a single-data-op module: `L1 FuncInfo L2 <op> Return`. `op` writes X0.
 fn data_read_module(
-    table: &AtomTable,
+    _table: &AtomTable,
     module_name: &str,
     func_name: &str,
     op: Instruction,
-) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_atom = table.intern(module_name).expect("intern module");
-    let func_atom = table.intern(func_name).expect("intern func");
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    dreamvm_term::AtomIndex,
+) {
+    let (image, [module_atom, func_atom]) = portable_atom_image([module_name, func_name]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -1106,16 +1178,77 @@ fn data_read_module(
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
-    (module, func_atom)
+    let module = activate(module);
+    let function = activated_atom(&module, func_atom);
+    (module, function)
+}
+
+fn data_read_module_with_atoms<const N: usize>(
+    module_name: &str,
+    func_name: &str,
+    operand_atoms: [&str; N],
+    op: impl FnOnce(&[dreamvm_ir::ModuleAtomIndex; N]) -> Instruction,
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    dreamvm_term::AtomIndex,
+) {
+    let module_identity: erly_symbols::Atom = module_name.parse().expect("valid module atom");
+    let function_identity: erly_symbols::Atom = func_name.parse().expect("valid function atom");
+    let operand_identities = operand_atoms.map(|name| {
+        name.parse::<erly_symbols::Atom>()
+            .expect("valid operand atom")
+    });
+    let image = dreamvm_ir::PortableModuleAtomImage::deduplicated(
+        [module_identity.clone(), function_identity.clone()]
+            .into_iter()
+            .chain(operand_identities.iter().cloned()),
+    )
+    .expect("data-read portable atom image");
+    let module_atom = image.locus_of(&module_identity).expect("module locus");
+    let func_atom = image.locus_of(&function_identity).expect("function locus");
+    let operand_loci = operand_identities.map(|atom| {
+        image
+            .locus_of(&atom)
+            .expect("operand belongs to portable image")
+    });
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom,
+            function: func_atom,
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        op(&operand_loci),
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    let module = DreamModule::with_defaults(
+        image,
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom,
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+    let module = activate(module);
+    let function = activated_atom(&module, func_atom);
+    (module, function)
 }
 
 #[test]
@@ -1214,15 +1347,13 @@ fn put_list_equivalence() {
     // S1b: allocate a cons. X0 = [X0 | X1]. The JIT-allocated cons must equal the
     // interpreter's, proving the allocating shim builds the right cell (DREAM's
     // GC is slot-boundary, so this allocation is identical to the interpreter's).
-    let table = AtomTable::default();
     let bif = BifTable::new();
-    let module_atom = table.intern("pl_mod").expect("intern module");
-    let func_atom = table.intern("pl_fn").expect("intern func");
+    let (image, [module_atom, func_atom]) = portable_atom_image(["pl_mod", "pl_fn"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 2,
         },
         Instruction::Label { n: 2 },
@@ -1237,15 +1368,18 @@ fn put_list_equivalence() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 2,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
     let args = [Term::int(7), Term::int(8)];
     let r = assert_jit_matches_interp(&module, func_atom, 2, &args, &bif);
     assert_eq!(
@@ -1260,15 +1394,13 @@ fn put_tuple_equivalence() {
     // S1b: allocate a tuple {X0, X1, 99}. X0 is BOTH a source element and the
     // dst, so the shim must decode all elements BEFORE overwriting dst (matching
     // the interpreter). The JIT-built tuple must equal the interpreter's.
-    let table = AtomTable::default();
     let bif = BifTable::new();
-    let module_atom = table.intern("pt_mod").expect("intern module");
-    let func_atom = table.intern("pt_fn").expect("intern func");
+    let (image, [module_atom, func_atom]) = portable_atom_image(["pt_mod", "pt_fn"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 2,
         },
         Instruction::Label { n: 2 },
@@ -1286,15 +1418,18 @@ fn put_tuple_equivalence() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 2,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
     let args = [Term::int(7), Term::int(8)];
     let r = assert_jit_matches_interp(&module, func_atom, 2, &args, &bif);
     assert_eq!(
@@ -1313,35 +1448,50 @@ fn is_tagged_tuple_equivalence() {
     let tag = table.intern("rec").expect("intern tag");
     let other = table.intern("other").expect("intern other");
     let rec = |n: i64| Term::tuple(vec![Term::atom_indexed(tag.clone()), Term::int(n)]);
-    assert_type_test(
-        &table,
-        &bif,
+    let (module, function) = branch_module_raw(
         "itt_mod",
         "itt_fn",
-        |fail| Instruction::IsTaggedTuple {
+        1,
+        Term::int(1),
+        Term::int(0),
+        std::slice::from_ref(&tag),
+        |image, fail| Instruction::IsTaggedTuple {
             fail,
             src: Operand::Register(Register::X(0)),
             arity: 2,
-            tag: tag.clone(),
+            tag: image
+                .locus_of(tag.atom())
+                .expect("record tag belongs to the portable image"),
         },
-        &[
-            (rec(5), true), // {rec, 5} -- arity 2, tag rec
-            (
-                Term::tuple(vec![Term::atom_indexed(other.clone()), Term::int(5)]),
-                false,
-            ), // wrong tag
-            (
-                Term::tuple(vec![
-                    Term::atom_indexed(tag.clone()),
-                    Term::int(5),
-                    Term::int(6),
-                ]),
-                false,
-            ), // wrong arity
-            (Term::int(7), false), // non-tuple
-            (atom_term(&table, "rec"), false), // a bare atom, not a tuple
-        ],
     );
+    let module = activate(module);
+    let function = activated_atom(&module, function);
+    for (arg, expected) in [
+        (rec(5), true), // {rec, 5}, arity 2, tag rec
+        (
+            Term::tuple(vec![Term::atom_indexed(other.clone()), Term::int(5)]),
+            false,
+        ), // wrong tag
+        (
+            Term::tuple(vec![
+                Term::atom_indexed(tag.clone()),
+                Term::int(5),
+                Term::int(6),
+            ]),
+            false,
+        ), // wrong arity
+        (Term::int(7), false), // non-tuple
+        (atom_term(&table, "rec"), false), // a bare atom, not a tuple
+    ] {
+        let actual = assert_jit_matches_interp(
+            &module,
+            function.clone(),
+            1,
+            std::slice::from_ref(&arg),
+            &bif,
+        );
+        assert_eq!(actual, Term::int(i64::from(expected)));
+    }
 }
 
 #[test]
@@ -1350,17 +1500,14 @@ fn get_map_elements_equivalence() {
     // values, then return X1 (key a's value). On any miss / non-map -> branch to
     // fail -> return 0. Covers BOTH map reps: a small `Map` and a large
     // `HamtMap` (>32 entries).
-    let table = AtomTable::default();
     let bif = BifTable::new();
-    let key_a = Term::atom_indexed(table.intern("a").expect("a"));
-    let key_b = Term::atom_indexed(table.intern("b").expect("b"));
-    let module_atom = table.intern("gme_mod").expect("intern module");
-    let func_atom = table.intern("gme_fn").expect("intern func");
+    let (image, [module_atom, func_atom, key_a_locus, key_b_locus]) =
+        portable_atom_image(["gme_mod", "gme_fn", "a", "b"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -1368,8 +1515,14 @@ fn get_map_elements_equivalence() {
             fail: Label(4),
             src: Operand::Register(Register::X(0)),
             pairs: vec![
-                (lit!(key_a.clone()), Register::X(1)),
-                (lit!(key_b.clone()), Register::X(2)),
+                (
+                    Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(key_a_locus))),
+                    Register::X(1),
+                ),
+                (
+                    Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(key_b_locus))),
+                    Register::X(2),
+                ),
             ],
         },
         Instruction::Move {
@@ -1389,15 +1542,20 @@ fn get_map_elements_equivalence() {
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(4), 6);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
+    let key_a = Term::atom_indexed(activated_atom(&module, key_a_locus));
+    let key_b = Term::atom_indexed(activated_atom(&module, key_b_locus));
 
     // Small map, all keys present -> returns key a's value (10).
     let full = Term::map_from_pairs(vec![
@@ -1453,23 +1611,44 @@ fn get_map_elements_equivalence() {
 }
 
 /// Build a single-`put_map_*` module: `X0 = put_map_*(X0, pairs)`, then return X0.
-fn put_map_module(
-    table: &AtomTable,
+fn put_map_module<const N: usize>(
     module_name: &str,
     func_name: &str,
-    op: Instruction,
-) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_atom = table.intern(module_name).expect("intern module");
-    let func_atom = table.intern(func_name).expect("intern func");
+    operand_atoms: [&str; N],
+    op: impl FnOnce(&[dreamvm_ir::ModuleAtomIndex; N]) -> Instruction,
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    dreamvm_term::AtomIndex,
+    [dreamvm_term::AtomIndex; N],
+) {
+    let module_identity: erly_symbols::Atom = module_name.parse().expect("valid module atom");
+    let function_identity: erly_symbols::Atom = func_name.parse().expect("valid function atom");
+    let operand_identities = operand_atoms.map(|name| {
+        name.parse::<erly_symbols::Atom>()
+            .expect("valid operand atom")
+    });
+    let image = dreamvm_ir::PortableModuleAtomImage::deduplicated(
+        [module_identity.clone(), function_identity.clone()]
+            .into_iter()
+            .chain(operand_identities.iter().cloned()),
+    )
+    .expect("put-map portable atom image");
+    let module_atom = image.locus_of(&module_identity).expect("module locus");
+    let func_atom = image.locus_of(&function_identity).expect("function locus");
+    let operand_loci = operand_identities.map(|atom| {
+        image
+            .locus_of(&atom)
+            .expect("operand belongs to portable image")
+    });
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
-        op,
+        op(&operand_loci),
         Instruction::Return,
         Instruction::Label { n: 4 }, // the fail target (unreached for small maps)
         Instruction::Move {
@@ -1483,16 +1662,20 @@ fn put_map_module(
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(4), 5);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
-    (module, func_atom)
+    let module = activate(module);
+    let function = activated_atom(&module, func_atom);
+    let operands = operand_loci.map(|locus| activated_atom(&module, locus));
+    (module, function, operands)
 }
 
 #[test]
@@ -1501,26 +1684,29 @@ fn put_map_assoc_equivalence() {
     reset_map_update_observation();
     // Small-map assoc: {a:1, b:2} #{a => 10, c => 30} -> {a:10, b:2, c:30}. The
     // JIT-built map must equal the interpreter's (the small-Map sorted-Vec merge).
-    let table = AtomTable::default();
     let bif = BifTable::new();
-    let key_a = Term::atom_indexed(table.intern("a").expect("a"));
-    let key_b = Term::atom_indexed(table.intern("b").expect("b"));
-    let key_c = Term::atom_indexed(table.intern("c").expect("c"));
-    let (module, func) = put_map_module(
-        &table,
-        "pma_mod",
-        "pma_fn",
-        Instruction::PutMapAssoc {
-            fail: Label(4),
-            live: 1,
-            src: Operand::Register(Register::X(0)),
-            dst: Register::X(0),
-            pairs: vec![
-                (lit!(key_a.clone()), lit!(Term::int(10))),
-                (lit!(key_c.clone()), lit!(Term::int(30))),
-            ],
-        },
-    );
+    let (module, func, [key_a, key_b, key_c]) =
+        put_map_module("pma_mod", "pma_fn", ["a", "b", "c"], |[key_a, _, key_c]| {
+            Instruction::PutMapAssoc {
+                fail: Label(4),
+                live: 1,
+                src: Operand::Register(Register::X(0)),
+                dst: Register::X(0),
+                pairs: vec![
+                    (
+                        Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(*key_a))),
+                        lit!(Term::int(10)),
+                    ),
+                    (
+                        Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(*key_c))),
+                        lit!(Term::int(30)),
+                    ),
+                ],
+            }
+        });
+    let key_a = Term::atom_indexed(key_a);
+    let key_b = Term::atom_indexed(key_b);
+    let key_c = Term::atom_indexed(key_c);
     let src = Term::map_from_pairs(vec![
         (key_a.clone(), Term::int(1)),
         (key_b.clone(), Term::int(2)),
@@ -1559,25 +1745,28 @@ fn put_map_exact_equivalence() {
     reset_map_update_observation();
     // Small-map exact: {a:1, b:2} #{a := 10, b := 20} (both keys exist) ->
     // {a:10, b:20}. The JIT-built map must equal the interpreter's.
-    let table = AtomTable::default();
     let bif = BifTable::new();
-    let key_a = Term::atom_indexed(table.intern("a").expect("a"));
-    let key_b = Term::atom_indexed(table.intern("b").expect("b"));
-    let (module, func) = put_map_module(
-        &table,
-        "pme_mod",
-        "pme_fn",
-        Instruction::PutMapExact {
-            fail: Label(4),
-            live: 1,
-            src: Operand::Register(Register::X(0)),
-            dst: Register::X(0),
-            pairs: vec![
-                (lit!(key_a.clone()), lit!(Term::int(10))),
-                (lit!(key_b.clone()), lit!(Term::int(20))),
-            ],
-        },
-    );
+    let (module, func, [key_a, key_b]) =
+        put_map_module("pme_mod", "pme_fn", ["a", "b"], |[key_a, key_b]| {
+            Instruction::PutMapExact {
+                fail: Label(4),
+                live: 1,
+                src: Operand::Register(Register::X(0)),
+                dst: Register::X(0),
+                pairs: vec![
+                    (
+                        Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(*key_a))),
+                        lit!(Term::int(10)),
+                    ),
+                    (
+                        Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(*key_b))),
+                        lit!(Term::int(20)),
+                    ),
+                ],
+            }
+        });
+    let key_a = Term::atom_indexed(key_a);
+    let key_b = Term::atom_indexed(key_b);
     let src = Term::map_from_pairs(vec![
         (key_a.clone(), Term::int(1)),
         (key_b.clone(), Term::int(2)),
@@ -1625,21 +1814,28 @@ fn has_map_fields_equivalence() {
     // non-map -> fail (0). JIT == interp.
     let table = AtomTable::default();
     let bif = BifTable::new();
-    let key_a = Term::atom_indexed(table.intern("a").expect("a"));
-    let key_b = Term::atom_indexed(table.intern("b").expect("b"));
-    let (module, func) = branch_module(
-        &table,
+    let key_a_atom = table.intern("a").expect("a");
+    let key_b_atom = table.intern("b").expect("b");
+    let key_a = Term::atom_indexed(key_a_atom.clone());
+    let key_b = Term::atom_indexed(key_b_atom.clone());
+    let (module, func) = branch_module_raw(
         "hmf_mod",
         "hmf_fn",
         1,
         Term::int(1),
         Term::int(0),
-        |fail| Instruction::HasMapFields {
+        &[key_a_atom, key_b_atom],
+        |image, fail| Instruction::HasMapFields {
             fail,
             src: Operand::Register(Register::X(0)),
-            keys: vec![lit!(key_a.clone()), lit!(key_b.clone())],
+            keys: vec![
+                Operand::Literal(Box::new(inline_module_value_with_image(image, &key_a))),
+                Operand::Literal(Box::new(inline_module_value_with_image(image, &key_b))),
+            ],
         },
     );
+    let module = activate(module);
+    let func = activated_atom(&module, func);
     let both = Term::map_from_pairs(vec![
         (key_a.clone(), Term::int(1)),
         (key_b.clone(), Term::int(2)),
@@ -1671,7 +1867,7 @@ fn is_boolean_equivalence() {
         &bif,
         "isbool_mod",
         "isbool_fn",
-        |fail| Instruction::IsBoolean {
+        |_, fail| Instruction::IsBoolean {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -1696,7 +1892,7 @@ fn is_bitstring_equivalence() {
         &bif,
         "isbitstr_mod",
         "isbitstr_fn",
-        |fail| Instruction::IsBitstring {
+        |_, fail| Instruction::IsBitstring {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -1716,10 +1912,8 @@ fn is_bitstring_equivalence() {
 /// guard sequences appear.
 #[test]
 fn chained_is_list_then_is_nonempty_list_equivalence() {
-    let table = AtomTable::default();
     let bif = BifTable::new();
-    let module_atom = table.intern("chain2_mod").expect("intern module");
-    let func_atom = table.intern("chain2_fn").expect("intern func");
+    let (image, [module_atom, func_atom]) = portable_atom_image(["chain2_mod", "chain2_fn"]);
 
     // L2: is_list X0 (fail -> L4); is_nonempty_list X0 (fail -> L4);
     //     Move 1 -> X0; Return
@@ -1727,8 +1921,8 @@ fn chained_is_list_then_is_nonempty_list_equivalence() {
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -1757,15 +1951,18 @@ fn chained_is_list_then_is_nonempty_list_equivalence() {
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(4), 7);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     // Non-empty list passes both -> 1.
     let r = assert_jit_matches_interp(
@@ -1817,7 +2014,7 @@ fn record_read_and_put_record_both_compile() {
         1,
         Term::int(1),
         Term::int(0),
-        |fail| Instruction::IsAnyNativeRecord {
+        |_, fail| Instruction::IsAnyNativeRecord {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -1840,23 +2037,26 @@ fn record_read_and_put_record_both_compile() {
     // is GC-safe (slot-boundary collector, same as `put_tuple`) and reuses the
     // interpreter's construction core. Compile-only check here (the value
     // equivalence is proven by the dedicated tests below).
-    let module_atom = table.intern("recput_mod").expect("intern module");
-    let func_atom = table.intern("recput_fn").expect("intern func");
+    let (image, [module_atom, func_atom, point_atom, x_atom]) =
+        portable_atom_image(["recput_mod", "recput_fn", "point", "x"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 0,
         },
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
             live: 0,
-            id: lit!(atom_term(&table, "point")),
+            id: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(point_atom))),
             src: lit!(Term::nil()),
             dst: Register::X(0),
-            updates: vec![(lit!(atom_term(&table, "x")), lit!(Term::int(1)))],
+            updates: vec![(
+                Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(x_atom))),
+                lit!(Term::int(1)),
+            )],
         },
         Instruction::Return,
     ];
@@ -1864,15 +2064,18 @@ fn record_read_and_put_record_both_compile() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let put_module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 0,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let put_module = activate(put_module);
+    let func_atom = activated_atom(&put_module, func_atom);
     let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
     let compiled = compiler.compile_function(&put_module, func_atom, 0);
     assert!(
@@ -1882,25 +2085,25 @@ fn record_read_and_put_record_both_compile() {
 
     // A Y-register operand still deopts the construction (the shim is X-reg /
     // literal only): the pre-scan keeps such a function interpreter-only.
-    let ymod_atom = table.intern("recputy_mod").expect("intern module");
-    let yfn_atom = table.intern("recputy_fn").expect("intern func");
+    let (yimage, [ymod_atom, yfn_atom, point_atom, x_atom]) =
+        portable_atom_image(["recputy_mod", "recputy_fn", "point", "x"]);
     let yinstrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: ymod_atom.clone(),
-            function: yfn_atom.clone(),
+            module: ymod_atom,
+            function: yfn_atom,
             arity: 0,
         },
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
             live: 0,
-            id: lit!(atom_term(&table, "point")),
+            id: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(point_atom))),
             src: lit!(Term::nil()),
             dst: Register::X(0),
             // A Y-register value operand -> deopt.
             updates: vec![(
-                lit!(atom_term(&table, "x")),
+                Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(x_atom))),
                 Operand::Register(Register::Y(0)),
             )],
         },
@@ -1910,15 +2113,18 @@ fn record_read_and_put_record_both_compile() {
     ylabels.insert(Label(1), 0);
     ylabels.insert(Label(2), 2);
     let ymodule = DreamModule::with_defaults(
+        yimage,
         ymod_atom,
         vec![FunctionIr {
-            name: yfn_atom.clone(),
+            name: yfn_atom,
             arity: 0,
             entry: Label(2),
         }],
         yinstrs,
         ylabels,
     );
+    let ymodule = activate(ymodule);
+    let yfn_atom = activated_atom(&ymodule, yfn_atom);
     let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
     let yerr = compiler.compile_function(&ymodule, yfn_atom, 0);
     assert!(
@@ -1938,7 +2144,6 @@ fn record_read_and_put_record_both_compile() {
 #[cfg(feature = "unsafe-jit")]
 #[test]
 fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
-    let table = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     // The factory reports an unavailable backend as `None` so the interpreter
     // can degrade instead of dying. This test is the Cranelift backend's own
@@ -1950,13 +2155,12 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
 
     // A JIT-able leaf: `konst/0 -> 42` (Move literal + Return).
-    let modname = table.intern("s7_mod").expect("intern module");
-    let konst = table.intern("konst").expect("intern konst");
+    let (image, [modname, konst]) = portable_atom_image(["s7_mod", "konst"]);
     let konst_instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: modname.clone(),
-            function: konst.clone(),
+            module: modname,
+            function: konst,
             arity: 0,
         },
         Instruction::Label { n: 2 },
@@ -1970,15 +2174,18 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     konst_offsets.insert(Label(1), 0);
     konst_offsets.insert(Label(2), 2);
     let konst_module = DreamModule::with_defaults(
-        modname.clone(),
+        image,
+        modname,
         vec![FunctionIr {
-            name: konst.clone(),
+            name: konst,
             arity: 0,
             entry: Label(2),
         }],
         konst_instrs,
         konst_offsets,
     );
+    let konst_module = activate(konst_module);
+    let konst = activated_atom(&konst_module, konst);
     // The hook runs over a caller-owned X bank (frame-reuse); supply one.
     let mut x_regs = vec![Term::nil(); 1024];
     // The reduction budget threaded through the hook (a non-looping leaf leaves it
@@ -1998,7 +2205,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
                 &bif,
                 &mut fcalls,
                 false,
-                None,
+                Some(&konst_module),
                 &epoch,
                 None,
             ),
@@ -2016,7 +2223,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
             &bif,
             &mut fcalls,
             false,
-            None,
+            Some(&konst_module),
             &epoch,
             None,
         ) {
@@ -2038,12 +2245,12 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     // (`InterpreterOnly`) so the interpreter runs it. (A self-recursive `Call`
     // now COMPILES in recursion mode -- that path is covered by the dedicated
     // `cranelift_leaf_jit_self_recursion_*` tests below.)
-    let caller = table.intern("caller").expect("intern caller");
+    let (image, [modname, caller]) = portable_atom_image(["s7_mod", "caller"]);
     let caller_instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: modname.clone(),
-            function: caller.clone(),
+            module: modname,
+            function: caller,
             arity: 0,
         },
         Instruction::Label { n: 2 },
@@ -2054,15 +2261,18 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     caller_offsets.insert(Label(1), 0);
     caller_offsets.insert(Label(2), 2);
     let caller_module = DreamModule::with_defaults(
+        image,
         modname,
         vec![FunctionIr {
-            name: caller.clone(),
+            name: caller,
             arity: 0,
             entry: Label(2),
         }],
         caller_instrs,
         caller_offsets,
     );
+    let caller_module = activate(caller_module);
+    let caller = activated_atom(&caller_module, caller);
     // A non-leaf is NotCompiled (cold) until the hotness gate trips, THEN
     // compilation fails and it is declined as InterpreterOnly (permanent) -- the
     // signal the interpreter caches to stop re-asking. It must NEVER run natively.
@@ -2076,7 +2286,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
             &bif,
             &mut fcalls,
             false,
-            None,
+            Some(&caller_module),
             &epoch,
             None,
         ) {
@@ -2118,18 +2328,16 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
 #[test]
 fn s7_live_call_function_runs_a_jitted_leaf() {
     dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
-    let table = AtomTable::default();
     let bif = BifTable::new();
-    let modname = table.intern("s7_live").expect("intern module");
-    let main = table.intern("s7_live_main").expect("intern main");
-    let leaf = table.intern("s7_live_leaf").expect("intern leaf");
+    let (image, [modname, main, leaf]) =
+        portable_atom_image(["s7_live", "s7_live_main", "s7_live_leaf"]);
 
     // main/0: call leaf/0; return its result. leaf/0: return 42 (JIT-able).
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: modname.clone(),
-            function: main.clone(),
+            module: modname,
+            function: main,
             arity: 0,
         },
         Instruction::Label { n: 2 },
@@ -2140,8 +2348,8 @@ fn s7_live_call_function_runs_a_jitted_leaf() {
         Instruction::Return,
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: modname.clone(),
-            function: leaf.clone(),
+            module: modname,
+            function: leaf,
             arity: 0,
         },
         Instruction::Label { n: 4 },
@@ -2157,10 +2365,11 @@ fn s7_live_call_function_runs_a_jitted_leaf() {
     offsets.insert(Label(3), 5);
     offsets.insert(Label(4), 7);
     let module = DreamModule::with_defaults(
+        image,
         modname,
         vec![
             FunctionIr {
-                name: main.clone(),
+                name: main,
                 arity: 0,
                 entry: Label(2),
             },
@@ -2173,6 +2382,8 @@ fn s7_live_call_function_runs_a_jitted_leaf() {
         instrs,
         offsets,
     );
+    let module = activate(module);
+    let main = activated_atom(&module, main);
     let result = dreamvm_interp::call_function(&module, main, &[], &bif)
         .expect("the live JIT-wired run must succeed");
     assert_eq!(
@@ -2215,13 +2426,14 @@ fn s3a_inline_single_leaf() {
     let m = table.intern("s3a_single").expect("intern module");
     let head = table.intern("head").expect("intern head");
     let leaf = table.intern("leaf").expect("intern leaf");
+    portable_atoms!(image; m, head, leaf);
 
     let instrs = vec![
         // head/2: call leaf/2 (args already in X0,X1), return its result.
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: head.clone(),
+            module: m,
+            function: head,
             arity: 2,
         },
         Instruction::Label { n: 2 },
@@ -2233,8 +2445,8 @@ fn s3a_inline_single_leaf() {
         // leaf/2: X0 = [X0 | X1].
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: leaf.clone(),
+            module: m,
+            function: leaf,
             arity: 2,
         },
         Instruction::Label { n: 4 },
@@ -2246,10 +2458,11 @@ fn s3a_inline_single_leaf() {
         Instruction::Return,
     ];
     let module = DreamModule::with_defaults(
+        image,
         m,
         vec![
             FunctionIr {
-                name: head.clone(),
+                name: head,
                 arity: 2,
                 entry: Label(2),
             },
@@ -2262,6 +2475,8 @@ fn s3a_inline_single_leaf() {
         instrs.clone(),
         offsets_by_scan(&instrs),
     );
+    let module = activate(module);
+    let head = activated_atom(&module, head);
 
     let r = assert_jit_matches_interp(&module, head, 2, &[Term::int(7), Term::nil()], &bif);
     assert_eq!(
@@ -2283,13 +2498,14 @@ fn s3a_inline_preserves_caller_y_frame() {
     let m = table.intern("s3a_yframe").expect("intern module");
     let head = table.intern("head").expect("intern head");
     let leaf = table.intern("leaf").expect("intern leaf");
+    portable_atoms!(image; m, head, leaf);
 
     let instrs = vec![
         // head/2(a,b): save a in Y0; call leaf; restore a; return [a | leaf].
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: head.clone(),
+            module: m,
+            function: head,
             arity: 2,
         },
         Instruction::Label { n: 2 },
@@ -2319,8 +2535,8 @@ fn s3a_inline_preserves_caller_y_frame() {
         // leaf/2(x,y): allocate its OWN Y0 (above the head's), build [x|y].
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: leaf.clone(),
+            module: m,
+            function: leaf,
             arity: 2,
         },
         Instruction::Label { n: 4 },
@@ -2345,10 +2561,11 @@ fn s3a_inline_preserves_caller_y_frame() {
         Instruction::Return,
     ];
     let module = DreamModule::with_defaults(
+        image,
         m,
         vec![
             FunctionIr {
-                name: head.clone(),
+                name: head,
                 arity: 2,
                 entry: Label(2),
             },
@@ -2361,6 +2578,8 @@ fn s3a_inline_preserves_caller_y_frame() {
         instrs.clone(),
         offsets_by_scan(&instrs),
     );
+    let module = activate(module);
+    let head = activated_atom(&module, head);
 
     // a=7, b=nil: leaf(7,nil)=[7]; head restores a=7, builds [7 | [7]] = [7,7].
     let r = assert_jit_matches_interp(&module, head, 2, &[Term::int(7), Term::nil()], &bif);
@@ -2382,13 +2601,14 @@ fn s3a_nested_inline_leaf_calls_leaf() {
     let outer = table.intern("outer").expect("intern outer");
     let mid = table.intern("mid").expect("intern mid");
     let inner = table.intern("inner").expect("intern inner");
+    portable_atoms!(image; m, outer, mid, inner);
 
     let instrs = vec![
         // outer/1: call mid/1; return.
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: outer.clone(),
+            module: m,
+            function: outer,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -2400,8 +2620,8 @@ fn s3a_nested_inline_leaf_calls_leaf() {
         // mid/1: X0 = [X0]; call inner/1; return.
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: mid.clone(),
+            module: m,
+            function: mid,
             arity: 1,
         },
         Instruction::Label { n: 4 },
@@ -2418,8 +2638,8 @@ fn s3a_nested_inline_leaf_calls_leaf() {
         // inner/1: X0 = [X0]; return.
         Instruction::Label { n: 5 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: inner.clone(),
+            module: m,
+            function: inner,
             arity: 1,
         },
         Instruction::Label { n: 6 },
@@ -2431,10 +2651,11 @@ fn s3a_nested_inline_leaf_calls_leaf() {
         Instruction::Return,
     ];
     let module = DreamModule::with_defaults(
+        image,
         m,
         vec![
             FunctionIr {
-                name: outer.clone(),
+                name: outer,
                 arity: 1,
                 entry: Label(2),
             },
@@ -2452,6 +2673,8 @@ fn s3a_nested_inline_leaf_calls_leaf() {
         instrs.clone(),
         offsets_by_scan(&instrs),
     );
+    let module = activate(module);
+    let outer = activated_atom(&module, outer);
 
     // outer(7): mid -> [7]; inner -> [[7]].
     let r = assert_jit_matches_interp(&module, outer, 1, &[Term::int(7)], &bif);
@@ -2475,15 +2698,18 @@ fn s3a_deopt_reruns_whole_region() {
     let m = table.intern("s3a_deopt").expect("intern module");
     let head = table.intern("head").expect("intern head");
     let leaf = table.intern("leaf").expect("intern leaf");
-    let key_existing = Term::atom_indexed(table.intern("x1").expect("x1"));
-    let key_new = Term::atom_indexed(table.intern("new_key").expect("new_key"));
+    let key_existing_atom = table.intern("x1").expect("x1");
+    let key_new_atom = table.intern("new_key").expect("new_key");
+    let key_existing = Term::atom_indexed(key_existing_atom.clone());
+    let key_new = Term::atom_indexed(key_new_atom.clone());
+    portable_atoms!(image; m, head, leaf, key_new_atom);
 
     let instrs = vec![
         // head/1(m): call leaf/1; return.
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: head.clone(),
+            module: m,
+            function: head,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -2495,8 +2721,8 @@ fn s3a_deopt_reruns_whole_region() {
         // leaf/1(m): X0 = m #{new_key => 99}; return.
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: leaf.clone(),
+            module: m,
+            function: leaf,
             arity: 1,
         },
         Instruction::Label { n: 4 },
@@ -2505,15 +2731,19 @@ fn s3a_deopt_reruns_whole_region() {
             live: 1,
             src: Operand::Register(Register::X(0)),
             dst: Register::X(0),
-            pairs: vec![(lit!(key_new.clone()), lit!(Term::int(99)))],
+            pairs: vec![(
+                Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(key_new_atom))),
+                lit!(Term::int(99)),
+            )],
         },
         Instruction::Return,
     ];
     let module = DreamModule::with_defaults(
+        image,
         m,
         vec![
             FunctionIr {
-                name: head.clone(),
+                name: head,
                 arity: 1,
                 entry: Label(2),
             },
@@ -2526,6 +2756,8 @@ fn s3a_deopt_reruns_whole_region() {
         instrs.clone(),
         offsets_by_scan(&instrs),
     );
+    let module = activate(module);
+    let head = activated_atom(&module, head);
 
     // Small map -> native put_map_assoc (no deopt).
     let small = Term::map_from_pairs(vec![(key_existing.clone(), Term::int(1))]);
@@ -2566,13 +2798,14 @@ fn recursion_mode_list_walker_matches_interpreter() {
     let m = table.intern("s3a_rec").expect("intern module");
     let rec = table.intern("rec").expect("intern rec");
     let done = table.intern("done").expect("intern done");
+    portable_atoms!(image; m, rec, done);
 
     // rec/1(list): if [] -> return `done`; else tl -> X0, recurse.
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: rec.clone(),
+            module: m,
+            function: rec,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -2581,7 +2814,7 @@ fn recursion_mode_list_walker_matches_interpreter() {
             src: Operand::Register(Register::X(0)),
         },
         Instruction::Move {
-            src: lit!(Term::atom_indexed(done.clone())),
+            src: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(done))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -2597,15 +2830,19 @@ fn recursion_mode_list_walker_matches_interpreter() {
         Instruction::Return,
     ];
     let module = DreamModule::with_defaults(
-        m.clone(),
+        image,
+        m,
         vec![FunctionIr {
-            name: rec.clone(),
+            name: rec,
             arity: 1,
             entry: Label(2),
         }],
         instrs.clone(),
         offsets_by_scan(&instrs),
     );
+    let module = activate(module);
+    let rec = activated_atom(&module, rec);
+    let done = activated_atom(&module, done);
 
     let list = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
     let interp =
@@ -2626,11 +2863,11 @@ fn recursion_mode_list_walker_matches_interpreter() {
     .expect("run_or_interpret must produce a result");
 
     assert!(
-        !cache.is_interpreter_only(&module, &rec, 1),
+        !cache.is_interpreter_only(module.module(), &rec, 1),
         "a self-recursive head compiles in recursion mode, not interpreter-only"
     );
     let compiled = cache
-        .get_compiled(&module, &rec, 1)
+        .get_compiled(module.module(), &rec, 1)
         .expect("a self-recursive head must be compiled in recursion mode");
     assert!(
         compiled.recursive,
@@ -2658,13 +2895,14 @@ fn s3a_non_inlinable_callee_rejects_whole_region() {
     let m = table.intern("s3a_reject").expect("intern module");
     let head = table.intern("head").expect("intern head");
     let bad = table.intern("bad").expect("intern bad");
+    portable_atoms!(image; m, head, bad);
 
     let instrs = vec![
         // head/1: call bad/1; return.
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: head.clone(),
+            module: m,
+            function: head,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -2676,8 +2914,8 @@ fn s3a_non_inlinable_callee_rejects_whole_region() {
         // bad/1: Jump L6 (JIT-unsupported); L6: return X0 unchanged.
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: bad.clone(),
+            module: m,
+            function: bad,
             arity: 1,
         },
         Instruction::Label { n: 4 },
@@ -2686,10 +2924,11 @@ fn s3a_non_inlinable_callee_rejects_whole_region() {
         Instruction::Return,
     ];
     let module = DreamModule::with_defaults(
-        m.clone(),
+        image,
+        m,
         vec![
             FunctionIr {
-                name: head.clone(),
+                name: head,
                 arity: 1,
                 entry: Label(2),
             },
@@ -2702,6 +2941,8 @@ fn s3a_non_inlinable_callee_rejects_whole_region() {
         instrs.clone(),
         offsets_by_scan(&instrs),
     );
+    let module = activate(module);
+    let head = activated_atom(&module, head);
 
     let arg = Term::int(42);
     let interp =
@@ -2722,7 +2963,7 @@ fn s3a_non_inlinable_callee_rejects_whole_region() {
     .expect("run_or_interpret must produce a result");
 
     assert!(
-        cache.is_interpreter_only(&module, &head, 1),
+        cache.is_interpreter_only(module.module(), &head, 1),
         "a region with a non-inlinable callee must be rejected whole (interpreter-only)"
     );
     assert_eq!(jit, interp);
@@ -2753,13 +2994,14 @@ fn s3d_native_call_repeated_callee_matches_interp() {
     let m = table.intern("s3d_repeat").expect("intern module");
     let head = table.intern("head").expect("intern head");
     let leaf = table.intern("leaf").expect("intern leaf");
+    portable_atoms!(image; m, head, leaf);
 
     let instrs = vec![
         // head/1: leaf(x); leaf(result); return. leaf is called twice -> native.
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: head.clone(),
+            module: m,
+            function: head,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -2775,8 +3017,8 @@ fn s3d_native_call_repeated_callee_matches_interp() {
         // leaf/1: X0 = [X0].
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: leaf.clone(),
+            module: m,
+            function: leaf,
             arity: 1,
         },
         Instruction::Label { n: 4 },
@@ -2788,10 +3030,11 @@ fn s3d_native_call_repeated_callee_matches_interp() {
         Instruction::Return,
     ];
     let module = DreamModule::with_defaults(
+        image,
         m,
         vec![
             FunctionIr {
-                name: head.clone(),
+                name: head,
                 arity: 1,
                 entry: Label(2),
             },
@@ -2804,6 +3047,8 @@ fn s3d_native_call_repeated_callee_matches_interp() {
         instrs.clone(),
         offsets_by_scan(&instrs),
     );
+    let module = activate(module);
+    let head = activated_atom(&module, head);
 
     let r = assert_jit_matches_interp(&module, head, 1, &[Term::int(7)], &bif);
     assert_eq!(
@@ -2827,15 +3072,18 @@ fn s3d_deopt_inside_native_callee_reruns_whole_region() {
     let m = table.intern("s3d_deopt").expect("intern module");
     let head = table.intern("head").expect("intern head");
     let leaf = table.intern("leaf").expect("intern leaf");
-    let key_existing = Term::atom_indexed(table.intern("x1").expect("x1"));
-    let key_new = Term::atom_indexed(table.intern("nk").expect("nk"));
+    let key_existing_atom = table.intern("x1").expect("x1");
+    let key_new_atom = table.intern("nk").expect("nk");
+    let key_existing = Term::atom_indexed(key_existing_atom.clone());
+    let key_new = Term::atom_indexed(key_new_atom.clone());
+    portable_atoms!(image; m, head, leaf, key_new_atom);
 
     let instrs = vec![
         // head/1(m): leaf(m); leaf(result); return. leaf called twice -> native.
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: head.clone(),
+            module: m,
+            function: head,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -2851,8 +3099,8 @@ fn s3d_deopt_inside_native_callee_reruns_whole_region() {
         // leaf/1(m): X0 = m #{nk => 99}.
         Instruction::Label { n: 3 },
         Instruction::FuncInfo {
-            module: m.clone(),
-            function: leaf.clone(),
+            module: m,
+            function: leaf,
             arity: 1,
         },
         Instruction::Label { n: 4 },
@@ -2861,15 +3109,19 @@ fn s3d_deopt_inside_native_callee_reruns_whole_region() {
             live: 1,
             src: Operand::Register(Register::X(0)),
             dst: Register::X(0),
-            pairs: vec![(lit!(key_new.clone()), lit!(Term::int(99)))],
+            pairs: vec![(
+                Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(key_new_atom))),
+                lit!(Term::int(99)),
+            )],
         },
         Instruction::Return,
     ];
     let module = DreamModule::with_defaults(
+        image,
         m,
         vec![
             FunctionIr {
-                name: head.clone(),
+                name: head,
                 arity: 1,
                 entry: Label(2),
             },
@@ -2882,6 +3134,8 @@ fn s3d_deopt_inside_native_callee_reruns_whole_region() {
         instrs.clone(),
         offsets_by_scan(&instrs),
     );
+    let module = activate(module);
+    let head = activated_atom(&module, head);
 
     // Small map: both native calls succeed (add/update nk=99).
     let small = Term::map_from_pairs(vec![(key_existing.clone(), Term::int(1))]);
@@ -2925,19 +3179,17 @@ fn s3d_deopt_inside_native_callee_reruns_whole_region() {
 ///   inline Y load).
 #[test]
 fn tier2_y_operand_add_matches_interpreter_and_deopts_on_float() {
-    let table = AtomTable::default();
     let bif = BifTable::new();
     let plus2 = bif
         .lookup("erlang", "+", 2)
         .expect("erlang:+/2 is a registered BIF");
 
-    let module_atom = table.intern("yop_mod").expect("intern module");
-    let func_atom = table.intern("yadd").expect("intern func");
+    let (image, [module_atom, func_atom]) = portable_atom_image(["yop_mod", "yadd"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -2964,15 +3216,18 @@ fn tier2_y_operand_add_matches_interpreter_and_deopts_on_float() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     // Fixnum: the inline Y load + native iadd.
     let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, &[Term::int(41)], &bif);
@@ -3045,7 +3300,7 @@ fn is_any_native_record_equivalence() {
         &bif,
         "ianr_mod",
         "ianr_fn",
-        |fail| Instruction::IsAnyNativeRecord {
+        |_, fail| Instruction::IsAnyNativeRecord {
             fail,
             src: Operand::Register(Register::X(0)),
         },
@@ -3070,22 +3325,32 @@ fn is_native_record_equivalence() {
     // (mirrors `op_is_native_record`). module/name are atom literals.
     let table = AtomTable::default();
     let bif = BifTable::new();
-    let module_lit = lit!(atom_term(&table, "m"));
-    let name_lit = lit!(atom_term(&table, "point"));
-    let (module, func) = branch_module(
-        &table,
+    let module_identity = table.intern("m").expect("record module");
+    let name_identity = table.intern("point").expect("record name");
+    let (module, func) = branch_module_raw(
         "inr_mod",
         "inr_fn",
         1,
         Term::int(1),
         Term::int(0),
-        |fail| Instruction::IsNativeRecord {
+        &[module_identity, name_identity],
+        |image, fail| Instruction::IsNativeRecord {
             fail,
             rec: Operand::Register(Register::X(0)),
-            module: module_lit.clone(),
-            name: name_lit.clone(),
+            module: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(
+                image
+                    .locus_of(&"m".parse().expect("record module atom"))
+                    .expect("module literal locus"),
+            ))),
+            name: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(
+                image
+                    .locus_of(&"point".parse().expect("record name atom"))
+                    .expect("name literal locus"),
+            ))),
         },
     );
+    let module = activate(module);
+    let func = activated_atom(&module, func);
 
     let good = record_term(&table, "m", "point", true, &[("x", Term::int(1))]);
     let wrong_name = record_term(&table, "m", "circle", true, &[("r", Term::int(2))]);
@@ -3110,15 +3375,13 @@ fn get_record_elements_equivalence() {
     // (mirrors `op_get_record_elements`).
     let table = AtomTable::default();
     let bif = BifTable::new();
-    let field_a = lit!(atom_term(&table, "a"));
-    let field_b = lit!(atom_term(&table, "b"));
-    let module_atom = table.intern("gre_mod").expect("intern module");
-    let func_atom = table.intern("gre_fn").expect("intern func");
+    let (image, [module_atom, func_atom, field_a, field_b]) =
+        portable_atom_image(["gre_mod", "gre_fn", "a", "b"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
@@ -3126,8 +3389,14 @@ fn get_record_elements_equivalence() {
             fail: Label(4),
             rec: Operand::Register(Register::X(0)),
             elements: vec![
-                (field_a.clone(), Register::X(1)),
-                (field_b.clone(), Register::X(2)),
+                (
+                    Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(field_a))),
+                    Register::X(1),
+                ),
+                (
+                    Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(field_b))),
+                    Register::X(2),
+                ),
             ],
         },
         Instruction::Move {
@@ -3147,15 +3416,18 @@ fn get_record_elements_equivalence() {
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(4), 6);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     // Both fields present -> a's value (10).
     let full = record_term(
@@ -3207,20 +3479,26 @@ fn is_record_accessible_equivalence() {
     let bif = BifTable::new();
 
     // external scope: exported record passes, non-exported fails.
-    let ext_scope = lit!(atom_term(&table, "external"));
-    let (m_ext, f_ext) = branch_module(
-        &table,
+    let external = table.intern("external").expect("external scope");
+    let (m_ext, f_ext) = branch_module_raw(
         "irac_mod",
         "irac_ext",
         1,
         Term::int(1),
         Term::int(0),
-        |fail| Instruction::IsRecordAccessible {
+        std::slice::from_ref(&external),
+        |image, fail| Instruction::IsRecordAccessible {
             fail,
             rec: Operand::Register(Register::X(0)),
-            scope: ext_scope.clone(),
+            scope: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(
+                image
+                    .locus_of(external.atom())
+                    .expect("external scope locus"),
+            ))),
         },
     );
+    let m_ext = activate(m_ext);
+    let f_ext = activated_atom(&m_ext, f_ext);
     let exported = record_term(&table, "irac_mod", "point", true, &[("x", Term::int(1))]);
     let hidden = record_term(&table, "irac_mod", "point", false, &[("x", Term::int(1))]);
     let r = assert_jit_matches_interp(
@@ -3245,20 +3523,26 @@ fn is_record_accessible_equivalence() {
     // Wildcard scope (the executing module name): a non-exported record DEFINED
     // in the current module ("irac_mod") is accessible; one from another module
     // is not.
-    let wild_scope = lit!(atom_term(&table, "irac_mod"));
-    let (m_wild, f_wild) = branch_module(
-        &table,
+    let wildcard = table.intern("irac_mod").expect("wildcard scope");
+    let (m_wild, f_wild) = branch_module_raw(
         "irac_mod",
         "irac_wild",
         1,
         Term::int(1),
         Term::int(0),
-        |fail| Instruction::IsRecordAccessible {
+        std::slice::from_ref(&wildcard),
+        |image, fail| Instruction::IsRecordAccessible {
             fail,
             rec: Operand::Register(Register::X(0)),
-            scope: wild_scope.clone(),
+            scope: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(
+                image
+                    .locus_of(wildcard.atom())
+                    .expect("wildcard scope locus"),
+            ))),
         },
     );
+    let m_wild = activate(m_wild);
+    let f_wild = activated_atom(&m_wild, f_wild);
     let same_mod = record_term(&table, "irac_mod", "point", false, &[("x", Term::int(1))]);
     let foreign = record_term(&table, "other_mod", "point", false, &[("x", Term::int(1))]);
     let r = assert_jit_matches_interp(
@@ -3288,18 +3572,16 @@ fn get_record_field_success_equivalence() {
     // result must equal the interpreter's `op_get_record_field`.
     let table = AtomTable::default();
     let bif = BifTable::new();
-    let (module, func) = data_read_module(
-        &table,
-        "grf_mod",
-        "grf_fn",
-        Instruction::GetRecordField {
-            fail: Label(0), // NO_FAIL: body context
-            rec: Operand::Register(Register::X(0)),
-            id: lit!(atom_term(&table, "point")),
-            field: lit!(atom_term(&table, "x")),
-            dst: Register::X(0),
-        },
-    );
+    let (module, func) =
+        data_read_module_with_atoms("grf_mod", "grf_fn", ["point", "x"], |[point, x]| {
+            Instruction::GetRecordField {
+                fail: Label(0), // NO_FAIL: body context
+                rec: Operand::Register(Register::X(0)),
+                id: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(*point))),
+                field: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(*x))),
+                dst: Register::X(0),
+            }
+        });
     let rec = record_term(
         &table,
         "grf_mod",
@@ -3322,21 +3604,21 @@ fn get_record_field_guard_fail_deopts_to_interp() {
     //   L4 Move 0 -> X0; Return
     let table = AtomTable::default();
     let bif = BifTable::new();
-    let module_atom = table.intern("grfg_mod").expect("intern module");
-    let func_atom = table.intern("grfg_fn").expect("intern func");
+    let (image, [module_atom, func_atom, point_atom, x_atom]) =
+        portable_atom_image(["grfg_mod", "grfg_fn", "point", "x"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
         Instruction::GetRecordField {
             fail: Label(4),
             rec: Operand::Register(Register::X(0)),
-            id: lit!(atom_term(&table, "point")),
-            field: lit!(atom_term(&table, "x")),
+            id: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(point_atom))),
+            field: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(x_atom))),
             dst: Register::X(1),
         },
         Instruction::Move {
@@ -3356,15 +3638,18 @@ fn get_record_field_guard_fail_deopts_to_interp() {
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(4), 6);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     // Matching record name -> reads x (42).
     let good = record_term(&table, "grfg_mod", "point", true, &[("x", Term::int(42))]);
@@ -3421,17 +3706,20 @@ fn get_record_field_guard_fail_deopts_to_interp() {
 
 /// The `point` record definition used by the construction tests: field `x` is
 /// mandatory (no default -> `novalue` if unset) and `y` defaults to `7`.
-fn point_record_def(table: &AtomTable) -> dreamvm_ir::RecordDef {
+fn point_record_def(image: &dreamvm_ir::PortableModuleAtomImage) -> dreamvm_ir::RecordDef {
+    let point: erly_symbols::Atom = "point".parse().expect("point atom");
+    let x: erly_symbols::Atom = "x".parse().expect("x atom");
+    let y: erly_symbols::Atom = "y".parse().expect("y atom");
     dreamvm_ir::RecordDef {
-        name: table.intern("point").expect("intern point"),
+        name: image.locus_of(&point).expect("point belongs to image"),
         is_exported: false,
         fields: vec![
             dreamvm_ir::RecordFieldDef {
-                name: table.intern("x").expect("intern x"),
+                name: image.locus_of(&x).expect("x belongs to image"),
                 default: None,
             },
             dreamvm_ir::RecordFieldDef {
-                name: table.intern("y").expect("intern y"),
+                name: image.locus_of(&y).expect("y belongs to image"),
                 default: Some(dreamvm_ir::ModuleValue::Small(7)),
             },
         ],
@@ -3444,24 +3732,24 @@ fn put_record_create_equivalence() {
     // return it. JIT == interp over the FULL record value (module/name/fields).
     let table = AtomTable::default();
     let bif = BifTable::new();
-    let module_atom = table.intern("prc_mod").expect("intern module");
-    let func_atom = table.intern("prc_fn").expect("intern func");
+    let (image, [module_atom, func_atom, point_atom, x_atom, _]) =
+        portable_atom_image(["prc_mod", "prc_fn", "point", "x", "y"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
             live: 1,
-            id: lit!(atom_term(&table, "point")),
+            id: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(point_atom))),
             src: lit!(Term::nil()),
             dst: Register::X(1),
             updates: vec![(
-                lit!(atom_term(&table, "x")),
+                Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(x_atom))),
                 Operand::Register(Register::X(0)),
             )],
         },
@@ -3475,16 +3763,19 @@ fn put_record_create_equivalence() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let mut module = DreamModule::with_defaults(
+        image.clone(),
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
-    module.records = vec![point_record_def(&table)];
+    module.records = vec![point_record_def(&image)];
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     let r = assert_jit_matches_interp(&module, func_atom, 1, &[Term::int(99)], &bif);
     let rec = r
@@ -3510,34 +3801,33 @@ fn put_record_create_then_read_back_equivalence() {
     // freshly-allocated record were malformed/dangling, the in-region read would
     // diverge from the interpreter. JIT == interp -> the record is a valid,
     // traceable arena term the instant after construction.
-    let table = AtomTable::default();
     let bif = BifTable::new();
-    let module_atom = table.intern("prcr_mod").expect("intern module");
-    let func_atom = table.intern("prcr_fn").expect("intern func");
+    let (image, [module_atom, func_atom, point_atom, x_atom, y_atom]) =
+        portable_atom_image(["prcr_mod", "prcr_fn", "point", "x", "y"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 1,
         },
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
             live: 1,
-            id: lit!(atom_term(&table, "point")),
+            id: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(point_atom))),
             src: lit!(Term::nil()),
             dst: Register::X(1),
             updates: vec![(
-                lit!(atom_term(&table, "x")),
+                Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(x_atom))),
                 Operand::Register(Register::X(0)),
             )],
         },
         Instruction::GetRecordField {
             fail: Label(0), // body context
             rec: Operand::Register(Register::X(1)),
-            id: lit!(atom_term(&table, "point")),
-            field: lit!(atom_term(&table, "y")),
+            id: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(point_atom))),
+            field: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(y_atom))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -3546,16 +3836,19 @@ fn put_record_create_then_read_back_equivalence() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let mut module = DreamModule::with_defaults(
+        image.clone(),
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 1,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
-    module.records = vec![point_record_def(&table)];
+    module.records = vec![point_record_def(&image)];
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     let r = assert_jit_matches_interp(&module, func_atom, 1, &[Term::int(5)], &bif);
     assert_eq!(
@@ -3572,24 +3865,24 @@ fn put_record_update_equivalence() {
     // interp over the full updated record (x replaced, y preserved).
     let table = AtomTable::default();
     let bif = BifTable::new();
-    let module_atom = table.intern("pru_mod").expect("intern module");
-    let func_atom = table.intern("pru_fn").expect("intern func");
+    let (image, [module_atom, func_atom, point_atom, x_atom]) =
+        portable_atom_image(["pru_mod", "pru_fn", "point", "x"]);
     let instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atom.clone(),
+            module: module_atom,
+            function: func_atom,
             arity: 2,
         },
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
             live: 2,
-            id: lit!(atom_term(&table, "point")),
+            id: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(point_atom))),
             src: Operand::Register(Register::X(0)),
             dst: Register::X(2),
             updates: vec![(
-                lit!(atom_term(&table, "x")),
+                Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(x_atom))),
                 Operand::Register(Register::X(1)),
             )],
         },
@@ -3603,15 +3896,18 @@ fn put_record_update_equivalence() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         module_atom,
         vec![FunctionIr {
-            name: func_atom.clone(),
+            name: func_atom,
             arity: 2,
             entry: Label(2),
         }],
         instrs,
         label_offsets,
     );
+    let module = activate(module);
+    let func_atom = activated_atom(&module, func_atom);
 
     let src = record_term(
         &table,
@@ -3684,18 +3980,16 @@ fn is_record_bif2_equivalence() {
     let is_record_2 = bif
         .lookup("erlang", "is_record", 2)
         .expect("erlang:is_record/2 is a registered BIF");
-    let (module, func) = data_read_module(
-        &table,
-        "isr2_mod",
-        "isr2_fn",
-        Instruction::Bif2 {
-            fail: Label(0),
-            bif: is_record_2,
-            a: Operand::Register(Register::X(0)),
-            b: lit!(atom_term(&table, "point")),
-            dst: Register::X(0),
-        },
-    );
+    let (module, func) =
+        data_read_module_with_atoms("isr2_mod", "isr2_fn", ["point"], |[point]| {
+            Instruction::Bif2 {
+                fail: Label(0),
+                bif: is_record_2,
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(*point))),
+                dst: Register::X(0),
+            }
+        });
     let rec = record_term(&table, "m", "point", true, &[("x", Term::int(1))]);
     let r = assert_jit_matches_interp(&module, func.clone(), 1, std::slice::from_ref(&rec), &bif);
     assert_eq!(
@@ -3753,14 +4047,48 @@ fn build_multi_module(
     module_name: &str,
     funcs: &[(&str, u32)],
     bodies: impl Fn(&dyn Fn(usize) -> Label) -> Vec<Vec<Instruction>>,
-) -> (DreamModule, Vec<dreamvm_term::AtomIndex>) {
-    let module_atom = atoms.intern(module_name).expect("intern module");
-    let func_atoms: Vec<_> = funcs
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    Vec<dreamvm_term::AtomIndex>,
+) {
+    build_multi_module_with_atoms(atoms, module_name, funcs, &[], |_, entry| bodies(entry))
+}
+
+fn build_multi_module_with_atoms(
+    _atoms: &AtomTable,
+    module_name: &str,
+    funcs: &[(&str, u32)],
+    extra_atoms: &[&str],
+    bodies: impl Fn(
+        &dreamvm_ir::PortableModuleAtomImage,
+        &dyn Fn(usize) -> Label,
+    ) -> Vec<Vec<Instruction>>,
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    Vec<dreamvm_term::AtomIndex>,
+) {
+    let module_identity: erly_symbols::Atom = module_name.parse().expect("valid module atom");
+    let func_identities: Vec<erly_symbols::Atom> = funcs
         .iter()
-        .map(|(n, _)| atoms.intern(n).expect("intern func"))
+        .map(|(name, _)| name.parse().expect("valid function atom"))
+        .collect();
+    let image = dreamvm_ir::PortableModuleAtomImage::deduplicated(
+        std::iter::once(module_identity.clone())
+            .chain(func_identities.iter().cloned())
+            .chain(
+                extra_atoms
+                    .iter()
+                    .map(|name| name.parse().expect("valid operand atom")),
+            ),
+    )
+    .expect("multi-function portable atom image");
+    let module_atom = image.locus_of(&module_identity).expect("module locus");
+    let func_atoms: Vec<_> = func_identities
+        .iter()
+        .map(|atom| image.locus_of(atom).expect("function locus"))
         .collect();
     let entry = |i: usize| Label((2 * i + 2) as u32);
-    let bodies_v = bodies(&entry);
+    let bodies_v = bodies(&image, &entry);
     assert_eq!(bodies_v.len(), funcs.len(), "one body per function");
 
     let mut instrs: Vec<Instruction> = Vec::new();
@@ -3772,8 +4100,8 @@ fn build_multi_module(
         offsets.insert(info_l, instrs.len());
         instrs.push(Instruction::Label { n: info_l.0 });
         instrs.push(Instruction::FuncInfo {
-            module: module_atom.clone(),
-            function: func_atoms[i].clone(),
+            module: module_atom,
+            function: func_atoms[i],
             arity: *arity,
         });
         offsets.insert(entry_l, instrs.len());
@@ -3788,13 +4116,18 @@ fn build_multi_module(
             instrs.push(ins);
         }
         func_irs.push(FunctionIr {
-            name: func_atoms[i].clone(),
+            name: func_atoms[i],
             arity: *arity,
             entry: entry_l,
         });
     }
-    let module = DreamModule::with_defaults(module_atom, func_irs, instrs, offsets);
-    (module, func_atoms)
+    let module = DreamModule::with_defaults(image, module_atom, func_irs, instrs, offsets);
+    let module = activate(module);
+    let functions = func_atoms
+        .into_iter()
+        .map(|function| activated_atom(&module, function))
+        .collect();
+    (module, functions)
 }
 
 /// Like `assert_jit_matches_interp`, but asserts the function stayed
@@ -3802,7 +4135,7 @@ fn build_multi_module(
 /// producing the identical result. Used for the cases the tail-call lowering
 /// keeps on the deopt path (mutual/cyclic tail recursion).
 fn assert_interp_only_and_matches(
-    module: &DreamModule,
+    module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     func: dreamvm_term::AtomIndex,
     arity: u32,
     args: &[Term],
@@ -3823,7 +4156,7 @@ fn assert_interp_only_and_matches(
     )
     .expect("run_or_interpret must produce a result");
     assert!(
-        cache.is_interpreter_only(module, &func, arity),
+        cache.is_interpreter_only(module.module(), &func, arity),
         "function must be marked interpreter-only (the unsound case stays on deopt)"
     );
     assert_eq!(
@@ -4268,47 +4601,54 @@ fn lattice_active_self_tail_loop_with_small_int_select_header() {
 fn lattice_allows_nonfixnum_accumulator_write_on_base_case_exit() {
     let atoms = AtomTable::default();
     let bif = BifTable::new();
-    let done = atoms.intern("done").expect("done");
-    let (module, fns) = build_multi_module(&atoms, "tc_lattice_exit", &[("f", 2)], |_entry| {
-        vec![vec![
-            // if N (X0) >= 1, jump to the loop body. is_lt(X0, 1):
-            // N < 1 -> fall through to exit; N >= 1 -> fail -> loop body.
-            Instruction::IsLt {
-                fail: Label(100),
-                a: Operand::Register(Register::X(0)),
-                b: lit!(Term::int(1)),
-            },
-            // Base-case exit: write a non-fixnum to an accumulator and return.
-            // This path cannot reach the self-tail backedge.
-            Instruction::Move {
-                src: lit!(Term::atom_indexed(done.clone())),
-                dst: Register::X(0),
-            },
-            Instruction::Return,
-            // Recursive case: N = N-1, Acc = Acc+1, self-tail-call f.
-            Instruction::Label { n: 100 },
-            Instruction::GcBif2 {
-                fail: Label(0),
-                live: 2,
-                bif: minus(&bif),
-                a: Operand::Register(Register::X(0)),
-                b: lit!(Term::int(1)),
-                dst: Register::X(0),
-            },
-            Instruction::GcBif2 {
-                fail: Label(0),
-                live: 2,
-                bif: plus(&bif),
-                a: Operand::Register(Register::X(1)),
-                b: lit!(Term::int(1)),
-                dst: Register::X(1),
-            },
-            Instruction::CallOnly {
-                label: Label(2),
-                arity: 2,
-            },
-        ]]
-    });
+    let done: erly_symbols::Atom = "done".parse().expect("done atom");
+    let (module, fns) = build_multi_module_with_atoms(
+        &atoms,
+        "tc_lattice_exit",
+        &[("f", 2)],
+        &["done"],
+        |image, _entry| {
+            let done = image.locus_of(&done).expect("done locus");
+            vec![vec![
+                // if N (X0) >= 1, jump to the loop body. is_lt(X0, 1):
+                // N < 1 -> fall through to exit; N >= 1 -> fail -> loop body.
+                Instruction::IsLt {
+                    fail: Label(100),
+                    a: Operand::Register(Register::X(0)),
+                    b: lit!(Term::int(1)),
+                },
+                // Base-case exit: write a non-fixnum to an accumulator and return.
+                // This path cannot reach the self-tail backedge.
+                Instruction::Move {
+                    src: Operand::Literal(Box::new(ModuleValue::Atom(done))),
+                    dst: Register::X(0),
+                },
+                Instruction::Return,
+                // Recursive case: N = N-1, Acc = Acc+1, self-tail-call f.
+                Instruction::Label { n: 100 },
+                Instruction::GcBif2 {
+                    fail: Label(0),
+                    live: 2,
+                    bif: minus(&bif),
+                    a: Operand::Register(Register::X(0)),
+                    b: lit!(Term::int(1)),
+                    dst: Register::X(0),
+                },
+                Instruction::GcBif2 {
+                    fail: Label(0),
+                    live: 2,
+                    bif: plus(&bif),
+                    a: Operand::Register(Register::X(1)),
+                    b: lit!(Term::int(1)),
+                    dst: Register::X(1),
+                },
+                Instruction::CallOnly {
+                    label: Label(2),
+                    arity: 2,
+                },
+            ]]
+        },
+    );
 
     let r = assert_jit_matches_interp(
         &module,
@@ -4317,7 +4657,11 @@ fn lattice_allows_nonfixnum_accumulator_write_on_base_case_exit() {
         &[Term::int(5), Term::int(0)],
         &bif,
     );
-    assert_eq!(r, Term::atom_indexed(done), "f(5,0) must exit with done");
+    assert_eq!(
+        r,
+        Term::atom_indexed(activated_named_atom(&module, "done")),
+        "f(5,0) must exit with done"
+    );
 }
 
 /// Terminating MUTUAL tail recursion `p(N,Acc) -> q(N-1,Acc+1)` /
@@ -4591,58 +4935,68 @@ fn tail_cycle_reaching_an_unsupported_op_stays_on_deopt_but_matches() {
             },
         ]
     };
-    let (module, fns) = build_multi_module(&atoms, "tc_unsupp", &[("p", 2), ("q", 2)], |entry| {
-        // q's body: the recursive tail call back to p, PLUS a cross-module
-        // call_ext that makes the SCC non-admissible (recursion mode rejects
-        // CallExt outright). The call_ext targets a foreign module/func that
-        // need not exist -- admission rejects before any resolution.
-        let foreign = dreamvm_ir::ExtFunc {
-            module: atoms.intern("no_such_module").expect("module"),
-            function: atoms.intern("no_such_fn").expect("fn"),
-            arity: 0,
-            bif_slot: None,
-        };
-        vec![
-            p_body(&|| entry(1)),
+    let (module, fns) = build_multi_module_with_atoms(
+        &atoms,
+        "tc_unsupp",
+        &[("p", 2), ("q", 2)],
+        &["no_such_module", "no_such_fn"],
+        |image, entry| {
+            // q's body: the recursive tail call back to p, PLUS a cross-module
+            // call_ext that makes the SCC non-admissible (recursion mode rejects
+            // CallExt outright). The call_ext targets a foreign module/func that
+            // need not exist because admission rejects before any resolution.
+            let foreign = dreamvm_ir::ExtFunc {
+                module: image
+                    .locus_of(&"no_such_module".parse().expect("foreign module"))
+                    .expect("foreign module locus"),
+                function: image
+                    .locus_of(&"no_such_fn".parse().expect("foreign function"))
+                    .expect("foreign function locus"),
+                arity: 0,
+                bif_slot: None,
+            };
             vec![
-                Instruction::IsEqExact {
-                    fail: Label(100),
-                    a: Operand::Register(Register::X(0)),
-                    b: lit!(Term::int(0)),
-                },
-                Instruction::Move {
-                    src: Operand::Register(Register::X(1)),
-                    dst: Register::X(0),
-                },
-                Instruction::Return,
-                Instruction::Label { n: 100 },
-                Instruction::GcBif2 {
-                    fail: Label(0),
-                    live: 2,
-                    bif: minus(&bif),
-                    a: Operand::Register(Register::X(0)),
-                    b: lit!(Term::int(1)),
-                    dst: Register::X(0),
-                },
-                Instruction::GcBif2 {
-                    fail: Label(0),
-                    live: 2,
-                    bif: plus(&bif),
-                    a: Operand::Register(Register::X(1)),
-                    b: lit!(Term::int(1)),
-                    dst: Register::X(1),
-                },
-                Instruction::CallExt {
-                    arity: 0,
-                    dest: foreign,
-                },
-                Instruction::CallOnly {
-                    label: entry(0),
-                    arity: 2,
-                },
-            ],
-        ]
-    });
+                p_body(&|| entry(1)),
+                vec![
+                    Instruction::IsEqExact {
+                        fail: Label(100),
+                        a: Operand::Register(Register::X(0)),
+                        b: lit!(Term::int(0)),
+                    },
+                    Instruction::Move {
+                        src: Operand::Register(Register::X(1)),
+                        dst: Register::X(0),
+                    },
+                    Instruction::Return,
+                    Instruction::Label { n: 100 },
+                    Instruction::GcBif2 {
+                        fail: Label(0),
+                        live: 2,
+                        bif: minus(&bif),
+                        a: Operand::Register(Register::X(0)),
+                        b: lit!(Term::int(1)),
+                        dst: Register::X(0),
+                    },
+                    Instruction::GcBif2 {
+                        fail: Label(0),
+                        live: 2,
+                        bif: plus(&bif),
+                        a: Operand::Register(Register::X(1)),
+                        b: lit!(Term::int(1)),
+                        dst: Register::X(1),
+                    },
+                    Instruction::CallExt {
+                        arity: 0,
+                        dest: foreign,
+                    },
+                    Instruction::CallOnly {
+                        label: entry(0),
+                        arity: 2,
+                    },
+                ],
+            ]
+        },
+    );
     // p stays interpreter-only (the SCC rejects because q has a CallExt). The
     // run still matches the interpreter (q's call_ext would raise at runtime in
     // BOTH engines, so use a base-case input that returns before reaching q's
@@ -4709,7 +5063,7 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
     /// Returns `(result, slots, total_reductions_consumed)`. No JIT hook is
     /// registered, so this is the PURE interpreter oracle.
     fn drive_interp(
-        module: &DreamModule,
+        module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
         func: &dreamvm_term::AtomIndex,
         args: &[Term],
         bif: &BifTable,
@@ -4722,7 +5076,8 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
         let mut process = dreamvm_interp::Process::new(pid);
         process.set_args(args);
         process.ip = module
-            .resolve_function(func, args.len() as u32)
+            .module()
+            .resolve_function(func.atom(), args.len() as u32)
             .expect("resolve entry");
         let mut slots = 0usize;
         let mut total_reds: i64 = 0;
@@ -4747,7 +5102,7 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
     /// caller-owned X bank, so re-entry resumes it). Returns
     /// `(result, slots, total_reductions_consumed)`.
     fn drive_jit(
-        module: &DreamModule,
+        module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
         func: &dreamvm_term::AtomIndex,
         arity: u32,
         args: &[Term],
@@ -4771,7 +5126,6 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
                 func.clone(),
                 arity,
                 module,
-                None,
                 &mut x_regs,
                 bif,
                 &mut fcalls,
@@ -4813,12 +5167,11 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
         }
     }
 
-    let atoms = AtomTable::default();
     let bif = BifTable::new();
     let repr =
         parse_beam(dreamvm_test_fixtures::fixture_bytes("gc_stress")).expect("parse gc_stress");
-    let module = lower(&repr, &bif).expect("lower gc_stress");
-    let run = atoms.intern("run").expect("intern run");
+    let module = activate(lower(&repr, &bif).expect("lower gc_stress"));
+    let run = support::activated_function(&module, "run", 2);
 
     // A many-thousand-iteration loop with a small per-slot budget: the loop cost
     // (~6 reductions/iteration) far exceeds the budget, so BOTH engines yield
@@ -4903,6 +5256,7 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
 
 #[cfg(feature = "unsafe-jit")]
 mod callext_native {
+    use super::support::{activate, activated_atom};
     use super::{AtomTable, BifTable, Label, Operand, Register, Term, offsets_by_scan};
     use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction};
     use dreamvm_jit_cranelift::{DispatchTable, ExtTargetView, ExtView, JitCompiler, execute_jit};
@@ -4914,44 +5268,69 @@ mod callext_native {
 
     /// Build a single-function leaf module `mname` exporting `fname/arity` whose
     /// body (after the standard `FuncInfo` preamble) is `body`.
-    fn leaf_module(
-        table: &AtomTable,
+    fn leaf_module<const N: usize>(
+        _table: &AtomTable,
         mname: &str,
         fname: &str,
         arity: u32,
-        body: Vec<Instruction>,
+        extra_atoms: [&str; N],
+        body: impl FnOnce(
+            &dreamvm_ir::PortableModuleAtomImage,
+            &[dreamvm_ir::ModuleAtomIndex; N],
+        ) -> Vec<Instruction>,
     ) -> (
-        DreamModule,
+        Arc<dreamvm_code_server::ActivatedExecutionModule>,
         dreamvm_term::AtomIndex,
         dreamvm_term::AtomIndex,
     ) {
-        let m = table.intern(mname).expect("intern module");
-        let f = table.intern(fname).expect("intern func");
+        let module_identity: erly_symbols::Atom = mname.parse().expect("valid module atom");
+        let function_identity: erly_symbols::Atom = fname.parse().expect("valid function atom");
+        let extra_identities = extra_atoms.map(|name| {
+            name.parse::<erly_symbols::Atom>()
+                .expect("valid extra atom")
+        });
+        let image = dreamvm_ir::PortableModuleAtomImage::deduplicated(
+            [module_identity.clone(), function_identity.clone()]
+                .into_iter()
+                .chain(extra_identities.iter().cloned()),
+        )
+        .expect("leaf portable atom image");
+        let m = image.locus_of(&module_identity).expect("module locus");
+        let f = image.locus_of(&function_identity).expect("function locus");
+        let extra_loci = extra_identities.map(|atom| {
+            image
+                .locus_of(&atom)
+                .expect("extra atom belongs to leaf image")
+        });
         let mut instrs = vec![
             Instruction::Label { n: 1 },
             Instruction::FuncInfo {
-                module: m.clone(),
-                function: f.clone(),
+                module: m,
+                function: f,
                 arity,
             },
             Instruction::Label { n: 2 },
         ];
-        instrs.extend(body);
+        instrs.extend(body(&image, &extra_loci));
         let mut offsets = offsets_by_scan(&instrs);
         // FuncInfo body label (2) is always at index 2 here; offsets_by_scan
         // already recorded every Label, so just assert presence.
         assert!(offsets.contains_key(&Label(2)));
         let _ = &mut offsets;
         let module = DreamModule::with_defaults(
-            m.clone(),
+            image,
+            m,
             vec![FunctionIr {
-                name: f.clone(),
+                name: f,
                 arity,
                 entry: Label(2),
             }],
             instrs,
             offsets,
         );
+        let module = activate(module);
+        let m = activated_atom(&module, m);
+        let f = activated_atom(&module, f);
         (module, m, f)
     }
 
@@ -4966,7 +5345,7 @@ mod callext_native {
     /// Run `func/arity(args)` through the interpreter (`call_function`) as the
     /// differential oracle. The function must be reachable in a single module.
     fn interp_oracle(
-        module: &DreamModule,
+        module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
         func: &dreamvm_term::AtomIndex,
         args: &[Term],
         bif: &BifTable,
@@ -4988,11 +5367,7 @@ mod callext_native {
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
 
         // The leaf callee: b:inc(X) -> X + 1.
-        let (bmod, b_name, inc) = leaf_module(
-            &table,
-            "cxn_b",
-            "inc",
-            1,
+        let (bmod, b_name, inc) = leaf_module(&table, "cxn_b", "inc", 1, [], |_, []| {
             vec![
                 Instruction::GcBif2 {
                     fail: Label(0),
@@ -5003,8 +5378,8 @@ mod callext_native {
                     dst: Register::X(0),
                 },
                 Instruction::Return,
-            ],
-        );
+            ]
+        });
 
         // Compile the callee FIRST so its FuncId is a stable native target, and
         // verify it classifies as ext_callable (a module-agnostic leaf).
@@ -5016,7 +5391,7 @@ mod callext_native {
         let mut ext_view = ExtView::new();
         let mut dispatch = DispatchTable::default();
         ext_view.insert(
-            (b_name.clone(), inc.clone(), 1),
+            (b_name.atom().clone(), inc.atom().clone(), 1),
             ExtTargetView::new(true).with_code_ptr(b_compiled.code_ptr),
         );
 
@@ -5026,26 +5401,29 @@ mod callext_native {
             "cxn_a",
             "hot",
             1,
-            vec![
-                Instruction::CallExt {
-                    arity: 1,
-                    dest: ExtFunc {
-                        module: b_name.clone(),
-                        function: inc.clone(),
+            ["cxn_b", "inc"],
+            |_, [callee_module, callee_function]| {
+                vec![
+                    Instruction::CallExt {
                         arity: 1,
-                        bif_slot: None,
+                        dest: ExtFunc {
+                            module: *callee_module,
+                            function: *callee_function,
+                            arity: 1,
+                            bif_slot: None,
+                        },
                     },
-                },
-                Instruction::GcBif2 {
-                    fail: Label(0),
-                    live: 2,
-                    bif: plus(&bif),
-                    a: Operand::Register(Register::X(0)),
-                    b: lit!(Term::int(1000)),
-                    dst: Register::X(0),
-                },
-                Instruction::Return,
-            ],
+                    Instruction::GcBif2 {
+                        fail: Label(0),
+                        live: 2,
+                        bif: plus(&bif),
+                        a: Operand::Register(Register::X(0)),
+                        b: lit!(Term::int(1000)),
+                        dst: Register::X(0),
+                    },
+                    Instruction::Return,
+                ]
+            },
         );
         let a_compiled = compiler
             .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view, &epoch, &mut dispatch)
@@ -5062,38 +5440,43 @@ mod callext_native {
             "cxn_o",
             "hot",
             1,
-            vec![
-                Instruction::Call {
-                    arity: 1,
-                    label: Label(4),
-                },
-                Instruction::GcBif2 {
-                    fail: Label(0),
-                    live: 2,
-                    bif: plus(&bif),
-                    a: Operand::Register(Register::X(0)),
-                    b: lit!(Term::int(1000)),
-                    dst: Register::X(0),
-                },
-                Instruction::Return,
-                // local_inc/1: X0 = X0 + 1.
-                Instruction::Label { n: 3 },
-                Instruction::FuncInfo {
-                    module: table.intern("cxn_o").expect("intern module"),
-                    function: table.intern("local_inc").expect("intern local_inc"),
-                    arity: 1,
-                },
-                Instruction::Label { n: 4 },
-                Instruction::GcBif2 {
-                    fail: Label(0),
-                    live: 2,
-                    bif: plus(&bif),
-                    a: Operand::Register(Register::X(0)),
-                    b: lit!(Term::int(1)),
-                    dst: Register::X(0),
-                },
-                Instruction::Return,
-            ],
+            ["local_inc"],
+            |image, [local_inc]| {
+                vec![
+                    Instruction::Call {
+                        arity: 1,
+                        label: Label(4),
+                    },
+                    Instruction::GcBif2 {
+                        fail: Label(0),
+                        live: 2,
+                        bif: plus(&bif),
+                        a: Operand::Register(Register::X(0)),
+                        b: lit!(Term::int(1000)),
+                        dst: Register::X(0),
+                    },
+                    Instruction::Return,
+                    // local_inc/1: X0 = X0 + 1.
+                    Instruction::Label { n: 3 },
+                    Instruction::FuncInfo {
+                        module: image
+                            .locus_of(&"cxn_o".parse().expect("oracle module"))
+                            .expect("oracle module locus"),
+                        function: *local_inc,
+                        arity: 1,
+                    },
+                    Instruction::Label { n: 4 },
+                    Instruction::GcBif2 {
+                        fail: Label(0),
+                        live: 2,
+                        bif: plus(&bif),
+                        a: Operand::Register(Register::X(0)),
+                        b: lit!(Term::int(1)),
+                        dst: Register::X(0),
+                    },
+                    Instruction::Return,
+                ]
+            },
         );
 
         for &arg in &[41_i64, 0, -5, 7777] {
@@ -5107,7 +5490,6 @@ mod callext_native {
                 hot.clone(),
                 1,
                 &amod,
-                None,
                 &mut x,
                 &bif,
                 &mut fcalls,
@@ -5139,11 +5521,7 @@ mod callext_native {
         let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
 
-        let (bmod, b_name, double) = leaf_module(
-            &table,
-            "cxt_b",
-            "double",
-            1,
+        let (bmod, b_name, double) = leaf_module(&table, "cxt_b", "double", 1, [], |_, []| {
             vec![
                 Instruction::GcBif2 {
                     fail: Label(0),
@@ -5154,8 +5532,8 @@ mod callext_native {
                     dst: Register::X(0),
                 },
                 Instruction::Return,
-            ],
-        );
+            ]
+        });
         let b_compiled = compiler
             .compile_function(&bmod, double.clone(), 1)
             .expect("compile callee b:double/1");
@@ -5164,7 +5542,7 @@ mod callext_native {
         let mut ext_view = ExtView::new();
         let mut dispatch = DispatchTable::default();
         ext_view.insert(
-            (b_name.clone(), double.clone(), 1),
+            (b_name.atom().clone(), double.atom().clone(), 1),
             ExtTargetView::new(true).with_code_ptr(b_compiled.code_ptr),
         );
 
@@ -5173,15 +5551,18 @@ mod callext_native {
             "cxt_a",
             "hot",
             1,
-            vec![Instruction::CallExtOnly {
-                arity: 1,
-                dest: ExtFunc {
-                    module: b_name.clone(),
-                    function: double.clone(),
+            ["cxt_b", "double"],
+            |_, [callee_module, callee_function]| {
+                vec![Instruction::CallExtOnly {
                     arity: 1,
-                    bif_slot: None,
-                },
-            }],
+                    dest: ExtFunc {
+                        module: *callee_module,
+                        function: *callee_function,
+                        arity: 1,
+                        bif_slot: None,
+                    },
+                }]
+            },
         );
         let a_compiled = compiler
             .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view, &epoch, &mut dispatch)
@@ -5196,28 +5577,33 @@ mod callext_native {
             "cxt_o",
             "hot",
             1,
-            vec![
-                Instruction::CallOnly {
-                    arity: 1,
-                    label: Label(4),
-                },
-                Instruction::Label { n: 3 },
-                Instruction::FuncInfo {
-                    module: table.intern("cxt_o").expect("intern module"),
-                    function: table.intern("local_double").expect("intern local_double"),
-                    arity: 1,
-                },
-                Instruction::Label { n: 4 },
-                Instruction::GcBif2 {
-                    fail: Label(0),
-                    live: 2,
-                    bif: times(&bif),
-                    a: Operand::Register(Register::X(0)),
-                    b: lit!(Term::int(2)),
-                    dst: Register::X(0),
-                },
-                Instruction::Return,
-            ],
+            ["local_double"],
+            |image, [local_double]| {
+                vec![
+                    Instruction::CallOnly {
+                        arity: 1,
+                        label: Label(4),
+                    },
+                    Instruction::Label { n: 3 },
+                    Instruction::FuncInfo {
+                        module: image
+                            .locus_of(&"cxt_o".parse().expect("oracle module"))
+                            .expect("oracle module locus"),
+                        function: *local_double,
+                        arity: 1,
+                    },
+                    Instruction::Label { n: 4 },
+                    Instruction::GcBif2 {
+                        fail: Label(0),
+                        live: 2,
+                        bif: times(&bif),
+                        a: Operand::Register(Register::X(0)),
+                        b: lit!(Term::int(2)),
+                        dst: Register::X(0),
+                    },
+                    Instruction::Return,
+                ]
+            },
         );
 
         for &arg in &[21_i64, 0, -50, 333] {
@@ -5230,7 +5616,6 @@ mod callext_native {
                 hot.clone(),
                 1,
                 &amod,
-                None,
                 &mut x,
                 &bif,
                 &mut fcalls,
@@ -5265,11 +5650,7 @@ mod callext_native {
         let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
 
-        let (bmod, b_name, add) = leaf_module(
-            &table,
-            "cxm_b",
-            "add",
-            2,
+        let (bmod, b_name, add) = leaf_module(&table, "cxm_b", "add", 2, [], |_, []| {
             vec![
                 Instruction::GcBif2 {
                     fail: Label(0),
@@ -5280,8 +5661,8 @@ mod callext_native {
                     dst: Register::X(0),
                 },
                 Instruction::Return,
-            ],
-        );
+            ]
+        });
         let b_compiled = compiler
             .compile_function(&bmod, add.clone(), 2)
             .expect("compile callee b:add/2");
@@ -5290,16 +5671,10 @@ mod callext_native {
         let mut ext_view = ExtView::new();
         let mut dispatch = DispatchTable::default();
         ext_view.insert(
-            (b_name.clone(), add.clone(), 2),
+            (b_name.atom().clone(), add.atom().clone(), 2),
             ExtTargetView::new(true).with_code_ptr(b_compiled.code_ptr),
         );
 
-        let dest = || ExtFunc {
-            module: b_name.clone(),
-            function: add.clone(),
-            arity: 2,
-            bif_slot: None,
-        };
         let set_x1 = |n: i64| Instruction::Move {
             src: lit!(Term::int(n)),
             dst: Register::X(1),
@@ -5309,24 +5684,33 @@ mod callext_native {
             "cxm_a",
             "hot",
             1,
-            vec![
-                set_x1(1),
-                Instruction::CallExt {
+            ["cxm_b", "add"],
+            |_, [callee_module, callee_function]| {
+                let dest = || ExtFunc {
+                    module: *callee_module,
+                    function: *callee_function,
                     arity: 2,
-                    dest: dest(),
-                },
-                set_x1(2),
-                Instruction::CallExt {
-                    arity: 2,
-                    dest: dest(),
-                },
-                set_x1(3),
-                Instruction::CallExt {
-                    arity: 2,
-                    dest: dest(),
-                },
-                Instruction::Return,
-            ],
+                    bif_slot: None,
+                };
+                vec![
+                    set_x1(1),
+                    Instruction::CallExt {
+                        arity: 2,
+                        dest: dest(),
+                    },
+                    set_x1(2),
+                    Instruction::CallExt {
+                        arity: 2,
+                        dest: dest(),
+                    },
+                    set_x1(3),
+                    Instruction::CallExt {
+                        arity: 2,
+                        dest: dest(),
+                    },
+                    Instruction::Return,
+                ]
+            },
         );
         let a_compiled = compiler
             .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view, &epoch, &mut dispatch)
@@ -5337,13 +5721,13 @@ mod callext_native {
         );
 
         // Oracle: same-module o:hot(X) -> ((local_add(X,1), 2), 3) = X + 6.
-        let o_name = table.intern("cxm_o").expect("intern module");
-        let local_add = table.intern("local_add").expect("intern local_add");
+        let (o_image, [o_name, o_hot, local_add]) =
+            super::portable_atom_image(["cxm_o", "hot", "local_add"]);
         let instrs = vec![
             Instruction::Label { n: 1 },
             Instruction::FuncInfo {
-                module: o_name.clone(),
-                function: table.intern("hot").expect("intern hot"),
+                module: o_name,
+                function: o_hot,
                 arity: 1,
             },
             Instruction::Label { n: 2 },
@@ -5366,8 +5750,8 @@ mod callext_native {
             // local_add/2: X0 = X0 + X1.
             Instruction::Label { n: 5 },
             Instruction::FuncInfo {
-                module: o_name.clone(),
-                function: local_add.clone(),
+                module: o_name,
+                function: local_add,
                 arity: 2,
             },
             Instruction::Label { n: 6 },
@@ -5383,10 +5767,11 @@ mod callext_native {
         ];
         let offsets = offsets_by_scan(&instrs);
         let omod = DreamModule::with_defaults(
+            o_image,
             o_name,
             vec![
                 FunctionIr {
-                    name: table.intern("hot").expect("intern hot"),
+                    name: o_hot,
                     arity: 1,
                     entry: Label(2),
                 },
@@ -5399,7 +5784,8 @@ mod callext_native {
             instrs,
             offsets,
         );
-        let o_hot = table.intern("hot").expect("intern hot");
+        let omod = activate(omod);
+        let o_hot = activated_atom(&omod, o_hot);
 
         for &arg in &[10_i64, 0, -3, 500] {
             let arg = Term::int(arg);
@@ -5411,7 +5797,6 @@ mod callext_native {
                 hot.clone(),
                 1,
                 &amod,
-                None,
                 &mut x,
                 &bif,
                 &mut fcalls,

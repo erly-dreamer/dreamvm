@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cranelift_codegen::ir::{Function, InstructionData, Opcode, Value, ValueDef};
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{
-    BeamSourceIdentity, CompilerExecutionBindingError, CompilerExecutionIr, DreamModule,
-    ExecutionStatepoint, SyntheticModuleGeneration,
+    BeamSourceIdentity, CompilerExecutionBindingError, CompilerExecutionIr, ExecutionStatepoint,
+    SyntheticModuleGeneration,
 };
 use dreamvm_native_code::{
     AbiLayout, NativeDiagnosticProduct, NativeExitKind, NativeFunctionIdentity,
@@ -40,7 +41,8 @@ pub struct JitCompileSourceIdentity {
 }
 
 impl JitCompileSourceIdentity {
-    fn from_request(module: &DreamModule, function: &AtomIndex, arity: u32) -> Self {
+    fn from_request(owner: &ActivatedExecutionModule, function: &AtomIndex, arity: u32) -> Self {
+        let module = owner.module();
         let source = module.metadata.source_identity;
         let synthetic_generation = match source {
             BeamSourceIdentity::RawBeam(_) => None,
@@ -49,12 +51,20 @@ impl JitCompileSourceIdentity {
         let entry_label = module
             .functions
             .iter()
-            .find(|candidate| candidate.name == *function && candidate.arity == arity)
+            .find(|candidate| {
+                candidate.arity == arity
+                    && owner
+                        .atom(candidate.name)
+                        .is_some_and(|name| name == function)
+            })
             .map(|candidate| candidate.entry.0);
         Self {
             source,
             synthetic_generation,
-            module: module.name.clone(),
+            module: owner
+                .atom(module.name)
+                .expect("activated module covers its portable module name")
+                .clone(),
             function: function.clone(),
             arity,
             entry_label,
@@ -119,6 +129,8 @@ pub struct JitCompileSourceSnapshot {
     pub unsupported_jobs: u64,
     /// Jobs whose requested function was absent.
     pub missing_function_jobs: u64,
+    /// Jobs rejected while binding portable identity or material coordinates.
+    pub binding_failure_jobs: u64,
     /// Jobs rejected by definition, finalization, or a poisoned backend.
     pub backend_failure_jobs: u64,
     /// Observed diagnostic jobs whose evidence could not be represented.
@@ -770,11 +782,12 @@ fn frame_field_for_offset(offset: i32) -> Option<JitNativeFrameField> {
 }
 
 pub(crate) fn build_current_native_packet(
-    module: &DreamModule,
+    owner: &ActivatedExecutionModule,
     execution: &CompilerExecutionIr,
     selected: NativeFunctionIdentity,
     definitions: &[JitCurrentNativeDefinitionSnapshot],
 ) -> Result<JitCurrentNativeObservationPacket, JitCurrentNativeObservationError> {
+    let module = owner.module();
     let binding = execution.bind(module)?;
     if selected.entry_label() != binding.function().entry.0
         || definitions
@@ -789,8 +802,10 @@ pub(crate) fn build_current_native_packet(
 
     Ok(JitCurrentNativeObservationPacket {
         identity: JitCompileSourceIdentity::from_request(
-            module,
-            &binding.function().name,
+            owner,
+            owner
+                .atom(binding.function().name)
+                .expect("bound execution function belongs to its activated owner"),
             binding.function().arity,
         ),
         execution_instructions: execution.instructions().len() as u64,
@@ -870,6 +885,8 @@ pub struct JitCodeObservationSnapshot {
     pub compile_jobs_unsupported: u64,
     /// Compile jobs whose function was absent.
     pub compile_jobs_missing_function: u64,
+    /// Compile jobs rejected while binding portable identity or material.
+    pub compile_jobs_binding_failure: u64,
     /// Compile jobs which failed in the compiler backend.
     pub compile_jobs_backend_failure: u64,
     /// Compile jobs which failed only while collecting opt-in diagnostics.
@@ -1073,6 +1090,7 @@ pub(crate) enum CompileOutcome {
     Succeeded,
     Unsupported,
     MissingFunction,
+    BindingFailure,
     BackendFailure,
     DiagnosticFailure,
 }
@@ -1133,6 +1151,7 @@ struct ObservationTotals {
     compile_jobs_succeeded: u64,
     compile_jobs_unsupported: u64,
     compile_jobs_missing_function: u64,
+    compile_jobs_binding_failure: u64,
     compile_jobs_backend_failure: u64,
     compile_jobs_diagnostic_failure: u64,
     emitted_definitions: u64,
@@ -1174,6 +1193,7 @@ struct SourceState {
     jobs_succeeded: u64,
     unsupported_jobs: u64,
     missing_function_jobs: u64,
+    binding_failure_jobs: u64,
     backend_failure_jobs: u64,
     diagnostic_failure_jobs: u64,
     emitted_definitions: u64,
@@ -1206,6 +1226,7 @@ impl ObservationState {
                 jobs_succeeded: source.jobs_succeeded,
                 unsupported_jobs: source.unsupported_jobs,
                 missing_function_jobs: source.missing_function_jobs,
+                binding_failure_jobs: source.binding_failure_jobs,
                 backend_failure_jobs: source.backend_failure_jobs,
                 diagnostic_failure_jobs: source.diagnostic_failure_jobs,
                 emitted_definitions: source.emitted_definitions,
@@ -1274,6 +1295,7 @@ impl ObservationState {
             compile_jobs_succeeded: totals.compile_jobs_succeeded,
             compile_jobs_unsupported: totals.compile_jobs_unsupported,
             compile_jobs_missing_function: totals.compile_jobs_missing_function,
+            compile_jobs_binding_failure: totals.compile_jobs_binding_failure,
             compile_jobs_backend_failure: totals.compile_jobs_backend_failure,
             compile_jobs_diagnostic_failure: totals.compile_jobs_diagnostic_failure,
             emitted_definitions: totals.emitted_definitions,
@@ -1375,7 +1397,7 @@ impl CompilerObservation {
 
     pub(crate) fn begin_compile(
         &self,
-        module: &DreamModule,
+        owner: &ActivatedExecutionModule,
         function: &AtomIndex,
         arity: u32,
         kind: CompileKind,
@@ -1383,7 +1405,7 @@ impl CompilerObservation {
         if !self.state.enabled.load(Ordering::Relaxed) {
             return CompileObservationScope::disabled();
         }
-        let identity = JitCompileSourceIdentity::from_request(module, function, arity);
+        let identity = JitCompileSourceIdentity::from_request(owner, function, arity);
         {
             let mut inner = self
                 .state
@@ -1592,6 +1614,7 @@ impl CompileObservationScope {
             CompileOutcome::Succeeded => inner.totals.compile_jobs_succeeded += 1,
             CompileOutcome::Unsupported => inner.totals.compile_jobs_unsupported += 1,
             CompileOutcome::MissingFunction => inner.totals.compile_jobs_missing_function += 1,
+            CompileOutcome::BindingFailure => inner.totals.compile_jobs_binding_failure += 1,
             CompileOutcome::BackendFailure => inner.totals.compile_jobs_backend_failure += 1,
             CompileOutcome::DiagnosticFailure => {
                 inner.totals.compile_jobs_diagnostic_failure += 1;
@@ -1605,6 +1628,7 @@ impl CompileObservationScope {
             CompileOutcome::Succeeded => source.jobs_succeeded += 1,
             CompileOutcome::Unsupported => source.unsupported_jobs += 1,
             CompileOutcome::MissingFunction => source.missing_function_jobs += 1,
+            CompileOutcome::BindingFailure => source.binding_failure_jobs += 1,
             CompileOutcome::BackendFailure => source.backend_failure_jobs += 1,
             CompileOutcome::DiagnosticFailure => source.diagnostic_failure_jobs += 1,
         }

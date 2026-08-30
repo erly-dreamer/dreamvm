@@ -441,6 +441,25 @@ impl PortableModuleAtomImage {
         self.atoms.get(index.ordinal as usize)
     }
 
+    /// Project one exact-image locus through an equally dense activated image.
+    ///
+    /// This is the only runtime projection of the private ordinal. It rejects
+    /// a foreign locus or a value image whose extent differs from this atom
+    /// image before indexing, so callers cannot accidentally pair coordinates
+    /// and values from different module generations.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn project_dense<'values, T>(
+        &self,
+        index: ModuleAtomIndex,
+        values: &'values [T],
+    ) -> Option<&'values T> {
+        if values.len() != self.atoms.len() || index.image != self.id {
+            return None;
+        }
+        values.get(index.ordinal as usize)
+    }
+
     /// Find the locus for one canonical identity in this image.
     #[must_use]
     pub fn locus_of(&self, atom: &Atom) -> Option<ModuleAtomIndex> {
@@ -533,14 +552,13 @@ impl PortableAtomImageBuilder {
 /// [`ModuleTermIndex`] namespace. The image begins with the source `LitT` table
 /// and appends boxed inline operands and module metadata in deterministic
 /// lowering order, so an instruction never owns a `Term` or detached heap.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModuleValue {
     /// A signed immediate that activation proves fits the resident small
     /// integer representation.
     Small(i64),
-    /// Canonical atom identity, resolved to one destination index only during
-    /// activation.
-    Atom(erly_symbols::Atom),
+    /// Exact atom entry in this module generation's portable atom image.
+    Atom(ModuleAtomIndex),
     /// The empty list.
     Nil,
     /// Exact entry in this module generation's portable term image.
@@ -700,6 +718,23 @@ impl PortableModuleTermImage {
             PortableModuleTerm::Etf(value) => Some(PortableModuleTermRef::Etf(value)),
             PortableModuleTerm::LocalFun(value) => Some(PortableModuleTermRef::LocalFun(value)),
         }
+    }
+
+    /// Project one exact-image locus through an equally dense activated image.
+    ///
+    /// The private ordinal never leaves this image authority. A foreign locus
+    /// or mismatched value extent fails before indexing.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn project_dense<'values, T>(
+        &self,
+        index: ModuleTermIndex,
+        values: &'values [T],
+    ) -> Option<&'values T> {
+        if values.len() != self.len() || index.image != self.id {
+            return None;
+        }
+        values.get(index.ordinal as usize)
     }
 
     /// Iterate entries in their stable image order.

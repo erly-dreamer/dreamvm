@@ -47,7 +47,7 @@ pub struct JitFrame {
     /// The BIF dispatch table borrowed for this native invocation.
     pub bif_table: *const dreamvm_bif_erlang::BifTable,
     /// The executing module borrowed for this native invocation.
-    pub module: *const dreamvm_ir::DreamModule,
+    pub module: *const dreamvm_code_server::ActivatedExecutionModule,
     /// Scratch return-address stack owned by the outer native entry.
     pub call_stack: *mut Vec<usize>,
     /// Recursion-unwind spill buffer owned by the outer native entry.

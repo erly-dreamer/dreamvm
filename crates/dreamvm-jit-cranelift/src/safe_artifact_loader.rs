@@ -4382,7 +4382,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
 
-    use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::lower;
     use dreamvm_loader::parse_beam;
@@ -4412,7 +4411,6 @@ mod tests {
 
     fn emit_fixture(name: &str) -> StaticModuleArtifact {
         let bif_table = BifTable::new();
-        let atoms = AtomTable::default();
         let beam = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("committed fixture parses");
         let module = lower(&beam, &bif_table).expect("committed fixture lowers");
@@ -4778,13 +4776,13 @@ mod tests {
     #[test]
     fn mixed_fixture_seals_one_exact_closed_artifact() {
         let artifact = mixed_fixture();
-        assert_eq!(artifact.object().len(), 6_464);
+        assert_eq!(artifact.object().len(), 6_440);
         let hooks = TestHooks::recording();
         let before = hooks.accounting_snapshot();
         let (object, manifest) = artifact.into_parts();
         let draft = load_parts_with_hooks(object, manifest, &hooks).expect("safe fixture load");
 
-        assert_eq!(draft.facts.temporary_object_bytes, 6_464);
+        assert_eq!(draft.facts.temporary_object_bytes, 6_440);
         assert_eq!(draft.facts.layout_scratch_peak_bytes, 3_064);
         assert_eq!(draft.facts.target_page_size, 4_096);
         assert_eq!(
@@ -4801,11 +4799,11 @@ mod tests {
         assert_eq!(
             draft.facts.material,
             MapLayout {
-                content_bytes: 278,
-                logical_bytes: 278,
+                content_bytes: 254,
+                logical_bytes: 254,
                 mapped_bytes: 4_096,
                 internal_padding_bytes: 0,
-                tail_padding_bytes: 3_818,
+                tail_padding_bytes: 3_842,
                 section_count: 1,
             }
         );
@@ -4881,7 +4879,7 @@ mod tests {
         assert_eq!(draft.text.bytes().len(), 3_296);
         assert_eq!(
             draft.material.as_ref().map(|map| map.bytes().len()),
-            Some(278)
+            Some(254)
         );
         assert_eq!(draft.facts.sections.len(), 6);
         assert_eq!(
@@ -4996,8 +4994,8 @@ mod tests {
                 build_failures: 0,
                 successful_loads: 1,
                 drafts_constructed: 1,
-                object_bytes_received: 6_464,
-                object_bytes_retired: 6_464,
+                object_bytes_received: 6_440,
+                object_bytes_retired: 6_440,
                 scratch_owners_received: 1,
                 scratch_owners_retired: 1,
                 maps_created: 2,
@@ -5034,15 +5032,15 @@ mod tests {
         assert_eq!(ledger.text().tail_padding_bytes(), 800);
         assert_eq!(ledger.text().section_count(), 5);
         let material_ledger = ledger.material().expect("mixed material ledger");
-        assert_eq!(material_ledger.content_bytes(), 278);
-        assert_eq!(material_ledger.logical_bytes(), 278);
+        assert_eq!(material_ledger.content_bytes(), 254);
+        assert_eq!(material_ledger.logical_bytes(), 254);
         assert_eq!(material_ledger.mapped_bytes(), 4_096);
         assert_eq!(material_ledger.internal_padding_bytes(), 0);
-        assert_eq!(material_ledger.tail_padding_bytes(), 3_818);
+        assert_eq!(material_ledger.tail_padding_bytes(), 3_842);
         assert_eq!(material_ledger.section_count(), 1);
-        assert_eq!(ledger.logical_bytes(), 3_574);
+        assert_eq!(ledger.logical_bytes(), 3_550);
         assert_eq!(ledger.mapped_bytes(), 8_192);
-        assert_eq!(ledger.padding_bytes(), 4_620);
+        assert_eq!(ledger.padding_bytes(), 4_644);
         assert_eq!(
             ledger.canonical_descriptor_bytes(),
             u64::try_from(expected_manifest.len()).expect("manifest length fits")
@@ -5104,9 +5102,9 @@ mod tests {
             TextArtifactSourceMapDisposition::AbsentForProduct
         );
         assert_eq!(ledger.source_map_bytes(), 0);
-        assert_eq!(ledger.material_bytes(), 278);
+        assert_eq!(ledger.material_bytes(), 254);
         assert_eq!(ledger.relocation_bytes(), 12);
-        assert_eq!(ledger.temporary_object_bytes(), 6_464);
+        assert_eq!(ledger.temporary_object_bytes(), 6_440);
         assert_eq!(ledger.build_scratch_peak_bytes(), 3_064);
         assert!(ledger.seal_scratch_peak_bytes() > 0);
         assert_eq!(
@@ -6928,8 +6926,8 @@ mod tests {
         assert_eq!(delta.maps_created, 0);
         assert_eq!(delta.scratch_owners_received, 1);
         assert_eq!(delta.scratch_owners_retired, 1);
-        assert_eq!(delta.object_bytes_received, 6_464);
-        assert_eq!(delta.object_bytes_retired, 6_464);
+        assert_eq!(delta.object_bytes_received, 6_440);
+        assert_eq!(delta.object_bytes_retired, 6_440);
 
         let (mut object, manifest) = mixed_fixture().into_parts();
         object.truncate(16);

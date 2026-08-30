@@ -54,33 +54,35 @@
 //! Run with: `cargo bench -p dreamvm-jit-cranelift --bench arith_jit --features unsafe-jit`
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{
     DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register, lower,
 };
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, lattice_activations, run_or_interpret};
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{BifRef, Term};
+use dreamvm_term::{AtomIndex, BifRef, Term};
 use std::hint::black_box;
 use std::sync::Arc;
+
+mod support;
+use support::{activate, activated_atom, activated_named_atom, portable_atom_image};
 
 // ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
 
-fn setup() -> (dreamvm_ir::DreamModule, Arc<BifTable>, AtomTable) {
-    let atom_table = AtomTable::default();
+fn setup() -> (Arc<ActivatedExecutionModule>, Arc<BifTable>) {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let module_repr = parse_beam(bytes).expect("parse arith.beam");
     let module = lower(&module_repr, bif_table.as_ref()).expect("lower arith module");
-    (module, bif_table, atom_table)
+    (activate(module), bif_table)
 }
 
 fn bench_arith_add_interp(c: &mut Criterion) {
-    let (module, bif_table, atom_table) = setup();
-    let add_atom = atom_table.intern("add").expect("intern add");
+    let (module, bif_table) = setup();
+    let add_atom = activated_named_atom(&module, "add");
 
     c.bench_function("arith_add_interp", |b| {
         b.iter(|| {
@@ -97,8 +99,8 @@ fn bench_arith_add_interp(c: &mut Criterion) {
 }
 
 fn bench_arith_add_jit(c: &mut Criterion) {
-    let (module, bif_table, atom_table) = setup();
-    let add_atom = atom_table.intern("add").expect("intern add");
+    let (module, bif_table) = setup();
+    let add_atom = activated_named_atom(&module, "add");
 
     // Pre-build the cache and compiler; compilation happens lazily on
     // first call inside run_or_interpret.
@@ -124,11 +126,11 @@ fn bench_arith_add_jit(c: &mut Criterion) {
     // silently time the interpreter under the `arith_add_jit` label, so fail
     // loudly instead.
     assert!(
-        cache.get_compiled(&module, &add_atom, 2).is_some(),
+        cache.get_compiled(module.module(), &add_atom, 2).is_some(),
         "arith:add/2 must be JIT-compiled before timing the JIT bench"
     );
     assert!(
-        !cache.is_interpreter_only(&module, &add_atom, 2),
+        !cache.is_interpreter_only(module.module(), &add_atom, 2),
         "arith:add/2 must not have fallen back to interpreter-only"
     );
 
@@ -173,14 +175,13 @@ fn plus_bif_ref(module: &DreamModule) -> BifRef {
 /// Build `chain/2`: `Label; FuncInfo; Label; (GcBif2 + X0,X1 -> X0) * n; Return`.
 /// Result = A + n*B. A single straight-line leaf (no calls, all X-regs), so the
 /// JIT compiles the whole body.
-fn chain_module(atom_table: &AtomTable, plus: BifRef, n_ops: usize) -> (DreamModule, AtomIndex) {
-    let modname = atom_table.intern("chainmod").expect("intern module");
-    let chain = atom_table.intern("chain").expect("intern chain");
+fn chain_module(plus: BifRef, n_ops: usize) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let (image, [modname, chain]) = portable_atom_image(["chainmod", "chain"]);
     let mut instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: modname.clone(),
-            function: chain.clone(),
+            module: modname,
+            function: chain,
             arity: 2,
         },
         Instruction::Label { n: 2 },
@@ -200,16 +201,19 @@ fn chain_module(atom_table: &AtomTable, plus: BifRef, n_ops: usize) -> (DreamMod
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         modname,
         vec![FunctionIr {
-            name: chain.clone(),
+            name: chain,
             arity: 2,
             entry: Label(2),
         }],
         instrs,
         offsets,
     );
-    (module, chain)
+    let owner = activate(module);
+    let chain = activated_atom(&owner, chain);
+    (owner, chain)
 }
 
 /// Build `cmp_chain/2`: `Label; FuncInfo; Label; (IsLt X0 < X1 -> fail L3) * n;
@@ -217,14 +221,13 @@ fn chain_module(atom_table: &AtomTable, plus: BifRef, n_ops: usize) -> (DreamMod
 /// the whole `is_lt` chain (returning A). A single straight-line leaf, so the JIT
 /// compiles it -- isolating the Tier-2 fixnum comparison fast path (inline `icmp`)
 /// against `n` `shim_is_lt` calls in the interpreter.
-fn cmp_chain_module(atom_table: &AtomTable, n_ops: usize) -> (DreamModule, AtomIndex) {
-    let modname = atom_table.intern("cmpchainmod").expect("intern module");
-    let cmp = atom_table.intern("cmp_chain").expect("intern cmp_chain");
+fn cmp_chain_module(n_ops: usize) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let (image, [modname, cmp]) = portable_atom_image(["cmpchainmod", "cmp_chain"]);
     let mut instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: modname.clone(),
-            function: cmp.clone(),
+            module: modname,
+            function: cmp,
             arity: 2,
         },
         Instruction::Label { n: 2 },
@@ -244,25 +247,27 @@ fn cmp_chain_module(atom_table: &AtomTable, n_ops: usize) -> (DreamModule, AtomI
     offsets.insert(Label(2), 2);
     offsets.insert(Label(3), 3 + n_ops + 1);
     let module = DreamModule::with_defaults(
+        image,
         modname,
         vec![FunctionIr {
-            name: cmp.clone(),
+            name: cmp,
             arity: 2,
             entry: Label(2),
         }],
         instrs,
         offsets,
     );
-    (module, cmp)
+    let owner = activate(module);
+    let cmp = activated_atom(&owner, cmp);
+    (owner, cmp)
 }
 
 fn bench_cmp_chain(c: &mut Criterion) {
-    let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
 
     let mut group = c.benchmark_group("cmp_chain");
     for &n in &[4usize, 16, 64] {
-        let (module, cmp) = cmp_chain_module(&atom_table, n);
+        let (module, cmp) = cmp_chain_module(n);
         // A < B, so every is_lt passes and the body returns A (= 3).
         let args = [Term::int(3), Term::int(4)];
         let expected = Term::int(3);
@@ -291,8 +296,8 @@ fn bench_cmp_chain(c: &mut Criterion) {
             &bif_table,
         );
         assert!(
-            cache.get_compiled(&module, &cmp, 2).is_some()
-                && !cache.is_interpreter_only(&module, &cmp, 2),
+            cache.get_compiled(module.module(), &cmp, 2).is_some()
+                && !cache.is_interpreter_only(module.module(), &cmp, 2),
             "cmp_chain/2 (n={n}) must be JIT-compiled, not interpreter-only"
         );
         group.bench_function(format!("n{n}/jit"), |b| {
@@ -319,20 +324,13 @@ fn bench_cmp_chain(c: &mut Criterion) {
 /// This isolates the boolean-returning comparison BIF form. X0 and X1 remain
 /// small integers across the repeated operations, and the final move returns
 /// the last boolean result.
-fn bif_cmp_chain_module(
-    atom_table: &AtomTable,
-    lt: BifRef,
-    n_ops: usize,
-) -> (DreamModule, AtomIndex) {
-    let modname = atom_table.intern("bifcmpchainmod").expect("intern module");
-    let cmp = atom_table
-        .intern("bif_cmp_chain")
-        .expect("intern bif_cmp_chain");
+fn bif_cmp_chain_module(lt: BifRef, n_ops: usize) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let (image, [modname, cmp]) = portable_atom_image(["bifcmpchainmod", "bif_cmp_chain"]);
     let mut instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: modname.clone(),
-            function: cmp.clone(),
+            module: modname,
+            function: cmp,
             arity: 2,
         },
         Instruction::Label { n: 2 },
@@ -355,16 +353,19 @@ fn bif_cmp_chain_module(
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
+        image,
         modname,
         vec![FunctionIr {
-            name: cmp.clone(),
+            name: cmp,
             arity: 2,
             entry: Label(2),
         }],
         instrs,
         offsets,
     );
-    (module, cmp)
+    let owner = activate(module);
+    let cmp = activated_atom(&owner, cmp);
+    (owner, cmp)
 }
 
 fn bool_atom(value: bool) -> Term {
@@ -373,7 +374,6 @@ fn bool_atom(value: bool) -> Term {
 }
 
 fn bench_bif_cmp_chain(c: &mut Criterion) {
-    let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
     let lt = bif_table
         .lookup("erlang", "<", 2)
@@ -381,7 +381,7 @@ fn bench_bif_cmp_chain(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("bif_cmp_chain");
     for &n in &[4usize, 16, 64] {
-        let (module, cmp) = bif_cmp_chain_module(&atom_table, lt, n);
+        let (module, cmp) = bif_cmp_chain_module(lt, n);
         let args = [Term::int(3), Term::int(4)];
         let expected = bool_atom(true);
 
@@ -409,8 +409,8 @@ fn bench_bif_cmp_chain(c: &mut Criterion) {
             &bif_table,
         );
         assert!(
-            cache.get_compiled(&module, &cmp, 2).is_some()
-                && !cache.is_interpreter_only(&module, &cmp, 2),
+            cache.get_compiled(module.module(), &cmp, 2).is_some()
+                && !cache.is_interpreter_only(module.module(), &cmp, 2),
             "bif_cmp_chain/2 (n={n}) must be JIT-compiled, not interpreter-only"
         );
         group.bench_function(format!("n{n}/jit"), |b| {
@@ -432,12 +432,12 @@ fn bench_bif_cmp_chain(c: &mut Criterion) {
 }
 
 fn bench_chain(c: &mut Criterion) {
-    let (arith_module, bif_table, atom_table) = setup();
-    let plus = plus_bif_ref(&arith_module);
+    let (arith_module, bif_table) = setup();
+    let plus = plus_bif_ref(arith_module.module());
 
     let mut group = c.benchmark_group("chain_add");
     for &n in &[4usize, 16, 64] {
-        let (module, chain) = chain_module(&atom_table, plus, n);
+        let (module, chain) = chain_module(plus, n);
         let expected = Term::int(3 + 4 * n as i64);
         let args = [Term::int(3), Term::int(4)];
 
@@ -467,8 +467,8 @@ fn bench_chain(c: &mut Criterion) {
             &bif_table,
         );
         assert!(
-            cache.get_compiled(&module, &chain, 2).is_some()
-                && !cache.is_interpreter_only(&module, &chain, 2),
+            cache.get_compiled(module.module(), &chain, 2).is_some()
+                && !cache.is_interpreter_only(module.module(), &chain, 2),
             "chain/2 (n={n}) must be JIT-compiled, not interpreter-only"
         );
         group.bench_function(format!("n{n}/jit"), |b| {
@@ -498,12 +498,11 @@ fn bench_chain(c: &mut Criterion) {
 // runs the whole N-iteration loop (run_or_interpret drives the reduction yields
 // to completion), so the ratio is a loop-slope proxy.
 fn bench_count_loop(c: &mut Criterion) {
-    let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
     let module_repr = parse_beam(bytes).expect("parse gc_stress.beam");
-    let module = lower(&module_repr, bif_table.as_ref()).expect("lower gc_stress");
-    let run = atom_table.intern("run").expect("intern run");
+    let module = activate(lower(&module_repr, bif_table.as_ref()).expect("lower gc_stress"));
+    let run = activated_named_atom(&module, "run");
 
     let mut group = c.benchmark_group("count_loop");
     let args = [Term::int(100_000), Term::int(0)];
@@ -530,8 +529,8 @@ fn bench_count_loop(c: &mut Criterion) {
         &bif_table,
     );
     assert!(
-        cache.get_compiled(&module, &run, 2).is_some()
-            && !cache.is_interpreter_only(&module, &run, 2),
+        cache.get_compiled(module.module(), &run, 2).is_some()
+            && !cache.is_interpreter_only(module.module(), &run, 2),
         "gc_stress:run/2 must JIT-compile as a native loop"
     );
     group.bench_function("n100k/jit", |b| {
@@ -557,12 +556,11 @@ fn bench_count_loop(c: &mut Criterion) {
 // is_eq_exact(N, 0) header; both headers now keep the Tier-2 unboxed lattice
 // active, so this row remains a second fixture rather than the only active one.
 fn bench_lattice_loop(c: &mut Criterion) {
-    let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
     let module_repr = parse_beam(bytes).expect("parse lattice_loop.beam");
-    let module = lower(&module_repr, bif_table.as_ref()).expect("lower lattice_loop");
-    let run = atom_table.intern("run").expect("intern run");
+    let module = activate(lower(&module_repr, bif_table.as_ref()).expect("lower lattice_loop"));
+    let run = activated_named_atom(&module, "run");
 
     let mut group = c.benchmark_group("lattice_loop");
     let args = [Term::int(100_000), Term::int(0)];
@@ -591,8 +589,8 @@ fn bench_lattice_loop(c: &mut Criterion) {
     );
     let after = lattice_activations();
     assert!(
-        cache.get_compiled(&module, &run, 2).is_some()
-            && !cache.is_interpreter_only(&module, &run, 2),
+        cache.get_compiled(module.module(), &run, 2).is_some()
+            && !cache.is_interpreter_only(module.module(), &run, 2),
         "lattice_loop:run/2 must JIT-compile as a native loop"
     );
     assert!(

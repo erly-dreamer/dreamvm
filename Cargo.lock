@@ -2072,6 +2072,7 @@ dependencies = [
  "criterion",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
+ "dreamvm-code-server",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-gc",

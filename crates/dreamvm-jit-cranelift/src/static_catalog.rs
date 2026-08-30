@@ -8,6 +8,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use dreamvm_bif_erlang::BifTable;
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_code_server::ActivatedExecutionModule;
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_ir::ModuleValue;
 #[cfg(any(feature = "unsafe-jit", test))]
 use dreamvm_ir::{BeamSourceIdentity, DreamModule};
 #[cfg(feature = "unsafe-jit")]
@@ -21,6 +25,8 @@ use dreamvm_native_code::{
 };
 #[cfg(any(feature = "unsafe-jit", test))]
 use dreamvm_term::AtomIndex;
+#[cfg(feature = "unsafe-jit")]
+use erly_symbols::Atom;
 
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_native_code::{CodeCtx, NativeTarget};
@@ -31,13 +37,13 @@ use std::sync::Arc;
 
 #[cfg(feature = "unsafe-jit")]
 use crate::artifact_material::{
-    DecodedArtifactMaterial, DecodedArtifactOperand, StaticArtifactMaterialDecodeError,
-    decode_static_artifact_material,
+    DecodedArtifactMaterial, DecodedArtifactModuleValue, DecodedArtifactOperand,
+    StaticArtifactMaterialDecodeError, decode_static_artifact_material,
 };
 #[cfg(feature = "unsafe-jit")]
 use crate::context::{
-    CodeBinding, CodeBindingSpec, LocalContextBinding, MaterialOperand, MaterialRef,
-    MaterializationStore, PublishedNativeTarget,
+    CodeBinding, CodeBindingSpec, LocalContextBinding, MaterialBindingError, MaterialOperand,
+    MaterialRef, MaterializationStore, PublishedNativeTarget,
 };
 
 type LinkedStaticArtifacts = &'static [&'static StaticArtifactRegistration];
@@ -222,13 +228,14 @@ impl StaticArtifactCatalog {
     #[cfg(feature = "unsafe-jit")]
     pub(crate) fn bind_entry(
         &self,
-        module: &DreamModule,
+        owner: &Arc<ActivatedExecutionModule>,
         current: Option<&DreamModule>,
         function: &AtomIndex,
         arity: u32,
         bif_table: &BifTable,
         epoch: Arc<dreamvm_interp::CodeLoadEpoch>,
     ) -> StaticEntryAdmission {
+        let module = owner.module();
         let beam = match module.metadata.source_identity {
             BeamSourceIdentity::RawBeam(beam) => beam,
             BeamSourceIdentity::Synthetic => return StaticEntryAdmission::Absent,
@@ -271,11 +278,9 @@ impl StaticArtifactCatalog {
                 },
             );
         }
-        let Some(function) = module
-            .functions
-            .iter()
-            .find(|candidate| candidate.name == *function && candidate.arity == arity)
-        else {
+        let Some(function) = module.functions.iter().find(|candidate| {
+            candidate.arity == arity && module.atom(candidate.name) == Some(function.atom())
+        }) else {
             return StaticEntryAdmission::NonNative(StaticEntryFallback::MissingFunction);
         };
         let mut definitions = artifact.manifest.definitions().iter().filter(|definition| {
@@ -380,7 +385,7 @@ impl StaticArtifactCatalog {
         for identity in &closure {
             let definition = artifact_definition(artifact, *identity)
                 .expect("the validated closure contains only manifest definitions");
-            let materials = match materialize_definition(artifact, *identity) {
+            let materials = match materialize_definition(artifact, *identity, owner) {
                 Ok(materials) => materials,
                 Err(reason) => return StaticEntryAdmission::NonNative(reason),
             };
@@ -417,7 +422,14 @@ impl StaticArtifactCatalog {
                     },
                 );
             };
-            scc_group.push((function.name.clone(), function.arity));
+            let Some(name) = module.atom(function.name).cloned() else {
+                return StaticEntryAdmission::NonNative(
+                    StaticEntryFallback::MissingDefinitionFunction {
+                        definition: *identity,
+                    },
+                );
+            };
+            scc_group.push((name, function.arity));
         }
         let native_recursion_sites = (definition.identity().role()
             == NativeFunctionRole::FusedEntry)
@@ -440,7 +452,9 @@ impl StaticArtifactCatalog {
             let function_ir = module
                 .functions
                 .iter()
-                .find(|candidate| candidate.name == *function && candidate.arity == *arity)
+                .find(|candidate| {
+                    module.atom(candidate.name) == Some(function) && candidate.arity == *arity
+                })
                 .expect("published SCC members were resolved from this module");
             let Some(descriptor) = artifact
                 .registration
@@ -624,6 +638,12 @@ pub enum StaticMaterialFallback {
     Decode,
     /// An operand vector refers forward or outside its definition.
     LiteralReference,
+    /// A retained coordinate lies outside the exact activated module image.
+    ForeignCoordinate,
+    /// The active native ABI cannot project the selected resident value.
+    ResidentAuthorityUnavailable,
+    /// Prepublication material storage reservation failed.
+    Storage,
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -648,11 +668,11 @@ impl StaticBoundGraph {
 
 #[cfg(feature = "unsafe-jit")]
 pub(crate) struct StaticBoundEntry {
-    function: AtomIndex,
+    function: Atom,
     arity: u32,
     target: Arc<PublishedNativeTarget>,
     recursive: bool,
-    scc_group: Vec<(AtomIndex, u32)>,
+    scc_group: Vec<(Atom, u32)>,
     native_recursion_sites: Option<Arc<[dreamvm_interp::NativeRecursionSite]>>,
     ext_callable: bool,
     #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
@@ -661,7 +681,7 @@ pub(crate) struct StaticBoundEntry {
 
 #[cfg(feature = "unsafe-jit")]
 impl StaticBoundEntry {
-    pub(crate) fn function(&self) -> &AtomIndex {
+    pub(crate) fn function(&self) -> &Atom {
         &self.function
     }
 
@@ -685,7 +705,7 @@ impl StaticBoundEntry {
         self.recursive
     }
 
-    pub(crate) fn scc_group(&self) -> &[(AtomIndex, u32)] {
+    pub(crate) fn scc_group(&self) -> &[(Atom, u32)] {
         &self.scc_group
     }
 
@@ -718,6 +738,7 @@ impl StaticBoundEntry {
 fn materialize_definition(
     artifact: &ReconciledArtifact,
     identity: NativeFunctionIdentity,
+    owner: &ActivatedExecutionModule,
 ) -> Result<MaterializationStore, StaticEntryFallback> {
     let definition = artifact
         .manifest
@@ -777,10 +798,94 @@ fn materialize_definition(
             DecodedArtifactMaterial::BitSyntaxCommands(commands) => {
                 (store.pin_bs_commands(commands).0, false)
             }
+            DecodedArtifactMaterial::ModuleValueCoordinate(coordinate) => {
+                let value =
+                    decoded_module_literal(owner.module(), coordinate).map_err(|reason| {
+                        StaticEntryFallback::Material {
+                            definition: identity,
+                            ordinal: ordinal as u32,
+                            reason,
+                        }
+                    })?;
+                let material = store.pin_module_value(value);
+                store.bind_module_values(owner).map_err(|source| {
+                    StaticEntryFallback::Material {
+                        definition: identity,
+                        ordinal: ordinal as u32,
+                        reason: classify_material_binding_error(source),
+                    }
+                })?;
+                (material, true)
+            }
+            DecodedArtifactMaterial::ModuleSelectCases(cases) => {
+                let mut values = Vec::with_capacity(cases.len());
+                for (value, label) in cases {
+                    values.push((
+                        decoded_module_value(owner.module(), value).ok_or(
+                            StaticEntryFallback::Material {
+                                definition: identity,
+                                ordinal: ordinal as u32,
+                                reason: StaticMaterialFallback::ForeignCoordinate,
+                            },
+                        )?,
+                        label,
+                    ));
+                }
+                let material = store.pin_module_cases(values);
+                store.bind_module_values(owner).map_err(|source| {
+                    StaticEntryFallback::Material {
+                        definition: identity,
+                        ordinal: ordinal as u32,
+                        reason: classify_material_binding_error(source),
+                    }
+                })?;
+                (material, false)
+            }
         };
         refs.push(is_literal.then_some(material));
     }
     Ok(store)
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn decoded_module_literal(
+    module: &DreamModule,
+    coordinate: u32,
+) -> Result<ModuleValue, StaticMaterialFallback> {
+    module
+        .literal_image
+        .indices()
+        .nth(coordinate as usize)
+        .map(ModuleValue::Image)
+        .ok_or(StaticMaterialFallback::ForeignCoordinate)
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn decoded_module_value(
+    module: &DreamModule,
+    value: DecodedArtifactModuleValue,
+) -> Option<ModuleValue> {
+    Some(match value {
+        DecodedArtifactModuleValue::Small(value) => ModuleValue::Small(value),
+        DecodedArtifactModuleValue::Atom(ordinal) => {
+            ModuleValue::Atom(module.atom_image.indices().nth(ordinal as usize)?)
+        }
+        DecodedArtifactModuleValue::Nil => ModuleValue::Nil,
+        DecodedArtifactModuleValue::Image(ordinal) => {
+            ModuleValue::Image(module.literal_image.indices().nth(ordinal as usize)?)
+        }
+    })
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn classify_material_binding_error(source: MaterialBindingError) -> StaticMaterialFallback {
+    match source {
+        MaterialBindingError::ForeignCoordinate => StaticMaterialFallback::ForeignCoordinate,
+        MaterialBindingError::ResidentAuthorityUnavailable => {
+            StaticMaterialFallback::ResidentAuthorityUnavailable
+        }
+        MaterialBindingError::Storage => StaticMaterialFallback::Storage,
+    }
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -794,6 +899,8 @@ pub(crate) mod tests {
 
     use cranelift_object::object::{self, Object as _, ObjectSection as _, ObjectSymbol as _};
     use dreamvm_atom_table::AtomTable;
+    #[cfg(feature = "unsafe-jit")]
+    use dreamvm_code_server::CodeServer;
     use dreamvm_ir::lower;
     use dreamvm_loader::parse_beam;
     use dreamvm_native_code::{
@@ -802,12 +909,23 @@ pub(crate) mod tests {
         StaticMaterialDescriptor,
     };
     use dreamvm_term::BifRef;
+    #[cfg(feature = "unsafe-jit")]
+    use dreamvm_term::VmIdentityDomain;
     use sha2::{Digest, Sha256};
 
     use super::*;
 
     extern "C" fn retained_entry(_frame: *mut NativeFrame, _ctx: *const CodeCtx) -> u64 {
         0
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn activate(module: DreamModule) -> Arc<ActivatedExecutionModule> {
+        let atoms = Arc::new(AtomTable::default());
+        let mut code_server = CodeServer::new(VmIdentityDomain::new(), atoms);
+        code_server
+            .activate_default_direct(Arc::new(module))
+            .expect("static artifact test module activates")
     }
 
     fn provider_test_bif(args: &[dreamvm_term::Term]) -> dreamvm_error::NativeOutcome {
@@ -931,9 +1049,19 @@ pub(crate) mod tests {
             .functions
             .iter()
             .find(|function| {
-                function.name.atom().as_str() == function_name && function.arity == arity
+                module
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == function_name)
+                    && function.arity == arity
             })
             .unwrap_or_else(|| panic!("{fixture} contains {function_name}/{arity}"));
+        let function_atom = module
+            .atom(function.name)
+            .expect("selected function belongs to the fixture atom image");
+        let activated_function = AtomTable::default()
+            .intern(function_atom.as_str())
+            .expect("fixture function activates in the test atom table");
+        let function_arity = function.arity;
         assert!(
             registration
                 .entries()
@@ -941,12 +1069,7 @@ pub(crate) mod tests {
                 .any(|entry| { entry.definition().entry_label() == function.entry.0 }),
             "{fixture} has a catalog definition for {function_name}"
         );
-        (
-            module.clone(),
-            registration,
-            function.name.clone(),
-            function.arity,
-        )
+        (module, registration, activated_function, function_arity)
     }
 
     pub(crate) fn fixture_artifact_registration(
@@ -965,7 +1088,6 @@ pub(crate) mod tests {
             -> Option<unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64>,
     ) -> (DreamModule, &'static StaticArtifactRegistration) {
         let bif_table = BifTable::new();
-        let atoms = AtomTable::default();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .unwrap_or_else(|error| panic!("{fixture} fixture parses: {error}"));
         let module = lower(&repr, &bif_table)
@@ -1129,6 +1251,29 @@ pub(crate) mod tests {
         assert_eq!(
             StaticBifInventoryError::MissingDenseEntry { index: 7 }.to_string(),
             "static BIF table has no entry at dense index 7"
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn static_portable_coordinates_reject_out_of_range_ordinals_before_binding() {
+        let bif_table = BifTable::new();
+        let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("bignum_literal"))
+            .expect("bignum fixture parses");
+        let module = lower(&repr, &bif_table).expect("bignum fixture lowers");
+        let owner = activate(module);
+
+        assert_eq!(
+            decoded_module_literal(owner.module(), u32::MAX),
+            Err(StaticMaterialFallback::ForeignCoordinate)
+        );
+        assert_eq!(
+            decoded_module_value(owner.module(), DecodedArtifactModuleValue::Atom(u32::MAX)),
+            None
+        );
+        assert_eq!(
+            decoded_module_value(owner.module(), DecodedArtifactModuleValue::Image(u32::MAX)),
+            None
         );
     }
 
@@ -1357,14 +1502,16 @@ pub(crate) mod tests {
     fn exact_entry_binds_and_dispatch_reset_retires_publication() {
         let bif = static_bif_abi_fingerprint(&BifTable::new()).expect("dense BIF table");
         let (module, registration, function, arity) = artifact(bif);
+        let owner = activate(module);
+        let module = owner.module();
         let catalog =
             StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &provider(bif))
                 .expect("catalog validates");
         let bif_table = BifTable::new();
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::default());
         let StaticEntryAdmission::Bound(graph) = catalog.bind_entry(
-            &module,
-            Some(&module),
+            &owner,
+            Some(module),
             &function,
             arity,
             &bif_table,
@@ -1376,7 +1523,7 @@ pub(crate) mod tests {
         assert_eq!(entries.len(), 1);
         let entry = entries.pop().unwrap();
 
-        let key = (module.name.clone(), function, arity);
+        let key = (module.module_name().clone(), function.atom().clone(), arity);
         let mut dispatch = crate::dispatch::DispatchTable::default();
         dispatch.install_target(&key, entry.target(), epoch.load());
         let slot = Arc::clone(dispatch.get(&key).expect("publication creates a slot"));
@@ -1392,6 +1539,8 @@ pub(crate) mod tests {
     fn bif_mismatch_and_unrepresented_generation_stay_non_native() {
         let stale_bif = Fingerprint::new([0x55; 32]);
         let (module, registration, function, arity) = artifact(stale_bif);
+        let owner = activate(module);
+        let module = owner.module();
         let catalog = StaticArtifactCatalog::reconcile(
             Box::leak(Box::new([registration])),
             &provider(stale_bif),
@@ -1400,8 +1549,8 @@ pub(crate) mod tests {
         let bif_table = BifTable::new();
         assert!(matches!(
             catalog.bind_entry(
-                &module,
-                Some(&module),
+                &owner,
+                Some(module),
                 &function,
                 arity,
                 &bif_table,
@@ -1414,16 +1563,23 @@ pub(crate) mod tests {
         ));
 
         let bif_table = BifTable::new();
-        let atoms = AtomTable::default();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("compare"))
             .expect("different fixture parses");
         let other = lower(&repr, &bif_table).expect("different fixture lowers");
+        let other = activate(other);
+        let other_module = other.module();
+        let other_function_atom = other
+            .atom(other_module.functions[0].name)
+            .expect("fixture function belongs to its atom image");
+        let other_function = AtomTable::default()
+            .intern(other_function_atom.atom().as_str())
+            .expect("fixture function activates in the test atom table");
         assert!(matches!(
             catalog.bind_entry(
                 &other,
-                Some(&other),
-                &other.functions[0].name,
-                other.functions[0].arity,
+                Some(other_module),
+                &other_function,
+                other_module.functions[0].arity,
                 &bif_table,
                 Arc::new(dreamvm_interp::CodeLoadEpoch::default()),
             ),
@@ -1437,14 +1593,16 @@ pub(crate) mod tests {
         let bif_table = BifTable::new();
         let bif = static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
         let (module, registration, function, arity) = fixture_artifact(bif, "rec_mutual", "ta", 1);
+        let owner = activate(module);
+        let module = owner.module();
         let catalog =
             StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &provider(bif))
                 .expect("recursive catalog validates");
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::default());
 
         let graph = match catalog.bind_entry(
-            &module,
-            Some(&module),
+            &owner,
+            Some(module),
             &function,
             arity,
             &bif_table,
@@ -1471,7 +1629,7 @@ pub(crate) mod tests {
         );
         let names: BTreeSet<_> = entries
             .iter()
-            .map(|entry| entry.function().atom().as_str())
+            .map(|entry| entry.function().as_str())
             .collect();
         assert_eq!(names, BTreeSet::from(["ta", "tb", "tc"]));
 
@@ -1485,7 +1643,7 @@ pub(crate) mod tests {
                 entry
                     .scc_group()
                     .iter()
-                    .map(|(name, _)| name.atom().as_str())
+                    .map(|(name, _)| name.as_str())
                     .collect::<BTreeSet<_>>(),
                 BTreeSet::from(["ta", "tb", "tc"])
             );
@@ -1526,6 +1684,7 @@ pub(crate) mod tests {
         let bif_table = BifTable::new();
         let bif = static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
         let (module, registration, function, arity) = fixture_artifact(bif, "rec_mutual", "mf", 1);
+        let owner = activate(module);
         let catalog =
             StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &provider(bif))
                 .expect("reload catalog validates");
@@ -1533,7 +1692,7 @@ pub(crate) mod tests {
 
         assert!(matches!(
             catalog.bind_entry(
-                &module,
+                &owner,
                 None,
                 &function,
                 arity,
@@ -1546,7 +1705,6 @@ pub(crate) mod tests {
             })
         ));
 
-        let atoms = AtomTable::default();
         let replacement_source = lower(
             &parse_beam(dreamvm_test_fixtures::fixture_bytes(
                 "delete_reload_target_v2",
@@ -1555,12 +1713,10 @@ pub(crate) mod tests {
             &bif_table,
         )
         .expect("replacement fixture lowers");
-        let mut replacement = module.clone();
-        replacement.metadata.source_identity = replacement_source.metadata.source_identity;
         assert!(matches!(
             catalog.bind_entry(
-                &module,
-                Some(&replacement),
+                &owner,
+                Some(&replacement_source),
                 &function,
                 arity,
                 &bif_table,
@@ -1570,7 +1726,7 @@ pub(crate) mod tests {
                 current: Some(current),
                 ..
             }) if current
-                == match replacement.metadata.source_identity {
+                == match replacement_source.metadata.source_identity {
                     BeamSourceIdentity::RawBeam(beam) => beam,
                     BeamSourceIdentity::Synthetic => unreachable!(),
                 }
@@ -1584,14 +1740,16 @@ pub(crate) mod tests {
         let bif = static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
         let (module, registration, function, arity) =
             fixture_artifact(bif, "trace_events", "call_add", 2);
+        let owner = activate(module);
+        let module = owner.module();
         let catalog =
             StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &provider(bif))
                 .expect("local-call catalog validates");
 
         assert!(matches!(
             catalog.bind_entry(
-                &module,
-                Some(&module),
+                &owner,
+                Some(module),
                 &function,
                 arity,
                 &bif_table,

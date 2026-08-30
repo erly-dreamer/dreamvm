@@ -12,7 +12,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use dreamvm_ir::BsMatchCommand;
+use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_ir::{BsMatchCommand, DreamModule, ModuleValue};
 #[cfg(test)]
 use dreamvm_native_code::AbiVersion;
 use dreamvm_native_code::{
@@ -104,9 +105,25 @@ impl MaterialOperand {
 #[derive(Clone, Copy)]
 enum MaterialEntry {
     Literal(usize),
+    ModuleLiteral(usize),
     Cases(usize),
+    ModuleCases(usize),
     Encoding(usize),
     BsCommands(usize),
+}
+
+/// Why portable module material could not bind before native publication.
+#[derive(Debug, thiserror::Error)]
+pub enum MaterialBindingError {
+    /// A coordinate does not belong to the exact activated module generation.
+    #[error("foreign portable module coordinate reached native material binding")]
+    ForeignCoordinate,
+    /// The selected execution-word build cannot project a legacy native `Term`.
+    #[error("resident lexical authority is unavailable to the legacy native ABI")]
+    ResidentAuthorityUnavailable,
+    /// Prepublication storage reservation failed.
+    #[error("native material binding storage reservation failed")]
+    Storage,
 }
 
 /// Typed owner assembled while lowering one exact native body.
@@ -117,7 +134,9 @@ enum MaterialEntry {
 #[allow(clippy::vec_box)]
 pub(crate) struct MaterializationStore {
     literals: Vec<Box<Term>>,
+    module_literals: Vec<Box<ModuleValue>>,
     cases: Vec<Box<Vec<(Term, u32)>>>,
+    module_cases: Vec<Box<Vec<(ModuleValue, u32)>>>,
     encodings: Vec<Box<Vec<MaterialOperand>>>,
     projected_encodings: Vec<Box<Vec<u64>>>,
     bs_commands: Vec<Box<Vec<BsMatchCommand>>>,
@@ -128,6 +147,7 @@ pub(crate) struct MaterializationStore {
 impl MaterializationStore {
     pub(crate) fn serialize_artifact_materials(
         &self,
+        module: &DreamModule,
     ) -> Result<Vec<SerializedArtifactMaterial>, (usize, ArtifactMaterialEncodingError)> {
         self.entries
             .iter()
@@ -137,8 +157,20 @@ impl MaterializationStore {
                     MaterialEntry::Literal(index) => {
                         SerializedArtifactMaterial::literal_etf(&self.literals[index])
                     }
+                    MaterialEntry::ModuleLiteral(index) => {
+                        SerializedArtifactMaterial::module_value_coordinate(
+                            module,
+                            *self.module_literals[index],
+                        )
+                    }
                     MaterialEntry::Cases(index) => {
                         SerializedArtifactMaterial::select_cases(&self.cases[index])
+                    }
+                    MaterialEntry::ModuleCases(index) => {
+                        SerializedArtifactMaterial::module_select_cases(
+                            module,
+                            &self.module_cases[index],
+                        )
                     }
                     MaterialEntry::Encoding(index) => {
                         let encoding = &self.encodings[index];
@@ -146,7 +178,9 @@ impl MaterializationStore {
                             if let MaterialOperand::Literal(material) = operand
                                 && !matches!(
                                     self.entries.get(material.ordinal()),
-                                    Some(MaterialEntry::Literal(_))
+                                    Some(
+                                        MaterialEntry::Literal(_) | MaterialEntry::ModuleLiteral(_)
+                                    )
                                 )
                             {
                                 return Err((
@@ -175,11 +209,101 @@ impl MaterializationStore {
         self.push_entry(MaterialEntry::Literal(index))
     }
 
+    pub(crate) fn pin_module_value(&mut self, value: ModuleValue) -> MaterialRef {
+        let value = Box::new(value);
+        let index = self.module_literals.len();
+        self.module_literals.push(value);
+        self.push_entry(MaterialEntry::ModuleLiteral(index))
+    }
+
     pub(crate) fn pin_cases(&mut self, value: Vec<(Term, u32)>) -> MaterialRef {
         let value = Box::new(value);
         let index = self.cases.len();
         self.cases.push(value);
         self.push_entry(MaterialEntry::Cases(index))
+    }
+
+    pub(crate) fn pin_module_cases(&mut self, value: Vec<(ModuleValue, u32)>) -> MaterialRef {
+        let value = Box::new(value);
+        let index = self.module_cases.len();
+        self.module_cases.push(value);
+        self.push_entry(MaterialEntry::ModuleCases(index))
+    }
+
+    /// Resolve every portable coordinate through one exact activated owner.
+    ///
+    /// All fallible work finishes before the store changes, so a caller may
+    /// retain the original coordinate plan for interpreter fallback or retry.
+    pub(crate) fn bind_module_values(
+        &mut self,
+        owner: &ActivatedExecutionModule,
+    ) -> Result<(), MaterialBindingError> {
+        if self.module_literals.is_empty() && self.module_cases.is_empty() {
+            return Ok(());
+        }
+
+        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+        {
+            let _ = owner;
+            return Err(MaterialBindingError::ResidentAuthorityUnavailable);
+        }
+
+        #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+        {
+            let mut literals = Vec::new();
+            literals
+                .try_reserve_exact(self.module_literals.len())
+                .map_err(|_| MaterialBindingError::Storage)?;
+            for (entry_ordinal, entry) in self.entries.iter().enumerate() {
+                if let MaterialEntry::ModuleLiteral(index) = *entry {
+                    let value = owner
+                        .with_default_operand(&self.module_literals[index], Clone::clone)
+                        .ok_or(MaterialBindingError::ForeignCoordinate)?;
+                    literals.push((entry_ordinal, value));
+                }
+            }
+
+            let mut cases = Vec::new();
+            cases
+                .try_reserve_exact(self.module_cases.len())
+                .map_err(|_| MaterialBindingError::Storage)?;
+            for (entry_ordinal, entry) in self.entries.iter().enumerate() {
+                if let MaterialEntry::ModuleCases(index) = *entry {
+                    let source = &self.module_cases[index];
+                    let mut resolved = Vec::new();
+                    resolved
+                        .try_reserve_exact(source.len())
+                        .map_err(|_| MaterialBindingError::Storage)?;
+                    for (value, label) in source.iter().copied() {
+                        let value = owner
+                            .with_default_operand(&value, Clone::clone)
+                            .ok_or(MaterialBindingError::ForeignCoordinate)?;
+                        resolved.push((value, label));
+                    }
+                    cases.push((entry_ordinal, resolved));
+                }
+            }
+
+            self.literals
+                .try_reserve_exact(literals.len())
+                .map_err(|_| MaterialBindingError::Storage)?;
+            self.cases
+                .try_reserve_exact(cases.len())
+                .map_err(|_| MaterialBindingError::Storage)?;
+            for (entry_ordinal, value) in literals {
+                let index = self.literals.len();
+                self.literals.push(Box::new(value));
+                self.entries[entry_ordinal] = MaterialEntry::Literal(index);
+            }
+            for (entry_ordinal, value) in cases {
+                let index = self.cases.len();
+                self.cases.push(Box::new(value));
+                self.entries[entry_ordinal] = MaterialEntry::Cases(index);
+            }
+            self.module_literals.clear();
+            self.module_cases.clear();
+            Ok(())
+        }
     }
 
     pub(crate) fn pin_encodings(&mut self, value: Vec<MaterialOperand>) -> MaterialRef {
@@ -226,6 +350,9 @@ impl MaterializationStore {
             .map(|entry| match *entry {
                 MaterialEntry::Literal(index) => {
                     std::ptr::from_ref(self.literals[index].as_ref()) as usize
+                }
+                MaterialEntry::ModuleLiteral(_) | MaterialEntry::ModuleCases(_) => {
+                    panic!("portable module material must bind before publication")
                 }
                 MaterialEntry::Cases(index) => self.cases[index].as_ptr() as usize,
                 MaterialEntry::Encoding(index) => self.projected_encodings[index].as_ptr() as usize,
@@ -532,9 +659,10 @@ impl CodeBinding {
 }
 
 // The public raw-code execution helper predates binding contexts. Keep its
-// signature stable by resolving the owner-live context registered for an entry.
-// Ordinary hook execution does not use this map: it carries `{code_ptr,
-// code_ctx}` directly from the cache.
+// signature stable by resolving the owner-live context registered for an entry
+// and requiring the same exact activation used for binding. Ordinary hook
+// execution does not use this map: it carries `{code_ptr, code_ctx}` directly
+// from the cache.
 //
 // A finalized entry address is unique for its entire live lifetime. Within one
 // `JITModule`, distinct `FuncId`s (including SCC/fused siblings and identical
@@ -550,6 +678,8 @@ struct RegisteredBinding {
     code_ctx: usize,
     #[cfg_attr(not(feature = "unsafe-jit"), allow(dead_code))]
     native_target: usize,
+    #[cfg_attr(not(feature = "unsafe-jit"), allow(dead_code))]
+    activation_owner: usize,
 }
 
 fn binding_registry() -> &'static Mutex<HashMap<usize, RegisteredBinding>> {
@@ -561,6 +691,7 @@ pub(crate) fn register_binding(
     code_ptr: *const u8,
     binding: &CodeBinding,
     native_target: &Arc<PublishedNativeTarget>,
+    activation_owner: *const ActivatedExecutionModule,
 ) {
     let mut registry = binding_registry()
         .lock()
@@ -574,6 +705,7 @@ pub(crate) fn register_binding(
         RegisteredBinding {
             code_ctx: binding.code_ctx() as usize,
             native_target: Arc::as_ptr(native_target) as usize,
+            activation_owner: activation_owner as usize,
         },
     );
     drop(registry);
@@ -591,12 +723,16 @@ pub(crate) fn unregister_binding(code_ptr: *const u8) {
 }
 
 #[cfg(feature = "unsafe-jit")]
-pub(crate) fn registered_code_ctx(code_ptr: *const u8) -> Option<*const JitCodeCtx> {
+pub(crate) fn registered_code_ctx_for_owner(
+    code_ptr: *const u8,
+    owner: &ActivatedExecutionModule,
+) -> Option<*const JitCodeCtx> {
     binding_registry()
         .lock()
         .expect("JIT binding registry poisoned")
         .get(&(code_ptr as usize))
         .copied()
+        .filter(|binding| binding.activation_owner == std::ptr::from_ref(owner) as usize)
         .map(|binding| binding.code_ctx as *const JitCodeCtx)
 }
 
@@ -631,8 +767,8 @@ mod tests {
     use crate::dispatch::DispatchTable;
     use crate::frame::JitFrame;
 
-    fn atom(name: &str) -> dreamvm_term::AtomIndex {
-        dreamvm_term::AtomIndex::pack(name.parse().expect("atom"), 1, 0)
+    fn atom(name: &str) -> erly_symbols::Atom {
+        name.parse().expect("atom")
     }
 
     #[test]
@@ -900,14 +1036,14 @@ mod tests {
             test_target(second.as_ref()),
             Arc::clone(&second),
         ));
-        register_binding(fake_entry, &first, &first_target);
+        register_binding(fake_entry, &first, &first_target, std::ptr::null());
         assert_eq!(
             registered_code_ctx_for_test(fake_entry),
             Some(first.code_ctx())
         );
 
         let collision = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            register_binding(fake_entry, &second, &second_target);
+            register_binding(fake_entry, &second, &second_target, std::ptr::null());
         }));
         assert!(collision.is_err());
         assert_eq!(
@@ -930,7 +1066,7 @@ mod tests {
         ));
         let target_weak = Arc::downgrade(&target);
         let fake_entry = test_entry_alt as *const () as *const u8;
-        register_binding(fake_entry, binding.as_ref(), &target);
+        register_binding(fake_entry, binding.as_ref(), &target, std::ptr::null());
 
         let registered = registered_native_target(fake_entry).expect("registered target");
         unregister_binding(fake_entry);

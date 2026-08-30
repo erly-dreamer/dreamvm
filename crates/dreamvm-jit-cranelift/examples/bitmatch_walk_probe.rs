@@ -8,6 +8,8 @@
 
 #![allow(missing_docs)]
 
+mod support;
+
 #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
 mod enabled {
     use std::sync::Arc;
@@ -88,7 +90,7 @@ mod enabled {
         "usage: bitmatch_walk_probe <interp|jit> <bytes> <iterations>"
     }
 
-    fn load(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+    fn load(_atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_bitmatch"))
             .expect("parse jit_bitmatch.beam");
         lower(&repr, bifs).expect("lower jit_bitmatch.beam")
@@ -107,7 +109,7 @@ mod enabled {
     }
 
     fn call_sum32(
-        module: &Arc<DreamModule>,
+        module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
         sum32: &AtomIndex,
         bifs: &Arc<BifTable>,
         epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
@@ -125,7 +127,7 @@ mod enabled {
     }
 
     fn checked_sum32(
-        module: &Arc<DreamModule>,
+        module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
         sum32: &AtomIndex,
         bifs: &Arc<BifTable>,
         epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
@@ -171,8 +173,20 @@ mod enabled {
         let options = Options::parse()?;
         let atoms = AtomTable::default();
         let bifs = Arc::new(BifTable::new());
-        let module = Arc::new(load(&atoms, &bifs));
-        let sum32 = atoms.intern("sum32").expect("intern sum32");
+        let module = load(&atoms, &bifs);
+        let sum32 = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 2
+                    && module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "sum32")
+            })
+            .expect("jit_bitmatch contains sum32/2")
+            .name;
+        let module = crate::support::activate(module);
+        let sum32 = crate::support::activated_atom(&module, sum32);
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
 
         if options.mode == Mode::Jit {

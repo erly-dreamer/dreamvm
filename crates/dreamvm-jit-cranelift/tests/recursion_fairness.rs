@@ -21,13 +21,17 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_ir::lower;
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Pid, Term};
 
-fn load(name: &str, atoms: &AtomTable, bif: &BifTable) -> DreamModule {
+mod support;
+use support::{activate, activated_function};
+
+fn load(name: &str, bif: &BifTable) -> Arc<ActivatedExecutionModule> {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse_beam");
-    lower(&repr, bif).expect("lower")
+    activate(lower(&repr, bif).expect("lower"))
 }
 
 /// Drive `func(args)` through a real preemptible `Dispatcher` slot loop with a
@@ -35,7 +39,7 @@ fn load(name: &str, atoms: &AtomTable, bif: &BifTable) -> DreamModule {
 /// re-dispatching on every yield. Returns the final result and the number of
 /// yields (slots - 1).
 fn drive_preemptible(
-    module: &DreamModule,
+    module: &Arc<ActivatedExecutionModule>,
     func: &AtomIndex,
     args: &[Term],
     bif: &BifTable,
@@ -48,7 +52,8 @@ fn drive_preemptible(
     let mut process = dreamvm_interp::Process::new(pid);
     process.set_args(args);
     process.ip = module
-        .resolve_function(func, args.len() as u32)
+        .module()
+        .resolve_function(func.atom(), args.len() as u32)
         .expect("resolve entry");
 
     let mut yields = 0usize;
@@ -76,20 +81,20 @@ fn shape1_recursion_yields_and_resumes_to_the_correct_result() {
     let atoms = AtomTable::default();
     let bif = Arc::new(BifTable::new());
 
-    let fib_mod = load("fib", &atoms, &bif);
-    let fib = atoms.intern("fib").expect("fib");
-    let hold_mod = load("rec_hold", &atoms, &bif);
-    let hold = atoms.intern("hold").expect("hold");
+    let fib_mod = load("fib", &bif);
+    let fib = activated_function(&fib_mod, "fib", 1);
+    let hold_mod = load("rec_hold", &bif);
+    let hold = activated_function(&hold_mod, "hold", 2);
     // The SELF-TAIL loop (S3b) -- the other unbounded JIT shape. `gc_stress:run/2`
     // is a self-tail accumulator loop; under the live hook it JIT-compiles to a
     // native loop whose backedge yields (`LeafJitOutcome::Yielded`) when the slot
     // budget is spent, and the seam translates that to `InterpError::Yielded`.
-    let loop_mod = load("gc_stress", &atoms, &bif);
-    let looper = atoms.intern("run").expect("run");
+    let loop_mod = load("gc_stress", &bif);
+    let looper = activated_function(&loop_mod, "run", 2);
     // Increment 2: mutual recursion (deep linear ev/od + heap-holding hev/hod).
-    let mut_mod = load("rec_mutual", &atoms, &bif);
-    let ev = atoms.intern("ev").expect("ev");
-    let hev = atoms.intern("hev").expect("hev");
+    let mut_mod = load("rec_mutual", &bif);
+    let ev = activated_function(&mut_mod, "ev", 1);
+    let hev = activated_function(&mut_mod, "hev", 2);
 
     // Heap term to hold across every self-call + every yield/resume boundary.
     let heap = Term::tuple(vec![

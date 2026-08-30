@@ -2,6 +2,8 @@
 
 #![cfg(feature = "test-observability")]
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -29,7 +31,7 @@ use dreamvm_term::Term;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-fn fixture_module(name: &str, atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+fn fixture_module(name: &str, _atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse fixture BEAM");
     lower(&repr, bifs).expect("lower fixture BEAM")
 }
@@ -50,34 +52,38 @@ fn observation_key(module: &DreamModule) -> dreamvm_native_code::PersistentArtif
     .expect("real fixture admits a persistent comparison key")
 }
 
-fn test_module(name: &str) -> (DreamModule, AtomIndex) {
-    let module = AtomIndex::pack(name.parse().expect("module atom"), 1, 0);
-    let function = AtomIndex::pack("run".parse().expect("function atom"), 2, 0);
+fn test_module(
+    name: &str,
+) -> (
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    let (image, [module, function]) = support::portable_atom_image([name, "run"]);
     let mut offsets = LabelOffsets::new();
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
-    (
-        DreamModule::with_defaults(
-            module.clone(),
-            vec![FunctionIr {
-                name: function.clone(),
+    let owner = support::activate(DreamModule::with_defaults(
+        image,
+        module,
+        vec![FunctionIr {
+            name: function,
+            arity: 0,
+            entry: Label(2),
+        }],
+        vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module,
+                function,
                 arity: 0,
-                entry: Label(2),
-            }],
-            vec![
-                Instruction::Label { n: 1 },
-                Instruction::FuncInfo {
-                    module,
-                    function: function.clone(),
-                    arity: 0,
-                },
-                Instruction::Label { n: 2 },
-                Instruction::Return,
-            ],
-            offsets,
-        ),
-        function,
-    )
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Return,
+        ],
+        offsets,
+    ));
+    let function = support::activated_atom(&owner, function);
+    (owner, function)
 }
 
 #[test]
@@ -162,26 +168,29 @@ fn real_bitmatch_packet_conserves_semantic_and_emitted_work_with_code_lifetime()
     let function = module
         .functions
         .iter()
-        .find(|function| function.name.atom().as_str() == "sum32" && function.arity == 2)
-        .expect("jit_bitmatch:sum32/2 fixture entry");
+        .find(|function| {
+            module
+                .atom(function.name)
+                .is_some_and(|name| name.as_str() == "sum32")
+                && function.arity == 2
+        })
+        .expect("jit_bitmatch:sum32/2 fixture entry")
+        .clone();
     let facts = module
-        .analyze_function(function)
+        .analyze_function(&function)
         .expect("semantic facts for jit_bitmatch:sum32/2");
     let execution = facts.compiler_execution_ir();
     let key = observation_key(&module);
     let selected = NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry);
     let mut diagnostics = NativeDiagnosticBatch::new(selected, &key);
+    let owner = support::activate(module);
+    let function_name = support::activated_atom(&owner, function.name);
     let mut compiler = JitCompiler::new(Arc::clone(&bifs)).expect("JIT compiler");
     let compiled = compiler
-        .compile_function_with_diagnostics(
-            &module,
-            function.name.clone(),
-            function.arity,
-            &mut diagnostics,
-        )
+        .compile_function_with_diagnostics(&owner, function_name, function.arity, &mut diagnostics)
         .expect("observed sum32/2 compilation");
     let packet = diagnostics
-        .current_native_observation_packet(&module, &execution)
+        .current_native_observation_packet(&owner, &execution)
         .expect("validated current-native packet");
     let lifetime = observation.snapshot();
 
@@ -353,6 +362,7 @@ fn real_bitmatch_packet_conserves_semantic_and_emitted_work_with_code_lifetime()
         lifetime.compile_jobs_succeeded
             + lifetime.compile_jobs_unsupported
             + lifetime.compile_jobs_missing_function
+            + lifetime.compile_jobs_binding_failure
             + lifetime.compile_jobs_backend_failure
             + lifetime.compile_jobs_diagnostic_failure
     );
@@ -379,25 +389,28 @@ fn real_lattice_packet_reports_exact_home_synchronization_sites() {
     let function = module
         .functions
         .iter()
-        .find(|function| function.name.atom().as_str() == "run" && function.arity == 2)
-        .expect("lattice_loop:run/2 fixture entry");
+        .find(|function| {
+            module
+                .atom(function.name)
+                .is_some_and(|name| name.as_str() == "run")
+                && function.arity == 2
+        })
+        .expect("lattice_loop:run/2 fixture entry")
+        .clone();
     let execution = module
-        .analyze_function(function)
+        .analyze_function(&function)
         .expect("semantic facts for lattice_loop:run/2")
         .compiler_execution_ir();
     let selected = NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry);
     let mut diagnostics = NativeDiagnosticBatch::new(selected, &observation_key(&module));
+    let owner = support::activate(module);
+    let function_name = support::activated_atom(&owner, function.name);
     let mut compiler = JitCompiler::new(Arc::clone(&bifs)).expect("JIT compiler");
     let _compiled = compiler
-        .compile_function_with_diagnostics(
-            &module,
-            function.name.clone(),
-            function.arity,
-            &mut diagnostics,
-        )
+        .compile_function_with_diagnostics(&owner, function_name, function.arity, &mut diagnostics)
         .expect("observed lattice_loop:run/2 compilation");
     let packet = diagnostics
-        .current_native_observation_packet(&module, &execution)
+        .current_native_observation_packet(&owner, &execution)
         .expect("validated current-native packet");
     let definition = &packet.definitions[0];
 
@@ -453,7 +466,6 @@ fn scheduler_hooks_report_duplicate_source_work_and_live_cache_ownership() {
     let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let observation = JitCodeObservation::install().expect("observation slot");
     let (module, function) = test_module("observed_scheduler_hook");
-    let module = Arc::new(module);
     let bif_table = Arc::new(BifTable::new());
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
     let hooks = [

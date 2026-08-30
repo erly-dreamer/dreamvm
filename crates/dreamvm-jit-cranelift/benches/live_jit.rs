@@ -33,7 +33,7 @@
 //! so the thread-local leaf-JIT cache saw a stale epoch (`Arc::ptr_eq` miss) and
 //! Cranelift RECOMPILED the leaf every iteration. Both made the JIT leg measure
 //! compile/setup cost, not execution. This file now pre-allocates a shared
-//! `Arc<DreamModule>` + a stable `Arc<CodeLoadEpoch>` and drives via
+//! exact `Arc<ActivatedExecutionModule>` plus a stable `Arc<CodeLoadEpoch>` and drives via
 //! `call_function_shared_with_epoch_and_bif_table`, removing both confounds.
 //!
 //! With that, the live seam shows the JIT a NET WIN -- roughly ~2x faster than
@@ -79,17 +79,21 @@
 #![allow(missing_docs)]
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{
     DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register, lower,
 };
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, BifRef, Term};
 use std::hint::black_box;
+use std::sync::Arc;
+
+mod support;
+use support::{activate, activated_atom, portable_atom_image};
 
 /// Lift the `erlang:'+'/2` `BifRef` out of `arith:add/2`'s `GcBif2`.
-fn plus_bif_ref(atom_table: &AtomTable, bif_table: &BifTable) -> BifRef {
+fn plus_bif_ref(bif_table: &BifTable) -> BifRef {
     let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let repr = parse_beam(bytes).expect("parse arith.beam");
     let module = lower(&repr, bif_table).expect("lower arith");
@@ -110,20 +114,17 @@ fn plus_bif_ref(atom_table: &AtomTable, bif_table: &BifTable) -> BifRef {
 /// width on the first call and REUSED on the rest. (A single call per process
 /// pays the grow every time and hides the win.)
 fn caller_and_chain(
-    atom_table: &AtomTable,
     plus: BifRef,
     n_calls: usize,
     n_ops: usize,
-) -> (DreamModule, AtomIndex) {
-    let modname = atom_table.intern("livemod").expect("intern module");
-    let caller = atom_table.intern("caller").expect("intern caller");
-    let chain = atom_table.intern("chain").expect("intern chain");
+) -> (Arc<ActivatedExecutionModule>, AtomIndex) {
+    let (image, [modname, caller, chain]) = portable_atom_image(["livemod", "caller", "chain"]);
 
     let mut instrs = vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: modname.clone(),
-            function: caller.clone(),
+            module: modname,
+            function: caller,
             arity: 0,
         },
         Instruction::Label { n: 2 }, // caller entry
@@ -147,8 +148,8 @@ fn caller_and_chain(
     // chain/2.
     instrs.push(Instruction::Label { n: 3 });
     instrs.push(Instruction::FuncInfo {
-        module: modname.clone(),
-        function: chain.clone(),
+        module: modname,
+        function: chain,
         arity: 2,
     });
     instrs.push(Instruction::Label { n: 4 }); // chain entry
@@ -174,15 +175,16 @@ fn caller_and_chain(
     offsets.insert(Label(3), last_call_instr + 2);
     offsets.insert(Label(4), last_call_instr + 4);
     let module = DreamModule::with_defaults(
+        image,
         modname,
         vec![
             FunctionIr {
-                name: caller.clone(),
+                name: caller,
                 arity: 0,
                 entry: Label(2),
             },
             FunctionIr {
-                name: chain.clone(),
+                name: chain,
                 arity: 2,
                 entry: Label(4),
             },
@@ -190,13 +192,15 @@ fn caller_and_chain(
         instrs,
         offsets,
     );
-    (module, caller)
+    let owner = activate(module);
+    let caller = activated_atom(&owner, caller);
+    (owner, caller)
 }
 
 /// Drive one full workload through the SAME invocation path for both legs.
 ///
 /// The interp and JIT legs must differ ONLY by whether the leaf-JIT factory is
-/// registered -- not by the call entry. Both share ONE `Arc<DreamModule>` (a
+/// registered, not by the call entry. Both share one exact activated owner (a
 /// refcount bump, not a per-call deep clone) and ONE `Arc<CodeLoadEpoch>`.
 ///
 /// The shared epoch is the load-bearing part: `call_function` mints a FRESH
@@ -208,7 +212,7 @@ fn caller_and_chain(
 /// iterations so the JIT leg measures execution, not compilation.
 #[inline]
 fn drive(
-    module: &std::sync::Arc<DreamModule>,
+    module: &Arc<ActivatedExecutionModule>,
     entry: &AtomIndex,
     bif_table: &std::sync::Arc<BifTable>,
     _epoch: &std::sync::Arc<dreamvm_interp::CodeLoadEpoch>,
@@ -235,21 +239,19 @@ fn drive(
 }
 
 fn bench_live(c: &mut Criterion) {
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let plus = plus_bif_ref(&atom_table, &bif_table);
+    let plus = plus_bif_ref(&bif_table);
 
     // 50 sequential calls to a 32-op leaf in ONE process: the X bank grows once
     // and is reused on the other 49 (the frame-reuse win), and the per-process
     // setup amortises so the ratio reflects per-CALL cost.
     let n_calls = 50usize;
     let n_ops = 32usize;
-    let (module, caller) = caller_and_chain(&atom_table, plus, n_calls, n_ops);
+    let (module, caller) = caller_and_chain(plus, n_calls, n_ops);
     let expected = Term::int(3 + 4 * n_ops as i64); // caller returns the last call's result
 
     // Share the module + BIF table + code-load epoch across iterations (see
     // `drive`): the JIT cache stays warm instead of recompiling every iteration.
-    let module = std::sync::Arc::new(module);
     let bif_table = std::sync::Arc::new(bif_table);
     let epoch = std::sync::Arc::new(dreamvm_interp::CodeLoadEpoch::new());
 

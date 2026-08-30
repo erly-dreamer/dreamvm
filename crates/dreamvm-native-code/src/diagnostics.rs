@@ -2416,6 +2416,8 @@ fn decode_material_kind(tag: u8) -> Result<ArtifactMaterialKind, NativeDiagnosti
         2 => Ok(ArtifactMaterialKind::SelectCases),
         3 => Ok(ArtifactMaterialKind::OperandEncoding),
         4 => Ok(ArtifactMaterialKind::BitSyntaxCommands),
+        5 => Ok(ArtifactMaterialKind::ModuleValueCoordinate),
+        6 => Ok(ArtifactMaterialKind::ModuleSelectCases),
         tag => Err(unknown_tag("material kind", tag)),
     }
 }
@@ -2723,6 +2725,18 @@ impl<'a> DiagnosticReader<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn portable_module_material_tags_decode() {
+        assert_eq!(
+            super::decode_material_kind(5),
+            Ok(super::ArtifactMaterialKind::ModuleValueCoordinate)
+        );
+        assert_eq!(
+            super::decode_material_kind(6),
+            Ok(super::ArtifactMaterialKind::ModuleSelectCases)
+        );
+    }
+
     use std::collections::{BTreeMap, BTreeSet};
 
     use crate::{
