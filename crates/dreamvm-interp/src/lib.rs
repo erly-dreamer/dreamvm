@@ -24424,6 +24424,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     // answers instead of aborting the VM. No collection can run
                     // between slices here, so the continuation's roots need no
                     // rewriting.
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     NativeOutcome::Yielding(mut continuation) => loop {
                         match continuation.resume() {
                             dreamvm_error::YieldingBifStep::Yielded { reductions } => {
@@ -24435,6 +24436,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             }
                         }
                     },
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    NativeOutcome::Yielding(_) => Err(inline_apply_suspended_exception(
+                        &closure.module,
+                        &closure.function,
+                        closure.arity,
+                    )),
                     NativeOutcome::Trap(_) => {
                         // apply_fun_inner returns Result<Term, Exception>;
                         // a trapping BIF here cannot route its future out.
@@ -27374,6 +27381,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // process remained Runnable and was re-enqueued at the back of its
         // priority queue. The continuation owns and exposes its live terms to
         // the scheduler GC while it is between turns.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let Some(mut continuation) = self.process.yielding_bif.take() {
             match continuation.resume() {
                 dreamvm_error::YieldingBifStep::Yielded { reductions } => {

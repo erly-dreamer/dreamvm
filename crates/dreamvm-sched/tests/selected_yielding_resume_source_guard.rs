@@ -35,6 +35,34 @@ fn production_constructs_one_destination_scoped_resume_context() {
 }
 
 #[test]
+fn selected_scheduler_is_the_only_yielding_resume_authority() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let kernel = include_str!("../src/process_kernel.rs");
+    let run_slot = section(
+        interp,
+        "fn run_slot<const JIT: bool>",
+        "// A resolved static native external fun selected by a higher-order BIF",
+    );
+    let inline_apply = section(
+        interp,
+        "fn apply_fun_inner(",
+        "fn resolve_export_call_cached(",
+    );
+
+    assert!(run_slot.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if let Some(mut continuation) = self.process.yielding_bif.take()"
+    ));
+    assert!(inline_apply.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n                    NativeOutcome::Yielding(_) => Err(inline_apply_suspended_exception("
+    ));
+    assert_eq!(
+        kernel.matches("continuation.resume(&mut context)").count(),
+        1,
+        "selected continuation work has one scheduler-owned resume terminal"
+    );
+}
+
+#[test]
 fn scoped_binary_bridge_reaches_the_installed_resident_root() {
     let error = include_str!("../../dreamvm-error/src/lib.rs");
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
