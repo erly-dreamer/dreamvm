@@ -60,6 +60,9 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
         "publish_selected_dist_name_monitor",
         "DistEvent::DemonitorPName",
         "publish_selected_dist_name_demonitor",
+        "DistEvent::MonitorPExit",
+        "publish_selected_dist_monitor_exit",
+        "publish_selected_dist_channel_monitor_exit",
         "DistEvent::Unlink",
         "publish_selected_dist_unlink",
         "DistEvent::UnlinkAck",
@@ -436,6 +439,99 @@ fn inbound_monitors_reserve_exact_relationship_outcomes_before_publication() {
     assert!(differential.contains("OTP 29.0.5"));
     assert!(differential.contains("cross_node_alias_demonitor_matches_cbeam"));
     assert!(differential.contains("dream_demon, cbeam_demon"));
+}
+
+#[test]
+fn inbound_monitor_exit_qualifies_one_exact_origin_or_channel_terminal() {
+    let process = include_str!("../../dreamvm-process/src/table.rs");
+    let prepare = rust_item(process, "pub fn prepare_selected_channel_monitor_down(");
+    assert!(prepare.contains("reserve_selected_channel_alias(alias)"));
+    assert!(prepare.contains("PreparedSelectedChannelMonitorDown"));
+    let commit = rust_item(process, "pub fn commit_selected_channel_monitor_down(");
+    let pending_at = commit
+        .find("cancel_pending_off_vm_remote_channel_monitor(&alias)")
+        .expect("pending monitor state retires");
+    let established_at = commit
+        .find("established_off_vm_remote_channel_monitors.remove")
+        .expect("established monitor state retires");
+    let route_at = commit
+        .find("reservation.commit()")
+        .expect("the exact callback route commits");
+    assert!(pending_at < route_at && established_at < route_at);
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let process_down = rust_item(kernel, "pub(crate) fn publish_selected_dist_monitor_exit(");
+    for required in [
+        "monitors_out.get(ref_)",
+        "OutgoingMonitorTarget::Pid(stored)",
+        "OutgoingMonitorTarget::Name { name, node, .. }",
+        "prepare_resident_delivery_route(target)",
+        "OwnedTermCohort::reserve_exact_storage(1)",
+        "build_selected_inbound_monitor_reason(reason)",
+        "ResidentSignalPublicationRecipe::down",
+        "commit_prepared_resident_signal_delivery",
+        "SelectedInboundMonitorExitPublication::Retry",
+    ] {
+        assert!(
+            process_down.contains(required),
+            "missing process DOWN law: {required}"
+        );
+    }
+    let qualify_at = process_down
+        .find("monitors_out.get(ref_)")
+        .expect("the exact origin qualifies first");
+    let destination_at = process_down
+        .find("prepare_resident_delivery_route(target)")
+        .expect("the stable observer route is next");
+    let storage_at = process_down
+        .find("OwnedTermCohort::reserve_exact_storage(1)")
+        .expect("the reason cohort reserves before build");
+    let build_at = process_down
+        .find("build_selected_inbound_monitor_reason(reason)")
+        .expect("the canonical reason builds once");
+    let publish_at = process_down
+        .find("commit_prepared_resident_signal_delivery")
+        .expect("the DOWN signal publishes once");
+    assert!(qualify_at < destination_at && destination_at < storage_at);
+    assert!(storage_at < build_at && build_at < publish_at);
+
+    let channel_down = rust_item(
+        kernel,
+        "pub(crate) fn publish_selected_dist_channel_monitor_exit(",
+    );
+    let reserve_at = channel_down
+        .find("prepare_selected_channel_monitor_down(ref_)")
+        .expect("the channel route reserves before reason build");
+    let build_at = channel_down
+        .find("build_selected_inbound_monitor_reason(reason)")
+        .expect("the channel reason builds under zero-root authority");
+    let cleanup_at = channel_down
+        .find("commit_selected_channel_monitor_down(prepared)")
+        .expect("monitor bookkeeping commits before callback");
+    let callback_at = channel_down
+        .find("sender.server_down_owned(reason)")
+        .expect("only one owned reason reaches the callback");
+    assert!(reserve_at < build_at && build_at < cleanup_at && cleanup_at < callback_at);
+    for item in [process_down, channel_down] {
+        assert!(!item.contains("ProcessTable"));
+        assert!(!item.contains("OffHeapTerm"));
+        assert!(!item.contains("Term::"));
+    }
+
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let selected = rust_item(drain, "fn apply_selected_dist_event(");
+    assert!(selected.contains("DistEvent::MonitorPExit"));
+    assert!(selected.contains("SelectedInboundMonitorExitPublication::Retry"));
+    assert!(selected.contains("Err(event)"));
+
+    let wire = include_str!("../../dreamvm-acceptance/tests/multi_peer_remote_monitor.rs");
+    assert!(wire.contains("real distribution connection"));
+    assert!(wire.contains("registered_name_monitor_lifecycle_is_ref_owned"));
+    assert!(wire.contains("DOP_MONITOR_P_EXIT"));
+    let differential =
+        include_str!("../../dreamvm-acceptance/tests/cross_node_alias_demonitor_diff.rs");
+    assert!(differential.contains("OTP 29.0.5"));
+    assert!(differential.contains("cross_node_alias_demonitor_matches_cbeam"));
 }
 
 #[test]

@@ -1869,6 +1869,17 @@ commit publishes either the ordered monitor signal plus binding or the queued
 wire response. Demonitor prepares the original target's signal route before it
 retires the binding, and a repeated or unknown ref settles without an effect.
 
+Inbound `MONITOR_P_EXIT` keeps that reference authority through completion. A
+process observer first qualifies the exact `monitors_out` entry and its stored
+pid-or-name object, reserves the stable signal route and reason cohort, and
+then publishes one allocation-complete `DOWN` recipe. The ordinary signal
+drain remains the deactivation point, so a preceding demonitor suppresses the
+queued `DOWN` without replay. An off-VM observer instead reserves its one-shot
+channel alias across the same bounded reason build; commit retires pending or
+established remote-monitor bookkeeping before invoking the owned callback.
+Destination capacity restores the unchanged distribution FIFO head, while a
+callback panic is contained only after the monitor terminal has committed.
+
 Pid, registered-name, and process-alias inbound `EXIT` and `EXIT2` use the same
 durable front. A name is resolved through the current registration authority.
 An alias snapshots its process owner and receiver-side EEP-76 qualification

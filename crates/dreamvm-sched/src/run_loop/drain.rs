@@ -7647,6 +7647,63 @@ impl Scheduler {
                     }
                 }
             }
+            DistEvent::MonitorPExit {
+                recipient,
+                ref_,
+                from,
+                reason,
+            } => {
+                let outcome = match recipient {
+                    DistMonitorRecipient::Process(target) => {
+                        if self.forward_dist_event_to_owner(&event, target) {
+                            return Ok(());
+                        }
+                        self.kernel.publish_selected_dist_monitor_exit(
+                            target,
+                            ref_,
+                            from,
+                            reason.clone(),
+                        )
+                    }
+                    DistMonitorRecipient::ChannelAlias => self
+                        .kernel
+                        .publish_selected_dist_channel_monitor_exit(ref_, reason.clone()),
+                };
+                match outcome {
+                    crate::process_kernel::SelectedInboundMonitorExitPublication::Settled {
+                        retirement_incident,
+                        incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "inbound monitor-exit build contained a retirement panic"
+                            );
+                        }
+                        Ok(())
+                    }
+                    crate::process_kernel::SelectedInboundMonitorExitPublication::Retry => {
+                        Err(event)
+                    }
+                    crate::process_kernel::SelectedInboundMonitorExitPublication::Fatal {
+                        retirement_incident,
+                        incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        tracing::error!(
+                            target: "dreamvm_sched::distribution",
+                            retirement_incident,
+                            "inbound monitor-exit failed after source qualification"
+                        );
+                        Ok(())
+                    }
+                }
+            }
             DistEvent::Unlink { to, from, id } => {
                 if self.forward_dist_event_to_owner(&event, to) {
                     return Ok(());

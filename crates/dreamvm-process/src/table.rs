@@ -3173,6 +3173,20 @@ struct SelectedOwnerExitPublicationRoute {
 #[doc(hidden)]
 pub struct PreparedResidentDeliveryRoute(SelectedOwnerExitPublicationRoute);
 
+/// Exact off-VM channel completion reserved for one selected monitor exit.
+///
+/// The reservation blocks replies and competing terminal monitor events while
+/// the scheduler builds the canonical reason owner. Dropping an unpublished
+/// preparation restores the completion route without changing relationship
+/// bookkeeping.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared channel monitor exit must commit or restore"]
+pub struct PreparedSelectedChannelMonitorDown {
+    alias: DreamRef,
+    reservation: crate::SelectedChannelAliasReservation,
+}
+
 /// Allocation-complete selected response for one inbound relationship that
 /// cannot reach a live local process.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -8196,6 +8210,46 @@ impl ProcessState {
         crate::reserve_selected_channel_alias(&self.alias_table, alias)
     }
 
+    /// Reserve one exact off-VM monitor completion before building its reason.
+    ///
+    /// `Ok(None)` means cancellation, a previous completion, or a process
+    /// alias already owns the reference. `Err(())` preserves FIFO ordering when
+    /// another selected publication owns the channel reservation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_channel_monitor_down(
+        &self,
+        alias: &DreamRef,
+    ) -> Result<Option<PreparedSelectedChannelMonitorDown>, ()> {
+        self.reserve_selected_channel_alias(alias)
+            .map(|reservation| {
+                reservation.map(|reservation| PreparedSelectedChannelMonitorDown {
+                    alias: alias.clone(),
+                    reservation,
+                })
+            })
+    }
+
+    /// Commit one reservation-held remote monitor completion.
+    ///
+    /// The peer already retired the monitor, so this terminal removes pending
+    /// and established local bookkeeping without emitting `DOP_DEMONITOR_P`.
+    /// It performs no allocation and returns the one-shot callback for
+    /// post-state invocation by the scheduler.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_channel_monitor_down(
+        &mut self,
+        prepared: PreparedSelectedChannelMonitorDown,
+    ) -> Option<CompletionSender> {
+        let PreparedSelectedChannelMonitorDown { alias, reservation } = prepared;
+        self.cancel_pending_off_vm_remote_channel_monitor(&alias);
+        if let Some(key) = alias.exact_local_identity_key() {
+            self.established_off_vm_remote_channel_monitors.remove(&key);
+        }
+        reservation.commit()
+    }
+
     /// Remove one local process alias.
     #[doc(hidden)]
     pub fn remove_alias(&mut self, alias: &DreamRef) -> Option<Pid> {
@@ -8258,32 +8312,6 @@ impl ProcessState {
             .take_channel(alias);
         sender.is_some_and(|sender| {
             sender.server_down(reason);
-            true
-        })
-    }
-
-    /// Complete one selected channel call with an exact owned reason.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn complete_channel_alias_server_down_owned(
-        &mut self,
-        alias: &DreamRef,
-        reason: dreamvm_term::OwnedTerm,
-    ) -> bool {
-        if alias.local_parts(&self.identity_domain).is_none() {
-            return false;
-        }
-        self.cancel_pending_off_vm_remote_channel_monitor(alias);
-        if let Some(key) = alias.exact_local_identity_key() {
-            self.established_off_vm_remote_channel_monitors.remove(&key);
-        }
-        let sender = self
-            .alias_table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take_channel(alias);
-        sender.is_some_and(|sender| {
-            sender.server_down_owned(reason);
             true
         })
     }
@@ -18803,6 +18831,7 @@ mod selected_tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
+    use std::sync::Mutex;
 
     fn process_state() -> ProcessState {
         ProcessState::new_with_runtime_limits(
@@ -18878,6 +18907,76 @@ mod selected_tests {
             &pending[0].ref_,
             &pending[0].target,
         ));
+    }
+
+    #[test]
+    fn remote_server_down_reserves_then_commits_exact_channel() {
+        let mut state = process_state();
+        let alias = state
+            .identity_domain()
+            .mint_ref([44, 0, 0])
+            .expect("valid local channel-monitor ref");
+        let wire_watcher = state
+            .identity_domain()
+            .mint_pid(0, 44)
+            .expect("valid local channel watcher");
+        let monitor = PendingOffVmRemoteChannelMonitor {
+            ref_: alias.clone(),
+            wire_watcher,
+            target: OffVmRemoteChannelTarget::Pid(Pid::external(ErlPid::new(
+                Atom::known("peer@host"),
+                44,
+                0,
+                0,
+            ))),
+            action: OffVmRemoteAction::MonitorOnly,
+        };
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let outcomes_w = Arc::clone(&outcomes);
+        assert!(state.insert_channel_alias(
+            alias.clone(),
+            CompletionSender::new_monitored_owned(move |outcome| {
+                outcomes_w.lock().expect("outcome lock").push(outcome)
+            }),
+        ));
+        state
+            .pending_off_vm_remote_channel_monitors
+            .push(monitor.clone());
+        state.establish_off_vm_remote_channel_monitor(&monitor);
+
+        let prepared = state
+            .prepare_selected_channel_monitor_down(&alias)
+            .expect("the exact channel has reservation capacity")
+            .expect("the exact channel remains live");
+        assert!(
+            state.prepare_selected_channel_monitor_down(&alias).is_err(),
+            "a later completion cannot overtake the reserved DOWN"
+        );
+        let sender = state
+            .commit_selected_channel_monitor_down(prepared)
+            .expect("the exact reservation commits once");
+        sender.server_down_owned(dreamvm_term::OwnedTerm::portable_atom(Atom::known(
+            "noproc",
+        )));
+
+        assert!(state.pending_off_vm_remote_channel_monitors.is_empty());
+        assert!(state.established_off_vm_remote_channel_monitors.is_empty());
+        assert!(
+            state
+                .take_pending_off_vm_remote_channel_demonitors()
+                .is_empty(),
+            "a peer-originated terminal does not emit a redundant demonitor"
+        );
+        assert!(!state.has_channel_alias(&alias));
+        let outcomes = outcomes.lock().expect("outcome lock");
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            outcomes[0]
+                .as_ref()
+                .expect_err("monitor exit completes with an error reason")
+                .as_portable_atom(),
+            Some(&Atom::known("noproc"))
+        );
     }
 }
 

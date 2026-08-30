@@ -6107,6 +6107,27 @@ pub(crate) enum SelectedInboundExitPublication {
     },
 }
 
+/// Result of one selected inbound distribution monitor completion.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum SelectedInboundMonitorExitPublication {
+    /// The relationship was absent or its complete terminal was published.
+    Settled {
+        /// A temporary owner swap reported a contained retirement panic.
+        retirement_incident: bool,
+        /// A postpublication wake or off-VM callback panic.
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
+    /// Every semantic source remains in the unchanged distribution FIFO head.
+    Retry,
+    /// A qualified source failed after a non-repeatable owner transition.
+    Fatal {
+        /// A temporary owner swap reported a contained retirement incident.
+        retirement_incident: bool,
+        /// The chronologically first contained panic, when present.
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
+}
+
 /// Result of one selected inbound distribution relationship publication.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum SelectedInboundRelationshipPublication {
@@ -20782,6 +20803,29 @@ impl ProcessKernel {
         })
     }
 
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn build_selected_inbound_monitor_reason(
+        &self,
+        reason: dreamvm_resources::SelectedEtfExitReason,
+    ) -> Result<(OwnedTerm, bool), SelectedInboundExitRoleBuildFailure> {
+        if reason.is_normal() {
+            return Ok((
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+                false,
+            ));
+        }
+        if reason.is_kill() {
+            return Ok((
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("kill")),
+                false,
+            ));
+        }
+        let recipe = reason
+            .into_recipe()
+            .expect("one non-sentinel monitor reason retains its ETF recipe");
+        self.build_selected_inbound_exit_role(recipe.as_ref())
+    }
+
     /// Publish one direct pid-targeted inbound distribution exit.
     ///
     /// The stable resident route and exact role storage are reserved before
@@ -20954,6 +20998,163 @@ impl ProcessKernel {
         SelectedInboundExitPublication::Settled {
             retirement_incident,
             incident,
+        }
+    }
+
+    /// Publish one selected remote monitor completion to its exact observer.
+    ///
+    /// The current origin relationship qualifies both the reference and the
+    /// OTP-visible pid-or-name object before the destination route and reason
+    /// owner are prepared. The signal remains the sole deactivation point, so
+    /// an earlier local demonitor makes the arrival-ordered DOWN a no-op.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_dist_monitor_exit(
+        &mut self,
+        target: &DreamPid,
+        ref_: &DreamRef,
+        from: &dreamvm_resources::DistMonitorObject,
+        reason: dreamvm_resources::SelectedEtfExitReason,
+    ) -> SelectedInboundMonitorExitPublication {
+        let origin = self
+            .with_resident(target, |process| {
+                process
+                    .rare_opt()
+                    .and_then(|rare| rare.monitors_out.get(ref_).cloned())
+            })
+            .flatten();
+        let Some(origin) = origin else {
+            return SelectedInboundMonitorExitPublication::Settled {
+                retirement_incident: false,
+                incident: None,
+            };
+        };
+        let object = match (origin, from) {
+            (
+                dreamvm_process::OutgoingMonitorTarget::Pid(stored),
+                dreamvm_resources::DistMonitorObject::Pid(wire),
+            ) if &stored == wire => dreamvm_process::signal_queue::MonitorObject::Pid(stored),
+            (
+                dreamvm_process::OutgoingMonitorTarget::Name { name, node, .. },
+                dreamvm_resources::DistMonitorObject::Name(wire),
+            ) if name.atom().as_str() == wire => {
+                dreamvm_process::signal_queue::MonitorObject::Name { name, node }
+            }
+            _ => {
+                return SelectedInboundMonitorExitPublication::Settled {
+                    retirement_incident: false,
+                    incident: None,
+                };
+            }
+        };
+        let route = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                return SelectedInboundMonitorExitPublication::Settled {
+                    retirement_incident: false,
+                    incident: None,
+                };
+            }
+            Err(()) => return SelectedInboundMonitorExitPublication::Retry,
+        };
+        let mut roots = match dreamvm_term::OwnedTermCohort::reserve_exact_storage(1) {
+            Ok(roots) => roots,
+            Err(_) => return SelectedInboundMonitorExitPublication::Retry,
+        };
+        let (reason, retirement_incident) = match self.build_selected_inbound_monitor_reason(reason)
+        {
+            Ok(ready) => ready,
+            Err(SelectedInboundExitRoleBuildFailure::Retry) => {
+                return SelectedInboundMonitorExitPublication::Retry;
+            }
+            Err(SelectedInboundExitRoleBuildFailure::Fatal) => {
+                return SelectedInboundMonitorExitPublication::Fatal {
+                    retirement_incident: false,
+                    incident: None,
+                };
+            }
+        };
+        roots.push(reason);
+        let roots = dreamvm_term::OwnedTermCohort::from_preallocated(roots)
+            .expect("one preallocated monitor reason forms one exact cohort");
+        let recipe =
+            dreamvm_process::ResidentSignalPublicationRecipe::down(ref_.clone(), object, roots)
+                .expect("one monitor completion retains one exact reason owner");
+        let delivery = match route.prepare_signal_recipe_recover(recipe) {
+            Ok(delivery) => delivery,
+            Err((route, recipe)) => {
+                let incident = retire_selected_send_values((route, recipe));
+                if retirement_incident || incident.is_some() {
+                    return SelectedInboundMonitorExitPublication::Fatal {
+                        retirement_incident,
+                        incident,
+                    };
+                }
+                return SelectedInboundMonitorExitPublication::Retry;
+            }
+        };
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        let incident =
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery).err();
+        SelectedInboundMonitorExitPublication::Settled {
+            retirement_incident,
+            incident,
+        }
+    }
+
+    /// Complete one selected remote monitor through an off-VM channel alias.
+    ///
+    /// The exact callback route remains reserved across the bounded reason
+    /// build. Ready first retires local monitor bookkeeping, then invokes the
+    /// one-shot callback under panic containment. No process or resident root
+    /// authority is fabricated for this rootless destination.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_dist_channel_monitor_exit(
+        &mut self,
+        ref_: &DreamRef,
+        reason: dreamvm_resources::SelectedEtfExitReason,
+    ) -> SelectedInboundMonitorExitPublication {
+        let prepared = match self.state.prepare_selected_channel_monitor_down(ref_) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                return SelectedInboundMonitorExitPublication::Settled {
+                    retirement_incident: false,
+                    incident: None,
+                };
+            }
+            Err(()) => return SelectedInboundMonitorExitPublication::Retry,
+        };
+        let (reason, retirement_incident) = match self.build_selected_inbound_monitor_reason(reason)
+        {
+            Ok(ready) => ready,
+            Err(SelectedInboundExitRoleBuildFailure::Retry) => {
+                return SelectedInboundMonitorExitPublication::Retry;
+            }
+            Err(SelectedInboundExitRoleBuildFailure::Fatal) => {
+                return SelectedInboundMonitorExitPublication::Fatal {
+                    retirement_incident: false,
+                    incident: None,
+                };
+            }
+        };
+        let sender = self.state.commit_selected_channel_monitor_down(prepared);
+        let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match sender {
+            Some(sender) => sender.server_down_owned(reason),
+            None => drop(reason),
+        }))
+        .err();
+        match incident {
+            Some(incident) => SelectedInboundMonitorExitPublication::Fatal {
+                retirement_incident,
+                incident: Some(incident),
+            },
+            None => SelectedInboundMonitorExitPublication::Settled {
+                retirement_incident,
+                incident: None,
+            },
         }
     }
 
