@@ -176,12 +176,12 @@ use crate::pid_directory::{
 };
 use crate::pid_gen::PidGenerator;
 use crate::process::{
-    ExitStatusReason, FiberPark, OutgoingMonitorTarget, PendingIntrospect, PidRegistrySet,
-    PortRegistryMap, Process, ProcessPriority, ProcessStatus, SpawnDefaultsStore, SpawnIntent,
-    SpawnOpts, TrapFuture, process_status_atom_name,
+    ExitStatusReason, FiberCallTarget, FiberPark, OutgoingMonitorTarget, PendingIntrospect,
+    PidRegistrySet, PortRegistryMap, Process, ProcessPriority, ProcessStatus, SpawnDefaultsStore,
+    SpawnIntent, SpawnOpts, TrapFuture, process_status_atom_name,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::process::{FiberCallTarget, MsgToken, PreparedSpawnParent, SeqTraceToken};
+use crate::process::{MsgToken, PreparedSpawnParent, SeqTraceToken};
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::process::{
     PendingInternalSystemCodeCheck, PreparedResidentSeqTraceExit, ProcessAdmission,
@@ -934,6 +934,13 @@ pub struct PendingOwnedDistSend {
     target: DistSendTarget,
     from: Pid,
     payload: crate::ResidentOwnedSendPayload,
+    purpose: Option<PendingOwnedDistSendPurpose>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+enum PendingOwnedDistSendPurpose {
+    FiberGenCall { reply_ref: DreamRef },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -947,7 +954,13 @@ impl PendingOwnedDistSend {
     /// Consume the exact route and owned wire sources.
     #[doc(hidden)]
     pub fn into_parts(self) -> (DistSendTarget, Pid, crate::ResidentOwnedSendPayload) {
-        (self.target, self.from, self.payload)
+        let Self {
+            target,
+            from,
+            payload,
+            purpose: _,
+        } = self;
+        (target, from, payload)
     }
 }
 
@@ -958,6 +971,7 @@ impl PendingOwnedDistSend {
 pub struct PreparedOwnedDistSendAdmission {
     target: DistSendTarget,
     from: Pid,
+    purpose: Option<PendingOwnedDistSendPurpose>,
 }
 
 /// Allocation-complete queue admission for one selected remote `exit/2`.
@@ -8057,7 +8071,31 @@ impl ProcessState {
         self.pending_owned_dist_sends
             .try_reserve(1)
             .map_err(|_| ())?;
-        Ok(PreparedOwnedDistSendAdmission { target, from })
+        Ok(PreparedOwnedDistSendAdmission {
+            target,
+            from,
+            purpose: None,
+        })
+    }
+
+    /// Reserve one selected remote gen-call send with exact cancellation
+    /// identity before its monitor or payload becomes visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_owned_dist_gen_call_send(
+        &mut self,
+        target: DistSendTarget,
+        from: Pid,
+        reply_ref: DreamRef,
+    ) -> Result<PreparedOwnedDistSendAdmission, ()> {
+        self.pending_owned_dist_sends
+            .try_reserve(1)
+            .map_err(|_| ())?;
+        Ok(PreparedOwnedDistSendAdmission {
+            target,
+            from,
+            purpose: Some(PendingOwnedDistSendPurpose::FiberGenCall { reply_ref }),
+        })
     }
 
     /// Publish one allocation-complete selected distribution send.
@@ -8068,11 +8106,16 @@ impl ProcessState {
         admission: PreparedOwnedDistSendAdmission,
         payload: crate::ResidentOwnedSendPayload,
     ) {
-        let PreparedOwnedDistSendAdmission { target, from } = admission;
+        let PreparedOwnedDistSendAdmission {
+            target,
+            from,
+            purpose,
+        } = admission;
         self.pending_owned_dist_sends.push(PendingOwnedDistSend {
             target,
             from,
             payload,
+            purpose,
         });
     }
 
@@ -8730,6 +8773,63 @@ impl ProcessState {
                 .retain(|send| !pending_gen_call_matches(send, caller, server, reply_ref));
         }
         removed
+    }
+
+    /// Cancel one selected distributed gen-call while both its monitor and
+    /// owned request remain unpublished in this scheduler's outbox.
+    ///
+    /// The reply reference is retained as rootless purpose metadata beside
+    /// the owned send, so cancellation never traverses or reconstructs the
+    /// request envelope. Both exact queue positions are found before either
+    /// is removed. Once the monitor has left this scheduler, the caller must
+    /// retain the request and publish the pre-reserved demonitor instead.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn cancel_pending_owned_dist_gen_call(
+        &mut self,
+        caller: &Pid,
+        server: &FiberCallTarget,
+        reply_ref: &DreamRef,
+    ) -> Option<PendingOwnedDistSend> {
+        let monitor_index = self.pending_dist_monitors.iter().position(|monitor| {
+            let target_matches = match (&monitor.target, server) {
+                (DistMonitorTarget::Pid(target), FiberCallTarget::Pid(pid)) => target == pid,
+                (
+                    DistMonitorTarget::Name {
+                        node: target_node,
+                        name: target_name,
+                    },
+                    FiberCallTarget::RemoteName { name, node },
+                ) => target_node == node.atom() && target_name == name.atom(),
+                _ => false,
+            };
+            monitor.watcher == *caller && target_matches && monitor.ref_ == *reply_ref
+        });
+        let send_index = self.pending_owned_dist_sends.iter().position(|send| {
+            let target_matches = match (&send.target, server) {
+                (DistSendTarget::Pid(target), FiberCallTarget::Pid(pid)) => target == pid,
+                (
+                    DistSendTarget::RegName {
+                        name: target_name,
+                        node: target_node,
+                    },
+                    FiberCallTarget::RemoteName { name, node },
+                ) => target_name == name && target_node == node,
+                _ => false,
+            };
+            let purpose_matches = matches!(
+                &send.purpose,
+                Some(PendingOwnedDistSendPurpose::FiberGenCall {
+                    reply_ref: send_ref,
+                }) if send_ref == reply_ref
+            );
+            send.from == *caller && target_matches && purpose_matches
+        });
+        let (Some(monitor_index), Some(send_index)) = (monitor_index, send_index) else {
+            return None;
+        };
+        self.pending_dist_monitors.remove(monitor_index);
+        Some(self.pending_owned_dist_sends.remove(send_index))
     }
 
     /// Retain a PID only when its provenance belongs to this VM.
@@ -20013,6 +20113,74 @@ mod selected_tests {
         assert_eq!(unlinks[0].id, 73);
         assert_eq!(unlinks[0].local, links[0].local);
         assert_eq!(unlinks[0].remote, links[0].remote);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_remote_gen_call_cancellation_removes_exact_unsent_pair() {
+        let mut state = process_state();
+        let watcher = state
+            .identity_domain()
+            .mint_pid(9, 0)
+            .expect("the local watcher is valid");
+        let first_ref = state
+            .identity_domain()
+            .mint_ref([9, 0, 0])
+            .expect("the first local monitor reference is valid");
+        let second_ref = state
+            .identity_domain()
+            .mint_ref([10, 0, 0])
+            .expect("the second local monitor reference is valid");
+        let name = AtomIndex::pack(Atom::known("worker"), 0, 0);
+        let node = AtomIndex::pack(Atom::known("peer@host"), 0, 0);
+        let server = FiberCallTarget::RemoteName {
+            name: name.clone(),
+            node: node.clone(),
+        };
+
+        for reference in [&first_ref, &second_ref] {
+            let monitor = state
+                .prepare_selected_dist_monitor(PendingDistMonitor {
+                    watcher: watcher.clone(),
+                    target: DistMonitorTarget::Name {
+                        node: node.atom().clone(),
+                        name: name.atom().clone(),
+                    },
+                    ref_: reference.clone(),
+                })
+                .expect("one monitor reserves one exact queue seat");
+            state.commit_selected_dist_monitor(monitor);
+            let send = state
+                .prepare_owned_dist_gen_call_send(
+                    DistSendTarget::RegName {
+                        name: name.clone(),
+                        node: node.clone(),
+                    },
+                    watcher.clone(),
+                    reference.clone(),
+                )
+                .expect("one request reserves one exact queue seat");
+            state.commit_owned_dist_send(
+                send,
+                crate::ResidentOwnedSendPayload::new(
+                    OwnedTerm::portable_atom(Atom::known("request")),
+                    None,
+                ),
+            );
+        }
+
+        let cancelled = state
+            .cancel_pending_owned_dist_gen_call(&watcher, &server, &first_ref)
+            .expect("the exact unflushed monitor and request cancel together");
+        drop(cancelled);
+        assert_eq!(state.pending_dist_monitors.len(), 1);
+        assert_eq!(&state.pending_dist_monitors[0].ref_, &second_ref);
+        assert_eq!(state.pending_owned_dist_sends.len(), 1);
+        assert!(matches!(
+            &state.pending_owned_dist_sends[0].purpose,
+            Some(PendingOwnedDistSendPurpose::FiberGenCall { reply_ref })
+                if reply_ref == &second_ref
+        ));
     }
 
     #[test]

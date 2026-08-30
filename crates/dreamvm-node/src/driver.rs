@@ -1368,7 +1368,10 @@ fn selected_dist_wire_target(
                 priority: *priority,
             },
         )),
-        dreamvm_process::DistSendTarget::RegName { .. } => None,
+        dreamvm_process::DistSendTarget::RegName { name, node } => Some((
+            NodeName::parse(node.atom().as_str()).ok()?,
+            PreparedDistSendTarget::RegName(name.atom().clone()),
+        )),
     }
 }
 

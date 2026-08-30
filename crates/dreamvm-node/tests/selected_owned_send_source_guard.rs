@@ -20,9 +20,9 @@ fn feature_body<'source>(manifest: &'source str, feature: &str) -> &'source str 
 #[test]
 fn selected_node_closes_every_feature_split_composition_layer() {
     let node = include_str!("../Cargo.toml");
-    assert!(node.contains(
-        "dreamvm-test = { path = \"../dreamvm-test\", default-features = false }"
-    ));
+    assert!(
+        node.contains("dreamvm-test = { path = \"../dreamvm-test\", default-features = false }")
+    );
     let node_selected = feature_body(node, "term-heap-kernel-migration");
     for dependency in [
         "dreamvm-bif-erlang",
@@ -234,6 +234,8 @@ fn selected_destination_matrix_and_publication_order_are_complete() {
         "DistSendTarget::AliasRef",
         "Destination::LocalAlias",
         "Destination::ChannelAlias",
+        "PendingResidentSendTarget::RemoteRegistered",
+        "DistSendTarget::RegName",
     ] {
         assert!(
             destination.contains(required),
@@ -260,4 +262,13 @@ fn selected_destination_matrix_and_publication_order_are_complete() {
     assert!(ordinary < sequential && sequential < payload);
     assert!(settlement.contains("PendingResidentSendPayload::Remote { admission, payload }"));
     assert!(settlement.contains("commit_owned_dist_send(admission, payload)"));
+
+    let driver = include_str!("../src/driver.rs");
+    let target = between(
+        driver,
+        "fn selected_dist_wire_target(",
+        "fn selected_dist_i64_wire_len(",
+    );
+    assert!(target.contains("DistSendTarget::RegName { name, node }"));
+    assert!(target.contains("PreparedDistSendTarget::RegName(name.atom().clone())"));
 }

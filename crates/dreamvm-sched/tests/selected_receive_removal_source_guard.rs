@@ -410,6 +410,9 @@ fn cross_home_gen_call_routes_monitor_and_cleanup_before_send_visibility() {
     for required in [
         "Resident",
         "Option<dreamvm_process::PreparedResidentSignalDelivery>",
+        "Distributed",
+        "Option<dreamvm_process::PreparedSelectedDistMonitorAdmission>",
+        "Option<dreamvm_process::PreparedSelectedDistDemonitorAdmission>",
     ] {
         assert!(
             admission.contains(required),
@@ -472,6 +475,27 @@ fn cross_home_gen_call_routes_monitor_and_cleanup_before_send_visibility() {
         "both current-home and cross-home local targets use the resident transaction"
     );
     assert!(ingress.contains("PendingResidentFiberGenCallTarget::RemoteName"));
+
+    let remote = rust_item(
+        &kernel,
+        "fn commit_running_selected_fiber_remote_name_gen_call(",
+    );
+    let remote_monitor = position(remote, "prepare_selected_dist_monitor");
+    let remote_demonitor = position(remote, "prepare_selected_dist_demonitor");
+    let remote_origin = position(remote, "try_reserve_selected_process_monitor_origin");
+    let remote_send = position(
+        remote,
+        "PendingResidentSend::native_remote_registered_with_completion",
+    );
+    assert!(remote_monitor < remote_demonitor);
+    assert!(remote_demonitor < remote_origin);
+    assert!(remote_origin < remote_send);
+
+    assert!(monitor_commit.contains("commit_selected_process_name_monitor_origin"));
+    assert!(monitor_commit.contains("commit_selected_dist_monitor"));
+    let cleanup = rust_item(&kernel, "fn cleanup_selected_fiber_gen_call_monitor(");
+    assert!(cleanup.contains("cancel_pending_owned_dist_gen_call"));
+    assert!(cleanup.contains("commit_selected_dist_demonitor"));
 }
 
 #[test]

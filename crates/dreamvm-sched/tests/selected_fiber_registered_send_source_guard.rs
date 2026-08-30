@@ -26,6 +26,8 @@ fn registered_send_retains_trace_name_and_exact_route_target() {
     assert!(target.contains("Registered"));
     assert!(target.contains("name: erly_symbols::Atom"));
     assert!(target.contains("target: Pid"));
+    assert!(target.contains("RemoteRegistered"));
+    assert!(target.contains("reply_ref: Option<dreamvm_term::Ref>"));
 
     let trace = task
         .split("pub(crate) fn trace_target(&self)")
@@ -34,6 +36,8 @@ fn registered_send_retains_trace_name_and_exact_route_target() {
         .expect("selected send trace target projection");
     assert!(trace.contains("Self::Registered { name, .. }"));
     assert!(trace.contains("ResidentSendTraceTarget::Registered(name.clone())"));
+    assert!(trace.contains("Self::RemoteRegistered { name, .. }"));
+    assert!(trace.contains("ResidentSendTraceTarget::Registered(name.atom().clone())"));
 
     let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
     let preflight = kernel
@@ -48,10 +52,18 @@ fn registered_send_retains_trace_name_and_exact_route_target() {
     assert!(registered.contains("prepare_resident_delivery_route(pid)"));
     assert!(registered.contains("Destination::LocalPid"));
     assert!(registered.contains("Ok(None) => Destination::Dead"));
+    let remote = preflight
+        .split("PendingResidentSendTarget::RemoteRegistered")
+        .nth(1)
+        .expect("remote registered destination arm");
+    assert!(remote.contains("DistSendTarget::RegName"));
+    assert!(remote.contains("prepare_owned_dist_gen_call_send"));
+    assert!(remote.contains("prepare_owned_dist_send"));
+    assert!(remote.contains("Destination::Remote { admission }"));
 }
 
 #[test]
-fn ingress_resolves_only_local_names_before_installing_the_holder() {
+fn ingress_resolves_local_names_and_preserves_remote_names_before_installing_the_holder() {
     let drain = source("crates/dreamvm-sched/src/run_loop/drain.rs");
     let send = drain
         .split("Desire::Send { dest, msg } => {")
@@ -68,6 +80,8 @@ fn ingress_resolves_only_local_names_before_installing_the_holder() {
     assert!(send.contains("self.kernel.services.whereis_name(&registered)"));
     assert!(send.contains("Some(RegName::Pid(target))"));
     assert!(send.contains("PendingResidentSend::native_registered("));
+    assert!(send.contains("state().has_distribution_identity()"));
+    assert!(send.contains("PendingResidentSend::native_remote_registered("));
     assert!(send.contains("FiberDeliver::EffectUnroutable"));
     assert!(send.contains("retire_panic_contained(incident)"));
 

@@ -11040,6 +11040,13 @@ impl Scheduler {
                                 }
                             }
                         }
+                        dreamvm_messaging::Dest::NameOnNode(name, node)
+                            if self.kernel.state().has_distribution_identity() =>
+                        {
+                            crate::task::PendingResidentSend::native_remote_registered(
+                                name, node, msg,
+                            )
+                        }
                         rejected => {
                             if let Err(incident) = std::panic::catch_unwind(
                                 std::panic::AssertUnwindSafe(|| drop((rejected, msg))),
@@ -11822,7 +11829,7 @@ impl Scheduler {
         self.kernel.queue_wakeup(fiber);
     }
 
-    /// Admit one selected local gen-call without exposing a mailbox or term
+    /// Admit one selected gen-call without exposing a mailbox or term
     /// authority outside the active BEAM-fiber transaction.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn apply_selected_fiber_gen_call(

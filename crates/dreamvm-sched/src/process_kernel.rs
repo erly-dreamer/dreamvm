@@ -647,20 +647,40 @@ fn prepare_selected_send_destination_in(
         PendingResidentSendTarget::Registered {
             name: _,
             target: pid,
-        } => {
-            match state.prepare_resident_delivery_route(pid) {
-                Ok(Some(route)) => {
-                    let mut roots = Vec::new();
-                    if roots.try_reserve_exact(2).is_err() {
-                        return Err(target);
-                    }
-                    Destination::LocalPid {
-                        target: pid.clone(),
-                        route,
-                        roots,
-                    }
+        } => match state.prepare_resident_delivery_route(pid) {
+            Ok(Some(route)) => {
+                let mut roots = Vec::new();
+                if roots.try_reserve_exact(2).is_err() {
+                    return Err(target);
                 }
-                Ok(None) => Destination::Dead,
+                Destination::LocalPid {
+                    target: pid.clone(),
+                    route,
+                    roots,
+                }
+            }
+            Ok(None) => Destination::Dead,
+            Err(()) => return Err(target),
+        },
+        PendingResidentSendTarget::RemoteRegistered {
+            name,
+            node,
+            reply_ref,
+        } => {
+            let wire_target = DistSendTarget::RegName {
+                name: name.clone(),
+                node: node.clone(),
+            };
+            let admission = match reply_ref {
+                Some(reply_ref) => state.prepare_owned_dist_gen_call_send(
+                    wire_target,
+                    sender.clone(),
+                    reply_ref.clone(),
+                ),
+                None => state.prepare_owned_dist_send(wire_target, sender.clone()),
+            };
+            match admission {
+                Ok(admission) => Destination::Remote { admission },
                 Err(()) => return Err(target),
             }
         }
@@ -12005,7 +12025,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    /// Prepare one local selected fiber gen-call through the common send.
+    /// Prepare one selected fiber gen-call through the common send.
     ///
     /// Request construction, reply-shape storage, monitor maps, and the
     /// deadline are admitted before the monitor becomes visible. The common
@@ -12026,8 +12046,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_process::FiberDeliver;
 
         let (target, source, reply_ref, deadline_abs) = pending.into_parts();
-        let target = match target {
-            PendingResidentFiberGenCallTarget::Pid(target) => target,
+        match &target {
+            PendingResidentFiberGenCallTarget::Pid(target)
+                if target.local_parts(self.identity_domain()).is_some()
+                    && ResidentCallbackContext::is_alive(&self.context, target) => {}
+            PendingResidentFiberGenCallTarget::Pid(_) => {
+                if let Some(incident) = retire_selected_send_values(source) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return RunningResidentFiberGenCallSettlement::Fatal;
+                }
+                return RunningResidentFiberGenCallSettlement::Failed(FiberDeliver::CallNoProc);
+            }
             PendingResidentFiberGenCallTarget::Missing => {
                 if let Some(incident) = retire_selected_send_values(source) {
                     crate::host_attachment::retire_panic_contained(incident);
@@ -12035,6 +12064,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 return RunningResidentFiberGenCallSettlement::Failed(FiberDeliver::CallNoProc);
             }
+            PendingResidentFiberGenCallTarget::RemoteName { node, .. }
+                if self.context.state.has_distribution_identity()
+                    && !self.context.state.is_local_node(node.atom()) => {}
             PendingResidentFiberGenCallTarget::Unsupported
             | PendingResidentFiberGenCallTarget::RemoteName { .. } => {
                 if let Some(incident) = retire_selected_send_values(source) {
@@ -12043,15 +12075,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 return RunningResidentFiberGenCallSettlement::Failed(FiberDeliver::CallUnroutable);
             }
-        };
-        if target.local_parts(self.identity_domain()).is_none()
-            || !ResidentCallbackContext::is_alive(&self.context, &target)
-        {
-            if let Some(incident) = retire_selected_send_values(source) {
-                crate::host_attachment::retire_panic_contained(incident);
-                return RunningResidentFiberGenCallSettlement::Fatal;
-            }
-            return RunningResidentFiberGenCallSettlement::Failed(FiberDeliver::CallNoProc);
         }
 
         let source = match source {
@@ -12073,7 +12096,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     RunningNativeEncodeBuild::Retry(source) => {
                         return RunningResidentFiberGenCallSettlement::Retry(
                             PendingResidentFiberGenCall::from_parts(
-                                PendingResidentFiberGenCallTarget::Pid(target),
+                                target,
                                 PendingResidentFiberGenCallSource::Request(source),
                                 reply_ref,
                                 deadline_abs,
@@ -12121,7 +12144,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 {
                     return RunningResidentFiberGenCallSettlement::Retry(
                         PendingResidentFiberGenCall::from_parts(
-                            PendingResidentFiberGenCallTarget::Pid(target),
+                            target,
                             PendingResidentFiberGenCallSource::Request(
                                 PendingNativeResidentSendSource::Owned(source),
                             ),
@@ -12149,7 +12172,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_running_selected_fiber_gen_call(
         &mut self,
-        target: DreamPid,
+        target: crate::task::PendingResidentFiberGenCallTarget,
         reply_ref: DreamRef,
         deadline_abs: Option<u64>,
         envelope: dreamvm_nif::SelectedEncodeRecipe,
@@ -12160,6 +12183,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentFiberMonitorAdmission, PendingResidentFiberReceive, PendingResidentSend,
         };
         use dreamvm_process::{FiberCallTarget, FiberDeliver, FiberPark};
+
+        let target = match target {
+            PendingResidentFiberGenCallTarget::Pid(target) => target,
+            PendingResidentFiberGenCallTarget::RemoteName { name, node } => {
+                return self.commit_running_selected_fiber_remote_name_gen_call(
+                    name,
+                    node,
+                    reply_ref,
+                    deadline_abs,
+                    envelope,
+                );
+            }
+            PendingResidentFiberGenCallTarget::Missing
+            | PendingResidentFiberGenCallTarget::Unsupported => {
+                unreachable!("gen-call target validation precedes envelope construction")
+            }
+        };
 
         if self
             .process_mut()
@@ -12300,6 +12340,135 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             envelope,
             PendingNativeFiberSendContinuation::GenCall { wait, park },
         ))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_running_selected_fiber_remote_name_gen_call(
+        &mut self,
+        name: erly_symbols::Atom,
+        node: erly_symbols::NodeName,
+        reply_ref: DreamRef,
+        deadline_abs: Option<u64>,
+        envelope: dreamvm_nif::SelectedEncodeRecipe,
+    ) -> RunningResidentFiberGenCallSettlement {
+        use crate::task::{
+            PendingNativeFiberSendContinuation, PendingResidentFiberGenCall,
+            PendingResidentFiberGenCallSource, PendingResidentFiberGenCallTarget,
+            PendingResidentFiberMonitorAdmission, PendingResidentFiberReceive, PendingResidentSend,
+        };
+        use dreamvm_process::{
+            DistMonitorTarget, FiberCallTarget, FiberPark, PendingDistDemonitor, PendingDistMonitor,
+        };
+
+        let observer = self.process().pid.clone();
+        let dist_target = DistMonitorTarget::Name {
+            node: node.atom().clone(),
+            name: name.clone(),
+        };
+        let monitor = match self
+            .context
+            .state
+            .prepare_selected_dist_monitor(PendingDistMonitor {
+                watcher: observer.clone(),
+                target: dist_target.clone(),
+                ref_: reply_ref.clone(),
+            }) {
+            Ok(monitor) => monitor,
+            Err(_) => {
+                return RunningResidentFiberGenCallSettlement::Retry(
+                    PendingResidentFiberGenCall::from_parts(
+                        PendingResidentFiberGenCallTarget::RemoteName { name, node },
+                        PendingResidentFiberGenCallSource::Envelope(envelope),
+                        reply_ref,
+                        deadline_abs,
+                    ),
+                );
+            }
+        };
+        let demonitor =
+            match self
+                .context
+                .state
+                .prepare_selected_dist_demonitor(PendingDistDemonitor {
+                    watcher: observer,
+                    target: dist_target,
+                    ref_: reply_ref.clone(),
+                }) {
+                Ok(demonitor) => demonitor,
+                Err(_) => {
+                    drop(monitor);
+                    return RunningResidentFiberGenCallSettlement::Retry(
+                        PendingResidentFiberGenCall::from_parts(
+                            PendingResidentFiberGenCallTarget::RemoteName { name, node },
+                            PendingResidentFiberGenCallSource::Envelope(envelope),
+                            reply_ref,
+                            deadline_abs,
+                        ),
+                    );
+                }
+            };
+        if self
+            .process_mut()
+            .try_reserve_selected_process_monitor_origin()
+            .is_err()
+        {
+            drop((monitor, demonitor));
+            return RunningResidentFiberGenCallSettlement::Retry(
+                PendingResidentFiberGenCall::from_parts(
+                    PendingResidentFiberGenCallTarget::RemoteName { name, node },
+                    PendingResidentFiberGenCallSource::Envelope(envelope),
+                    reply_ref,
+                    deadline_abs,
+                ),
+            );
+        }
+
+        let retry_name = name.clone();
+        let retry_node = node.clone();
+        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+        let node = dreamvm_term::AtomIndex::pack(node.atom().clone(), 0, 0);
+        let server = FiberCallTarget::RemoteName {
+            name: name.clone(),
+            node: node.clone(),
+        };
+        let monitor = PendingResidentFiberMonitorAdmission::Distributed {
+            monitor: Some(monitor),
+            demonitor: Some(demonitor),
+        };
+        let wait = match PendingResidentFiberReceive::try_waiting_gen_call(
+            reply_ref.clone(),
+            server.clone(),
+            deadline_abs,
+            monitor,
+        ) {
+            Ok(wait) => wait,
+            Err(()) => {
+                return RunningResidentFiberGenCallSettlement::Retry(
+                    PendingResidentFiberGenCall::from_parts(
+                        PendingResidentFiberGenCallTarget::RemoteName {
+                            name: retry_name,
+                            node: retry_node,
+                        },
+                        PendingResidentFiberGenCallSource::Envelope(envelope),
+                        reply_ref,
+                        deadline_abs,
+                    ),
+                );
+            }
+        };
+        let park = FiberPark::GenCall {
+            reply_ref: reply_ref.clone(),
+            server,
+        };
+        RunningResidentFiberGenCallSettlement::Send(
+            PendingResidentSend::native_remote_registered_with_completion(
+                name,
+                node,
+                reply_ref,
+                envelope,
+                PendingNativeFiberSendContinuation::GenCall { wait, park },
+            ),
+        )
     }
 
     /// Advance one allocation-complete selected multi-call scatter target.
@@ -13972,6 +14141,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             }
+            PendingResidentFiberMonitorAdmission::Distributed {
+                monitor,
+                demonitor: _,
+            } => {
+                let Some(admission) = monitor.take() else {
+                    return SelectedNativeFiberPrepublication::Fatal(Failure::StaleRequest);
+                };
+                let dreamvm_process::FiberCallTarget::RemoteName { name, node } = server else {
+                    return SelectedNativeFiberPrepublication::Fatal(Failure::StaleRequest);
+                };
+                self.process_mut()
+                    .commit_selected_process_name_monitor_origin(
+                        reply_ref.clone(),
+                        name.clone(),
+                        node.clone(),
+                    );
+                self.context.state.commit_selected_dist_monitor(admission);
+                true
+            }
         };
         if !established {
             self.process_mut()
@@ -14033,6 +14221,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     )
                     .err()
                 });
+                self.process_mut()
+                    .take_selected_process_monitor_origin(reply_ref);
+                incident
+            }
+            PendingResidentFiberMonitorAdmission::Distributed { monitor, demonitor } => {
+                if monitor.is_some() {
+                    return retire_selected_send_values((monitor.take(), demonitor.take()));
+                }
+                let cancelled = self
+                    .context
+                    .state
+                    .cancel_pending_owned_dist_gen_call(&observer, server, reply_ref);
+                let incident = match cancelled {
+                    Some(send) => retire_selected_send_values((send, demonitor.take())),
+                    None => {
+                        if let Some(demonitor) = demonitor.take() {
+                            self.context.state.commit_selected_dist_demonitor(demonitor);
+                        }
+                        None
+                    }
+                };
                 self.process_mut()
                     .take_selected_process_monitor_origin(reply_ref);
                 incident

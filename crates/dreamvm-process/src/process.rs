@@ -7277,6 +7277,30 @@ impl Process {
         );
     }
 
+    /// Commit the already-reserved origin half of one selected remote-name
+    /// monitor without fabricating a process pid for the registered object.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_process_name_monitor_origin(
+        &mut self,
+        monitor_ref: DreamRef,
+        name: AtomIndex,
+        node: AtomIndex,
+    ) {
+        let displaced = self.rare_mut().monitors_out.insert(
+            monitor_ref,
+            OutgoingMonitorTarget::Name {
+                name,
+                node,
+                resolved_local_pid: None,
+            },
+        );
+        assert!(
+            displaced.is_none(),
+            "a fresh selected name monitor cannot displace an origin"
+        );
+    }
+
     /// Remove one selected PID-monitor origin after its target cleanup commits.
     ///
     /// A missing reference is the ordinary dead-target and duplicate-cleanup

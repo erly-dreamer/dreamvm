@@ -580,6 +580,10 @@ pub(crate) enum PendingResidentFiberMonitorAdmission {
         monitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
         demonitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     },
+    Distributed {
+        monitor: Option<dreamvm_process::PreparedSelectedDistMonitorAdmission>,
+        demonitor: Option<dreamvm_process::PreparedSelectedDistDemonitorAdmission>,
+    },
 }
 
 /// One preallocated monitor and reply projection in a selected multi-call wait.
@@ -1318,6 +1322,40 @@ impl PendingResidentSend {
         }
     }
 
+    pub(crate) fn native_remote_registered(
+        name: erly_symbols::Atom,
+        node: erly_symbols::NodeName,
+        recipe: dreamvm_nif::SelectedEncodeRecipe,
+    ) -> Self {
+        Self::NativeUnprepared {
+            target: PendingResidentSendTarget::RemoteRegistered {
+                name: dreamvm_term::AtomIndex::pack(name, 0, 0),
+                node: dreamvm_term::AtomIndex::pack(node.atom().clone(), 0, 0),
+                reply_ref: None,
+            },
+            source: PendingNativeResidentSendSource::Encode(recipe),
+            completion: PendingNativeFiberSendContinuation::EffectDone,
+        }
+    }
+
+    pub(crate) fn native_remote_registered_with_completion(
+        name: dreamvm_term::AtomIndex,
+        node: dreamvm_term::AtomIndex,
+        reply_ref: dreamvm_term::Ref,
+        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        completion: PendingNativeFiberSendContinuation,
+    ) -> Self {
+        Self::NativeUnprepared {
+            target: PendingResidentSendTarget::RemoteRegistered {
+                name,
+                node,
+                reply_ref: Some(reply_ref),
+            },
+            source: PendingNativeResidentSendSource::Encode(recipe),
+            completion,
+        }
+    }
+
     /// Continue one Rust-host send after its exact inventory built all source
     /// roles under the frozen destination preflight.
     pub(crate) fn rust_host_prepared(
@@ -1368,6 +1406,11 @@ pub(crate) enum PendingResidentSendTarget {
         name: erly_symbols::Atom,
         target: Pid,
     },
+    RemoteRegistered {
+        name: dreamvm_term::AtomIndex,
+        node: dreamvm_term::AtomIndex,
+        reply_ref: Option<dreamvm_term::Ref>,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1388,7 +1431,9 @@ impl PendingResidentSendTarget {
         match self {
             Self::Pid(pid) => Ok(dreamvm_messaging::runtime::ReplyTarget::Pid(pid)),
             Self::Alias(alias) => Ok(dreamvm_messaging::runtime::ReplyTarget::Alias(alias)),
-            registered @ Self::Registered { .. } => Err(registered),
+            registered @ (Self::Registered { .. } | Self::RemoteRegistered { .. }) => {
+                Err(registered)
+            }
         }
     }
 
@@ -1398,6 +1443,9 @@ impl PendingResidentSendTarget {
             Self::Alias(alias) => dreamvm_process::ResidentSendTraceTarget::Alias(alias.clone()),
             Self::Registered { name, .. } => {
                 dreamvm_process::ResidentSendTraceTarget::Registered(name.clone())
+            }
+            Self::RemoteRegistered { name, .. } => {
+                dreamvm_process::ResidentSendTraceTarget::Registered(name.atom().clone())
             }
         }
     }
