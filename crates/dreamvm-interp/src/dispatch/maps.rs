@@ -171,6 +171,7 @@ fn get_map_elements_commit<P: SchedulingPolicy>(
 }
 
 /// has_map_fields {fail, src, keys} -- guard that every key is present.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn has_map_fields<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,

@@ -10,7 +10,10 @@
     assoc_guarded/3,
     exact_key/3,
     check_map/1,
-    call_assoc_key/3
+    call_assoc_key/3,
+    has_keys/3,
+    has_literal/1,
+    preserve_on_miss/4
 ]).
 
 %% get_map_elements: destructure a map by key
@@ -41,3 +44,22 @@ exact_key(Map, Key, Value) ->
 %% is_map type test
 check_map(M) when is_map(M) -> yes;
 check_map(_) -> no.
+
+%% has_map_fields: dynamic keys are read without projecting their values.
+has_keys(Map, First, Second) ->
+    case Map of
+        #{First := _, Second := _} -> present;
+        _ -> absent
+    end.
+
+%% Literal keys stay in the activated module owner.
+has_literal(Map) ->
+    case Map of
+        #{activated_key := _} -> present;
+        _ -> absent
+    end.
+
+%% A failed membership guard must not write an unrelated live register.
+preserve_on_miss(Map, First, Second, Sentinel) ->
+    Result = has_keys(Map, First, Second),
+    {Result, Sentinel}.

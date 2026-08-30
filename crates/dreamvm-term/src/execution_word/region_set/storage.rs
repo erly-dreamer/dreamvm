@@ -2345,7 +2345,9 @@ pub enum RegionSetNativeRecordFieldProjection {
 #[doc(hidden)]
 pub struct PreparedLexicalSemanticWorkspace {
     instruction_barrier: Option<(usize, PreparedLexicalSemanticPurpose)>,
+    operand_sequence: Option<PreparedLexicalSemanticOperandSequence>,
     operation: Option<PreparedLexicalSemanticOperation>,
+    map_membership: Option<PreparedLexicalSemanticMapMembership>,
     pair_tasks: Vec<PreparedLexicalSemanticPairTask>,
     pair_seen: HashMap<
         (
@@ -2367,6 +2369,19 @@ struct PreparedLexicalSemanticOperation {
     purpose: PreparedLexicalSemanticPurpose,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreparedLexicalSemanticOperandSequence {
+    total: usize,
+    next: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreparedLexicalSemanticMapMembership {
+    map: PreparedLexicalSemanticObjectLocus,
+    next_candidate: usize,
+    pair_count: usize,
+}
+
 /// The exact semantic operation requested by one retained instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
@@ -2381,6 +2396,8 @@ pub enum PreparedLexicalSemanticPurpose {
     ArithmeticOrder,
     /// Exact semantic hashing.
     ExactHash,
+    /// Exact membership of one key in one persistent map.
+    MapMembership,
 }
 
 /// A completed operand-local semantic operation.
@@ -2393,6 +2410,8 @@ pub enum PreparedLexicalSemanticResult {
     Ordering(core::cmp::Ordering),
     /// Exact semantic hash.
     Hash(u64),
+    /// Whether one exact key occurs in the selected persistent map.
+    Membership(bool),
 }
 
 /// One call-local operand re-resolved from an upper retained holder.
@@ -2612,7 +2631,9 @@ impl PreparedLexicalSemanticWorkspace {
     pub fn new() -> Self {
         Self {
             instruction_barrier: None,
+            operand_sequence: None,
             operation: None,
+            map_membership: None,
             pair_tasks: Vec::new(),
             pair_seen: HashMap::new(),
             hash_tasks: Vec::new(),
@@ -2625,6 +2646,7 @@ impl PreparedLexicalSemanticWorkspace {
     /// Discard derived coordinates while retaining host-only high-water memory.
     pub fn clear(&mut self) {
         self.operation = None;
+        self.map_membership = None;
         self.pair_tasks.clear();
         self.pair_seen.clear();
         self.hash_tasks.clear();
@@ -2708,9 +2730,51 @@ impl PreparedLexicalSemanticWorkspace {
         self.instruction_barrier == Some((ip, purpose))
     }
 
+    /// Return the next operand in one same-instruction semantic sequence.
+    ///
+    /// The cursor is host-only scalar state. Every operand is re-resolved from
+    /// the instruction and current owners when its bounded semantic operation
+    /// begins, so this retains no term or module coordinate across leases.
+    pub fn begin_operand_sequence(
+        &mut self,
+        total: usize,
+    ) -> Result<usize, PreparedLexicalSemanticWorkspaceRejection> {
+        if self.instruction_barrier.is_none() || total == 0 {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        }
+        match self.operand_sequence {
+            Some(sequence) if sequence.total == total && sequence.next < total => Ok(sequence.next),
+            Some(_) => Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch),
+            None => {
+                self.operand_sequence =
+                    Some(PreparedLexicalSemanticOperandSequence { total, next: 0 });
+                Ok(0)
+            }
+        }
+    }
+
+    /// Commit one successful operand and report whether the sequence ended.
+    pub fn advance_operand_sequence(
+        &mut self,
+    ) -> Result<bool, PreparedLexicalSemanticWorkspaceRejection> {
+        let sequence = self
+            .operand_sequence
+            .as_mut()
+            .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+        sequence.next = sequence
+            .next
+            .checked_add(1)
+            .ok_or(PreparedLexicalSemanticWorkspaceRejection::Capacity)?;
+        if sequence.next > sequence.total {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        }
+        Ok(sequence.next == sequence.total)
+    }
+
     /// Retire the same-IP barrier after its sole body terminal or fatal exit.
     pub fn finish_instruction_barrier(&mut self) {
         self.instruction_barrier = None;
+        self.operand_sequence = None;
         self.clear();
     }
 
@@ -2725,6 +2789,53 @@ impl Default for PreparedLexicalSemanticWorkspace {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn reject_lexical_semantic_pair(
+    workspace: &mut PreparedLexicalSemanticWorkspace,
+    work_charged: usize,
+) -> Result<
+    Option<PreparedLexicalSemanticWorkspaceProgress>,
+    PreparedLexicalSemanticWorkspaceRejection,
+> {
+    let Some(membership) = workspace.map_membership else {
+        workspace.clear();
+        return Ok(Some(PreparedLexicalSemanticWorkspaceProgress::Ready {
+            work_charged,
+            result: PreparedLexicalSemanticResult::Equality(false),
+        }));
+    };
+    let next_candidate = membership
+        .next_candidate
+        .checked_add(1)
+        .ok_or(PreparedLexicalSemanticWorkspaceRejection::Capacity)?;
+    if next_candidate >= membership.pair_count {
+        workspace.clear();
+        return Ok(Some(PreparedLexicalSemanticWorkspaceProgress::Ready {
+            work_charged,
+            result: PreparedLexicalSemanticResult::Membership(false),
+        }));
+    }
+    workspace.pair_tasks.clear();
+    workspace.pair_seen.clear();
+    workspace.scalar_cursor = None;
+    workspace.pending_pair_capacity = None;
+    workspace
+        .map_membership
+        .as_mut()
+        .expect("map membership remains active")
+        .next_candidate = next_candidate;
+    workspace
+        .pair_tasks
+        .push(PreparedLexicalSemanticPairTask::Values {
+            left: PreparedLexicalSemanticValueLocus::Child {
+                object: membership.map,
+                index: next_candidate,
+            },
+            right: PreparedLexicalSemanticValueLocus::Root,
+            relation: PreparedLexicalSemanticRelation::ExactEquality,
+        });
+    Ok(None)
 }
 
 /// One lexical item lent by a bounded resident-list walk.
@@ -18457,6 +18568,9 @@ impl RegionSetOwner {
             PreparedLexicalSemanticPurpose::ArithmeticOrder => {
                 PreparedLexicalSemanticRelation::ArithmeticOrder
             }
+            PreparedLexicalSemanticPurpose::MapMembership => {
+                PreparedLexicalSemanticRelation::ExactEquality
+            }
             PreparedLexicalSemanticPurpose::TotalOrder
             | PreparedLexicalSemanticPurpose::ExactHash => {
                 workspace.clear();
@@ -18473,7 +18587,7 @@ impl RegionSetOwner {
         let observed = self
             .lexical_root_scan_identity(capability.vm())
             .map_err(PreparedLexicalSemanticWorkspaceRejection::TermDomain)?;
-        if let Some(operation) = workspace.operation.as_ref() {
+        let starting = if let Some(operation) = workspace.operation.as_ref() {
             if !operation.identity.same_publication(&observed) {
                 workspace.clear();
                 return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
@@ -18486,6 +18600,7 @@ impl RegionSetOwner {
                 workspace.clear();
                 return Err(PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged);
             }
+            false
         } else {
             if workspace.pair_tasks.capacity() == 0 {
                 return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
@@ -18496,20 +18611,67 @@ impl RegionSetOwner {
                 qualification: Arc::clone(capability.qualification()),
                 purpose,
             });
-            workspace
-                .pair_tasks
-                .push(PreparedLexicalSemanticPairTask::Values {
-                    left: PreparedLexicalSemanticValueLocus::Root,
-                    right: PreparedLexicalSemanticValueLocus::Root,
-                    relation,
-                });
-        }
+            if purpose != PreparedLexicalSemanticPurpose::MapMembership {
+                workspace
+                    .pair_tasks
+                    .push(PreparedLexicalSemanticPairTask::Values {
+                        left: PreparedLexicalSemanticValueLocus::Root,
+                        right: PreparedLexicalSemanticValueLocus::Root,
+                        relation,
+                    });
+            }
+            true
+        };
         let left_source = self
             .lexical_semantic_source(left)
             .map_err(map_lexical_semantic_rejection)?;
         let right_source = self
             .lexical_semantic_source(right)
             .map_err(map_lexical_semantic_rejection)?;
+        if starting && purpose == PreparedLexicalSemanticPurpose::MapMembership {
+            let SemanticValue::Object(map) = left_source
+                .value(PreparedLexicalSemanticValueLocus::Root)
+                .map_err(map_lexical_semantic_rejection)?
+            else {
+                workspace.clear();
+                return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                    work_charged: 1,
+                    result: PreparedLexicalSemanticResult::Membership(false),
+                });
+            };
+            let SemanticObjectHeader::Map { pair_count, .. } = left_source
+                .object_header(map)
+                .map_err(map_lexical_semantic_rejection)?
+            else {
+                workspace.clear();
+                return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                    work_charged: 1,
+                    result: PreparedLexicalSemanticResult::Membership(false),
+                });
+            };
+            if pair_count == 0 {
+                workspace.clear();
+                return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                    work_charged: 1,
+                    result: PreparedLexicalSemanticResult::Membership(false),
+                });
+            }
+            workspace.map_membership = Some(PreparedLexicalSemanticMapMembership {
+                map,
+                next_candidate: 0,
+                pair_count,
+            });
+            workspace
+                .pair_tasks
+                .push(PreparedLexicalSemanticPairTask::Values {
+                    left: PreparedLexicalSemanticValueLocus::Child {
+                        object: map,
+                        index: 0,
+                    },
+                    right: PreparedLexicalSemanticValueLocus::Root,
+                    relation,
+                });
+        }
         let mut work_charged = 0usize;
 
         while work_charged < work_budget {
@@ -18560,11 +18722,12 @@ impl RegionSetOwner {
                             workspace.pair_tasks.pop();
                         }
                         PreparedLexicalScalarPairStep::Equality(false) => {
-                            workspace.clear();
-                            return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
-                                work_charged,
-                                result: PreparedLexicalSemanticResult::Equality(false),
-                            });
+                            if let Some(progress) =
+                                reject_lexical_semantic_pair(workspace, work_charged)?
+                            {
+                                return Ok(progress);
+                            }
+                            continue;
                         }
                         PreparedLexicalScalarPairStep::Ordering(order) => {
                             workspace.clear();
@@ -18618,11 +18781,12 @@ impl RegionSetOwner {
                             continue;
                         }
                         PreparedLexicalHeaderPairStep::Equality(false) => {
-                            workspace.clear();
-                            return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
-                                work_charged,
-                                result: PreparedLexicalSemanticResult::Equality(false),
-                            });
+                            if let Some(progress) =
+                                reject_lexical_semantic_pair(workspace, work_charged)?
+                            {
+                                return Ok(progress);
+                            }
+                            continue;
                         }
                         PreparedLexicalHeaderPairStep::Ordering(
                             order @ (Ordering::Less | Ordering::Greater),
@@ -18674,10 +18838,13 @@ impl RegionSetOwner {
                 }
                 None => {
                     let Some(task) = workspace.pair_tasks.last().copied() else {
+                        let membership = workspace.map_membership.is_some();
                         workspace.clear();
                         return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                             work_charged,
-                            result: if relation.orders() {
+                            result: if membership {
+                                PreparedLexicalSemanticResult::Membership(true)
+                            } else if relation.orders() {
                                 PreparedLexicalSemanticResult::Ordering(Ordering::Equal)
                             } else {
                                 PreparedLexicalSemanticResult::Equality(true)
@@ -18907,15 +19074,12 @@ impl RegionSetOwner {
                                         PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
                                     )?;
                                     if !scalar_equal_with(&left, &right, equality) {
-                                        workspace.clear();
-                                        return Ok(
-                                            PreparedLexicalSemanticWorkspaceProgress::Ready {
-                                                work_charged,
-                                                result: PreparedLexicalSemanticResult::Equality(
-                                                    false,
-                                                ),
-                                            },
-                                        );
+                                        if let Some(progress) =
+                                            reject_lexical_semantic_pair(workspace, work_charged)?
+                                        {
+                                            return Ok(progress);
+                                        }
+                                        continue;
                                     }
                                 }
                                 (SemanticValue::Object(left), SemanticValue::Object(right)) => {
@@ -18936,11 +19100,14 @@ impl RegionSetOwner {
                                     );
                                 }
                                 _ => {
-                                    workspace.clear();
-                                    return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
-                                        work_charged: work_charged + 1,
-                                        result: PreparedLexicalSemanticResult::Equality(false),
-                                    });
+                                    work_charged += 1;
+                                    *failure_work_charged = work_charged;
+                                    if let Some(progress) =
+                                        reject_lexical_semantic_pair(workspace, work_charged)?
+                                    {
+                                        return Ok(progress);
+                                    }
+                                    continue;
                                 }
                             }
                         }
@@ -18949,10 +19116,13 @@ impl RegionSetOwner {
             }
 
             if workspace.pair_tasks.is_empty() {
+                let membership = workspace.map_membership.is_some();
                 workspace.clear();
                 return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                     work_charged,
-                    result: if relation.orders() {
+                    result: if membership {
+                        PreparedLexicalSemanticResult::Membership(true)
+                    } else if relation.orders() {
                         PreparedLexicalSemanticResult::Ordering(Ordering::Equal)
                     } else {
                         PreparedLexicalSemanticResult::Equality(true)
@@ -49416,6 +49586,211 @@ mod tests {
         assert!(finish(&owner, resident, &equal_value));
         assert!(!finish(&owner, resident, &unlike_key));
         owner.close();
+    }
+
+    #[test]
+    fn operand_local_map_membership_is_bounded_exact_and_storage_independent() {
+        fn activate(
+            domain: &Domain,
+            literal: &EtfTerm,
+            generation: u64,
+        ) -> crate::ActivatedModuleLiteralCohort {
+            domain
+                .lease
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(literal)],
+                    crate::ModuleLiteralActivationIdentity::new(
+                        NonZeroU64::new(1).unwrap(),
+                        NonZeroU64::new(generation).unwrap(),
+                    ),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap()
+        }
+
+        fn finish_resident_map(
+            owner: &RegionSetOwner,
+            map: ExecutionWord,
+            key: &crate::ActivatedModuleLiteralCohort,
+        ) -> (bool, usize) {
+            let mut workspace = PreparedLexicalSemanticWorkspace::new();
+            workspace.try_reserve_pair_capacity(1, 0).unwrap();
+            let mut charged = 0usize;
+            loop {
+                match resume_activated_equality(
+                    owner,
+                    &mut workspace,
+                    map,
+                    key,
+                    PreparedLexicalSemanticPurpose::MapMembership,
+                    1,
+                )
+                .unwrap()
+                {
+                    PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged } => {
+                        assert_eq!(work_charged, 1);
+                        charged += work_charged;
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                        work_charged, ..
+                    } => {
+                        assert!(work_charged <= 1);
+                        charged += work_charged;
+                        workspace.try_reserve_pending_pair_capacity().unwrap();
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::Ready {
+                        work_charged,
+                        result: PreparedLexicalSemanticResult::Membership(found),
+                    } => return (found, charged + work_charged),
+                    PreparedLexicalSemanticWorkspaceProgress::Ready { result, .. } => {
+                        panic!("map membership returned {result:?}")
+                    }
+                }
+            }
+        }
+
+        fn finish_activated_map(
+            owner: &RegionSetOwner,
+            map: &crate::ActivatedModuleLiteralCohort,
+            key: ExecutionWord,
+        ) -> bool {
+            let mut workspace = PreparedLexicalSemanticWorkspace::new();
+            workspace.try_reserve_pair_capacity(1, 0).unwrap();
+            loop {
+                let role = map.roles().first().expect("the fixture has one role");
+                let selected = map
+                    .select_role(role)
+                    .expect("the role belongs to its exact cohort");
+                let capability = map.lexical_semantic_capability();
+                match selected
+                    .with_term_ref(|activated_map| {
+                        owner.start_or_resume_lexical_semantic_pair(
+                            &mut workspace,
+                            &capability,
+                            PreparedLexicalSemanticPurpose::MapMembership,
+                            PreparedLexicalSemanticOperandRef::Activated(&activated_map),
+                            PreparedLexicalSemanticOperandRef::Resident(key),
+                            1,
+                        )
+                    })
+                    .expect("the activated map projects through its prepared forest")
+                    .unwrap()
+                {
+                    PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged } => {
+                        assert_eq!(work_charged, 1);
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                        work_charged, ..
+                    } => {
+                        assert!(work_charged <= 1);
+                        workspace.try_reserve_pending_pair_capacity().unwrap();
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::Ready {
+                        result: PreparedLexicalSemanticResult::Membership(found),
+                        ..
+                    } => return found,
+                    PreparedLexicalSemanticWorkspaceProgress::Ready { result, .. } => {
+                        panic!("map membership returned {result:?}")
+                    }
+                }
+            }
+        }
+
+        let domain = Domain::new();
+        let flat_owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
+                    ResidentFlatMapDescriptor::new(
+                        2,
+                        FlatMapPhysicalOrder::CanonicalAtBuild,
+                        vec![
+                            ExecutionWord::small(1).unwrap(),
+                            ExecutionWord::small(10).unwrap(),
+                            ExecutionWord::small(2).unwrap(),
+                            ExecutionWord::small(20).unwrap(),
+                        ]
+                        .into_boxed_slice(),
+                    )
+                    .unwrap(),
+                ))]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let flat = external_word(1);
+        let activated_two = activate(&domain, &EtfTerm::SmallInteger(2), 1);
+        let activated_float_two = activate(
+            &domain,
+            &EtfTerm::Float(erly_etf::EtfFloat::try_from(2.0).unwrap()),
+            2,
+        );
+        assert!(finish_resident_map(&flat_owner, flat, &activated_two).0);
+        assert!(
+            !finish_resident_map(&flat_owner, flat, &activated_float_two).0,
+            "map keys use exact equality"
+        );
+        flat_owner.close();
+
+        let pairs = (0..40)
+            .map(|value| (persistent_small(value), persistent_small(value * 10)))
+            .collect();
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap(),
+        );
+        let hamt_owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: vec![hamt_descriptor_for_store(&store, 0)].into_boxed_slice(),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let activated_last = activate(&domain, &EtfTerm::SmallInteger(39), 3);
+        let activated_missing = activate(&domain, &EtfTerm::SmallInteger(99), 4);
+        let (found, found_work) =
+            finish_resident_map(&hamt_owner, external_word(1), &activated_last);
+        assert!(found);
+        let (missing, missing_work) =
+            finish_resident_map(&hamt_owner, external_word(1), &activated_missing);
+        assert!(!missing);
+        assert!(
+            found_work <= 40 * 8,
+            "bounded membership charged {found_work}"
+        );
+        assert!(
+            missing_work <= 40 * 8,
+            "bounded membership charged {missing_work}"
+        );
+        hamt_owner.close();
+
+        let activated_flat = activate(
+            &domain,
+            &EtfTerm::Map(vec![
+                (EtfTerm::SmallInteger(4), EtfTerm::SmallInteger(40)),
+                (EtfTerm::SmallInteger(7), EtfTerm::SmallInteger(70)),
+            ]),
+            5,
+        );
+        let empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        assert!(finish_activated_map(
+            &empty,
+            &activated_flat,
+            ExecutionWord::small(7).unwrap(),
+        ));
+        assert!(!finish_activated_map(
+            &empty,
+            &activated_flat,
+            ExecutionWord::small(8).unwrap(),
+        ));
+        empty.close();
     }
 
     #[test]

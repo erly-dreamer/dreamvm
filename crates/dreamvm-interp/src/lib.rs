@@ -29435,7 +29435,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 result,
             }) => {
                 charge_lexical_semantic_work(fcalls, work_charged);
-                context.workspace.finish_instruction_barrier();
+                if purpose != PreparedLexicalSemanticPurpose::MapMembership {
+                    context.workspace.finish_instruction_barrier();
+                }
                 Ok(result)
             }
             Err(failure) => {
@@ -29493,6 +29495,72 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             _ => Err(InterpError::LexicalSemanticFailure(
                 PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
             )),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_has_map_fields(
+        &mut self,
+        map: &Operand,
+        keys: &[Operand],
+    ) -> Result<bool, InterpError> {
+        if keys.is_empty() {
+            return self
+                .selected_operand_class(map)
+                .map(|class| matches!(class, LexicalTermClass::Map { .. }));
+        }
+        let ip = self.process.ip;
+        let key_index = {
+            let context = self
+                .proc_ctx
+                .as_deref_mut()
+                .and_then(|context| context.lexical_semantics.as_mut())
+                .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+            context
+                .workspace
+                .begin_instruction_barrier(ip, PreparedLexicalSemanticPurpose::MapMembership)
+                .map_err(InterpError::LexicalSemanticFailure)?;
+            context
+                .workspace
+                .begin_operand_sequence(keys.len())
+                .map_err(InterpError::LexicalSemanticFailure)?
+        };
+        let mut fcalls = self.process.fcalls;
+        let result = self.selected_semantic_pair(
+            map,
+            &keys[key_index],
+            ip,
+            &mut fcalls,
+            PreparedLexicalSemanticPurpose::MapMembership,
+        );
+        self.process.fcalls = fcalls;
+        let result = result?;
+        let PreparedLexicalSemanticResult::Membership(found) = result else {
+            return Err(InterpError::LexicalSemanticFailure(
+                PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+            ));
+        };
+        let context = self
+            .proc_ctx
+            .as_deref_mut()
+            .and_then(|context| context.lexical_semantics.as_mut())
+            .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+        if !found {
+            context.workspace.finish_instruction_barrier();
+            return Ok(false);
+        }
+        let complete = context
+            .workspace
+            .advance_operand_sequence()
+            .map_err(InterpError::LexicalSemanticFailure)?;
+        if complete {
+            context.workspace.finish_instruction_barrier();
+            Ok(true)
+        } else {
+            Err(InterpError::LexicalSemanticService {
+                resume_ip: ip,
+                allocation_retry: false,
+            })
         }
     }
 
@@ -47951,7 +48019,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let passed = self.selected_has_map_fields(src, keys)?;
+            return if passed {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            } else {
+                self.record_guard_fail(fail)
+            };
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::maps::has_map_fields(self.process, &self.cur_module, *fail, src, keys)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Ok(DispatchStep::Continue)
     }
 
