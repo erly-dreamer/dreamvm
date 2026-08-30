@@ -605,6 +605,13 @@ impl PeerConnection {
         self.conn.pending_write_bytes()
     }
 
+    /// Whether one selected segmented send still owns this peer's adapter head.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_pending_selected_prepared_write(&self) -> bool {
+        self.conn.has_pending_prepared_write()
+    }
+
     /// Gracefully close this connection, including a quarantined NameMe dial.
     ///
     /// # Errors

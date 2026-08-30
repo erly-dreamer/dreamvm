@@ -169,6 +169,9 @@ enum SelectedDistSendStage {
         frame: PreparedDistFrame,
         retained: SelectedDistRetainedSources,
     },
+    Installed {
+        peer: NodeName,
+    },
 }
 
 /// One durable selected distribution FIFO head.
@@ -228,11 +231,12 @@ impl SelectedDistSendHead {
                     Some(token) => match selected_dist_token_envelope(token) {
                         Ok(token) => Some(token),
                         Err(token) => {
-                            self.stage = Some(SelectedDistSendStage::Initial {
-                                message,
-                                token: Some(token),
-                            });
-                            return SelectedDistHeadDrive::Pending(self);
+                            tracing::trace!(
+                                target: "dreamvm_distribution::dist_send",
+                                "selected distribution token envelope allocation rejected",
+                            );
+                            retire_selected_dist_initial(message, Some(token));
+                            return SelectedDistHeadDrive::Complete;
                         }
                     },
                     None => None,
@@ -282,7 +286,14 @@ impl SelectedDistSendHead {
                     required,
                 } => {
                     debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
-                    let _ = session.reserve_work_capacity(required);
+                    if session.reserve_work_capacity(required).is_err() {
+                        let source = session.into_source();
+                        retire_selected_owned(source);
+                        if let Some(token) = token {
+                            retire_selected_owned(token.label);
+                        }
+                        return SelectedDistHeadDrive::Complete;
+                    }
                     SelectedDistSendStage::EncodingMessage {
                         peer,
                         wire_target,
@@ -380,7 +391,11 @@ impl SelectedDistSendHead {
                     required,
                 } => {
                     debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
-                    let _ = session.reserve_work_capacity(required);
+                    if session.reserve_work_capacity(required).is_err() {
+                        retire_selected_dist_encoded(message);
+                        retire_selected_owned(session.into_source());
+                        return SelectedDistHeadDrive::Complete;
+                    }
                     SelectedDistSendStage::EncodingTokenLabel {
                         peer,
                         wire_target,
@@ -531,7 +546,7 @@ impl SelectedDistSendHead {
                 match commit {
                     Ok(()) => {
                         retained.retire();
-                        return SelectedDistHeadDrive::Complete;
+                        SelectedDistSendStage::Installed { peer }
                     }
                     Err(crate::node::SelectedNodePreparedCommitFailure::NoConnection {
                         frame,
@@ -601,6 +616,13 @@ impl SelectedDistSendHead {
                             }
                         }
                     }
+                }
+            }
+            SelectedDistSendStage::Installed { peer } => {
+                if node.selected_dist_send_installed_pending(&peer) {
+                    SelectedDistSendStage::Installed { peer }
+                } else {
+                    return SelectedDistHeadDrive::Complete;
                 }
             }
         };

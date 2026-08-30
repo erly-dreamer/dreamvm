@@ -22,6 +22,7 @@ fn selected_send_retains_one_bounded_fifo_head_across_drive_calls() {
         "Encoded {",
         "FrameSource {",
         "Prepared {",
+        "Installed {",
     ] {
         assert!(head.contains(state), "missing durable state {state}");
     }
@@ -34,11 +35,67 @@ fn selected_send_retains_one_bounded_fifo_head_across_drive_calls() {
     assert!(head.contains("PreencodedEtfTerm::try_from_wrapped_chunks"));
     assert!(head.contains("node.prepare_selected_dist_send"));
     assert!(head.contains("node.commit_selected_dist_send"));
+    assert!(head.contains("node.selected_dist_send_installed_pending"));
     assert!(!head.contains("tokio::task::yield_now"));
     assert!(!head.contains("block_on"));
     assert!(!head.contains("erly_etf::Term"));
     assert!(!head.contains("OffHeapTerm"));
     assert!(!head.contains("owned_to_etf"));
+
+    let drive_head = between(head, "let next = match stage {", "self.stage = Some(next)");
+    let initial = between(
+        drive_head,
+        "SelectedDistSendStage::Initial { message, token }",
+        "SelectedDistSendStage::EncodingMessage",
+    );
+    assert!(initial.contains("retire_selected_dist_initial(message, Some(token))"));
+    assert!(!initial.contains("return SelectedDistHeadDrive::Pending(self)"));
+
+    for capacity in [
+        between(
+            drive_head,
+            "\n            SelectedDistSendStage::EncodingMessage {",
+            "\n            SelectedDistSendStage::EncodingTokenLabel {",
+        ),
+        between(
+            drive_head,
+            "\n            SelectedDistSendStage::EncodingTokenLabel {",
+            "\n            SelectedDistSendStage::Encoded {",
+        ),
+    ] {
+        assert!(capacity.contains("session.reserve_work_capacity(required).is_err()"));
+        assert!(capacity.contains("return SelectedDistHeadDrive::Complete"));
+    }
+}
+
+#[test]
+fn installed_prepared_head_blocks_later_operation_families_until_adapter_drain() {
+    let driver = include_str!("../src/driver.rs");
+    let installed = between(
+        driver,
+        "SelectedDistSendStage::Installed { peer } =>",
+        "self.stage = Some(next)",
+    );
+    assert!(installed.contains("node.selected_dist_send_installed_pending(&peer)"));
+    assert!(installed.contains("SelectedDistHeadDrive::Complete"));
+
+    let drive = between(
+        driver,
+        "async fn drive_scheduler_once_with_read_policy(",
+        "async fn pump_scheduler_until",
+    );
+    let first_gate = drive
+        .find("let admit_new_outbound = !self.selected_dist_send_pending()")
+        .expect("earlier operation-family cutoff");
+    let selected_drive = drive[first_gate..]
+        .find("self.drive_selected_dist_send_once()")
+        .map(|offset| first_gate + offset)
+        .expect("selected head advances once");
+    let later_gate = drive[selected_drive..]
+        .find("let admit_later_outbound = !self.selected_dist_send_pending()")
+        .map(|offset| selected_drive + offset)
+        .expect("later operation-family cutoff");
+    assert!(first_gate < selected_drive && selected_drive < later_gate);
 }
 
 #[test]

@@ -223,6 +223,16 @@ impl DistTransport {
         }
     }
 
+    /// Whether one admitted segmented frame still owns the adapter FIFO head.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_pending_prepared_write(&self) -> bool {
+        match self {
+            DistTransport::Plain(c, _) => c.has_pending_prepared_write(),
+            DistTransport::Tls(c, _) => c.has_pending_prepared_write(),
+        }
+    }
+
     /// Current dead-peer timeout on this live transport.
     pub fn net_ticktime(&self) -> Duration {
         match self {
@@ -431,6 +441,13 @@ impl TrafficObserver for StatIoObserver {
         if let Some(out_queue) = self.out_queue.as_ref() {
             out_queue.observe_outbound(bytes.len() as u64);
         }
+    }
+
+    fn on_outbound_prepared(&self, frame: &erly_erldist::PreparedDistFrame) {
+        self.io_accounting.record_output(frame.remaining_len());
+        // Prepared send admission drives the output watermark explicitly via
+        // `note_frame_queued`. Feeding the observer into `out_queue` here would
+        // count the same frame twice and could erase a real busy crossing.
     }
 
     fn on_outbound_tick(&self, bytes: &[u8]) {
@@ -734,6 +751,45 @@ impl From<TlsDistListener> for DistListenerHandle {
 impl From<DistListenerNoEpmd> for DistListenerHandle {
     fn from(l: DistListenerNoEpmd) -> Self {
         DistListenerHandle::PlainNoEpmd(Box::new(l))
+    }
+}
+
+#[cfg(test)]
+mod selected_prepared_accounting_tests {
+    use super::*;
+    use crate::DistOutQueue;
+    use erly_erldist::{
+        Connection, DFlags, PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget,
+    };
+    use erly_symbols::{Atom, Pid};
+
+    #[test]
+    fn prepared_frame_counts_io_once_without_driving_output_watermark() {
+        let node = Atom::known("selected@localhost");
+        let from = Pid::new(node.clone(), 1, 0, 1);
+        let to = Pid::new(node, 2, 0, 1);
+        let message = PreencodedEtfTerm::try_from_chunks(vec![vec![97, 42].into_boxed_slice()])
+            .expect("one valid SMALL_INTEGER_EXT body");
+        let connection = Connection::establish(DFlags::default(), 1, 1);
+        let frame = connection
+            .prepare_preencoded_send(PreparedDistSend::new(
+                from,
+                PreparedDistSendTarget::Pid(to),
+                None,
+                message,
+            ))
+            .expect("prepare selected frame");
+        let wire_len = frame.remaining_len();
+        let io = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
+        let queue = DistOutQueue::new(1, None);
+        let shared = queue.shared();
+        let observer = StatIoObserver::with_out_queue(Arc::clone(&io), shared.clone());
+
+        observer.on_outbound_prepared(&frame);
+
+        assert_eq!(io.totals(), (0, wire_len as u64));
+        assert_eq!(shared.queue_size(), 0);
+        assert_eq!(shared.busy_edges(), 0);
     }
 }
 

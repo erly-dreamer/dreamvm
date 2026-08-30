@@ -257,7 +257,9 @@ busy edge that parks ordinary senders exactly as `qsize` does in OTP.
 Plain and TLS transports report complete framed reads and writes through the
 VM's shared `IoAccounting`. Distribution traffic therefore contributes to the
 owning VM's `statistics(io)` values without relying on ambient thread-local
-state.
+state. A prepared segmented frame records its complete wire length once at
+admission. Its output-queue watermark remains owned by the explicit prepared
+send transaction, so accounting does not double-drive backpressure state.
 
 The client and server pass their configured net tick time into every plain or
 TLS transport they create, including direct-address and EPMD-free paths. The

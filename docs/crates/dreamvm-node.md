@@ -577,7 +577,12 @@ already makes when a sibling scheduler publishes its sends to the peer-pool
 owner.
 `PendingDistSendBatch` is opaque, because the routing decision belongs to the
 node rather than to whoever claimed the batch. Claiming empties the queue, so a
-claimed batch that is never flushed is a batch of dropped sends.
+claimed batch that is never flushed is a batch of dropped sends. Selected
+batches install synchronously into one durable coordinator FIFO. Its head
+remains the cross-operation cutoff through bounded ETF conversion, frame
+publication, and the adapter's residual segmented write. Later control and
+message operations resume only after the prepared head has drained, while
+ordinary bytes already in the transport buffer retain their wire order.
 
 Registered process names live in `dreamvm-process::ProcessState`, alongside
 the `register/2`, `whereis/1`, `unregister/1`, and `registered/0` behavior. The

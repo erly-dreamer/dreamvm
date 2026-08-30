@@ -853,6 +853,13 @@ impl DreamNode {
             .map_err(SelectedNodePreparedCommitFailure::Peer)
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_dist_send_installed_pending(&self, peer: &NodeName) -> bool {
+        self.pool
+            .get(peer)
+            .is_some_and(|connection| connection.conn.has_pending_selected_prepared_write())
+    }
+
     pub(crate) fn shares_atom_table(&self, atom_table: &Arc<AtomTable>) -> bool {
         Arc::ptr_eq(&self.atom_table, atom_table)
     }
