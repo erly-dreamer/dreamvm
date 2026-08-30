@@ -3393,6 +3393,35 @@ impl Scheduler {
                                 }
                             }
                         }
+                        PendingResidentMaterialization::FiberMultiCall(pending) => {
+                            match active_kernel.prepare_running_selected_fiber_multi_call(
+                                task,
+                                &mut heap_scope,
+                                pending,
+                                dreamvm_timer::now_ms(),
+                            ) {
+                                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Send(
+                                    pending,
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::Send(pending),
+                                ),
+                                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Retry(
+                                    pending,
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::FiberMultiCall(pending),
+                                ),
+                                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Ready(
+                                    outcome,
+                                ) => PendingResidentMaterializationAttempt::NativeFiber(outcome),
+                                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Fatal => {
+                                    PendingResidentMaterializationAttempt::Fatal(
+                                        InterpError::SelectedSendFailed(
+                                            dreamvm_interp::SelectedSendFailure::Detach,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
                         PendingResidentMaterialization::Send(pending) => {
                             match active_kernel.settle_running_selected_send(
                                 task,
@@ -3509,6 +3538,19 @@ impl Scheduler {
                                         .set_fiber_park(dreamvm_process::FiberPark::Deliver(
                                             deliver,
                                         ));
+                                }
+                                crate::task::PendingNativeFiberSendSuccess::ContinueMultiCall(
+                                    pending,
+                                ) => {
+                                    assert!(
+                                        task.pending_resident_materialization
+                                            .replace(PendingResidentMaterialization::FiberMultiCall(
+                                                pending,
+                                            ))
+                                            .is_none(),
+                                        "one native fiber retains one multi-call scatter"
+                                    );
+                                    continue;
                                 }
                                 crate::task::PendingNativeFiberSendSuccess::Wait { wait, park } => {
                                     assert!(

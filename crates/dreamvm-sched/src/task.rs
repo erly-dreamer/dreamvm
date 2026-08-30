@@ -48,6 +48,7 @@ pub(crate) enum PendingResidentMaterialization {
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(SelectedCallTraceEmissionRequest),
     FiberGenCall(PendingResidentFiberGenCall),
+    FiberMultiCall(PendingResidentFiberMultiCall),
     Send(PendingResidentSend),
     ReceiveRemoval(PendingResidentReceiveRemoval),
     ExceptionFrom(PendingResidentExceptionFromSequence),
@@ -67,6 +68,8 @@ pub(crate) enum PendingResidentFiberReceive {
         purpose: PendingResidentFiberReceivePurpose,
     },
     Prepared {
+        refs: Vec<dreamvm_term::Ref>,
+        deadline_abs: Option<u64>,
         removal: dreamvm_process::PreparedResidentFiberReceiveRemoval,
         message: PendingFiberReceiveMessage,
         trace: Option<PendingResidentReceiveTrace>,
@@ -95,6 +98,15 @@ pub(crate) enum PendingResidentFiberReceivePurpose {
         server: dreamvm_process::FiberCallTarget,
         monitor: PendingResidentFiberMonitorAdmission,
     },
+    MultiCall {
+        monitors: PendingResidentFiberMultiCallMonitors,
+        outcomes: PendingResidentFiberMultiCallOutcomes,
+    },
+    MultiCallReady {
+        monitors: PendingResidentFiberMultiCallMonitors,
+        outcomes: PendingResidentFiberMultiCallOutcomes,
+        watched_index: usize,
+    },
 }
 
 /// Preallocated target-half authority for one selected fiber monitor.
@@ -105,6 +117,279 @@ pub(crate) enum PendingResidentFiberMonitorAdmission {
         monitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
         demonitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     },
+}
+
+/// One preallocated monitor and reply projection in a selected multi-call wait.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentFiberMultiCallMonitor {
+    pub(crate) outcome_index: usize,
+    pub(crate) reply_ref: dreamvm_term::Ref,
+    pub(crate) server: dreamvm_process::FiberCallTarget,
+    pub(crate) monitor: PendingResidentFiberMonitorAdmission,
+    pub(crate) reply_path: Box<[dreamvm_term::OwnedTermRolePath]>,
+    pub(crate) down_path: Box<[dreamvm_term::OwnedTermRolePath]>,
+}
+
+/// Contained monitor admissions retained across one selected gather.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentFiberMultiCallMonitors(
+    Option<Vec<PendingResidentFiberMultiCallMonitor>>,
+);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentFiberMultiCallMonitors {
+    pub(crate) fn new(monitors: Vec<PendingResidentFiberMultiCallMonitor>) -> Self {
+        Self(Some(monitors))
+    }
+
+    pub(crate) fn into_inner(mut self) -> Vec<PendingResidentFiberMultiCallMonitor> {
+        self.0
+            .take()
+            .expect("a selected multi-call retains its exact monitor admissions")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::ops::Deref for PendingResidentFiberMultiCallMonitors {
+    type Target = Vec<PendingResidentFiberMultiCallMonitor>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("a selected multi-call monitor holder remains installed")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::ops::DerefMut for PendingResidentFiberMultiCallMonitors {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_mut()
+            .expect("a selected multi-call monitor holder remains installed")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingResidentFiberMultiCallMonitors {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.0.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+/// Contained, pre-reserved result slots retained across one selected gather.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentFiberMultiCallOutcomes(
+    Option<Vec<(dreamvm_term::Pid, dreamvm_fiber::channel::MultiCallCompletion)>>,
+);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentFiberMultiCallOutcomes {
+    pub(crate) fn new(
+        outcomes: Vec<(dreamvm_term::Pid, dreamvm_fiber::channel::MultiCallCompletion)>,
+    ) -> Self {
+        Self(Some(outcomes))
+    }
+
+    pub(crate) fn into_inner(
+        mut self,
+    ) -> Vec<(dreamvm_term::Pid, dreamvm_fiber::channel::MultiCallCompletion)> {
+        self.0
+            .take()
+            .expect("a selected multi-call retains its exact result slots")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::ops::Deref for PendingResidentFiberMultiCallOutcomes {
+    type Target = Vec<(dreamvm_term::Pid, dreamvm_fiber::channel::MultiCallCompletion)>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("a selected multi-call result holder remains installed")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::ops::DerefMut for PendingResidentFiberMultiCallOutcomes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_mut()
+            .expect("a selected multi-call result holder remains installed")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingResidentFiberMultiCallOutcomes {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.0.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentFiberMultiCallMonitor {
+    pub(crate) fn try_paths() -> Result<
+        (
+            Box<[dreamvm_term::OwnedTermRolePath]>,
+            Box<[dreamvm_term::OwnedTermRolePath]>,
+        ),
+        (),
+    > {
+        fn one(
+            path: dreamvm_term::OwnedTermRolePath,
+        ) -> Result<Box<[dreamvm_term::OwnedTermRolePath]>, ()> {
+            let mut paths = Vec::new();
+            paths.try_reserve_exact(1).map_err(|_| ())?;
+            if paths.capacity() != 1 {
+                return Err(());
+            }
+            paths.push(path);
+            Ok(paths.into_boxed_slice())
+        }
+
+        Ok((
+            one(
+                dreamvm_term::OwnedTermRolePath::root()
+                    .tuple_field(1)
+                    .map_err(|_| ())?,
+            )?,
+            one(
+                dreamvm_term::OwnedTermRolePath::root()
+                    .tuple_field(4)
+                    .map_err(|_| ())?,
+            )?,
+        ))
+    }
+}
+
+/// Move-only selected multi-call scatter retained across per-target sends.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentFiberMultiCall {
+    Unprepared(PendingResidentFiberMultiCallUnprepared),
+    Scatter(PendingResidentFiberMultiCallScatter),
+}
+
+/// Contained application ingress before the scatter workspace is admitted.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentFiberMultiCallUnprepared {
+    servers: Option<Vec<dreamvm_messaging::Dest>>,
+    request: Option<PendingNativeResidentSendSource>,
+    deadline_abs: Option<u64>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentFiberMultiCallUnprepared {
+    pub(crate) fn new(
+        servers: Vec<dreamvm_messaging::Dest>,
+        request: PendingNativeResidentSendSource,
+        deadline_abs: Option<u64>,
+    ) -> Self {
+        Self {
+            servers: Some(servers),
+            request: Some(request),
+            deadline_abs,
+        }
+    }
+
+    pub(crate) fn into_parts(
+        mut self,
+    ) -> (
+        Vec<dreamvm_messaging::Dest>,
+        PendingNativeResidentSendSource,
+        Option<u64>,
+    ) {
+        (
+            self.servers
+                .take()
+                .expect("an unprepared multi-call retains its exact destinations"),
+            self.request
+                .take()
+                .expect("an unprepared multi-call retains its exact request"),
+            self.deadline_abs,
+        )
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingResidentFiberMultiCallUnprepared {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.request.take());
+            drop(self.servers.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+/// Allocation-complete scatter workspace shared by every target send.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentFiberMultiCallScatter {
+    pub(crate) request: PendingResidentFiberMultiCallRequest,
+    pub(crate) reply_refs: Vec<dreamvm_term::Ref>,
+    pub(crate) refs: Vec<dreamvm_term::Ref>,
+    pub(crate) monitors: PendingResidentFiberMultiCallMonitors,
+    pub(crate) outcomes: PendingResidentFiberMultiCallOutcomes,
+    pub(crate) next_index: usize,
+    pub(crate) deadline_abs: Option<u64>,
+    pub(crate) timer_armed: bool,
+}
+
+/// Contained canonical request source shared by every scatter target.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentFiberMultiCallRequest(Option<PendingNativeResidentSendSource>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentFiberMultiCallRequest {
+    pub(crate) fn new(request: PendingNativeResidentSendSource) -> Self {
+        Self(Some(request))
+    }
+
+    pub(crate) fn take(&mut self) -> Option<PendingNativeResidentSendSource> {
+        self.0.take()
+    }
+
+    pub(crate) fn restore(&mut self, request: PendingNativeResidentSendSource) {
+        assert!(self.0.replace(request).is_none());
+    }
+
+    pub(crate) fn as_ref(&self) -> Option<&PendingNativeResidentSendSource> {
+        self.0.as_ref()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingResidentFiberMultiCallRequest {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.0.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentFiberMultiCall {
+    pub(crate) fn new(
+        servers: Vec<dreamvm_messaging::Dest>,
+        request: dreamvm_nif::SelectedEncodeRecipe,
+        deadline_abs: Option<u64>,
+    ) -> Self {
+        Self::Unprepared(PendingResidentFiberMultiCallUnprepared::new(
+            servers,
+            PendingNativeResidentSendSource::Encode(request),
+            deadline_abs,
+        ))
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -701,6 +986,10 @@ pub(crate) enum PendingNativeFiberSendContinuation {
         wait: PendingResidentFiberReceive,
         park: dreamvm_process::FiberPark,
     },
+    MultiCall {
+        scatter: PendingResidentFiberMultiCallScatter,
+        current: PendingResidentFiberMultiCallMonitor,
+    },
 }
 
 /// Body-order continuation selected after one send terminal commits.
@@ -716,6 +1005,7 @@ pub(crate) enum PendingResidentSendOutcome {
 pub(crate) enum PendingNativeFiberSendSuccess {
     EffectDone,
     Deliver(dreamvm_process::FiberDeliver),
+    ContinueMultiCall(PendingResidentFiberMultiCall),
     Wait {
         wait: PendingResidentFiberReceive,
         park: dreamvm_process::FiberPark,

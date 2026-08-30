@@ -1473,6 +1473,11 @@ impl<'y> Fiber<'y> {
                         MultiCallCompletion::Unroutable => {
                             Err(CallError::Unroutable(UnroutableDest))
                         }
+                        MultiCallCompletion::Pending => {
+                            unreachable!(
+                                "a selected multi_call resumes only after every slot settles"
+                            )
+                        }
                     };
                     MultiCallOutcome {
                         destination,

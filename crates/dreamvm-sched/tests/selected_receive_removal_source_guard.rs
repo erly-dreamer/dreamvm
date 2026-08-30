@@ -352,9 +352,11 @@ fn gen_call_monitor_and_wait_are_committed_at_the_send_publication_cutoff() {
     let ordinary = position(settle, "for event in ordinary");
     let seq = position(settle, "if let Some(event) = seq_trace");
     let payload = position(settle, "match payload");
-    let wait = position(settle, "PendingNativeFiberSendSuccess::Wait { wait, park }");
+    let wait = position(settle, "finish_selected_native_fiber_send(completion)");
     assert!(monitor < ordinary && ordinary < seq && seq < payload && payload < wait);
     assert!(settle.contains("abort_selected_send_completion"));
+    let finish = rust_item(&kernel, "fn finish_selected_native_fiber_send(");
+    assert!(finish.contains("PendingNativeFiberSendSuccess::Wait { wait, park }"));
 }
 
 #[test]
@@ -435,11 +437,13 @@ fn cross_home_gen_call_routes_monitor_and_cleanup_before_send_visibility() {
         &kernel,
         "fn commit_selected_native_fiber_send_prepublication(",
     );
+    assert!(prepublish.contains("commit_selected_fiber_monitor_prepublication("));
+    let monitor_commit = rust_item(&kernel, "fn commit_selected_fiber_monitor_prepublication(");
     let origin_commit = position(
-        prepublish,
+        monitor_commit,
         "commit_selected_process_monitor_origin(reply_ref.clone(), target.clone())",
     );
-    let monitor_publish = position(prepublish, "commit_prepared_resident_signal_delivery(");
+    let monitor_publish = position(monitor_commit, "commit_prepared_resident_signal_delivery(");
     assert!(origin_commit < monitor_publish);
 
     let settle = rust_item(&kernel, "fn finish_prepared_selected_send(");
@@ -449,7 +453,7 @@ fn cross_home_gen_call_routes_monitor_and_cleanup_before_send_visibility() {
             "commit_selected_native_fiber_send_prepublication(&mut completion)"
         ) < position(settle, "for event in ordinary")
     );
-    assert!(settle.contains("PendingNativeFiberSendSuccess::Deliver(deliver)"));
+    assert!(kernel.contains("PendingNativeFiberSendSuccess::Deliver("));
 
     let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
     let ingress = rust_item(&drain, "fn apply_selected_fiber_gen_call(");
@@ -575,4 +579,75 @@ fn fiber_receive_settles_trace_then_removal_then_later_poll() {
     assert!(drain.contains("return self.kernel.publish_pending_trap(pid)"));
     assert!(!drive.contains("MailboxAwaitResolution"));
     assert!(!drive.contains("MsgToken"));
+}
+
+#[test]
+fn fiber_multi_call_preserves_scatter_order_and_exact_gather_ownership() {
+    let root = workspace_root();
+    let task = read(root.join("crates/dreamvm-sched/src/task.rs"));
+    for wrapper in [
+        "impl Drop for PendingResidentFiberMultiCallUnprepared",
+        "impl Drop for PendingResidentFiberMultiCallRequest",
+        "impl Drop for PendingResidentFiberMultiCallMonitors",
+        "impl Drop for PendingResidentFiberMultiCallOutcomes",
+    ] {
+        assert!(
+            task.contains(wrapper),
+            "missing contained holder: {wrapper}"
+        );
+    }
+    let pending = rust_item(&task, "pub(crate) enum PendingResidentFiberMultiCall");
+    for forbidden in ["Term", "OffHeapTerm", "ExecutionWord", "MailboxAwaitState"] {
+        assert!(
+            !pending.contains(forbidden),
+            "multi-call ingress retains legacy authority: {forbidden}"
+        );
+    }
+
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let scatter = rust_item(
+        &kernel,
+        "pub(crate) fn prepare_running_selected_fiber_multi_call(",
+    );
+    let reserve = position(scatter, "try_reserve_exact(count)");
+    let envelope = position(scatter, "SelectedEncodeRecipe::try_from_borrowed");
+    let send = position(scatter, "PendingResidentSend::native_with_completion(");
+    assert!(reserve < envelope);
+    assert!(envelope < send);
+    assert!(scatter.contains("PendingNativeFiberSendContinuation::MultiCall"));
+    assert!(scatter.contains("PendingResidentFiberMultiCall::Scatter(scatter)"));
+    assert!(scatter.contains("MultiCallCompletion::Pending"));
+
+    let prepublication = rust_item(
+        &kernel,
+        "fn commit_selected_native_fiber_send_prepublication(",
+    );
+    assert!(prepublication.contains("PendingNativeFiberSendContinuation::MultiCall"));
+    assert!(prepublication.contains("commit_selected_fiber_monitor_prepublication("));
+
+    let receive = rust_item(&kernel, "pub(crate) fn drive_selected_fiber_receive(");
+    let select = position(receive, "source.select_same_backing_roles(selected_path)");
+    let publish = position(receive, "commit_prepared_resident_signal_delivery(");
+    let remove = position(
+        receive,
+        "commit_exact_current_fiber_receive_removal(&pid, removal)",
+    );
+    let cleanup = receive
+        .rfind("cleanup_selected_fiber_gen_call_monitor(")
+        .expect("postcommit multi-call demonitor cleanup");
+    let repark = receive
+        .rfind("PendingResidentFiberReceivePurpose::MultiCall")
+        .expect("shrinking multi-call wait repark");
+    assert!(select < publish);
+    assert!(publish < remove);
+    assert!(remove < cleanup);
+    assert!(cleanup < repark);
+    assert!(receive.contains("MultiCallCompletion::Timeout"));
+    assert!(receive.contains("Resume::MultiCallDone"));
+
+    let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+    let ingress = rust_item(&drain, "fn apply_selected_fiber_multi_call(");
+    assert!(ingress.contains("PendingResidentFiberMultiCall::new"));
+    assert!(!ingress.contains("MailboxAwaitState"));
+    assert!(!ingress.contains("OffHeapTerm"));
 }

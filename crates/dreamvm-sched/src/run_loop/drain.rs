@@ -8965,7 +8965,12 @@ impl Scheduler {
                 servers,
                 req,
                 deadline_ms,
-            } => self.apply_fiber_multi_call(pid, servers, req, deadline_ms),
+            } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.apply_selected_fiber_multi_call(pid, servers, req, deadline_ms);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                self.apply_fiber_multi_call(pid, servers, req, deadline_ms);
+            }
         }
         true
     }
@@ -9369,6 +9374,43 @@ impl Scheduler {
     /// by a single selective reference wait and gathered across polls by
     /// [`Self::resolve_fiber_wake`]'s `MultiCall` arm under one shared deadline.
     /// Servers that cannot be monitored fail up front.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_selected_fiber_multi_call(
+        &mut self,
+        pid: &DreamPid,
+        servers: Vec<dreamvm_messaging::Dest>,
+        req: dreamvm_nif::SelectedEncodeRecipe,
+        deadline_ms: Option<u64>,
+    ) {
+        let deadline_abs = super::absolute_deadline(dreamvm_timer::now_ms(), deadline_ms);
+        let pending = crate::task::PendingResidentFiberMultiCall::new(
+            servers,
+            req,
+            deadline_abs,
+        );
+        let installed = self.kernel.with_beam_task_mut(pid, |task| {
+            assert!(
+                task.pending_resident_materialization.is_none(),
+                "one parked fiber retains at most one multi-call transaction"
+            );
+            task.pending_resident_materialization = Some(
+                crate::task::PendingResidentMaterialization::FiberMultiCall(pending),
+            );
+        });
+        if installed.is_none() {
+            return;
+        }
+        self.kernel.with_resident_mut(pid, |process| {
+            process.status = ProcessStatus::Runnable;
+        });
+        let fiber = self
+            .kernel
+            .resident_pid(pid)
+            .expect("an admitted selected multi-call retains its fiber resident");
+        self.kernel.queue_wakeup(fiber);
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_fiber_multi_call(
         &mut self,
         pid: &DreamPid,

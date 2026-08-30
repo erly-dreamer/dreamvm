@@ -30,6 +30,10 @@ use erly_symbols::{Atom, NodeName};
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum MultiCallCompletion {
+    /// Scheduler-private placeholder for one pre-reserved result slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    Pending,
     /// The server returned this detached reply value.
     Reply(
         #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
