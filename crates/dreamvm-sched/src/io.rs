@@ -36,6 +36,33 @@ use crate::code_service::CodeOperationPrepared;
 
 pub(crate) type DistInboxRoutes = Arc<Vec<(DistInboxSender, Arc<tokio::sync::Notify>)>>;
 
+/// One process subscription retained by a selected node-up fan-out.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+pub(crate) struct SelectedNodeUpSubscriber {
+    pub(crate) pid: DreamPid,
+    pub(crate) opts: dreamvm_process::MonitorNodesOpts,
+}
+
+/// Durable cursor for one selected `NodeUp` or `NodeUpShard` FIFO head.
+///
+/// The complete subscriber snapshot and optional `net_kernel` destination are
+/// captured before the first sibling or mailbox publication. Each scheduler
+/// pass advances one sibling route or one mailbox destination, so allocation
+/// retry cannot replay an earlier node-up notification.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub(crate) struct PendingSelectedNodeUpFanout {
+    pub(crate) node: erly_symbols::NodeName,
+    pub(crate) connection_id: Option<u64>,
+    pub(crate) is_hidden: bool,
+    pub(crate) next_route: usize,
+    pub(crate) route_end: usize,
+    pub(crate) subscribers: Vec<SelectedNodeUpSubscriber>,
+    pub(crate) next_subscriber: usize,
+    pub(crate) net_kernel: Option<DreamPid>,
+}
+
 /// BEAM-engine I/O state owned by one scheduler.
 ///
 /// Holds the per-scheduler I/O-facing state: the port table, the dist inbox
@@ -71,6 +98,10 @@ pub struct SchedulerIo {
     /// event when its target's fixed owner differs from the coordinator's
     /// initial shard choice.
     pub dist_inbox_routes: Option<DistInboxRoutes>,
+
+    /// Exact selected node-up front retained across bounded fan-out passes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_selected_nodeup: Option<PendingSelectedNodeUpFanout>,
 
     /// Wake signal for the daemon's idle select.
     ///
@@ -420,6 +451,8 @@ impl SchedulerIo {
             dist_inbox_tx,
             dist_inbox_rx,
             dist_inbox_routes: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_nodeup: None,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             sched_inbox_tx,
             sched_inbox_rx,

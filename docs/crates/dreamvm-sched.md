@@ -1860,6 +1860,17 @@ committing the alias and invoking its callback. Post-owner-swap or callback
 failure is contained and never replayed. The route never fabricates a process
 heap, resident inventory, legacy term, or sequence-receive event.
 
+Selected node-up delivery retains one durable fan-out cursor at that same FIFO
+head. Before its first visible effect, scheduler 0 snapshots every sibling
+route, every eligible `monitor_nodes` subscription, and the optional
+`net_kernel` destination. One scheduler pass advances one sibling or mailbox
+destination. A capacity retry therefore preserves the exact node event and
+cannot replay an earlier notification. Each destination builds its requested
+bare, map, or proplist shape from rootless canonical identities under that
+destination's complete root inventory. Connection identifiers retain their
+full unsigned range, visibility filters and subscription order match OTP, and
+the host sentinel is published only after subscriber delivery completes.
+
 An inbound distribution link advances through the same one-front discipline.
 The scheduler reserves its `noproc` response before preparing the target's
 stable signal route. Signal commit wins when the target is still live;

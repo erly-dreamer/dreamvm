@@ -34,13 +34,13 @@ use dreamvm_process::{
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient, socket_delivery};
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::OwnedTerm;
 #[cfg(test)]
 use dreamvm_term::VmIdentityDomain;
 use dreamvm_term::{
     AtomIndex, OffHeapTerm, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, ReprView, Term,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan, RegionSetTermBuildRejection};
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
 use erly_symbols::{Atom, NodeName};
@@ -56,6 +56,89 @@ use crate::{NoprocReply, Scheduler, Task};
 pub(crate) enum PendingSpawnActivationFailpoint {
     AfterPrivateSeat,
     AfterDirectoryActivation,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedNodeUpPlanPreparation {
+    Ready(PreparedTermBuildPlan),
+    Retry,
+    Fatal,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_selected_nodeup_message_plan(
+    node: &NodeName,
+    connection_id: Option<u64>,
+    is_hidden: bool,
+    opts: dreamvm_process::MonitorNodesOpts,
+) -> SelectedNodeUpPlanPreparation {
+    let node = node.as_atom().clone();
+    let plan = PreparedTermBuildPlan::build(0, move |builder, _roots| {
+        let nodeup = builder.atom(Atom::known("nodeup"))?;
+        let node = builder.atom(node)?;
+        let message = if opts.is_bare() {
+            builder.tuple(&[nodeup, node])?
+        } else {
+            let node_type = opts
+                .node_type
+                .include_key()
+                .then(|| builder.atom(Atom::known(if is_hidden { "hidden" } else { "visible" })));
+            let connection_id = opts.conn_id.then(|| match connection_id {
+                Some(connection_id) => builder.unsigned_integer(connection_id),
+                None => builder.atom(Atom::known("undefined")),
+            });
+            let info = if opts.info_map {
+                match (connection_id, node_type) {
+                    (None, None) => builder.ordered_atom_map(&[])?,
+                    (Some(connection_id), None) => builder
+                        .ordered_atom_map(&[(Atom::known("connection_id"), connection_id?)])?,
+                    (None, Some(node_type)) => {
+                        builder.ordered_atom_map(&[(Atom::known("node_type"), node_type?)])?
+                    }
+                    (Some(connection_id), Some(node_type)) => builder.ordered_atom_map(&[
+                        (Atom::known("connection_id"), connection_id?),
+                        (Atom::known("node_type"), node_type?),
+                    ])?,
+                }
+            } else {
+                let mut info = builder.nil()?;
+                if let Some(node_type) = node_type {
+                    let key = builder.atom(Atom::known("node_type"))?;
+                    let pair = builder.tuple(&[key, node_type?])?;
+                    info = builder.cons(pair, info)?;
+                }
+                if let Some(connection_id) = connection_id {
+                    let key = builder.atom(Atom::known("connection_id"))?;
+                    let pair = builder.tuple(&[key, connection_id?])?;
+                    info = builder.cons(pair, info)?;
+                }
+                info
+            };
+            builder.tuple(&[nodeup, node, info])?
+        };
+        builder.select_result(message)
+    });
+    match plan {
+        Ok(plan) => SelectedNodeUpPlanPreparation::Ready(plan),
+        Err(RegionSetTermBuildRejection::Allocation) => SelectedNodeUpPlanPreparation::Retry,
+        Err(_) => SelectedNodeUpPlanPreparation::Fatal,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_selected_nodeup_host_plan(node: &NodeName) -> SelectedNodeUpPlanPreparation {
+    let node = node.as_atom().clone();
+    let plan = PreparedTermBuildPlan::build(0, move |builder, _roots| {
+        let tag = builder.atom(Atom::known(dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL))?;
+        let node = builder.atom(node)?;
+        let message = builder.tuple(&[tag, node])?;
+        builder.select_result(message)
+    });
+    match plan {
+        Ok(plan) => SelectedNodeUpPlanPreparation::Ready(plan),
+        Err(RegionSetTermBuildRejection::Allocation) => SelectedNodeUpPlanPreparation::Retry,
+        Err(_) => SelectedNodeUpPlanPreparation::Fatal,
+    }
 }
 
 #[cfg(test)]
@@ -7457,6 +7540,22 @@ impl Scheduler {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn apply_selected_dist_event(&mut self, event: DistEvent) -> Result<(), DistEvent> {
         match &event {
+            DistEvent::NodeUp {
+                node,
+                connection_id,
+                is_hidden,
+            } => {
+                let node = node.clone();
+                self.apply_selected_nodeup_event(event, node, *connection_id, *is_hidden, true)
+            }
+            DistEvent::NodeUpShard {
+                node,
+                connection_id,
+                is_hidden,
+            } => {
+                let node = node.clone();
+                self.apply_selected_nodeup_event(event, node, *connection_id, *is_hidden, false)
+            }
             DistEvent::Send { to, message } => {
                 if self.forward_dist_event_to_owner(&event, to) {
                     return Ok(());
@@ -7922,6 +8021,216 @@ impl Scheduler {
             }
             _ => Err(event),
         }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_nodeup_fanout(
+        &self,
+        node: NodeName,
+        connection_id: Option<u64>,
+        is_hidden: bool,
+        primary: bool,
+    ) -> Result<crate::io::PendingSelectedNodeUpFanout, ()> {
+        let mut subscriber_count = Some(0usize);
+        self.kernel.visit_residents(|process| {
+            for opts in process
+                .flags
+                .monitor_nodes
+                .iter()
+                .copied()
+                .filter(|opts| opts.node_type.admits(is_hidden))
+            {
+                let _ = opts;
+                subscriber_count = subscriber_count.and_then(|count| count.checked_add(1));
+            }
+        });
+        let subscriber_count = subscriber_count.ok_or(())?;
+        let mut subscribers = Vec::new();
+        subscribers
+            .try_reserve_exact(subscriber_count)
+            .map_err(|_| ())?;
+        self.kernel.visit_residents(|process| {
+            for opts in process
+                .flags
+                .monitor_nodes
+                .iter()
+                .copied()
+                .filter(|opts| opts.node_type.admits(is_hidden))
+            {
+                subscribers.push(crate::io::SelectedNodeUpSubscriber {
+                    pid: process.pid.clone(),
+                    opts,
+                });
+            }
+        });
+        debug_assert_eq!(subscribers.len(), subscriber_count);
+
+        let route_end = if primary && self.kernel.state().scheduler_home() == Some(0) {
+            self.io
+                .dist_inbox_routes
+                .as_ref()
+                .map_or(0, |routes| routes.len())
+        } else {
+            0
+        };
+        let next_route = usize::from(route_end != 0);
+        let net_kernel = if primary {
+            self.env
+                .atom_table
+                .by_name("net_kernel")
+                .and_then(|name| self.kernel.services.whereis_name(&name))
+                .and_then(|registered| match registered {
+                    RegName::Pid(pid) => Some(pid),
+                    RegName::Port(_) => None,
+                })
+        } else {
+            None
+        };
+        Ok(crate::io::PendingSelectedNodeUpFanout {
+            node,
+            connection_id,
+            is_hidden,
+            next_route,
+            route_end,
+            subscribers,
+            next_subscriber: 0,
+            net_kernel,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_selected_nodeup_event(
+        &mut self,
+        event: DistEvent,
+        node: NodeName,
+        connection_id: Option<u64>,
+        is_hidden: bool,
+        primary: bool,
+    ) -> Result<(), DistEvent> {
+        let mut pending = match self.io.pending_selected_nodeup.take() {
+            Some(pending) => {
+                assert_eq!(pending.node, node, "node-up retry changed its exact node");
+                assert_eq!(
+                    pending.connection_id, connection_id,
+                    "node-up retry changed its connection id"
+                );
+                assert_eq!(
+                    pending.is_hidden, is_hidden,
+                    "node-up retry changed its visibility"
+                );
+                pending
+            }
+            None => {
+                match self.prepare_selected_nodeup_fanout(node, connection_id, is_hidden, primary) {
+                    Ok(pending) => pending,
+                    Err(()) => return Err(event),
+                }
+            }
+        };
+
+        if pending.next_route < pending.route_end {
+            let route = pending.next_route;
+            let routes = self
+                .io
+                .dist_inbox_routes
+                .as_ref()
+                .expect("a retained node-up sibling cursor keeps its route set");
+            let (destination, notify) = routes
+                .get(route)
+                .expect("a retained node-up sibling cursor remains in range");
+            destination.push(DistEvent::NodeUpShard {
+                node: pending.node.clone(),
+                connection_id: pending.connection_id,
+                is_hidden: pending.is_hidden,
+            });
+            notify.notify_one();
+            pending.next_route += 1;
+            self.io.pending_selected_nodeup = Some(pending);
+            return Err(event);
+        }
+
+        if let Some(subscriber) = pending.subscribers.get(pending.next_subscriber).cloned() {
+            let plan = match prepare_selected_nodeup_message_plan(
+                &pending.node,
+                pending.connection_id,
+                pending.is_hidden,
+                subscriber.opts,
+            ) {
+                SelectedNodeUpPlanPreparation::Ready(plan) => plan,
+                SelectedNodeUpPlanPreparation::Retry => {
+                    self.io.pending_selected_nodeup = Some(pending);
+                    return Err(event);
+                }
+                SelectedNodeUpPlanPreparation::Fatal => {
+                    tracing::error!(
+                        target: "dreamvm_sched::distribution",
+                        "selected node-up subscriber plan rejected its bounded scalar shape"
+                    );
+                    return Ok(());
+                }
+            };
+            match self
+                .kernel
+                .publish_selected_message_build_plan(&subscriber.pid, plan, true)
+            {
+                Ok(outcome) => {
+                    if outcome.is_some_and(|outcome| outcome.retirement_incident) {
+                        tracing::error!(
+                            target: "dreamvm_sched::distribution",
+                            "selected node-up publication contained a retirement panic"
+                        );
+                    }
+                    pending.next_subscriber += 1;
+                    if pending.next_subscriber < pending.subscribers.len()
+                        || pending.net_kernel.is_some()
+                    {
+                        self.io.pending_selected_nodeup = Some(pending);
+                        return Err(event);
+                    }
+                    return Ok(());
+                }
+                Err(_) => {
+                    self.io.pending_selected_nodeup = Some(pending);
+                    return Err(event);
+                }
+            }
+        }
+
+        if let Some(net_kernel) = pending.net_kernel.as_ref() {
+            let plan = match prepare_selected_nodeup_host_plan(&pending.node) {
+                SelectedNodeUpPlanPreparation::Ready(plan) => plan,
+                SelectedNodeUpPlanPreparation::Retry => {
+                    self.io.pending_selected_nodeup = Some(pending);
+                    return Err(event);
+                }
+                SelectedNodeUpPlanPreparation::Fatal => {
+                    tracing::error!(
+                        target: "dreamvm_sched::distribution",
+                        "selected net_kernel node-up plan rejected its bounded scalar shape"
+                    );
+                    return Ok(());
+                }
+            };
+            match self
+                .kernel
+                .publish_selected_message_build_plan(net_kernel, plan, true)
+            {
+                Ok(outcome) => {
+                    if outcome.is_some_and(|outcome| outcome.retirement_incident) {
+                        tracing::error!(
+                            target: "dreamvm_sched::distribution",
+                            "selected net_kernel node-up publication contained a retirement panic"
+                        );
+                    }
+                    pending.net_kernel = None;
+                }
+                Err(_) => {
+                    self.io.pending_selected_nodeup = Some(pending);
+                    return Err(event);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Publish one immutable selected distribution recipe under the exact
