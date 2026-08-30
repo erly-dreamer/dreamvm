@@ -412,13 +412,13 @@ pub enum FiberPark {
         replies: Vec<(usize, dreamvm_term::OffHeapTerm)>,
         /// Move-only answers awaiting destination installation.
         #[cfg(feature = "term-heap-kernel-migration")]
-        replies: Vec<(usize, DetachedTerm)>,
+        replies: Vec<(usize, OwnedTerm)>,
         /// Slots whose server monitor produced an exact `DOWN` reason.
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         server_down: Vec<(usize, dreamvm_term::OffHeapTerm)>,
         /// Move-only monitor reasons awaiting destination installation.
         #[cfg(feature = "term-heap-kernel-migration")]
-        server_down: Vec<(usize, DetachedTerm)>,
+        server_down: Vec<(usize, OwnedTerm)>,
         /// Slots whose destinations could not be routed by this runtime.
         unroutable: Vec<usize>,
         /// Slots still pending when the shared deadline elapsed.
@@ -585,11 +585,11 @@ impl FiberPark {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Vec<(usize, dreamvm_term::OffHeapTerm)> = replies;
                 #[cfg(feature = "term-heap-kernel-migration")]
-                let _: &Vec<(usize, DetachedTerm)> = replies;
+                let _: &Vec<(usize, OwnedTerm)> = replies;
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Vec<(usize, dreamvm_term::OffHeapTerm)> = server_down;
                 #[cfg(feature = "term-heap-kernel-migration")]
-                let _: &Vec<(usize, DetachedTerm)> = server_down;
+                let _: &Vec<(usize, OwnedTerm)> = server_down;
                 let _: &Vec<usize> = unroutable;
                 let _: &Vec<usize> = timed_out;
                 let _: &Option<u64> = deadline_abs;

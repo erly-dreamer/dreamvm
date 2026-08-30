@@ -10732,6 +10732,35 @@ impl Inbox {
         Ok(candidate)
     }
 
+    /// Return the exact current selected receive coordinate without lending
+    /// its payload.
+    ///
+    /// This is the process-private half of the BEAM-fiber receive terminal.
+    /// The complete scheduler root inventory immediately consumes the scalar
+    /// coordinate through `ProcessTermContext`; no mailbox word or label may
+    /// cross the process boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn next_resident_receive_candidate(
+        &self,
+    ) -> Result<Option<ResidentReceiveCandidate>, ResidentReceiveCandidateRejection> {
+        let generation = self.receive_generation()?;
+        let (lane, index) = if self.priority_save_ptr < self.priority_messages.len() {
+            (ResidentReceiveLane::Priority, self.priority_save_ptr)
+        } else {
+            let Some(index) = self.first_message_index_from(self.save_ptr) else {
+                return Ok(None);
+            };
+            (ResidentReceiveLane::Ordinary, index)
+        };
+        let candidate = ResidentReceiveCandidate {
+            lane,
+            index,
+            generation,
+        };
+        self.validate_resident_receive_candidate(&candidate)?;
+        Ok(Some(candidate))
+    }
+
     /// Advance past one exact selected receive candidate without allocating.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -10767,6 +10796,26 @@ impl Inbox {
         if *term != matched {
             return Err(ResidentReceiveCandidateRejection::Stale);
         }
+        Ok(lend(*term, token.live_trace_parts()))
+    }
+
+    /// Lend one exact fiber candidate only to the process-owned purpose
+    /// terminal.
+    ///
+    /// Unlike the interpreter sibling, a BEAM fiber has no matched X-register
+    /// root to compare. The mailbox entry remains part of the complete process
+    /// inventory throughout this higher-ranked call, and only the scalar
+    /// coordinate survives it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn with_resident_fiber_receive_candidate_words<R>(
+        &self,
+        candidate: &ResidentReceiveCandidate,
+        lend: impl FnOnce(ExecutionWord, Option<(ExecutionWord, ResidentSeqTraceMetadata)>) -> R,
+    ) -> Result<R, ResidentReceiveCandidateRejection> {
+        let entry = self.validate_resident_receive_candidate(candidate)?;
+        let InboxEntry::Message { term, token } = entry else {
+            unreachable!("a validated fiber receive candidate remains a message")
+        };
         Ok(lend(*term, token.live_trace_parts()))
     }
 

@@ -43,8 +43,9 @@ use dreamvm_term::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    ExecutionWord, OwnedTerm, OwnedTermCohort, RegionSetFragmentDetachRejection, RegionSetTermRef,
-    RegionSetTermRefRejection, SchedulerTermLease,
+    ExecutionWord, OwnedTerm, OwnedTermCohort, RegionSetFragmentDetachRejection,
+    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
+    SchedulerTermLease,
 };
 
 use crate::ProcessHeapObservation;
@@ -2266,6 +2267,71 @@ pub enum ResidentReceiveRemovalPreparationFailure {
     ColdState(std::collections::TryReserveError),
 }
 
+/// The fixed OTP reply position matched by one selected BEAM-fiber receive.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentFiberReceiveMatchKind {
+    /// A two-tuple `{Ref, Reply}` or `{[alias | Ref], Reply}`.
+    Reply,
+    /// A five-tuple `{'DOWN', Ref, process, Object, Reason}`.
+    Down,
+    /// Another tuple carrying the watched ref at the fixed OTP position.
+    Other,
+}
+
+/// Why one selected BEAM-fiber candidate could not be inspected or prepared.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentFiberReceivePreparationFailure {
+    /// The mailbox coordinate changed before the purpose terminal consumed it.
+    Candidate(crate::ResidentReceiveCandidateRejection),
+    /// The process owner rejected the lexical candidate projection.
+    Term(RegionSetTermRefRejection),
+    /// The candidate graph was malformed for the exact process owner.
+    Projection(RegionSetTermProjectionRejection),
+    /// The message and optional trace roles could not detach atomically.
+    Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure),
+    /// A live trace label required cold receiver state that could not be reserved.
+    ColdState(std::collections::TryReserveError),
+}
+
+/// Allocation-complete fiber-specific wrapper around one receive removal.
+///
+/// The wrapper freezes the exact fiber wake timer observed before publication.
+/// Commit consumes both the mailbox proof and this scalar timer identity
+/// without another fallible admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentFiberReceiveRemoval {
+    removal: PreparedResidentReceiveRemoval,
+    fiber_wake_timer: Option<DreamRef>,
+}
+
+/// One bounded selected BEAM-fiber candidate step.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ResidentFiberReceivePreparation {
+    /// No message remains at either selected receive cursor.
+    Empty,
+    /// The current message did not carry a watched ref and the cursor advanced.
+    Advanced,
+    /// One exact match is fully detached and ready for trace-first commit.
+    Matched {
+        /// Rootless, allocation-complete removal and timer authority.
+        removal: PreparedResidentFiberReceiveRemoval,
+        /// The exact message delivered to the fiber after commit.
+        message: OwnedTerm,
+        /// The sole sequential receive-event copy, when a live token requests it.
+        trace: Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
+        /// Ordinal of the matching watched ref.
+        watched_index: usize,
+        /// Fixed protocol shape selected without exporting a resident word.
+        kind: ResidentFiberReceiveMatchKind,
+    },
+}
+
 /// Why one selected send source could not become a complete owned transaction.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
@@ -2344,10 +2410,10 @@ pub struct PreparedResidentReceiveRemoval {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn commit_prepared_resident_receive_removal_from(
+fn commit_prepared_resident_receive_payload_from(
     process: &mut Process,
     prepared: PreparedResidentReceiveRemoval,
-) -> Option<DreamRef> {
+) {
     let candidate = process
         .inbox
         .current_resident_receive_candidate(prepared.generation)
@@ -2391,11 +2457,215 @@ fn commit_prepared_resident_receive_removal_from(
         prepared_rare.is_none(),
         "a selected receive commit consumes its cold-state preparation"
     );
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn commit_prepared_resident_receive_removal_from(
+    process: &mut Process,
+    prepared: PreparedResidentReceiveRemoval,
+) -> Option<DreamRef> {
+    commit_prepared_resident_receive_payload_from(process, prepared);
     process.take_armed_receive_timer()
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn commit_prepared_resident_fiber_receive_removal_from(
+    process: &mut Process,
+    prepared: PreparedResidentFiberReceiveRemoval,
+) -> Option<DreamRef> {
+    let PreparedResidentFiberReceiveRemoval {
+        removal,
+        fiber_wake_timer,
+    } = prepared;
+    assert_eq!(
+        process.fiber_wake_timer(),
+        fiber_wake_timer.as_ref(),
+        "a prepared fiber receive retains its exact wake timer"
+    );
+    commit_prepared_resident_receive_payload_from(process, removal);
+    process.take_fiber_wake_timer()
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn resident_fiber_ref_ordinal(
+    value: RegionSetTermRef<'_>,
+    refs: &[DreamRef],
+) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+    if let Some(index) = value
+        .with_ordinary_ref(|reference| refs.iter().position(|watched| watched == reference))?
+        .flatten()
+    {
+        return Ok(Some(index));
+    }
+    value
+        .with_cons(|head, tail| {
+            let alias = head.atom_registry_index().is_some_and(|index| {
+                dreamvm_term::atom_registry::resolve(index)
+                    .is_some_and(|entry| entry.atom_index().atom().as_str() == "alias")
+            });
+            if !alias {
+                return Ok(None);
+            }
+            tail.with_ordinary_ref(|reference| refs.iter().position(|watched| watched == reference))
+                .map(Option::flatten)
+        })?
+        .transpose()
+        .map(Option::flatten)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn resident_fiber_receive_match(
+    message: RegionSetTermRef<'_>,
+    refs: &[DreamRef],
+) -> Result<Option<(usize, ResidentFiberReceiveMatchKind)>, RegionSetTermProjectionRejection> {
+    let Some(arity) = message.tuple_arity()? else {
+        return Ok(None);
+    };
+    let reference_index = match arity {
+        2 => 0,
+        3.. => 1,
+        _ => return Ok(None),
+    };
+    let watched_index = message
+        .with_tuple_element(reference_index, |reference| {
+            resident_fiber_ref_ordinal(reference, refs)
+        })?
+        .transpose()?
+        .flatten();
+    let Some(watched_index) = watched_index else {
+        return Ok(None);
+    };
+    let down = arity == 5
+        && message
+            .with_tuple_element(0, |tag| {
+                tag.atom_registry_index().is_some_and(|index| {
+                    dreamvm_term::atom_registry::resolve(index)
+                        .is_some_and(|entry| entry.atom_index().atom().as_str() == "DOWN")
+                })
+            })?
+            .unwrap_or(false);
+    let kind = if arity == 2 {
+        ResidentFiberReceiveMatchKind::Reply
+    } else if down {
+        ResidentFiberReceiveMatchKind::Down
+    } else {
+        ResidentFiberReceiveMatchKind::Other
+    };
+    Ok(Some((watched_index, kind)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessTermContext<'_> {
+    /// Inspect and prepare one bounded selected BEAM-fiber receive step.
+    ///
+    /// The current mailbox word and optional live trace label remain inside
+    /// this process-owned purpose terminal. A skipped candidate advances only
+    /// after projection succeeds and acquires no detached owner. A match
+    /// detaches the application message and any receive-trace roles as one
+    /// cohort, while mailbox removal, token transition, and timer retirement
+    /// remain deferred behind the returned allocation-complete proof.
+    #[doc(hidden)]
+    pub fn prepare_next_exact_resident_fiber_receive(
+        &self,
+        process: &mut Process,
+        lease: &SchedulerTermLease,
+        refs: &[DreamRef],
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure> {
+        let Some(candidate) = process
+            .inbox
+            .next_resident_receive_candidate()
+            .map_err(ResidentFiberReceivePreparationFailure::Candidate)?
+        else {
+            return Ok(ResidentFiberReceivePreparation::Empty);
+        };
+        let generation = candidate.generation();
+        let rare_is_none = process.rare.is_none();
+        let fiber_wake_timer = process.fiber_wake_timer().cloned();
+        let prepared = process
+            .inbox
+            .with_resident_fiber_receive_candidate_words(&candidate, |payload, live_trace| {
+                let mut matched = None;
+                self.with_term_ref(payload, &mut |message| {
+                    matched = Some(resident_fiber_receive_match(message, refs));
+                })
+                .map_err(ResidentFiberReceivePreparationFailure::Term)?;
+                let matched = matched
+                    .expect("one successful fiber candidate lend invokes its reader")
+                    .map_err(ResidentFiberReceivePreparationFailure::Projection)?;
+                let Some((watched_index, kind)) = matched else {
+                    return Ok(None);
+                };
+
+                let prepared_rare = if live_trace.is_some() && rare_is_none {
+                    Some(
+                        crate::process::ProcessRareStateBox::try_new(identity_domain.clone())
+                            .map_err(ResidentFiberReceivePreparationFailure::ColdState)?,
+                    )
+                } else {
+                    None
+                };
+                let roots = [
+                    payload,
+                    payload,
+                    live_trace.as_ref().map_or(payload, |(label, _)| *label),
+                ];
+                let root_count = if live_trace.is_some() { 3 } else { 1 };
+                let cohort = self
+                    .detach_owned_term_cohort(lease, &roots[..root_count])
+                    .map_err(ResidentFiberReceivePreparationFailure::Detach)?;
+                let mut roles = cohort.into_terms();
+                let message = roles
+                    .next()
+                    .expect("a fiber receive retains its application message");
+                let trace = live_trace.map(|(_, metadata)| {
+                    let trace_message = roles
+                        .next()
+                        .expect("a traced fiber receive retains its event message");
+                    let label = roles
+                        .next()
+                        .expect("a traced fiber receive retains its live label");
+                    (
+                        trace_message,
+                        crate::OwnedSeqTraceToken::new(label, metadata),
+                    )
+                });
+                assert!(
+                    roles.next().is_none(),
+                    "a fiber receive consumes every declared cohort role"
+                );
+                Ok(Some((
+                    PreparedResidentFiberReceiveRemoval {
+                        removal: PreparedResidentReceiveRemoval {
+                            generation,
+                            prepared_rare,
+                            live_token: trace.is_some(),
+                        },
+                        fiber_wake_timer,
+                    },
+                    message,
+                    trace,
+                    watched_index,
+                    kind,
+                )))
+            })
+            .map_err(ResidentFiberReceivePreparationFailure::Candidate)??;
+        let Some((removal, message, trace, watched_index, kind)) = prepared else {
+            process
+                .inbox
+                .advance_resident_receive_candidate(&candidate)
+                .map_err(ResidentFiberReceivePreparationFailure::Candidate)?;
+            return Ok(ResidentFiberReceivePreparation::Advanced);
+        };
+        Ok(ResidentFiberReceivePreparation::Matched {
+            removal,
+            message,
+            trace,
+            watched_index,
+            kind,
+        })
+    }
+
     /// Detach every role required by one selected ordinary send exactly once.
     ///
     /// The message root is deliberately repeated for payload publication,
@@ -4052,6 +4322,24 @@ impl<'a> ResidentOps<'a> {
         self.write_process(pid, |process| {
             let process = process.expect("the exact current resident remains installed");
             commit_prepared_resident_receive_removal_from(process, prepared)
+        })
+    }
+
+    /// Commit one trace-settled selected BEAM-fiber receive without allocating.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_exact_current_fiber_receive_removal(
+        &mut self,
+        pid: &Pid,
+        prepared: PreparedResidentFiberReceiveRemoval,
+    ) -> Option<DreamRef> {
+        assert!(
+            self.addresses_current(pid),
+            "a selected fiber receive commit remains bound to the exact current resident"
+        );
+        self.write_process(pid, |process| {
+            let process = process.expect("the exact current resident remains installed");
+            commit_prepared_resident_fiber_receive_removal_from(process, prepared)
         })
     }
 
@@ -7302,14 +7590,11 @@ mod native_mailbox_tests {
         );
     }
 
-    fn install_compound(heap: &mut ProcessHeap, lease: &SchedulerTermLease) -> ExecutionWord {
-        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
-            assert!(roots.is_empty());
-            let value = builder.small(73)?;
-            let tuple = builder.tuple(&[value])?;
-            builder.select_result(tuple)
-        })
-        .expect("fixture build plan");
+    fn install_plan(
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+        plan: PreparedTermBuildPlan,
+    ) -> ExecutionWord {
         let commit = heap
             .with_term_scope(|mut scope| {
                 scope
@@ -7318,7 +7603,11 @@ mod native_mailbox_tests {
                         plan,
                         TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
                             .expect("empty fixture root map"),
-                        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                        |atom| {
+                            Ok::<AtomIndex, Infallible>(dreamvm_term::atom_registry::intern_atom(
+                                &atom,
+                            ))
+                        },
                         |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
                     )
                     .expect("fixture build preparation")
@@ -7328,6 +7617,60 @@ mod native_mailbox_tests {
         let mut output = heap.with_term_scope(|scope| scope.nil());
         commit.into_parts().0.publish_into(&mut output);
         output
+    }
+
+    fn install_compound(heap: &mut ProcessHeap, lease: &SchedulerTermLease) -> ExecutionWord {
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let value = builder.small(73)?;
+            let tuple = builder.tuple(&[value])?;
+            builder.select_result(tuple)
+        })
+        .expect("fixture build plan");
+        install_plan(heap, lease, plan)
+    }
+
+    fn install_fiber_reply(
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+        reference: DreamRef,
+        alias_tag: bool,
+    ) -> ExecutionWord {
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let reference = builder.reference(reference)?;
+            let tag = if alias_tag {
+                let alias = builder.atom(erly_symbols::Atom::known("alias"))?;
+                builder.cons(alias, reference)?
+            } else {
+                reference
+            };
+            let body = builder.small(79)?;
+            let tuple = builder.tuple(&[tag, body])?;
+            builder.select_result(tuple)
+        })
+        .expect("fiber reply plan");
+        install_plan(heap, lease, plan)
+    }
+
+    fn install_fiber_down(
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+        reference: DreamRef,
+        object: Pid,
+    ) -> ExecutionWord {
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let down = builder.atom(erly_symbols::Atom::known("DOWN"))?;
+            let reference = builder.reference(reference)?;
+            let process = builder.atom(erly_symbols::Atom::known("process"))?;
+            let object = builder.pid(object)?;
+            let reason = builder.atom(erly_symbols::Atom::known("normal"))?;
+            let tuple = builder.tuple(&[down, reference, process, object, reason])?;
+            builder.select_result(tuple)
+        })
+        .expect("fiber DOWN plan");
+        install_plan(heap, lease, plan)
     }
 
     fn publish_message(
@@ -7404,6 +7747,23 @@ mod native_mailbox_tests {
                 lease,
                 generation,
                 matched,
+                identity_domain,
+            )
+        })
+    }
+
+    fn prepare_fiber_receive(
+        process: &mut Process,
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+        refs: &[DreamRef],
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure> {
+        heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope).prepare_next_exact_resident_fiber_receive(
+                process,
+                lease,
+                refs,
                 identity_domain,
             )
         })
@@ -7647,6 +8007,223 @@ mod native_mailbox_tests {
         assert_ne!(
             after, before,
             "candidate advance changes only scan position"
+        );
+    }
+
+    #[test]
+    fn selected_fiber_receive_skips_then_commits_ordinary_and_priority_matches() {
+        let proof = dreamvm_term::execution_word_proof();
+        for priority in [false, true] {
+            let (mut process, mut heap, table) = fixture_process();
+            let watched = table.mint_ref();
+            let wake_timer = table.mint_ref();
+            process.set_fiber_wake_timer(wake_timer.clone());
+            let skipped = proof.small(77).expect("skipped fixture payload");
+            let matched =
+                install_fiber_reply(&mut heap, table.term_domain_lease(), watched.clone(), false);
+            publish_message(
+                &mut process,
+                skipped,
+                None,
+                InboxMessageTokenPurpose::Preserve,
+                priority,
+            );
+            publish_message(
+                &mut process,
+                matched,
+                None,
+                InboxMessageTokenPurpose::Preserve,
+                priority,
+            );
+            let roots = process.inbox.resident_root_counts();
+
+            assert!(matches!(
+                prepare_fiber_receive(
+                    &mut process,
+                    &mut heap,
+                    table.term_domain_lease(),
+                    std::slice::from_ref(&watched),
+                    table.identity_domain(),
+                ),
+                Ok(ResidentFiberReceivePreparation::Advanced)
+            ));
+            assert_eq!(process.inbox.resident_root_counts(), roots);
+            assert_eq!(process.fiber_wake_timer(), Some(&wake_timer));
+
+            let ResidentFiberReceivePreparation::Matched {
+                removal,
+                message,
+                trace,
+                watched_index,
+                kind,
+            } = prepare_fiber_receive(
+                &mut process,
+                &mut heap,
+                table.term_domain_lease(),
+                std::slice::from_ref(&watched),
+                table.identity_domain(),
+            )
+            .expect("matching fiber candidate prepares")
+            else {
+                panic!("the second fiber candidate must match")
+            };
+            assert_eq!(watched_index, 0);
+            assert_eq!(kind, ResidentFiberReceiveMatchKind::Reply);
+            assert!(trace.is_none());
+            assert_eq!(process.inbox.resident_root_counts(), roots);
+            assert_eq!(process.fiber_wake_timer(), Some(&wake_timer));
+            drop(message);
+
+            assert_eq!(
+                commit_prepared_resident_fiber_receive_removal_from(&mut process, removal),
+                Some(wake_timer)
+            );
+            assert_eq!(process.inbox.resident_root_counts(), (roots.0 - 1, roots.1));
+            assert!(process.fiber_wake_timer().is_none());
+            assert!(process.inbox.has_unscanned_message());
+        }
+    }
+
+    #[test]
+    fn selected_fiber_receive_classifies_alias_reply_and_down_by_ref_ordinal() {
+        let (mut process, mut heap, table) = fixture_process();
+        let first = table.mint_ref();
+        let second = table.mint_ref();
+        let alias_reply =
+            install_fiber_reply(&mut heap, table.term_domain_lease(), second.clone(), true);
+        publish_message(
+            &mut process,
+            alias_reply,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            false,
+        );
+        let ResidentFiberReceivePreparation::Matched {
+            watched_index,
+            kind,
+            ..
+        } = prepare_fiber_receive(
+            &mut process,
+            &mut heap,
+            table.term_domain_lease(),
+            &[first.clone(), second.clone()],
+            table.identity_domain(),
+        )
+        .expect("alias reply preparation")
+        else {
+            panic!("alias reply must match")
+        };
+        assert_eq!(watched_index, 1);
+        assert_eq!(kind, ResidentFiberReceiveMatchKind::Reply);
+
+        let (mut process, mut heap, table) = fixture_process();
+        let first = table.mint_ref();
+        let second = table.mint_ref();
+        let object = process.pid.clone();
+        let down = install_fiber_down(&mut heap, table.term_domain_lease(), second.clone(), object);
+        publish_message(
+            &mut process,
+            down,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            true,
+        );
+        let ResidentFiberReceivePreparation::Matched {
+            watched_index,
+            kind,
+            ..
+        } = prepare_fiber_receive(
+            &mut process,
+            &mut heap,
+            table.term_domain_lease(),
+            &[first, second],
+            table.identity_domain(),
+        )
+        .expect("DOWN preparation")
+        else {
+            panic!("DOWN must match")
+        };
+        assert_eq!(watched_index, 1);
+        assert_eq!(kind, ResidentFiberReceiveMatchKind::Down);
+    }
+
+    #[test]
+    fn selected_fiber_receive_rejections_preserve_entry_cursor_token_timer_and_roots() {
+        let proof = dreamvm_term::execution_word_proof();
+        let label = proof.small(97).expect("trace label");
+        let (mut process, mut heap, table) = fixture_process();
+        let watched = table.mint_ref();
+        let payload =
+            install_fiber_reply(&mut heap, table.term_domain_lease(), watched.clone(), false);
+        publish_message(
+            &mut process,
+            payload,
+            Some(label),
+            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+                19, 23, true, true, false, false, false, false, None,
+            )),
+            true,
+        );
+        let before = process.inbox.native_receive_snapshot_for_test();
+        let roots = process.inbox.resident_root_counts();
+
+        ProcessRareStateBox::reject_next_allocation_for_test();
+        assert!(matches!(
+            prepare_fiber_receive(
+                &mut process,
+                &mut heap,
+                table.term_domain_lease(),
+                std::slice::from_ref(&watched),
+                table.identity_domain(),
+            ),
+            Err(ResidentFiberReceivePreparationFailure::ColdState(_))
+        ));
+        assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+        assert_eq!(process.inbox.resident_root_counts(), roots);
+        assert!(process.rare_opt().is_none());
+
+        let foreign = ProcessTable::new(Arc::new(AtomTable::default()));
+        assert!(matches!(
+            prepare_fiber_receive(
+                &mut process,
+                &mut heap,
+                foreign.term_domain_lease(),
+                std::slice::from_ref(&watched),
+                table.identity_domain(),
+            ),
+            Err(ResidentFiberReceivePreparationFailure::Detach(_))
+        ));
+        assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+        assert_eq!(process.inbox.resident_root_counts(), roots);
+        assert!(process.rare_opt().is_none());
+
+        let ResidentFiberReceivePreparation::Matched { removal, trace, .. } =
+            prepare_fiber_receive(
+                &mut process,
+                &mut heap,
+                table.term_domain_lease(),
+                std::slice::from_ref(&watched),
+                table.identity_domain(),
+            )
+            .expect("exact retry succeeds")
+        else {
+            panic!("the exact retry must match")
+        };
+        assert!(trace.is_some());
+        assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+        assert_eq!(process.inbox.resident_root_counts(), roots);
+        assert!(
+            commit_prepared_resident_fiber_receive_removal_from(&mut process, removal).is_none()
+        );
+        assert_eq!(process.inbox.resident_root_counts(), (0, 0));
+        assert_eq!(
+            process
+                .flags
+                .seq_trace_token
+                .as_ref()
+                .expect("retry installs the exact live token")
+                .label,
+            label
         );
     }
 
