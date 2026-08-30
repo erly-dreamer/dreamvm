@@ -22,7 +22,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use erly_erldist::{
     AtomCacheStats, Connection, DFlag, DFlags, DistError, DistEvent, DistMessage, NodeDownReason,
     PeerInfo, PreparedDistFrame, PreparedFrameAdmissionFailure, PreparedFrameAdmissionFailureKind,
-    TrafficObserver,
+    PreparedFrameCommitFailure, TrafficObserver,
 };
 use erly_symbols::NodeName;
 
@@ -288,49 +288,71 @@ impl AsyncDistState {
     }
 
     #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
-    pub(crate) fn admit_prepared_frame(
-        &mut self,
-        frame: PreparedDistFrame,
-    ) -> Result<(), PreparedFrameAdmissionFailure> {
+    pub(crate) fn preflight_prepared_frame(
+        &self,
+        frame: &PreparedDistFrame,
+    ) -> Result<(), PreparedFrameAdmissionFailureKind> {
         if self.closed_signaled {
-            return Err(PreparedFrameAdmissionFailure::new(
-                PreparedFrameAdmissionFailureKind::Closed,
-                frame,
-            ));
+            return Err(PreparedFrameAdmissionFailureKind::Closed);
         }
         let Some(connection) = self.connection.as_ref() else {
-            return Err(PreparedFrameAdmissionFailure::new(
-                PreparedFrameAdmissionFailureKind::Closed,
-                frame,
-            ));
+            return Err(PreparedFrameAdmissionFailureKind::Closed);
         };
-        if !connection.owns_prepared_frame(&frame) {
-            return Err(PreparedFrameAdmissionFailure::new(
-                PreparedFrameAdmissionFailureKind::ForeignConnection,
-                frame,
-            ));
+        if !connection.owns_prepared_frame(frame) {
+            return Err(PreparedFrameAdmissionFailureKind::ForeignConnection);
         }
         let pending_bytes = self.pending_write_bytes();
         if pending_bytes != 0 {
-            return Err(PreparedFrameAdmissionFailure::new(
-                PreparedFrameAdmissionFailureKind::QueueBusy { pending_bytes },
-                frame,
-            ));
+            return Err(PreparedFrameAdmissionFailureKind::QueueBusy { pending_bytes });
         }
         let frame_bytes = frame.remaining_len();
         if frame_bytes > self.max_pending_writes_bytes {
-            return Err(PreparedFrameAdmissionFailure::new(
-                PreparedFrameAdmissionFailureKind::FrameExceedsLimit {
-                    frame_bytes,
-                    limit: self.max_pending_writes_bytes,
-                },
-                frame,
-            ));
+            return Err(PreparedFrameAdmissionFailureKind::FrameExceedsLimit {
+                frame_bytes,
+                limit: self.max_pending_writes_bytes,
+            });
         }
+        Ok(())
+    }
+
+    pub(crate) fn install_prepared_frame(&mut self, frame: PreparedDistFrame) {
+        let connection = self
+            .connection
+            .as_ref()
+            .expect("prepared-frame preflight retained the live connection");
         connection.observe_prepared_outbound(&frame);
         self.prepared_write = Some(frame);
         self.messages_sent += 1;
         self.check_backpressure();
+    }
+
+    #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
+    pub(crate) fn admit_prepared_frame(
+        &mut self,
+        frame: PreparedDistFrame,
+    ) -> Result<(), PreparedFrameAdmissionFailure> {
+        if let Err(kind) = self.preflight_prepared_frame(&frame) {
+            return Err(PreparedFrameAdmissionFailure::new(kind, frame));
+        }
+        self.install_prepared_frame(frame);
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
+    pub(crate) fn commit_prepared_frame_with<PublicationError>(
+        &mut self,
+        frame: PreparedDistFrame,
+        publish: impl FnOnce() -> Result<(), PublicationError>,
+    ) -> Result<(), PreparedFrameCommitFailure<PublicationError>> {
+        if let Err(kind) = self.preflight_prepared_frame(&frame) {
+            return Err(PreparedFrameCommitFailure::Admission(
+                PreparedFrameAdmissionFailure::new(kind, frame),
+            ));
+        }
+        if let Err(error) = publish() {
+            return Err(PreparedFrameCommitFailure::Publication { error, frame });
+        }
+        self.install_prepared_frame(frame);
         Ok(())
     }
 
@@ -724,7 +746,7 @@ mod tests {
     use erly_erldist::{
         DFlag, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
         PeerInfo, PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget,
-        PreparedFrameAdmissionFailureKind,
+        PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
     };
     use erly_etf::{Term, encode_term};
     use erly_symbols::{Atom, NodeName, Pid};
@@ -920,6 +942,45 @@ mod tests {
         foreign
             .admit_prepared_frame(frame)
             .expect("exact owner admits returned frame");
+    }
+
+    #[test]
+    fn prepared_publication_runs_once_after_preflight_and_before_install() {
+        let mut state = make_state_with_flags(DFlags::default());
+        state.write_buf.extend_from_slice(&[0xff]);
+        let frame = prepared_frame(&state, 64);
+        let mut calls = 0;
+        let failure = state
+            .commit_prepared_frame_with(frame, || {
+                calls += 1;
+                Ok::<(), u8>(())
+            })
+            .expect_err("older output blocks publication");
+        assert_eq!(calls, 0);
+        let PreparedFrameCommitFailure::Admission(failure) = failure else {
+            panic!("busy output is an admission failure");
+        };
+        let (_, frame) = failure.into_parts();
+        state.write_buf.clear();
+        let failure = state
+            .commit_prepared_frame_with(frame, || {
+                calls += 1;
+                Err::<(), _>(7_u8)
+            })
+            .expect_err("publication rejection returns the frame");
+        assert_eq!(calls, 1);
+        let PreparedFrameCommitFailure::Publication { error: 7, frame } = failure else {
+            panic!("caller rejection retains its exact frame");
+        };
+        assert!(state.prepared_write.is_none());
+        state
+            .commit_prepared_frame_with(frame, || {
+                calls += 1;
+                Ok::<(), u8>(())
+            })
+            .expect("returned frame publishes and installs");
+        assert_eq!(calls, 2);
+        assert!(state.prepared_write.is_some());
     }
 
     impl AsyncWrite for OneChunkPerPoll {

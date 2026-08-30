@@ -133,7 +133,7 @@ pub use erly_erldist::{
     MonitorTarget, NodeDownReason, PeerInfo, PreencodedEtfTerm, PreencodedEtfTermRejection,
     PreencodedEtfTermRejectionKind, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure,
     PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedFrameAdmissionFailure,
-    PreparedFrameAdmissionFailureKind, TrafficObserver,
+    PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure, TrafficObserver,
 };
 
 // Re-export epmd types useful for configuration, plus the EPMD error

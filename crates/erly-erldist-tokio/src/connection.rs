@@ -15,7 +15,7 @@ use tokio::time;
 use erly_erldist::{
     AsyncAdapter, AtomCacheStats, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason,
     PeerInfo, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure,
-    PreparedFrameAdmissionFailure, TrafficObserver,
+    PreparedFrameAdmissionFailure, PreparedFrameCommitFailure, TrafficObserver,
 };
 use erly_symbols::NodeName;
 
@@ -241,6 +241,20 @@ where
         frame: PreparedDistFrame,
     ) -> Result<(), PreparedFrameAdmissionFailure> {
         self.state.admit_prepared_frame(frame)
+    }
+
+    /// Admit, publish caller state once, then install one prepared FIFO head.
+    ///
+    /// `publish` runs only after exact-connection, queue, and size preflight.
+    /// A rejection returns the exact frame before it becomes writable.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
+    pub fn enqueue_prepared_with<PublicationError>(
+        &mut self,
+        frame: PreparedDistFrame,
+        publish: impl FnOnce() -> Result<(), PublicationError>,
+    ) -> Result<(), PreparedFrameCommitFailure<PublicationError>> {
+        self.state.commit_prepared_frame_with(frame, publish)
     }
 
     /// Queue one OTP net-ticktime transition auxiliary tick without flushing.

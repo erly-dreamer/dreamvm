@@ -164,6 +164,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsDistConnection<S> {
         &mut self,
         frame: PreparedDistFrame,
     ) -> Result<(), PreparedFrameAdmissionFailure>;
+
+    #[doc(hidden)]
+    pub fn enqueue_prepared_with<E>(
+        &mut self,
+        frame: PreparedDistFrame,
+        publish: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), PreparedFrameCommitFailure<E>>;
     pub fn net_ticktime(&self) -> Duration;
     pub fn tick_interval(&self) -> Duration;
 

@@ -165,6 +165,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DistConnection<S> {
         frame: PreparedDistFrame,
     ) -> Result<(), PreparedFrameAdmissionFailure>;
 
+    #[doc(hidden)]
+    pub fn enqueue_prepared_with<E>(
+        &mut self,
+        frame: PreparedDistFrame,
+        publish: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), PreparedFrameCommitFailure<E>>;
+
     /// Encode and queue a message without flushing (accumulating-producer seam).
     pub fn enqueue(&mut self, msg: DistMessage) -> Result<(), DistTokioError>;
 

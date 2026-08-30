@@ -30,7 +30,7 @@ use erly_erldist::{
     AsyncAdapter, AtomCacheStats, Connection, DFlags, DistError, DistEvent, DistMessage,
     EnqueueError, NodeDownReason, PeerInfo, PreparedDistFrame, PreparedDistSend,
     PreparedDistSendFailure, PreparedFrameAdmissionFailure, PreparedFrameAdmissionFailureKind,
-    TrafficObserver,
+    PreparedFrameCommitFailure, TrafficObserver,
 };
 use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats};
 use erly_symbols::NodeName;
@@ -276,49 +276,53 @@ impl TlsDistState {
     }
 
     #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
-    fn admit_prepared_frame(
-        &mut self,
-        frame: PreparedDistFrame,
-    ) -> Result<(), PreparedFrameAdmissionFailure> {
+    fn preflight_prepared_frame(
+        &self,
+        frame: &PreparedDistFrame,
+    ) -> Result<(), PreparedFrameAdmissionFailureKind> {
         if self.closed_signaled {
-            return Err(PreparedFrameAdmissionFailure::new(
-                PreparedFrameAdmissionFailureKind::Closed,
-                frame,
-            ));
+            return Err(PreparedFrameAdmissionFailureKind::Closed);
         }
         let Some(connection) = self.connection.as_ref() else {
-            return Err(PreparedFrameAdmissionFailure::new(
-                PreparedFrameAdmissionFailureKind::Closed,
-                frame,
-            ));
+            return Err(PreparedFrameAdmissionFailureKind::Closed);
         };
-        if !connection.owns_prepared_frame(&frame) {
-            return Err(PreparedFrameAdmissionFailure::new(
-                PreparedFrameAdmissionFailureKind::ForeignConnection,
-                frame,
-            ));
+        if !connection.owns_prepared_frame(frame) {
+            return Err(PreparedFrameAdmissionFailureKind::ForeignConnection);
         }
         let pending_bytes = self.pending_write_bytes();
         if pending_bytes != 0 {
-            return Err(PreparedFrameAdmissionFailure::new(
-                PreparedFrameAdmissionFailureKind::QueueBusy { pending_bytes },
-                frame,
-            ));
+            return Err(PreparedFrameAdmissionFailureKind::QueueBusy { pending_bytes });
         }
         let frame_bytes = frame.remaining_len();
         if frame_bytes > self.max_pending_writes_bytes {
-            return Err(PreparedFrameAdmissionFailure::new(
-                PreparedFrameAdmissionFailureKind::FrameExceedsLimit {
-                    frame_bytes,
-                    limit: self.max_pending_writes_bytes,
-                },
-                frame,
-            ));
+            return Err(PreparedFrameAdmissionFailureKind::FrameExceedsLimit {
+                frame_bytes,
+                limit: self.max_pending_writes_bytes,
+            });
         }
+        Ok(())
+    }
+
+    fn install_prepared_frame(&mut self, frame: PreparedDistFrame) {
+        let connection = self
+            .connection
+            .as_ref()
+            .expect("prepared-frame preflight retained the live connection");
         connection.observe_prepared_outbound(&frame);
         self.prepared_write = Some(frame);
         self.messages_sent += 1;
         self.check_backpressure();
+    }
+
+    #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
+    fn admit_prepared_frame(
+        &mut self,
+        frame: PreparedDistFrame,
+    ) -> Result<(), PreparedFrameAdmissionFailure> {
+        if let Err(kind) = self.preflight_prepared_frame(&frame) {
+            return Err(PreparedFrameAdmissionFailure::new(kind, frame));
+        }
+        self.install_prepared_frame(frame);
         Ok(())
     }
 
@@ -779,6 +783,29 @@ where
         frame: PreparedDistFrame,
     ) -> Result<(), PreparedFrameAdmissionFailure> {
         self.state.admit_prepared_frame(frame)
+    }
+
+    /// Admit, publish caller state once, then install one prepared FIFO head.
+    ///
+    /// `publish` runs only after exact-connection, queue, and size preflight.
+    /// A rejection returns the exact frame before it becomes writable.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
+    pub fn enqueue_prepared_with<PublicationError>(
+        &mut self,
+        frame: PreparedDistFrame,
+        publish: impl FnOnce() -> Result<(), PublicationError>,
+    ) -> Result<(), PreparedFrameCommitFailure<PublicationError>> {
+        if let Err(kind) = self.state.preflight_prepared_frame(&frame) {
+            return Err(PreparedFrameCommitFailure::Admission(
+                PreparedFrameAdmissionFailure::new(kind, frame),
+            ));
+        }
+        if let Err(error) = publish() {
+            return Err(PreparedFrameCommitFailure::Publication { error, frame });
+        }
+        self.state.install_prepared_frame(frame);
+        Ok(())
     }
 
     /// Queue one OTP net-ticktime transition auxiliary tick without flushing.

@@ -189,6 +189,21 @@ pub struct PreparedFrameAdmissionFailure {
     frame: PreparedDistFrame,
 }
 
+/// A prepared frame that failed admission or its final caller publication.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum PreparedFrameCommitFailure<PublicationError> {
+    /// Adapter admission rejected the exact frame.
+    Admission(PreparedFrameAdmissionFailure),
+    /// Caller publication rejected after admission preflight and before install.
+    Publication {
+        /// Caller-selected publication rejection.
+        error: PublicationError,
+        /// Exact frame that was never installed.
+        frame: PreparedDistFrame,
+    },
+}
+
 impl PreparedFrameAdmissionFailure {
     /// Construct a source-preserving admission failure.
     pub fn new(kind: PreparedFrameAdmissionFailureKind, frame: PreparedDistFrame) -> Self {

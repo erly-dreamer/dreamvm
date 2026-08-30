@@ -128,7 +128,7 @@ pub use erly_erldist::{
     MonitorTarget, PeerInfo, PreencodedEtfTerm, PreencodedEtfTermRejection,
     PreencodedEtfTermRejectionKind, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure,
     PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedFrameAdmissionFailure,
-    PreparedFrameAdmissionFailureKind, TrafficObserver,
+    PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure, TrafficObserver,
 };
 
 // `local_node_name` and the handshake entry points hand back / take a

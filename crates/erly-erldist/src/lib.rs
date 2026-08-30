@@ -151,5 +151,5 @@ pub use prepared::{
     PreencodedEtfTerm, PreencodedEtfTermRejection, PreencodedEtfTermRejectionKind,
     PreparedDistFrame, PreparedDistFrameChunks, PreparedDistSend, PreparedDistSendFailure,
     PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedFrameAdmissionFailure,
-    PreparedFrameAdmissionFailureKind,
+    PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
 };
