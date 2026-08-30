@@ -2759,6 +2759,7 @@ impl PeerConnection {
     /// `DFLAG_ALTACT_SIG` nor `DFLAG_ALIAS`: there is no wire form for the
     /// send, matching OTP's silent-drop semantics for an alias send to a
     /// peer that does not understand aliases.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_alias(
         &mut self,
         alias: ErlRef,
@@ -2789,6 +2790,7 @@ impl PeerConnection {
     }
 
     /// Send one alias payload converted at the node wire boundary.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[doc(hidden)]
     pub async fn send_preencoded_alias(
         &mut self,
@@ -2842,6 +2844,7 @@ impl PeerConnection {
 ///
 /// Pure decision seam for [`PeerConnection::send_alias`] so the OTP encode
 /// choice is unit-testable without a live transport.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AliasSendForm {
     /// `DOP_ALTACT_SIG_SEND` (op 37) with `FLG_ALIAS` and the caller's priority
@@ -2861,6 +2864,7 @@ enum AliasSendForm {
 /// `DOP_ALTACT_SIG_SEND`; otherwise an external ref uses `DOP_ALIAS_SEND`. The
 /// `prio` bit is the raw `[priority]` option; the sending node cannot verify
 /// the remote alias is an active priority alias, so the receiver downgrades it.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn choose_alias_send_form(flags: DFlags) -> AliasSendForm {
     if flags.contains(DFlag::AltactSig) {
         AliasSendForm::Altact

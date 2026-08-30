@@ -243,6 +243,21 @@ fn selected_node_has_no_direct_preencoded_transport_bypass() {
     assert!(node.contains("pub(crate) fn prepare_selected_dist_send("));
     assert!(node.contains("pub(crate) fn commit_selected_dist_send<"));
 
+    let connection = include_str!("../../dreamvm-distribution/src/client.rs");
+    for raw_method in [
+        "pub async fn send_alias(\n",
+        "pub async fn send_preencoded_alias(\n",
+        "enum AliasSendForm {",
+        "fn choose_alias_send_form(flags: DFlags)",
+    ] {
+        assert!(
+            preceding_attributes(connection, raw_method)
+                .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"),
+            "selected connection still exposes raw alias method {raw_method}"
+        );
+    }
+    assert!(connection.contains("pub fn prepare_selected_preencoded_send("));
+
     let driver = include_str!("../src/driver.rs");
     assert!(
         preceding_attributes(driver, "pub(crate) async fn flush_dist_sends(\n")
