@@ -1082,6 +1082,18 @@ pub struct PendingDistMonitor {
     pub ref_: DreamRef,
 }
 
+/// Allocation-complete selected admission for one remote process monitor.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected monitor admission must commit or retire"]
+pub struct PreparedSelectedDistMonitorAdmission(PendingDistMonitor);
+
+/// Allocation-complete selected admission for one remote process demonitor.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected demonitor admission must commit or retire"]
+pub struct PreparedSelectedDistDemonitorAdmission(PreparedOwnedBatch<PendingDistDemonitor>);
+
 /// Exact remote target of an off-VM channel monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OffVmRemoteChannelTarget {
@@ -7591,6 +7603,58 @@ impl ProcessState {
             trace_token,
             priority,
         });
+    }
+
+    /// Reserve one selected remote-monitor queue slot before publishing the
+    /// observer-side monitor origin.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_dist_monitor(
+        &mut self,
+        pending: PendingDistMonitor,
+    ) -> Result<PreparedSelectedDistMonitorAdmission, PendingDistMonitor> {
+        if self.pending_dist_monitors.try_reserve(1).is_err() {
+            return Err(pending);
+        }
+        Ok(PreparedSelectedDistMonitorAdmission(pending))
+    }
+
+    /// Publish one allocation-complete selected remote monitor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_dist_monitor(
+        &mut self,
+        admission: PreparedSelectedDistMonitorAdmission,
+    ) {
+        self.pending_dist_monitors.push(admission.0);
+    }
+
+    /// Prepare one selected remote demonitor before removing the observer's
+    /// exact outgoing-monitor record.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_dist_demonitor(
+        &mut self,
+        pending: PendingDistDemonitor,
+    ) -> Result<PreparedSelectedDistDemonitorAdmission, PendingDistDemonitor> {
+        let mut batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => return Err(pending),
+        };
+        if let Err(pending) = batch.try_push_prepared(pending) {
+            return Err(pending);
+        }
+        Ok(PreparedSelectedDistDemonitorAdmission(batch))
+    }
+
+    /// Publish one allocation-complete selected remote demonitor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_dist_demonitor(
+        &mut self,
+        admission: PreparedSelectedDistDemonitorAdmission,
+    ) {
+        self.pending_dist_demonitors.commit_prepared(admission.0);
     }
 
     #[doc(hidden)]
@@ -19058,6 +19122,50 @@ mod selected_tests {
             state.take_pending_dist_relationship_noprocs(),
             vec![expected]
         );
+    }
+
+    #[test]
+    fn fiber_remote_monitor_admissions_publish_only_after_commit() {
+        let mut state = process_state();
+        let watcher = state
+            .identity_domain()
+            .mint_pid(9, 0)
+            .expect("the local watcher is valid");
+        let reference = state
+            .identity_domain()
+            .mint_ref([9, 0, 0])
+            .expect("the local monitor reference is valid");
+        let remote = Pid::external(ErlPid::new(Atom::known("peer@host"), 9, 0, 1));
+
+        let monitor = state
+            .prepare_selected_dist_monitor(PendingDistMonitor {
+                watcher: watcher.clone(),
+                target: DistMonitorTarget::Pid(remote.clone()),
+                ref_: reference.clone(),
+            })
+            .expect("one monitor reserves one exact queue seat");
+        assert!(state.take_pending_dist_monitors().is_empty());
+        state.commit_selected_dist_monitor(monitor);
+        let monitors = state.take_pending_dist_monitors();
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].watcher, watcher);
+        assert_eq!(monitors[0].target, DistMonitorTarget::Pid(remote.clone()));
+        assert_eq!(monitors[0].ref_, reference);
+
+        let demonitor = state
+            .prepare_selected_dist_demonitor(PendingDistDemonitor {
+                watcher: monitors[0].watcher.clone(),
+                target: DistMonitorTarget::Pid(remote),
+                ref_: monitors[0].ref_.clone(),
+            })
+            .expect("one demonitor reserves one exact queue seat");
+        assert!(state.take_pending_dist_demonitors().is_empty());
+        state.commit_selected_dist_demonitor(demonitor);
+        let demonitors = state.take_pending_dist_demonitors();
+        assert_eq!(demonitors.len(), 1);
+        assert_eq!(demonitors[0].watcher, monitors[0].watcher);
+        assert_eq!(demonitors[0].target, monitors[0].target);
+        assert_eq!(demonitors[0].ref_, monitors[0].ref_);
     }
 
     #[test]

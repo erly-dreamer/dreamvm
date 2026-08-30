@@ -2923,7 +2923,8 @@ impl ResidentSignalPublicationRecipe {
     }
 
     /// Prepare one monitor DOWN reason.
-    pub(crate) fn down(
+    #[doc(hidden)]
+    pub fn down(
         ref_id: Ref,
         object: MonitorObject,
         roots: OwnedTermCohort,

@@ -542,6 +542,18 @@ of a raw resident backend. Storage stays encapsulated by the
 kernel's reservations, visitors, host-drive compositions, and spawn
 transactions.
 
+Selected standalone fiber monitors and demonitors use a task-private scalar
+relationship cutoff. The cutoff retains only the exact pid and reference, so
+it is explicitly zero-root in the Task inventory. Monitor preparation reserves
+the observer origin, the target half or stable cross-home signal route, the
+remote outbox seat when needed, and a ready `noproc` DOWN fallback before any
+relationship becomes visible. Demonitor resolves the exact stored target and
+prepares its cross-home or remote teardown before removing the observer half.
+Capacity refusal restores the same cutoff and blocks the next fiber poll;
+success installs one `FiberDeliver` and republishes the trap for a later pass.
+The selected path therefore never enters the legacy immediate
+`apply_process_monitor` or `apply_process_demonitor` helpers.
+
 The resident half is an enum, because a scheduler reaches its residents in two
 structurally different situations and both have to answer the same callbacks.
 Inside a run slice one resident is leased out of the arena, so it is reached

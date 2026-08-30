@@ -57,6 +57,23 @@ pub(crate) enum PendingResidentMaterialization {
     ExceptionFrom(PendingResidentExceptionFromSequence),
 }
 
+/// One scalar selected BEAM-fiber process relationship operation.
+///
+/// The holder deliberately lives beside, rather than inside, resident term
+/// materialization. Pids and references are VM identities rather than process
+/// heap roots, while the dedicated field still blocks every later fiber poll
+/// until the relationship transaction either commits or selects containment.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentFiberRelationship {
+    Monitor {
+        target: dreamvm_term::Pid,
+        reference: dreamvm_term::Ref,
+    },
+    Demonitor {
+        reference: dreamvm_term::Ref,
+    },
+}
+
 /// One bounded selected native-fiber Eval argument transaction.
 ///
 /// Recipes remain destination-neutral until the running fiber's complete root
@@ -1506,6 +1523,10 @@ pub struct Task<P: SchedulingPolicy> {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_resident_materialization: Option<PendingResidentMaterialization>,
 
+    /// One selected fiber monitor or demonitor ahead of its later-pass poll.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_fiber_relationship: Option<PendingResidentFiberRelationship>,
+
     /// One selected BEAM-fiber mailbox wait or postcommit resume payload.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_fiber_receive: Option<PendingResidentFiberReceive>,
@@ -1642,6 +1663,8 @@ impl<P: SchedulingPolicy> Task<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_resident_materialization: None,
             #[cfg(feature = "term-heap-kernel-migration")]
+            pending_fiber_relationship: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
             pending_fiber_receive: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             lexical_semantic_workspace: None,
@@ -1662,6 +1685,8 @@ impl<P: SchedulingPolicy> Task<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_resident_materialization,
             #[cfg(feature = "term-heap-kernel-migration")]
+            pending_fiber_relationship,
+            #[cfg(feature = "term-heap-kernel-migration")]
             pending_fiber_receive,
             #[cfg(feature = "term-heap-kernel-migration")]
             lexical_semantic_workspace,
@@ -1672,6 +1697,8 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Option<OnLoadCoordinatorDestination> = on_load_destination;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<PendingResidentMaterialization> = pending_resident_materialization;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<PendingResidentFiberRelationship> = pending_fiber_relationship;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<PendingResidentFiberReceive> = pending_fiber_receive;
         #[cfg(feature = "term-heap-kernel-migration")]

@@ -10699,22 +10699,79 @@ impl Scheduler {
                 }
             }
             Desire::Monitor { target, ref_ } => {
-                let outcome = match self.apply_process_monitor(&dream_pid, &target, ref_) {
-                    Ok(ProcessEffectOutcome::Done) => FiberDeliver::EffectDone,
-                    Err(ProcessEffectError::RemoteUnsupported) => {
-                        FiberDeliver::EffectRemoteUnsupported
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let installed = self.kernel.with_beam_task_mut(pid, |task| {
+                        assert!(
+                            task.pending_resident_materialization.is_none(),
+                            "one parked fiber retains at most one term transaction"
+                        );
+                        assert!(
+                            task.pending_fiber_relationship.is_none(),
+                            "one parked fiber retains at most one relationship transaction"
+                        );
+                        task.pending_fiber_relationship =
+                            Some(crate::task::PendingResidentFiberRelationship::Monitor {
+                                target,
+                                reference: ref_,
+                            });
+                    });
+                    if installed.is_none() {
+                        return true;
                     }
-                    other => unreachable!("fiber monitor returned {other:?}"),
-                };
-                self.kernel.with_resident_mut(pid, |proc| {
-                    proc.set_fiber_park(FiberPark::Deliver(outcome));
-                });
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.status = ProcessStatus::Runnable;
+                    });
+                    self.kernel.queue_wakeup(dream_pid);
+                    return false;
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let outcome = match self.apply_process_monitor(&dream_pid, &target, ref_) {
+                        Ok(ProcessEffectOutcome::Done) => FiberDeliver::EffectDone,
+                        Err(ProcessEffectError::RemoteUnsupported) => {
+                            FiberDeliver::EffectRemoteUnsupported
+                        }
+                        other => unreachable!("fiber monitor returned {other:?}"),
+                    };
+                    self.kernel.with_resident_mut(pid, |proc| {
+                        proc.set_fiber_park(FiberPark::Deliver(outcome));
+                    });
+                }
             }
             Desire::Demonitor { ref_ } => {
-                let active = self.apply_process_demonitor(&dream_pid, ref_);
-                self.kernel.with_resident_mut(pid, |proc| {
-                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::Demonitored(active)));
-                });
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let installed = self.kernel.with_beam_task_mut(pid, |task| {
+                        assert!(
+                            task.pending_resident_materialization.is_none(),
+                            "one parked fiber retains at most one term transaction"
+                        );
+                        assert!(
+                            task.pending_fiber_relationship.is_none(),
+                            "one parked fiber retains at most one relationship transaction"
+                        );
+                        task.pending_fiber_relationship =
+                            Some(crate::task::PendingResidentFiberRelationship::Demonitor {
+                                reference: ref_,
+                            });
+                    });
+                    if installed.is_none() {
+                        return true;
+                    }
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.status = ProcessStatus::Runnable;
+                    });
+                    self.kernel.queue_wakeup(dream_pid);
+                    return false;
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let active = self.apply_process_demonitor(&dream_pid, ref_);
+                    self.kernel.with_resident_mut(pid, |proc| {
+                        proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::Demonitored(active)));
+                    });
+                }
             }
             Desire::ArmTimer {
                 dest,

@@ -3486,6 +3486,58 @@ impl Scheduler {
                 slot_elapsed,
             ) = loop {
                 #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(pending) = task.pending_fiber_relationship.take() {
+                    let resume_start = slot_timing_on.then(std::time::Instant::now);
+                    match active_kernel.settle_running_selected_fiber_relationship(pending) {
+                        crate::process_kernel::RunningResidentFiberRelationshipSettlement::Ready(
+                            deliver,
+                        ) => {
+                            active_kernel
+                                .process_mut()
+                                .set_fiber_park(dreamvm_process::FiberPark::Deliver(deliver));
+                            active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
+                            active_kernel.with_resident_ops(&mut heap_scope, |residents| {
+                                residents.publish_pending_trap(&erl_pid);
+                            });
+                            selected_native_fiber_wait = true;
+                            break (
+                                Err(InterpError::Yielded {
+                                    resume_ip: task.interp.ip,
+                                }),
+                                std::mem::take(slot.wakeups_scratch),
+                                std::mem::take(slot.signal_wakeups_scratch),
+                                std::mem::take(slot.deleted_modules_scratch),
+                                resume_start.map(|start| start.elapsed()),
+                            );
+                        }
+                        crate::process_kernel::RunningResidentFiberRelationshipSettlement::Retry(
+                            pending,
+                        ) => {
+                            task.pending_fiber_relationship = Some(pending);
+                            break (
+                                Err(InterpError::Yielded {
+                                    resume_ip: task.interp.ip,
+                                }),
+                                std::mem::take(slot.wakeups_scratch),
+                                std::mem::take(slot.signal_wakeups_scratch),
+                                std::mem::take(slot.deleted_modules_scratch),
+                                resume_start.map(|start| start.elapsed()),
+                            );
+                        }
+                        crate::process_kernel::RunningResidentFiberRelationshipSettlement::Fatal => {
+                            break (
+                                Err(InterpError::SelectedSendFailed(
+                                    dreamvm_interp::SelectedSendFailure::Publication,
+                                )),
+                                std::mem::take(slot.wakeups_scratch),
+                                std::mem::take(slot.signal_wakeups_scratch),
+                                std::mem::take(slot.deleted_modules_scratch),
+                                resume_start.map(|start| start.elapsed()),
+                            );
+                        }
+                    }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
                 if let Some(pending) = task.pending_resident_materialization.take() {
                     let resume_start = slot_timing_on.then(std::time::Instant::now);
                     let attempt = match pending {
