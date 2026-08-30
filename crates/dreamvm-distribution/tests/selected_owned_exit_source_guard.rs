@@ -25,6 +25,16 @@ fn selected_connection_exits_consume_owned_reasons_after_routing() {
         "pub async fn send_exit2_alias_owned(",
         "pub async fn send_unlink(",
     );
+    let exit2_preencoded = between(
+        client,
+        "pub async fn send_exit2_preencoded(",
+        "pub async fn send_exit2_alias(",
+    );
+    let alias_preencoded = between(
+        client,
+        "pub async fn send_exit2_alias_preencoded(",
+        "pub async fn send_unlink(",
+    );
 
     for body in [spawn, exit2, alias] {
         let route = body.find("self.ensure_routable()?").unwrap();
@@ -40,6 +50,10 @@ fn selected_connection_exits_consume_owned_reasons_after_routing() {
     );
     assert!(exit2.find("owned_to_etf(reason)?").unwrap() < exit2.find("dispatch_control").unwrap());
     assert!(alias.find("DFlag::AltactSig").unwrap() < alias.find("owned_to_etf(reason)?").unwrap());
+    assert!(exit2_preencoded.contains("trace_token"));
+    assert!(exit2_preencoded.contains("choose_exit2_signal("));
+    assert!(alias_preencoded.contains("trace_token,"));
+    assert!(alias_preencoded.contains("DistMessage::AltactSigSend"));
 }
 
 #[test]
@@ -52,8 +66,8 @@ fn selected_distribution_feature_stays_at_the_codec_boundary() {
     );
     assert!(selected.contains("dreamvm-etf/term-heap-kernel-migration"));
     assert!(selected.contains("dreamvm-term/term-heap-kernel-migration"));
-    assert!(!selected.contains("dreamvm-process/term-heap-kernel-migration"));
-    assert!(!selected.contains("dreamvm-resources/term-heap-kernel-migration"));
+    assert!(selected.contains("dreamvm-process/term-heap-kernel-migration"));
+    assert!(selected.contains("dreamvm-resources/term-heap-kernel-migration"));
 
     let conversion = include_str!("../src/term_conv.rs");
     let owned = between(

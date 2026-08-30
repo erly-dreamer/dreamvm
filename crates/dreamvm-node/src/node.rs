@@ -3497,9 +3497,29 @@ impl DreamNode {
         to: &DreamPid,
         reason: OwnedTerm,
     ) -> Result<bool, NodeCoordError> {
+        self.send_exit2_owned_with_token(target_node, from, to, reason, None)
+            .await
+    }
+
+    /// Consume one selected exit reason and its exact sender token.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn send_exit2_owned_with_token(
+        &mut self,
+        target_node: &NodeName,
+        from: &DreamPid,
+        to: &DreamPid,
+        reason: OwnedTerm,
+        trace_token: Option<OwnedSeqTraceToken>,
+    ) -> Result<bool, NodeCoordError> {
         if let Some(peer) = self.pool.get_mut(target_node) {
+            let reason = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
+            let trace_token = trace_token
+                .map(|token| owned_seq_trace_to_etf(from, token))
+                .transpose()
+                .map_err(NodeCoordError::Transport)?;
             peer.conn
-                .send_exit2_owned(from, to, reason)
+                .send_exit2_preencoded(from, to, reason, trace_token)
                 .await
                 .map_err(NodeCoordError::Transport)?;
             Ok(true)
@@ -3556,9 +3576,37 @@ impl DreamNode {
         reason: OwnedTerm,
         priority: bool,
     ) -> Result<bool, NodeCoordError> {
+        self.send_exit2_alias_owned_with_token(target_node, from, alias, reason, None, priority)
+            .await
+    }
+
+    /// Consume one selected alias-exit reason and its exact sender token.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn send_exit2_alias_owned_with_token(
+        &mut self,
+        target_node: &NodeName,
+        from: &DreamPid,
+        alias: &DreamRef,
+        reason: OwnedTerm,
+        trace_token: Option<OwnedSeqTraceToken>,
+        priority: bool,
+    ) -> Result<bool, NodeCoordError> {
         if let Some(peer) = self.pool.get_mut(target_node) {
+            if !peer
+                .conn
+                .admits_selected_alias_exit()
+                .map_err(NodeCoordError::Transport)?
+            {
+                return Ok(false);
+            }
+            let reason = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
+            let trace_token = trace_token
+                .map(|token| owned_seq_trace_to_etf(from, token))
+                .transpose()
+                .map_err(NodeCoordError::Transport)?;
             peer.conn
-                .send_exit2_alias_owned(from, alias, reason, priority)
+                .send_exit2_alias_preencoded(from, alias, reason, trace_token, priority)
                 .await
                 .map_err(NodeCoordError::Transport)
         } else {

@@ -303,9 +303,12 @@ Under the selected term boundary, direct exit operations accept one move-only
 opcode support before consuming that owner, converts it through
 `dreamvm-etf`, and only then mutates relationship or output state. A missing
 node peer is resolved above this layer and drops the best-effort exit without
-conversion. Reverse link-death fanout receives an already converted ETF reason
-and optional trace-token tuple so every peer observes the same value and a
-conversion failure emits no partial peer set.
+conversion. The selected native-fiber route supplies a preencoded reason and
+optional sequence-trace token only after both conversions succeed, so the
+chosen `EXIT2` or alternate-action control message cannot publish a partial
+token state. Reverse link-death fanout receives an already converted ETF
+reason and optional trace-token tuple so every peer observes the same value
+and a conversion failure emits no partial peer set.
 
 `dreamvm-node` owns:
 

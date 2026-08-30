@@ -267,6 +267,18 @@ pub(crate) enum RunningResidentFiberEvalSettlement {
     Fatal,
 }
 
+/// One bounded selected native-fiber `exit/2` pass.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningResidentFiberExitSettlement {
+    /// The signal committed, the local target was absent, or distribution is
+    /// unavailable and the exact application outcome may resume the fiber.
+    Ready(dreamvm_process::FiberDeliver),
+    /// No trace or exit signal became visible and the exact holder must retry.
+    Retry(crate::task::PendingResidentFiberExit),
+    /// Source construction or postcommit containment failed.
+    Fatal,
+}
+
 /// One bounded selected fiber timer-arm pass.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RunningResidentFiberTimerSettlement {
@@ -10260,6 +10272,375 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 RunningResidentFiberEvalSettlement::Fatal
             }
+        }
+    }
+
+    /// Build and publish one selected native-fiber `exit/2` transaction.
+    ///
+    /// Destination storage is reserved before the reason recipe enters the
+    /// process heap. The complete running inventory then builds the canonical
+    /// reason and snapshots the sender's sequential token once. Every
+    /// destination batch prepares before publication; commit order is the
+    /// sequential SEND event followed by the local signal or remote outbox
+    /// entry. A retry therefore retains only move-owned carriers and never
+    /// advances the token or publishes the exit twice.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn settle_running_selected_fiber_exit(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        pending: crate::task::PendingResidentFiberExit,
+    ) -> RunningResidentFiberExitSettlement {
+        use crate::task::{
+            PendingNativeResidentSendSource, PendingResidentFiberExit,
+            PendingResidentFiberExitDestination as Destination,
+            PendingResidentFiberExitPayload as Payload, PendingResidentSeqTraceSend,
+        };
+
+        let vm = match self.vm_registries.clone() {
+            Some(vm) => vm,
+            None => {
+                if let Some(incident) = retire_selected_send_values(pending) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return RunningResidentFiberExitSettlement::Fatal;
+            }
+        };
+        let sender = self.process().pid.clone();
+        let pending = match pending {
+            PendingResidentFiberExit::Unprepared { target, source } => {
+                let trace_target = dreamvm_process::ResidentSendTraceTarget::Pid(target.clone());
+                let destination = if target
+                    .local_parts(self.context.state.identity_domain())
+                    .is_some()
+                {
+                    let route = match self.context.state.prepare_resident_delivery_route(&target) {
+                        Ok(Some(route)) => route,
+                        Ok(None) => {
+                            if let Some(incident) = retire_selected_send_values(source) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                                return RunningResidentFiberExitSettlement::Fatal;
+                            }
+                            return RunningResidentFiberExitSettlement::Ready(
+                                dreamvm_process::FiberDeliver::EffectDone,
+                            );
+                        }
+                        Err(()) => {
+                            return RunningResidentFiberExitSettlement::Retry(
+                                PendingResidentFiberExit::Unprepared { target, source },
+                            );
+                        }
+                    };
+                    let mut roots = Vec::new();
+                    if roots.try_reserve_exact(2).is_err() || roots.capacity() < 2 {
+                        return RunningResidentFiberExitSettlement::Retry(
+                            PendingResidentFiberExit::Unprepared { target, source },
+                        );
+                    }
+                    Destination::Local {
+                        target,
+                        route,
+                        roots,
+                    }
+                } else {
+                    if !self.context.state.has_distribution_identity() {
+                        if let Some(incident) = retire_selected_send_values(source) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            return RunningResidentFiberExitSettlement::Fatal;
+                        }
+                        return RunningResidentFiberExitSettlement::Ready(
+                            dreamvm_process::FiberDeliver::EffectRemoteUnsupported,
+                        );
+                    }
+                    let target_node =
+                        match erly_symbols::NodeName::parse(target.node_atom().as_str()) {
+                            Ok(node) => node,
+                            Err(_) => {
+                                if let Some(incident) = retire_selected_send_values(source) {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                    return RunningResidentFiberExitSettlement::Fatal;
+                                }
+                                return RunningResidentFiberExitSettlement::Ready(
+                                    dreamvm_process::FiberDeliver::EffectRemoteUnsupported,
+                                );
+                            }
+                        };
+                    let admission = match self.context.state_mut().prepare_owned_dist_exit(
+                        target_node,
+                        sender.clone(),
+                        dreamvm_process::DistExitTarget::Pid(target.clone()),
+                        false,
+                    ) {
+                        Ok(admission) => admission,
+                        Err(()) => {
+                            return RunningResidentFiberExitSettlement::Retry(
+                                PendingResidentFiberExit::Unprepared { target, source },
+                            );
+                        }
+                    };
+                    Destination::Remote { admission }
+                };
+
+                let source = match self.build_running_native_send_source(task, heap_scope, source) {
+                    RunningNativeEncodeBuild::Ready {
+                        source,
+                        retirement_incident: false,
+                    } => source,
+                    RunningNativeEncodeBuild::Ready {
+                        source,
+                        retirement_incident: true,
+                    } => {
+                        if let Some(incident) = retire_selected_send_values((destination, source)) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        return RunningResidentFiberExitSettlement::Fatal;
+                    }
+                    RunningNativeEncodeBuild::Retry(source) => {
+                        let target = match destination {
+                            Destination::Local { target, .. } => target,
+                            Destination::Remote { .. } => match trace_target {
+                                dreamvm_process::ResidentSendTraceTarget::Pid(target) => target,
+                                _ => unreachable!("a fiber exit targets one pid"),
+                            },
+                        };
+                        return RunningResidentFiberExitSettlement::Retry(
+                            PendingResidentFiberExit::Unprepared { target, source },
+                        );
+                    }
+                    RunningNativeEncodeBuild::Fatal => {
+                        if let Some(incident) = retire_selected_send_values(destination) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        return RunningResidentFiberExitSettlement::Fatal;
+                    }
+                };
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+                let sources = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.prepare_owned_resident_send_sources(
+                            &term_context,
+                            term_lease,
+                            source,
+                            0,
+                        )
+                    },
+                );
+                match sources {
+                    Ok(Ok(sources)) => PendingResidentFiberExit::SourcesPrepared {
+                        destination,
+                        trace_target,
+                        sources,
+                    },
+                    Ok(Err(failure)) => {
+                        let source = PendingNativeResidentSendSource::Owned(failure.source);
+                        let target = match destination {
+                            Destination::Local { target, .. } => target,
+                            Destination::Remote { .. } => match trace_target {
+                                dreamvm_process::ResidentSendTraceTarget::Pid(target) => target,
+                                _ => unreachable!("a fiber exit targets one pid"),
+                            },
+                        };
+                        return match failure.failure {
+                            dreamvm_process::ResidentSendSourcePreparationFailure::Storage
+                            | dreamvm_process::ResidentSendSourcePreparationFailure::Detach(_) => {
+                                RunningResidentFiberExitSettlement::Retry(
+                                    PendingResidentFiberExit::Unprepared { target, source },
+                                )
+                            }
+                            dreamvm_process::ResidentSendSourcePreparationFailure::Cohort(_) => {
+                                if let Some(incident) = retire_selected_send_values(source) {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
+                                RunningResidentFiberExitSettlement::Fatal
+                            }
+                        };
+                    }
+                    Err(_) => {
+                        if let Some(incident) = retire_selected_send_values(destination) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        return RunningResidentFiberExitSettlement::Fatal;
+                    }
+                }
+            }
+            prepared => prepared,
+        };
+
+        let pending = match pending {
+            PendingResidentFiberExit::SourcesPrepared {
+                destination,
+                trace_target,
+                sources,
+            } => {
+                let (payload, ordinary, seq_source) = sources.into_parts();
+                debug_assert!(ordinary.is_empty());
+                if !ordinary.is_empty() {
+                    if let Some(incident) =
+                        retire_selected_send_values((destination, payload, ordinary, seq_source))
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return RunningResidentFiberExitSettlement::Fatal;
+                }
+                let seq_trace = match seq_source {
+                    None => None,
+                    Some((message, token)) => {
+                        match dreamvm_bif_erlang::seq_trace::prepare_selected_send_event(
+                            vm.as_ref(),
+                            trace_target,
+                            message,
+                            token,
+                        ) {
+                            Ok(Some((tracer, recipe))) => {
+                                Some(PendingResidentSeqTraceSend::Recipe { tracer, recipe })
+                            }
+                            Ok(None) => None,
+                            Err((message, token)) => {
+                                if let Some(incident) = retire_selected_send_values((
+                                    destination,
+                                    payload,
+                                    message,
+                                    token,
+                                )) {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
+                                return RunningResidentFiberExitSettlement::Fatal;
+                            }
+                        }
+                    }
+                };
+                let payload = match destination {
+                    Destination::Local {
+                        target,
+                        route,
+                        roots,
+                    } => Payload::LocalRecipe {
+                        route,
+                        recipe: payload.into_exit_signal_with_storage(
+                            sender.clone(),
+                            target == sender,
+                            roots,
+                        ),
+                    },
+                    Destination::Remote { admission } => Payload::Remote { admission, payload },
+                };
+                PendingResidentFiberExit::Prepared { seq_trace, payload }
+            }
+            prepared @ PendingResidentFiberExit::Prepared { .. } => prepared,
+            PendingResidentFiberExit::Unprepared { .. } => {
+                unreachable!("a fiber exit normalizes before publication")
+            }
+        };
+
+        let PendingResidentFiberExit::Prepared {
+            mut seq_trace,
+            mut payload,
+        } = pending
+        else {
+            unreachable!("a fiber exit prepares before publication")
+        };
+        if let Some(state) = seq_trace.take() {
+            match state {
+                PendingResidentSeqTraceSend::Recipe { tracer, recipe } => {
+                    let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+                        Ok(Some(route)) => Some(route),
+                        Ok(None) => None,
+                        Err(()) => {
+                            seq_trace =
+                                Some(PendingResidentSeqTraceSend::Recipe { tracer, recipe });
+                            return RunningResidentFiberExitSettlement::Retry(
+                                PendingResidentFiberExit::Prepared { seq_trace, payload },
+                            );
+                        }
+                    };
+                    if let Some(route) = route {
+                        match route.prepare_seq_trace_send(recipe) {
+                            Ok(delivery) => {
+                                seq_trace = Some(PendingResidentSeqTraceSend::Ready(delivery));
+                            }
+                            Err(failure) => {
+                                seq_trace = Some(PendingResidentSeqTraceSend::Recipe {
+                                    tracer,
+                                    recipe: failure.into_recipe(),
+                                });
+                                return RunningResidentFiberExitSettlement::Retry(
+                                    PendingResidentFiberExit::Prepared { seq_trace, payload },
+                                );
+                            }
+                        }
+                    }
+                }
+                ready @ PendingResidentSeqTraceSend::Ready(_) => seq_trace = Some(ready),
+                PendingResidentSeqTraceSend::Dropped => {}
+            }
+        }
+        let payload_state = payload;
+        payload = match payload_state {
+            Payload::LocalRecipe { route, recipe } => {
+                match route.prepare_signal_recipe_recover(recipe) {
+                    Ok(delivery) => Payload::LocalReady(delivery),
+                    Err((route, recipe)) => {
+                        return RunningResidentFiberExitSettlement::Retry(
+                            PendingResidentFiberExit::Prepared {
+                                seq_trace,
+                                payload: Payload::LocalRecipe { route, recipe },
+                            },
+                        );
+                    }
+                }
+            }
+            retained => retained,
+        };
+
+        let mut incident = None;
+        if let Some(event) = seq_trace {
+            let delivery = match event {
+                PendingResidentSeqTraceSend::Ready(delivery) => Some(delivery),
+                PendingResidentSeqTraceSend::Dropped => None,
+                PendingResidentSeqTraceSend::Recipe { .. } => {
+                    unreachable!("a fiber exit sequential trace prepares before commit")
+                }
+            };
+            if let Some(delivery) = delivery {
+                retain_first_panic(
+                    dreamvm_process::commit_prepared_resident_signal_delivery(
+                        &mut self.context,
+                        delivery,
+                    )
+                    .map(|_| ()),
+                    &mut incident,
+                );
+            }
+        }
+        match payload {
+            Payload::LocalReady(delivery) => retain_first_panic(
+                dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut self.context,
+                    delivery,
+                )
+                .map(|_| ()),
+                &mut incident,
+            ),
+            Payload::Remote { admission, payload } => self
+                .context
+                .state
+                .commit_owned_dist_exit(admission, payload),
+            Payload::LocalRecipe { .. } => {
+                unreachable!("a fiber exit local signal prepares before commit")
+            }
+        }
+        if let Some(incident) = incident {
+            crate::host_attachment::retire_panic_contained(incident);
+            RunningResidentFiberExitSettlement::Fatal
+        } else {
+            RunningResidentFiberExitSettlement::Ready(dreamvm_process::FiberDeliver::EffectDone)
         }
     }
 

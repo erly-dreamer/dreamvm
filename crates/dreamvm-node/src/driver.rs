@@ -2057,6 +2057,8 @@ pub(crate) async fn flush_dist_exits(node: &mut DreamNode, pending: Vec<PendingD
             from,
             to,
             reason,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            trace_token,
             priority,
         } = entry;
         // Pid target -> DOP_EXIT2; alias (ref) target -> DOP_ALTACT_SIG_SEND
@@ -2073,12 +2075,19 @@ pub(crate) async fn flush_dist_exits(node: &mut DreamNode, pending: Vec<PendingD
         #[cfg(feature = "term-heap-kernel-migration")]
         let result = match to {
             DistExitTarget::Pid(to) => {
-                node.send_exit2_owned(&target_node, &from, &to, reason)
+                node.send_exit2_owned_with_token(&target_node, &from, &to, reason, trace_token)
                     .await
             }
             DistExitTarget::Alias(alias) => {
-                node.send_exit2_alias_owned(&target_node, &from, &alias, reason, priority)
-                    .await
+                node.send_exit2_alias_owned_with_token(
+                    &target_node,
+                    &from,
+                    &alias,
+                    reason,
+                    trace_token,
+                    priority,
+                )
+                .await
             }
         };
         match result {

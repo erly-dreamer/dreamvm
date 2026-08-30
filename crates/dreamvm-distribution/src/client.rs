@@ -1860,15 +1860,33 @@ impl PeerConnection {
         reason: OwnedTerm,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
-        let wire_from = from.to_erly();
         let reason_etf = owned_to_etf(reason)?;
+        self.send_exit2_preencoded(from, to, reason_etf, None).await
+    }
+
+    /// Publish one already encoded selected `DOP_EXIT2` control operation.
+    ///
+    /// The node coordinator uses this after converting the reason and optional
+    /// sequential token as one source-owned preparation. No term traversal or
+    /// source ownership remains at this destination terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn send_exit2_preencoded(
+        &mut self,
+        from: &DreamPid,
+        to: &DreamPid,
+        reason: EtfTerm,
+        trace_token: Option<EtfTerm>,
+    ) -> Result<(), DistError> {
+        self.ensure_routable()?;
+        let wire_from = from.to_erly();
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
         self.dispatch_control(choose_exit2_signal(
             exit_payload,
             wire_from,
             to.to_erly(),
-            reason_etf,
-            None,
+            reason,
+            trace_token,
         ))?;
         Ok(())
     }
@@ -1948,15 +1966,42 @@ impl PeerConnection {
         if !self.negotiated_flags.contains(DFlag::AltactSig) {
             return Ok(false);
         }
-        let wire_from = from.to_erly();
         let reason_etf = owned_to_etf(reason)?;
+        self.send_exit2_alias_preencoded(from, alias, reason_etf, None, priority)
+            .await
+    }
+
+    /// Whether this exact routed peer admits an alternative-action exit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn admits_selected_alias_exit(&self) -> Result<bool, DistError> {
+        self.ensure_routable()?;
+        Ok(self.negotiated_flags.contains(DFlag::AltactSig))
+    }
+
+    /// Publish one already encoded selected alias exit and optional token.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn send_exit2_alias_preencoded(
+        &mut self,
+        from: &DreamPid,
+        alias: &DreamRef,
+        reason: EtfTerm,
+        trace_token: Option<EtfTerm>,
+        priority: bool,
+    ) -> Result<bool, DistError> {
+        self.ensure_routable()?;
+        if !self.negotiated_flags.contains(DFlag::AltactSig) {
+            return Ok(false);
+        }
+        let wire_from = from.to_erly();
         self.dispatch_control(DistMessage::AltactSigSend {
             from: wire_from,
             to: AltactTarget::Alias(alias.to_erly()),
             is_exit: true,
             prio: priority,
-            payload: reason_etf,
-            trace_token: None,
+            payload: reason,
+            trace_token,
         })?;
         Ok(true)
     }

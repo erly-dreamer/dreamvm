@@ -20,23 +20,37 @@ fn selected_node_resolves_direct_peers_before_consuming_reasons() {
         "pub async fn send_exit2_alias_owned(",
         "pub async fn send_unlink(",
     );
-    for body in [exit2, alias] {
+    let exit2_with_token = between(
+        node,
+        "pub async fn send_exit2_owned_with_token(",
+        "pub async fn send_exit2_alias(",
+    );
+    let alias_with_token = between(
+        node,
+        "pub async fn send_exit2_alias_owned_with_token(",
+        "pub async fn send_unlink(",
+    );
+    for body in [exit2, alias, exit2_with_token, alias_with_token] {
         assert!(!body.contains("&Term"));
         assert!(!body.contains("OffHeapTerm"));
         assert!(!body.contains(".as_term()"));
     }
     assert!(
-        exit2.find("self.pool.get_mut(target_node)").unwrap()
-            < exit2.find("send_exit2_owned(from, to, reason)").unwrap()
+        exit2_with_token
+            .find("self.pool.get_mut(target_node)")
+            .unwrap()
+            < exit2_with_token.find("owned_to_etf(reason)").unwrap()
     );
     assert!(
-        alias.find("self.pool.get_mut(target_node)").unwrap()
-            < alias
-                .find("send_exit2_alias_owned(from, alias, reason, priority)")
-                .unwrap()
+        alias_with_token
+            .find("self.pool.get_mut(target_node)")
+            .unwrap()
+            < alias_with_token.find("admits_selected_alias_exit").unwrap()
     );
-    assert!(exit2.contains("send_exit2_owned(from, to, reason)"));
-    assert!(alias.contains("send_exit2_alias_owned(from, alias, reason, priority)"));
+    assert!(exit2.contains("send_exit2_owned_with_token"));
+    assert!(alias.contains("send_exit2_alias_owned_with_token"));
+    assert!(exit2_with_token.contains("owned_seq_trace_to_etf"));
+    assert!(alias_with_token.contains("owned_seq_trace_to_etf"));
 }
 
 #[test]

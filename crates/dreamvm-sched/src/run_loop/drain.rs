@@ -10606,22 +10606,46 @@ impl Scheduler {
                 });
             }
             Desire::Exit { target, reason } => {
-                let outcome = match self.apply_process_exit(
-                    &dream_pid,
-                    &target,
-                    dreamvm_term::OffHeapTerm::detach(&reason),
-                    true,
-                ) {
-                    Ok(ProcessEffectOutcome::Done) => FiberDeliver::EffectDone,
-                    Err(ProcessEffectError::RemoteUnsupported) => {
-                        FiberDeliver::EffectRemoteUnsupported
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let pending = crate::task::PendingResidentFiberExit::new(target, reason);
+                    let installed = self.kernel.with_beam_task_mut(pid, |task| {
+                        assert!(
+                            task.pending_resident_materialization.is_none(),
+                            "one parked fiber retains at most one exit transaction"
+                        );
+                        task.pending_resident_materialization = Some(
+                            crate::task::PendingResidentMaterialization::FiberExit(pending),
+                        );
+                    });
+                    if installed.is_none() {
+                        return true;
                     }
-                    Err(ProcessEffectError::ProcessGone) => return true,
-                    other => unreachable!("fiber exit returned {other:?}"),
-                };
-                self.kernel.with_resident_mut(pid, |proc| {
-                    proc.set_fiber_park(FiberPark::Deliver(outcome));
-                });
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.status = ProcessStatus::Runnable;
+                    });
+                    self.kernel.queue_wakeup(dream_pid);
+                    return false;
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let outcome = match self.apply_process_exit(
+                        &dream_pid,
+                        &target,
+                        dreamvm_term::OffHeapTerm::detach(&reason),
+                        true,
+                    ) {
+                        Ok(ProcessEffectOutcome::Done) => FiberDeliver::EffectDone,
+                        Err(ProcessEffectError::RemoteUnsupported) => {
+                            FiberDeliver::EffectRemoteUnsupported
+                        }
+                        Err(ProcessEffectError::ProcessGone) => return true,
+                        other => unreachable!("fiber exit returned {other:?}"),
+                    };
+                    self.kernel.with_resident_mut(pid, |proc| {
+                        proc.set_fiber_park(FiberPark::Deliver(outcome));
+                    });
+                }
             }
             Desire::Monitor { target, ref_ } => {
                 let outcome = match self.apply_process_monitor(&dream_pid, &target, ref_) {

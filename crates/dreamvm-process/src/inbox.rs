@@ -545,6 +545,51 @@ impl ResidentOwnedSendPayload {
         (self.message, self.token)
     }
 
+    /// Bind one native `exit/2` source to a local process signal.
+    ///
+    /// The caller supplies destination-reserved role storage, so the
+    /// conversion cannot refuse after the sender's sequential token advances.
+    /// A tokenless exit deliberately carries the reset state, while a live
+    /// token contributes its immutable label beside an abnormal reason.
+    #[doc(hidden)]
+    pub fn into_exit_signal_with_storage(
+        self,
+        from: dreamvm_term::Pid,
+        normal_kills: bool,
+        mut roots: Vec<OwnedTerm>,
+    ) -> ResidentSignalPublicationRecipe {
+        let Self { message, token } = self;
+        assert!(roots.is_empty());
+        let reason = match message.as_portable_atom().map(|atom| atom.as_str()) {
+            Some("normal") => ResidentSignalExitKind::Normal,
+            Some("kill") => ResidentSignalExitKind::Kill,
+            _ => ResidentSignalExitKind::Abnormal,
+        };
+        let root_count = usize::from(matches!(reason, ResidentSignalExitKind::Abnormal))
+            + usize::from(token.is_some());
+        assert!(roots.capacity() >= root_count);
+        if matches!(reason, ResidentSignalExitKind::Abnormal) {
+            roots.push(message);
+        } else {
+            drop(message);
+        }
+        let trace = token.map(|OwnedSeqTraceToken { label, metadata }| {
+            roots.push(label);
+            metadata
+        });
+        ResidentSignalPublicationRecipe {
+            roots: (!roots.is_empty()).then_some(ResidentSignalOwnedRoots::Batch(roots)),
+            kind: ResidentSignalRecipeKind::Exit {
+                from,
+                reason,
+                link_exit: false,
+                normal_kills,
+                trace,
+                priority: false,
+            },
+        }
+    }
+
     /// Bind this source to one process-alias signal recipe.
     #[doc(hidden)]
     pub fn into_alias_signal(

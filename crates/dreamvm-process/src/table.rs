@@ -960,6 +960,17 @@ pub struct PreparedOwnedDistSendAdmission {
     from: Pid,
 }
 
+/// Allocation-complete queue admission for one selected remote `exit/2`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected distribution exit admission must commit or retire"]
+pub struct PreparedOwnedDistExitAdmission {
+    target_node: NodeName,
+    from: Pid,
+    to: DistExitTarget,
+    priority: bool,
+}
+
 /// One pending outbound `DOP_DEMONITOR_P` to a remote peer.
 ///
 /// Produced when a remote process monitor is cancelled. The daemon drains the
@@ -1363,6 +1374,9 @@ pub struct PendingDistExit {
     /// Move-only selected reason consumed by the destination connection.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub reason: dreamvm_term::OwnedTerm,
+    /// Sender token propagated on the remote exit signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub trace_token: Option<crate::OwnedSeqTraceToken>,
     /// EEP-76 `[priority]` flag, carried verbatim onto the wire for an ALIAS
     /// target: `DreamNode::send_exit2_alias` sets `ERTS_DOP_ALTACT_SIG_FLG_PRIO`
     /// when this is `true` and the peer negotiated `DFLAG_ALTACT_SIG`. The
@@ -1384,6 +1398,8 @@ impl PendingDistExit {
             from,
             to,
             reason,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            trace_token,
             priority,
         } = self;
         let _: &NodeName = target_node;
@@ -1393,6 +1409,8 @@ impl PendingDistExit {
         let _: &dreamvm_term::OffHeapTerm = reason;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &dreamvm_term::OwnedTerm = reason;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<crate::OwnedSeqTraceToken> = trace_token;
         let _: &bool = priority;
         let _: fn(&DistExitTarget) = DistExitTarget::assert_detached_root_contract;
     }
@@ -7528,6 +7546,50 @@ impl ProcessState {
             target,
             from,
             payload,
+        });
+    }
+
+    /// Reserve one exact selected remote-exit queue slot before source build.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_owned_dist_exit(
+        &mut self,
+        target_node: NodeName,
+        from: Pid,
+        to: DistExitTarget,
+        priority: bool,
+    ) -> Result<PreparedOwnedDistExitAdmission, ()> {
+        self.pending_dist_exits.try_reserve(1).map_err(|_| ())?;
+        Ok(PreparedOwnedDistExitAdmission {
+            target_node,
+            from,
+            to,
+            priority,
+        })
+    }
+
+    /// Publish one allocation-complete selected remote exit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_owned_dist_exit(
+        &mut self,
+        admission: PreparedOwnedDistExitAdmission,
+        payload: crate::ResidentOwnedSendPayload,
+    ) {
+        let PreparedOwnedDistExitAdmission {
+            target_node,
+            from,
+            to,
+            priority,
+        } = admission;
+        let (reason, trace_token) = payload.into_owned_parts();
+        self.pending_dist_exits.push(PendingDistExit {
+            target_node,
+            from,
+            to,
+            reason,
+            trace_token,
+            priority,
         });
     }
 

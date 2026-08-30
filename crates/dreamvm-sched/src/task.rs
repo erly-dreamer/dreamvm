@@ -48,6 +48,7 @@ pub(crate) enum PendingResidentMaterialization {
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(SelectedCallTraceEmissionRequest),
     FiberEval(PendingResidentFiberEval),
+    FiberExit(PendingResidentFiberExit),
     FiberTimerArm(PendingResidentFiberTimerArm),
     FiberGenCall(PendingResidentFiberGenCall),
     FiberMultiCall(PendingResidentFiberMultiCall),
@@ -165,6 +166,67 @@ pub(crate) struct PreparedResidentFiberEval {
     pub(crate) function: erly_symbols::Atom,
     pub(crate) deadline_ms: u64,
     pub(crate) arguments: Vec<dreamvm_term::OwnedTerm>,
+}
+
+/// Move-only selected native-fiber `exit/2` transaction.
+///
+/// The unprepared state retains the exact semantic recipe. Source preparation
+/// advances the sender's sequential token only after a stable local route or
+/// remote queue admission exists. The prepared state contains only
+/// allocation-complete destination carriers, so publication can order the
+/// sequential SEND event before the exit signal without reopening the source.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentFiberExit {
+    Unprepared {
+        target: Pid,
+        source: PendingNativeResidentSendSource,
+    },
+    SourcesPrepared {
+        destination: PendingResidentFiberExitDestination,
+        trace_target: dreamvm_process::ResidentSendTraceTarget,
+        sources: dreamvm_process::ResidentSendSources,
+    },
+    Prepared {
+        seq_trace: Option<PendingResidentSeqTraceSend>,
+        payload: PendingResidentFiberExitPayload,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentFiberExit {
+    pub(crate) fn new(target: Pid, recipe: dreamvm_nif::SelectedEncodeRecipe) -> Self {
+        Self::Unprepared {
+            target,
+            source: PendingNativeResidentSendSource::Encode(recipe),
+        }
+    }
+}
+
+/// Stable selected exit destination reserved before source construction.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentFiberExitDestination {
+    Local {
+        target: Pid,
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        roots: Vec<dreamvm_term::OwnedTerm>,
+    },
+    Remote {
+        admission: dreamvm_process::PreparedOwnedDistExitAdmission,
+    },
+}
+
+/// Allocation-complete payload half of one selected fiber exit.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentFiberExitPayload {
+    LocalRecipe {
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        recipe: dreamvm_process::ResidentSignalPublicationRecipe,
+    },
+    LocalReady(dreamvm_process::PreparedResidentSignalDelivery),
+    Remote {
+        admission: dreamvm_process::PreparedOwnedDistExitAdmission,
+        payload: dreamvm_process::ResidentOwnedSendPayload,
+    },
 }
 
 /// One bounded selected fiber timer arm transaction.

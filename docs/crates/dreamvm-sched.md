@@ -1659,6 +1659,15 @@ returns owned value, reason, and stacktrace roles without a resident-word or
 legacy term bridge. Deadline expiry wins before child publication or result
 delivery, removes the route, and kills a published runner without replay.
 
+Selected Fiber Exit also uses one task-private transaction. It freezes a
+local resident route or remote distribution admission before building the
+reason, then prepares the sender sequence-trace event and the exit payload
+before publishing either. Retry retains that exact prepared state. Commit
+publishes the sequence event first and then the local signal or remote exit;
+self exit is folded by the ordinary process-signal cutoff before the fiber body
+can resume. Missing local targets remain best-effort success, while a remote
+target without distribution returns the native fiber's unsupported result.
+
 `FiberFuture` has one audited `unsafe impl Send`, justified by the invariant
 that every poll and drop occurs on its final scheduler thread. Runtime assembly
 may move the complete unclaimed `Scheduler` before its first run, but the first
