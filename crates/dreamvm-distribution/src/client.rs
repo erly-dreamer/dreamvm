@@ -29,6 +29,10 @@ use dreamvm_term::{
     VmWireIdentity,
 };
 use erly_erldist::AltactTarget;
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_erldist::{
+    PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedFrameCommitFailure,
+};
 use erly_erldist_tls_tokio::{
     TlsConnectOptions, connect as tls_connect, connect_at as tls_connect_at,
 };
@@ -332,11 +336,76 @@ pub struct PeerConnection {
     pending_local_activation: Option<NodeIdentityReservation>,
 }
 
+/// Failure to commit one selected prepared send to its exact live peer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum SelectedPreparedSendCommitFailure<PublicationError> {
+    /// The peer became unroutable before the exact frame was admitted.
+    Routability {
+        /// Typed routability failure.
+        error: DistError,
+        /// Exact uninstalled frame.
+        frame: PreparedDistFrame,
+    },
+    /// Admission or caller publication rejected before frame installation.
+    Precommit(PreparedFrameCommitFailure<PublicationError>),
+    /// The frame was installed, but the immediate bounded flush found a dead
+    /// transport. The send must never be replayed.
+    Installed(DistError),
+}
+
 impl PeerConnection {
     fn ensure_routable(&self) -> Result<(), DistError> {
         if self.pending_local_activation.is_some() {
             return Err(DistError::DynamicNameAdoptionPending);
         }
+        Ok(())
+    }
+
+    /// Validate the exact peer before a caller moves segmented ETF terms into
+    /// the prepared-send source.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn preflight_selected_preencoded_send(&self) -> Result<(), DistError> {
+        self.ensure_routable()
+    }
+
+    /// Frame one segmented ETF send through this exact negotiated peer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_selected_preencoded_send(
+        &self,
+        send: PreparedDistSend,
+    ) -> Result<PreparedDistFrame, PreparedDistSendFailure> {
+        self.conn.prepare_preencoded_send(send)
+    }
+
+    /// Admit one prepared FIFO head, run its irreversible publication exactly
+    /// once, install it, and advance at most one bounded transport segment.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn commit_selected_prepared_send<PublicationError>(
+        &mut self,
+        frame: PreparedDistFrame,
+        from: Option<&DreamPid>,
+        publish: impl FnOnce() -> Result<(), PublicationError>,
+    ) -> Result<(), SelectedPreparedSendCommitFailure<PublicationError>> {
+        if let Err(error) = self.ensure_routable() {
+            return Err(SelectedPreparedSendCommitFailure::Routability { error, frame });
+        }
+        let queued_len = frame.remaining_len() as u64;
+        self.conn
+            .enqueue_prepared_with(frame, publish)
+            .map_err(SelectedPreparedSendCommitFailure::Precommit)?;
+        self.out_queue.note_frame_queued(from, queued_len);
+        self.conn
+            .try_flush()
+            .map_err(SelectedPreparedSendCommitFailure::Installed)?;
+        self.out_queue
+            .reconcile_flushed(self.conn.pending_write_bytes() as u64);
         Ok(())
     }
 
@@ -2069,20 +2138,33 @@ impl PeerConnection {
             .map(|token| dream_to_etf(token.as_term()))
             .transpose()?;
 
+        self.send_preencoded_term(to, etf_msg, from, etf_token)
+            .await
+    }
+
+    /// Send one payload already converted at the node wire boundary.
+    #[doc(hidden)]
+    pub async fn send_preencoded_term(
+        &mut self,
+        to: &ErlPid,
+        message: EtfTerm,
+        from: Option<&DreamPid>,
+        trace_token: Option<EtfTerm>,
+    ) -> Result<(), DistError> {
         let dist_msg = if self.negotiated_flags.contains(DFlag::SendSender)
             && let Some(from_pid) = from
         {
             DistMessage::SendSender {
                 from: from_pid.to_erly(),
                 to: to.clone(),
-                message: etf_msg,
-                trace_token: etf_token,
+                message,
+                trace_token,
             }
         } else {
             DistMessage::Send {
                 to: to.clone(),
-                message: etf_msg,
-                trace_token: etf_token,
+                message,
+                trace_token,
             }
         };
 
@@ -2465,7 +2547,6 @@ impl PeerConnection {
         }
 
         let etf_msg = dream_to_etf(msg.as_term())?;
-        let from_resolved = from.to_erly();
         // `erts_dsig_send_msg` computes `send_token` once and lets it pick
         // `DOP_ALIAS_SEND_TT` over `DOP_ALIAS_SEND`, or set
         // `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` on the op-37 form. Both wire forms
@@ -2474,6 +2555,26 @@ impl PeerConnection {
             .map(|token| dream_to_etf(token.as_term()))
             .transpose()?;
 
+        self.send_preencoded_alias(alias, etf_msg, from, priority, etf_token)
+            .await
+    }
+
+    /// Send one alias payload converted at the node wire boundary.
+    #[doc(hidden)]
+    pub async fn send_preencoded_alias(
+        &mut self,
+        alias: ErlRef,
+        message: EtfTerm,
+        from: &DreamPid,
+        priority: bool,
+        trace_token: Option<EtfTerm>,
+    ) -> Result<bool, DistError> {
+        self.ensure_routable()?;
+        let form = choose_alias_send_form(self.negotiated_flags);
+        if form == AliasSendForm::Drop {
+            return Ok(false);
+        }
+        let from_resolved = from.to_erly();
         let wire = match form {
             // OTP 28+ alias send: DOP_ALTACT_SIG_SEND with FLG_ALIAS and the
             // caller's raw priority bit (dist.c:1642-1655).
@@ -2482,15 +2583,15 @@ impl PeerConnection {
                 to: AltactTarget::Alias(alias),
                 is_exit: false,
                 prio: priority,
-                payload: etf_msg,
-                trace_token: etf_token,
+                payload: message,
+                trace_token,
             },
             // Ordinary alias send: DOP_ALIAS_SEND (dist.c:1675-1681).
             AliasSendForm::Alias => DistMessage::AliasSend {
                 from: from_resolved,
                 alias,
-                message: etf_msg,
-                trace_token: etf_token,
+                message,
+                trace_token,
             },
             AliasSendForm::Drop => unreachable!("Drop handled above"),
         };

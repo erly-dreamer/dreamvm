@@ -3063,9 +3063,15 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
         proc.charge_reductions(1);
         let args = [obj, acc];
         let ctx_ref: Option<&mut P::Ctx<'_>> = ctx.as_deref_mut();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let result = proc
             .apply_fun(fun_term, &args, ctx_ref)
             .map_err(|_| EtsError::BadArg)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let result = {
+            let _ = (proc, fun_term, args, ctx_ref);
+            unreachable!("selected ETS folds always return an ApplyFunCall continuation")
+        };
         if callback_requested_halt(proc, &ctx) {
             return Ok(NativeOutcome::Return(atom_term("ok")));
         }

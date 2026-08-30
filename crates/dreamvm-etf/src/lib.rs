@@ -73,6 +73,8 @@ mod conv;
 mod decode;
 mod encode;
 mod error;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_encode;
 
 pub use codec::{
     DecodeLimits, binary_to_term, binary_to_term_in_domain, binary_to_term_used,
@@ -103,3 +105,7 @@ pub use conv::{
 /// [`term_to_binary_opts`].
 pub use erly_etf::MinorVersion;
 pub use error::EtfError;
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use selected_encode::{
+    SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession, SelectedOwnedEtfTerm,
+};

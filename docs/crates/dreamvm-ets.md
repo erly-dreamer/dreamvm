@@ -363,6 +363,48 @@ Guard and body failures follow match-spec rules: a failing guard rejects the
 clause, while a body expression evaluated under match-catch produces the atom
 `'EXIT'`. Trace-only forms are rejected by the table dialect.
 
+With `term-heap-kernel-migration`, trace match programs use the selected
+owned-source compiler and evaluator. Compilation moves the exact `OwnedTerm`
+source into a resumable cursor. Pending work and capacity requests retain that
+same source, and a rejection returns it unchanged. Successful publication
+moves the source into an immutable `SelectedTraceMatchProgram`; its structural
+index and bytecode contain only scalar metadata and program-qualified node
+identities. They contain no executable term word, heap coordinate, or storage
+owner.
+
+Selected evaluation is also resumable. It returns typed pending, capacity,
+semantic-request, ready, and failure outcomes. Input paths and value recipes
+are qualified by the evaluation identity, while program literal nodes are
+qualified by the program identity. Semantic replies carry a move-only request
+generation and are accepted once, so a stale reply, a duplicate reply, or a
+reply from another evaluation fails closed. The destination re-resolves each
+input path under its current resident lease and publishes the completed body
+result through destination-owned storage. The ETS layer never reconstructs a
+resident term or retains that lease.
+
+The selected opcode vocabulary covers the complete pinned trace dialect,
+including sequential-trace token forms, trace-control-word forms, display,
+caller-line and current-stacktrace inspection, target-specific process trace
+operations, and the ordinary match-spec guard BIFs. Compile-time target and
+guard restrictions follow OTP's trace compiler flags; runtime term semantics
+remain destination-owned.
+
+Every source event, scalar chunk, container edge, validation task, input-path
+probe, recipe build, and trace action consumes bounded work. Capacity growth is
+source-free. The compiler enforces a syntax-node and variable-slot admission
+bound before publication, and the evaluator interns linked input paths so a
+reused path does not create another coordinate. A program-literal cursor
+restarts from the immutable source when exact literal bytes are needed, charges
+every skipped event, and exposes only the selected node's closed event subtree.
+The default feature composition continues to use the existing `MatchSpec`
+compiler and evaluator. The selected local-call consumer currently admits the
+fixed rootless subset consisting of one wildcard clause with no guards and an
+empty body. Admission follows only a fixed number of syntax-index edges after
+the bounded compile, so unsupported selected programs are rejected before
+registry mutation without an uncharged source rescan. The rest of the compiled
+vocabulary remains available for the producer-to-consumer cuts that can supply
+its resident semantic requests.
+
 Compilation records the widest clause's binding slots once. Evaluation reuses
 a scheduler-thread binding buffer across objects and resets its values between
 clauses, mirroring OTP's compiled `num_bindings` and reusable match

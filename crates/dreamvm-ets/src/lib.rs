@@ -125,6 +125,8 @@ mod match_spec;
 mod ordered_tree;
 mod owner_exit;
 mod registry;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_trace_match;
 mod table;
 
 pub use error::{EtsCause, EtsError};
@@ -144,6 +146,23 @@ pub use owner_exit::EtsOwnerExitHook;
 // `Tab2FileMeta` is `EtsRegistry::tab2file_meta`'s return type.
 pub use registry::{
     EtsRegistry, EtsTableSnapshot, Tab2FileMeta, TableId, parse_table_options, resume_ets_fold,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use selected_trace_match::{
+    MAX_SELECTED_TRACE_PATTERN_NODES, SelectedTraceBodyOutcome, SelectedTraceCallOpcode,
+    SelectedTraceInputPathId, SelectedTraceInputPathStep, SelectedTraceInputRole,
+    SelectedTraceMatchCompileCapacity, SelectedTraceMatchCompileFailure,
+    SelectedTraceMatchCompileProgress, SelectedTraceMatchCompileRejection,
+    SelectedTraceMatchCompileWorkspace, SelectedTraceMatchEvaluationCapacity,
+    SelectedTraceMatchEvaluationFailure, SelectedTraceMatchEvaluationProgress,
+    SelectedTraceMatchEvaluationRejection, SelectedTraceMatchEvaluationWorkspace,
+    SelectedTraceMatchProgram, SelectedTraceProgramLiteralCapacity,
+    SelectedTraceProgramLiteralCursor, SelectedTraceProgramLiteralFailure,
+    SelectedTraceProgramLiteralProgress, SelectedTraceProgramLiteralRejection,
+    SelectedTraceProgramNode, SelectedTraceProgramNodeShape, SelectedTraceResolvedFlagAction,
+    SelectedTraceSemanticOperation, SelectedTraceSemanticReply, SelectedTraceSemanticRequest,
+    SelectedTraceValueRecipeId, SelectedTraceValueRecipeOpcode, SelectedTraceValueRecipeView,
+    SelectedTraceValueShape,
 };
 // `HeirConfig` is `TableOptions::heir`'s type and `Stored` is the type of that
 // variant's `data` field, so both are nameable from the root.

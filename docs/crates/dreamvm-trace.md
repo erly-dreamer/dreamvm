@@ -28,10 +28,12 @@ Three modules, all pure (no per-VM container, no I/O):
 
 - `registry`: the per-MFA match-spec storage and the per-session trace
   registries:
-  - `MatchSpecValue` (`Enable` / `Disable` / `MatchSpec(Term)`): the stored
-    per-MFA pattern; the full match spec rides as a `Term` and is evaluated at
-    the call site by the L7 interpreter via the shared `dreamvm-ets` TRACE
-    dialect.
+  - `MatchSpecValue` (`Enable` / `Disable` / `MatchSpec`): the stored per-MFA
+    pattern. Default builds retain the validated term program used by the
+    existing evaluator. Selected builds retain an immutable erased program
+    owner whose exact implementation is downcast by the interpreter. The
+    selected registry itself stores no `Term`, `OffHeapTerm`, execution word,
+    or heap coordinate.
   - `MetaPattern` and `MetaTracer`: the validated per-MFA meta source and its
     process, port, or module tracer selection. Meta records live in a table
     distinct from ordinary call patterns, matching OTP's separate

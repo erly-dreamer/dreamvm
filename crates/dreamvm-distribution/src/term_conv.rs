@@ -29,6 +29,10 @@ use erly_etf::Term as EtfTerm;
 
 use crate::error::DistError;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use dreamvm_etf::{SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession};
+
 impl From<dreamvm_etf::EtfError> for DistError {
     fn from(e: dreamvm_etf::EtfError) -> Self {
         match e {

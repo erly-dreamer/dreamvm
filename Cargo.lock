@@ -1886,7 +1886,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-process",
  "dreamvm-term",
- "dreamvm-test-harness",
+ "dreamvm-trace",
  "erly-disk-log",
  "erly-etf",
  "erly-ets-snapshot",

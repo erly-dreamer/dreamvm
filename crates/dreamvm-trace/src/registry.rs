@@ -15,9 +15,131 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::Arc;
 
-use dreamvm_term::{ErasedResource, OffHeapTerm, Pid as ErlPid, Port as ErlPort};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+use dreamvm_term::{ErasedResource, Pid as ErlPid, Port as ErlPort};
 use erly_symbols::Atom;
+
+/// One selected trace match program retained by the lower registry.
+///
+/// The registry owns the exact program `Arc` but does not know the layer-7
+/// compiler or evaluator that produced it. Implementations expose only a
+/// consuming conversion to `Any`; the selected interpreter must downcast to
+/// its exact compiler type before evaluation and rejects a foreign program.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub trait SelectedTraceMatchProgram: Any + Send + Sync {
+    /// Preserve the exact `Arc` while erasing only its concrete Rust type.
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
+}
+
+/// Purpose-specific retained owner for one selected trace match program.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct SelectedTraceMatchProgramRef(Arc<dyn SelectedTraceMatchProgram>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedTraceMatchProgramRef {
+    /// Publish one exact compiled program without exposing its source backing.
+    pub fn new(program: Arc<dyn SelectedTraceMatchProgram>) -> Self {
+        Self(program)
+    }
+
+    /// Recover the exact compiler-owned program type for evaluation.
+    ///
+    /// A registry entry from a foreign implementation fails closed rather
+    /// than being treated as an unconditional pattern.
+    pub fn downcast_arc<T>(&self) -> Option<Arc<T>>
+    where
+        T: Any + Send + Sync,
+    {
+        self.0.clone().into_any().downcast::<T>().ok()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for SelectedTraceMatchProgramRef {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedTraceMatchProgramRef")
+            .finish_non_exhaustive()
+    }
+}
+
+/// One selected call-pattern value frozen for evaluation outside the registry
+/// lock.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub enum SelectedCallTracePattern {
+    /// The breakpoint is unconditional.
+    Enable,
+    /// The exact immutable program retained by this session.
+    Program(SelectedTraceMatchProgramRef),
+}
+
+/// One process-mailbox call route frozen for a selected call site.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct SelectedCallTraceRoute {
+    /// Exact provider generation observed with this route.
+    pub generation: u64,
+    /// Destination process for this session's event.
+    pub tracer: ErlPid,
+    /// Exact session flags observed with the route.
+    ///
+    /// A call event must use this session-local snapshot for arity and
+    /// timestamp shaping. The process PCB is only the union fast path and
+    /// cannot qualify one custom session's message.
+    pub flags: u32,
+    /// Match program or unconditional enable.
+    pub pattern: SelectedCallTracePattern,
+    /// Whether this breakpoint came from the local surface.
+    pub local: bool,
+}
+
+/// Selected message-event class.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum SelectedMessageTraceClass {
+    /// Sender-side event before payload publication.
+    Send,
+    /// Receiver-side event when the message becomes visible.
+    Receive,
+}
+
+/// One process-mailbox message-event route frozen outside the registry lock.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct SelectedMessageTraceRoute {
+    /// Exact provider generation observed with this route.
+    pub generation: u64,
+    /// Destination process for this session's event.
+    pub tracer: ErlPid,
+    /// Exact session-local flags which shape this event.
+    pub flags: u32,
+    /// Optional program for the session's event class.
+    pub program: Option<SelectedTraceMatchProgramRef>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+type RetainedTraceMatchSpec = SelectedTraceMatchProgramRef;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type RetainedTraceMatchSpec = OffHeapTerm;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+type RetainedMetaTracerState = OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type RetainedMetaTracerState = OffHeapTerm;
 
 /// The `MatchSpec` value stored per MFA.
 ///
@@ -34,7 +156,7 @@ pub enum MatchSpecValue {
     /// Call tracing disabled for this MFA.
     Disable,
     /// Full match-spec stored for read-back; evaluated at the call site.
-    MatchSpec(OffHeapTerm),
+    MatchSpec(RetainedTraceMatchSpec),
 }
 
 /// One call-profile breakpoint's effective state.
@@ -74,7 +196,7 @@ pub enum MetaTracer {
         /// Tracer module atom.
         module: Atom,
         /// Tracer callback state retained outside the caller's heap.
-        state: OffHeapTerm,
+        state: RetainedMetaTracerState,
     },
 }
 
@@ -118,7 +240,7 @@ pub struct EventTracing {
     /// The validated match-spec list retained for read-back, or `None` for an
     /// unconditional pattern. Event-time evaluation is not implemented yet.
     /// Only meaningful while `on` is `true`.
-    pub match_spec: Option<OffHeapTerm>,
+    pub match_spec: Option<RetainedTraceMatchSpec>,
 }
 
 impl Default for EventTracing {
@@ -267,10 +389,10 @@ pub struct OnLoadPattern {
     /// The compiled match-spec source for the local or global surface, or
     /// `None` for the unconditional `true` short form. OTP stores a `Binary*`
     /// that is `NULL` for `true`, `false`, `pause` and `restart` alike.
-    pub match_spec: Option<OffHeapTerm>,
+    pub match_spec: Option<RetainedTraceMatchSpec>,
     /// The meta surface's own match-spec source, kept separately exactly as
     /// OTP keeps `on_load_meta_match_spec` apart from `on_load_match_spec`.
-    pub meta_match_spec: Option<OffHeapTerm>,
+    pub meta_match_spec: Option<RetainedTraceMatchSpec>,
     /// The tracer meta events would route to.
     pub meta_tracer: Option<MetaTracer>,
 }
@@ -697,4 +819,186 @@ impl SessionMap {
             reg.is_call_traced(&mfa.module, &mfa.function, mfa.arity)
         })
     }
+
+    /// Publish one selected call breakpoint into its exact session surface.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_selected_call_pattern(
+        &mut self,
+        session_id: u64,
+        key: MfaKey,
+        local: bool,
+        value: MatchSpecValue,
+    ) {
+        let registry = self.get_or_default_mut(session_id);
+        let surface = if local {
+            &mut registry.local_patterns
+        } else {
+            &mut registry.patterns
+        };
+        surface.insert(key, value);
+    }
+
+    /// Publish one selected send or receive pattern into its exact session.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_selected_message_pattern(
+        &mut self,
+        session_id: u64,
+        class: SelectedMessageTraceClass,
+        on: bool,
+        program: Option<SelectedTraceMatchProgramRef>,
+    ) {
+        let registry = self.get_or_default_mut(session_id);
+        let slot = match class {
+            SelectedMessageTraceClass::Send => &mut registry.send_tracing,
+            SelectedMessageTraceClass::Receive => &mut registry.recv_tracing,
+        };
+        slot.on = on;
+        slot.match_spec = program;
+    }
+
+    /// Snapshot every selected session route for one call site.
+    ///
+    /// The returned owners are independent of the registry lock. A foreign
+    /// program implementation remains opaque and is rejected later by the
+    /// interpreter's exact downcast.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_call_routes(
+        &self,
+        tracee: &ErlPid,
+        pcb_tracer: Option<&ErlPid>,
+        pcb_flags: u32,
+        module: &str,
+        function: &str,
+        arity: u32,
+    ) -> Vec<SelectedCallTraceRoute> {
+        let key = MfaKey {
+            module: module.to_string(),
+            function: function.to_string(),
+            arity,
+        };
+        let mut routes = Vec::new();
+        for (session_id, registry) in &self.0 {
+            let (flags, tracer) = match registry.tracees.get(tracee) {
+                Some((flags, tracer)) if flags & crate::flags::TRACE_CALLS != 0 => {
+                    (*flags, tracer.clone())
+                }
+                Some(_) => continue,
+                None if *session_id == SESSION_DEFAULT => {
+                    let Some(tracer) = pcb_tracer else {
+                        continue;
+                    };
+                    if pcb_flags & crate::flags::TRACE_CALLS == 0 {
+                        continue;
+                    }
+                    (pcb_flags, tracer.clone())
+                }
+                None => continue,
+            };
+            if &tracer == tracee {
+                continue;
+            }
+            let Some((value, local)) = selected_covering_call_pattern(registry, &key) else {
+                continue;
+            };
+            let pattern = match value {
+                MatchSpecValue::Enable => SelectedCallTracePattern::Enable,
+                MatchSpecValue::MatchSpec(program) => {
+                    SelectedCallTracePattern::Program(program.clone())
+                }
+                MatchSpecValue::Disable => continue,
+            };
+            routes.push(SelectedCallTraceRoute {
+                generation: 0,
+                tracer,
+                flags,
+                pattern,
+                local,
+            });
+        }
+        routes
+    }
+
+    /// Snapshot every selected session route for one message event.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_message_routes(
+        &self,
+        tracee: &ErlPid,
+        pcb_tracer: Option<&ErlPid>,
+        pcb_flags: u32,
+        class: SelectedMessageTraceClass,
+    ) -> Vec<SelectedMessageTraceRoute> {
+        let flag = match class {
+            SelectedMessageTraceClass::Send => crate::flags::TRACE_SEND,
+            SelectedMessageTraceClass::Receive => crate::flags::TRACE_RECEIVE,
+        };
+        let mut routes = Vec::new();
+        for (session_id, registry) in &self.0 {
+            let (flags, tracer) = match registry.tracees.get(tracee) {
+                Some((flags, tracer)) if flags & flag != 0 => (*flags, tracer.clone()),
+                Some(_) => continue,
+                None if *session_id == SESSION_DEFAULT && pcb_flags & flag != 0 => {
+                    let Some(tracer) = pcb_tracer else {
+                        continue;
+                    };
+                    (pcb_flags, tracer.clone())
+                }
+                None => continue,
+            };
+            let event = match class {
+                SelectedMessageTraceClass::Send => &registry.send_tracing,
+                SelectedMessageTraceClass::Receive => &registry.recv_tracing,
+            };
+            if event.on {
+                routes.push(SelectedMessageTraceRoute {
+                    generation: 0,
+                    tracer,
+                    flags,
+                    program: event.match_spec.clone(),
+                });
+            }
+        }
+        routes
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_covering_call_pattern<'registry>(
+    registry: &'registry TraceRegistry,
+    key: &MfaKey,
+) -> Option<(&'registry MatchSpecValue, bool)> {
+    for (surface, local) in [
+        (&registry.local_patterns, true),
+        (&registry.patterns, false),
+    ] {
+        for candidate in [
+            key.clone(),
+            MfaKey {
+                module: key.module.clone(),
+                function: key.function.clone(),
+                arity: u32::MAX,
+            },
+            MfaKey {
+                module: key.module.clone(),
+                function: "$all$".to_string(),
+                arity: u32::MAX,
+            },
+            MfaKey {
+                module: "$all$".to_string(),
+                function: "$all$".to_string(),
+                arity: u32::MAX,
+            },
+        ] {
+            if let Some(value) = surface.get(&candidate) {
+                // An exact disable tombstone shadows every broader wildcard.
+                // The caller distinguishes it from absence and suppresses the
+                // route without continuing the coverage walk.
+                return Some((value, local));
+            }
+        }
+    }
+    None
 }

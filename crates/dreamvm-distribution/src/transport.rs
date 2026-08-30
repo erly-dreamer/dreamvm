@@ -46,6 +46,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_erldist::{
+    PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedFrameCommitFailure,
+};
 use erly_erldist_tls_tokio::{TlsDistConnection, TlsDistListener, TlsDistListenerNoEpmd};
 use erly_erldist_tokio::{
     AsyncAdapter, DFlags, DistConnection, DistEvent, DistListener, DistListenerNoEpmd, DistMessage,
@@ -143,6 +147,35 @@ impl DistTransport {
         match self {
             DistTransport::Plain(c, _) => c.enqueue(msg).map_err(DistError::from),
             DistTransport::Tls(c, _) => c.enqueue(msg).map_err(DistError::from),
+        }
+    }
+
+    /// Frame one segmented ETF send through this exact negotiated connection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_preencoded_send(
+        &self,
+        send: PreparedDistSend,
+    ) -> Result<PreparedDistFrame, PreparedDistSendFailure> {
+        match self {
+            DistTransport::Plain(c, _) => c.prepare_preencoded_send(send),
+            DistTransport::Tls(c, _) => c.prepare_preencoded_send(send),
+        }
+    }
+
+    /// Admit, publish, and install one exact prepared FIFO head.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn enqueue_prepared_with<PublicationError>(
+        &mut self,
+        frame: PreparedDistFrame,
+        publish: impl FnOnce() -> Result<(), PublicationError>,
+    ) -> Result<(), PreparedFrameCommitFailure<PublicationError>> {
+        match self {
+            DistTransport::Plain(c, _) => c.enqueue_prepared_with(frame, publish),
+            DistTransport::Tls(c, _) => c.enqueue_prepared_with(frame, publish),
         }
     }
 

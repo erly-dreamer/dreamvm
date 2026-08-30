@@ -95,6 +95,9 @@ pub mod term_conv;
 pub mod tls_config;
 pub mod transport;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use client::SelectedPreparedSendCommitFailure;
 pub use client::{DistClient, NodeDownCause, PeerConnection, PollOutcome};
 pub use dist_link_table::{
     DistLinkTable, DistLocalMonitorEntry, DistLocalMonitorRecipient, DistLocalMonitorTable,

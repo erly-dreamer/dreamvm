@@ -9,6 +9,12 @@
 use std::future::Future;
 use std::time::Duration;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_distribution::term_conv::{
+    SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::OwnedSeqTraceToken;
 use dreamvm_process::{
     OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
     PendingDistLink, PendingDistLinkExit, PendingDistMonitor, PendingDistRelationshipNoproc,
@@ -17,7 +23,14 @@ use dreamvm_process::{
 };
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient};
 use dreamvm_sched::{NoprocReply, RunResult, Scheduler};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{DeferredMagicReferenceSave, OwnedTerm};
 use dreamvm_term::{Pid as DreamPid, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_erldist::{
+    PreencodedEtfTerm, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailureKind,
+    PreparedDistSendTarget, PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
+};
 use erly_symbols::NodeName;
 
 use crate::{DreamNode, NodeCoordError};
@@ -64,11 +77,103 @@ impl PeerReadPolicy {
 /// `PendingDistSend` already owns heap-independent payloads. This form encodes
 /// its typed seq-trace token into the detached wire tuple used by the
 /// distribution coordinator.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) struct DetachedDistSend {
     target: dreamvm_process::DistSendTarget,
     from: DreamPid,
     msg: dreamvm_term::OffHeapTerm,
     trace_token: Option<dreamvm_term::OffHeapTerm>,
+}
+
+/// Scheduler-independent selected distribution send.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct DetachedOwnedDistSend {
+    target: dreamvm_process::DistSendTarget,
+    from: DreamPid,
+    payload: dreamvm_process::ResidentOwnedSendPayload,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedEncodedOwnedSource {
+    source: OwnedTerm,
+    chunks: Vec<Box<[u8]>>,
+    saves: Vec<DeferredMagicReferenceSave>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedEncodedSeqToken {
+    label: SelectedEncodedOwnedSource,
+    flags: i64,
+    serial: i64,
+    sender: DreamPid,
+    last_count: i64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedDistRetainedSources {
+    message: OwnedTerm,
+    token_label: Option<OwnedTerm>,
+    message_saves: Vec<DeferredMagicReferenceSave>,
+    token_saves: Vec<DeferredMagicReferenceSave>,
+    retirement_incident: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDistSendStage {
+    EncodingMessage {
+        session: SelectedOwnedEtfEncodeSession,
+        token: Option<OwnedSeqTraceToken>,
+    },
+    EncodingTokenLabel {
+        message: SelectedEncodedOwnedSource,
+        flags: i64,
+        serial: i64,
+        sender: DreamPid,
+        last_count: i64,
+        session: SelectedOwnedEtfEncodeSession,
+    },
+    Encoded {
+        message: SelectedEncodedOwnedSource,
+        token: Option<SelectedEncodedSeqToken>,
+    },
+    FrameSource {
+        peer: NodeName,
+        send: PreparedDistSend,
+        retained: SelectedDistRetainedSources,
+    },
+    Prepared {
+        peer: NodeName,
+        frame: PreparedDistFrame,
+        retained: SelectedDistRetainedSources,
+    },
+}
+
+/// One durable selected distribution FIFO head.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedDistSendHead {
+    from: DreamPid,
+    target: dreamvm_process::DistSendTarget,
+    stage: SelectedDistSendStage,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistSendHead {
+    fn new(send: DetachedOwnedDistSend) -> Self {
+        let DetachedOwnedDistSend {
+            target,
+            from,
+            payload,
+        } = send;
+        let (message, token) = payload.into_owned_parts();
+        Self {
+            from,
+            target,
+            stage: SelectedDistSendStage::EncodingMessage {
+                session: SelectedOwnedEtfEncodeSession::new(message),
+                token,
+            },
+        }
+    }
 }
 
 /// One scheduler's outbound distribution sends, claimed off its distribution
@@ -83,7 +188,10 @@ pub(crate) struct DetachedDistSend {
 /// the same split the multi-worker runtime makes when a sibling scheduler
 /// publishes its sends to the peer-pool owner.
 pub struct PendingDistSendBatch {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     sends: Vec<DetachedDistSend>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    sends: Vec<DetachedOwnedDistSend>,
     atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
 }
 
@@ -95,7 +203,10 @@ impl PendingDistSendBatch {
     /// a batch of dropped sends.
     pub fn take_from(scheduler: &mut Scheduler) -> Self {
         let atom_table = scheduler.arc_atom_table();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let sends = detach_dist_sends(scheduler.dist_outbox().take_sends());
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let sends = detach_owned_dist_sends(scheduler.dist_outbox().take_sends());
         Self { sends, atom_table }
     }
 
@@ -137,7 +248,10 @@ pub(crate) enum DetachedDistSpawnLinkOutcome {
 pub(crate) enum WorkerDistOp {
     Links(Vec<PendingDistLink>),
     Monitors(Vec<PendingDistMonitor>),
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Sends(Vec<DetachedDistSend>),
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Sends(Vec<DetachedOwnedDistSend>),
     Demonitors(Vec<PendingDistDemonitor>),
     Exits(Vec<PendingDistExit>),
     SpawnRequests(Vec<PendingDistSpawnRequest>),
@@ -169,6 +283,7 @@ pub(crate) fn detach_dist_spawn_links(
         .collect()
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn detach_dist_sends(
     pending: Vec<dreamvm_process::PendingDistSend>,
 ) -> Vec<DetachedDistSend> {
@@ -184,6 +299,23 @@ pub(crate) fn detach_dist_sends(
                 from,
                 msg,
                 trace_token,
+            }
+        })
+        .collect()
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn detach_owned_dist_sends(
+    pending: Vec<dreamvm_process::PendingOwnedDistSend>,
+) -> Vec<DetachedOwnedDistSend> {
+    pending
+        .into_iter()
+        .map(|send| {
+            let (target, from, payload) = send.into_parts();
+            DetachedOwnedDistSend {
+                target,
+                from,
+                payload,
             }
         })
         .collect()
@@ -744,7 +876,7 @@ fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Sche
         // `AtomIndex` wraps that identity rather than replacing it (ADR 0004),
         // so the name is readable without consulting the atom table the flush
         // uses to rebuild the wire form.
-        let peer = match &send.target {
+        let peer = match send.target() {
             DistSendTarget::Pid(pid) => pid.node_atom(),
             DistSendTarget::AliasRef { alias, .. } => alias.node_atom(),
             DistSendTarget::RegName { node: node_idx, .. } => node_idx.atom().clone(),
@@ -776,6 +908,7 @@ fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Sche
 /// scheduler threads does not retain a process heap. The distribution runtime
 /// uses this entry point to serialize every worker's outbound sends through
 /// its one peer-pool owner.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) async fn flush_dist_sends(
     node: &mut DreamNode,
     pending: Vec<DetachedDistSend>,
@@ -906,7 +1039,229 @@ pub(crate) async fn flush_dist_sends(
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "term-heap-kernel-migration")]
+const SELECTED_DIST_ETF_WORK_BUDGET: usize = 64;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedDistEtfEncodeFailure {
+    source: OwnedTerm,
+    error: dreamvm_distribution::DistError,
+}
+
+/// Drive one sole-source ETF conversion in bounded slices.
+///
+/// Every unfinished slice yields before the same FIFO head resumes. Cursor
+/// growth occurs only between semantic slices and retains the unchanged
+/// current source task. A terminal rejection returns the exact owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+async fn encode_selected_dist_source(
+    source: OwnedTerm,
+) -> Result<EtfTerm, SelectedDistEtfEncodeFailure> {
+    let mut session = SelectedOwnedEtfEncodeSession::new(source);
+    loop {
+        match session.resume(SELECTED_DIST_ETF_WORK_BUDGET) {
+            SelectedOwnedEtfEncodeProgress::Pending {
+                session: pending,
+                work_charged,
+            } => {
+                debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                session = pending;
+                tokio::task::yield_now().await;
+            }
+            SelectedOwnedEtfEncodeProgress::NeedCapacity {
+                session: mut pending,
+                work_charged,
+                required,
+            } => {
+                debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                if pending.reserve_work_capacity(required).is_err() {
+                    return Err(SelectedDistEtfEncodeFailure {
+                        source: pending.into_source(),
+                        error: dreamvm_distribution::DistError::OwnedTermProjection {
+                            reason: "selected distribution ETF cursor capacity rejected",
+                        },
+                    });
+                }
+                session = pending;
+                tokio::task::yield_now().await;
+            }
+            SelectedOwnedEtfEncodeProgress::Ready { term, work_charged } => {
+                debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                return Ok(term);
+            }
+            SelectedOwnedEtfEncodeProgress::Failed {
+                source,
+                error,
+                work_charged,
+            } => {
+                debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                return Err(SelectedDistEtfEncodeFailure {
+                    source,
+                    error: error.into(),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_dist_scalar(value: i64) -> Result<EtfTerm, ()> {
+    if (0..=255).contains(&value) {
+        return Ok(EtfTerm::SmallInteger(value as u8));
+    }
+    if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&value) {
+        return Ok(EtfTerm::Integer(value as i32));
+    }
+    let bytes = value.unsigned_abs().to_le_bytes();
+    let mut digits = Vec::new();
+    digits.try_reserve_exact(bytes.len()).map_err(|_| ())?;
+    digits.extend_from_slice(&bytes);
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    Ok(EtfTerm::BigInt(EtfBigInt {
+        sign: if value.is_negative() {
+            EtfSign::Negative
+        } else {
+            EtfSign::Positive
+        },
+        digits,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDistTokenEncodeFailure {
+    Owned {
+        source: OwnedTerm,
+        reason: &'static str,
+    },
+    EncodedLabel {
+        label: EtfTerm,
+        reason: &'static str,
+    },
+}
+
+/// Encode one selected wire token without publishing a partial control tuple.
+#[cfg(feature = "term-heap-kernel-migration")]
+async fn encode_selected_dist_token(
+    owner: &DreamPid,
+    token: OwnedSeqTraceToken,
+) -> Result<EtfTerm, SelectedDistTokenEncodeFailure> {
+    let mut fields = Vec::new();
+    if fields.try_reserve_exact(5).is_err() {
+        let (label, _, _, _, _) = token.into_wire_parts(owner.clone());
+        return Err(SelectedDistTokenEncodeFailure::Owned {
+            source: label,
+            reason: "selected distribution token storage rejected",
+        });
+    }
+    let (label, flags, serial, sender, last_count) = token.into_wire_parts(owner.clone());
+    let label = match encode_selected_dist_source(label).await {
+        Ok(label) => label,
+        Err(failure) => {
+            tracing::trace!(
+                target: "dreamvm_distribution::dist_send",
+                error = %failure.error,
+                "selected distribution token label rejected",
+            );
+            return Err(SelectedDistTokenEncodeFailure::Owned {
+                source: failure.source,
+                reason: "selected distribution token label rejected",
+            });
+        }
+    };
+    let Ok(flags) = selected_dist_scalar(flags) else {
+        return Err(SelectedDistTokenEncodeFailure::EncodedLabel {
+            label,
+            reason: "selected distribution token flags storage rejected",
+        });
+    };
+    let Ok(serial) = selected_dist_scalar(serial) else {
+        return Err(SelectedDistTokenEncodeFailure::EncodedLabel {
+            label,
+            reason: "selected distribution token serial storage rejected",
+        });
+    };
+    let Ok(last_count) = selected_dist_scalar(last_count) else {
+        return Err(SelectedDistTokenEncodeFailure::EncodedLabel {
+            label,
+            reason: "selected distribution token count storage rejected",
+        });
+    };
+    fields.push(flags);
+    fields.push(label);
+    fields.push(serial);
+    fields.push(EtfTerm::Pid(sender.to_erly()));
+    fields.push(last_count);
+    Ok(EtfTerm::Tuple(fields))
+}
+
+/// Send one selected owned batch in scheduler publication order.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) async fn flush_dist_sends(
+    node: &mut DreamNode,
+    pending: Vec<DetachedOwnedDistSend>,
+    _atom_table: &dreamvm_atom_table::AtomTable,
+) {
+    use dreamvm_process::DistSendTarget;
+    for send in pending {
+        let from = send.from;
+        let (message, trace_token) = send.payload.into_owned_parts();
+        let message = match encode_selected_dist_source(message).await {
+            Ok(message) => message,
+            Err(failure) => {
+                tracing::trace!(
+                    target: "dreamvm_distribution::dist_send",
+                    error = %failure.error,
+                    "selected distribution payload rejected",
+                );
+                drop((failure.source, trace_token));
+                continue;
+            }
+        };
+        let trace_token = match trace_token {
+            Some(token) => match encode_selected_dist_token(&from, token).await {
+                Ok(token) => Some(token),
+                Err(SelectedDistTokenEncodeFailure::Owned { source, reason }) => {
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        reason,
+                        "selected distribution trace token rejected",
+                    );
+                    drop((message, source));
+                    continue;
+                }
+                Err(SelectedDistTokenEncodeFailure::EncodedLabel { label, reason }) => {
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        reason,
+                        "selected distribution trace token rejected",
+                    );
+                    drop((message, label));
+                    continue;
+                }
+            },
+            None => None,
+        };
+        match send.target {
+            DistSendTarget::Pid(target) => {
+                let _ = node
+                    .send_preencoded_owned(&target, message, Some(&from), trace_token)
+                    .await;
+            }
+            DistSendTarget::AliasRef { alias, priority } => {
+                let _ = node
+                    .send_preencoded_alias_owned(alias, message, &from, priority, trace_token)
+                    .await;
+            }
+            DistSendTarget::RegName { .. } => {
+                unreachable!("the selected ReplyTarget cut does not admit registered names")
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod detached_send_tests {
     use dreamvm_process::{DistSendTarget, PendingDistSend, SeqTraceToken};
     use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term, VmIdentityDomain};

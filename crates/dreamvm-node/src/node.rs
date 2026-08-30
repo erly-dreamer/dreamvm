@@ -498,6 +498,15 @@ pub struct DreamNode {
     /// outbound-dialed peers; each [`PooledPeer`] records its [`PeerDirection`].
     /// `poll_all`, `broadcast`, and `nodes` all operate over this single map.
     pool: HashMap<NodeName, PooledPeer>,
+    /// Durable selected distribution-send ingress. The retained `IntoIter`
+    /// reuses the claimed batch allocation without a second queue allocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) selected_dist_send_ingress:
+        Option<std::vec::IntoIter<crate::driver::DetachedOwnedDistSend>>,
+    /// Sole selected send head, retained across bounded encoder and transport
+    /// drive calls. While present, no later distribution operation may pass it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) selected_dist_send_head: Option<crate::driver::SelectedDistSendHead>,
     /// The dialer used for outbound `connect`.
     ///
     /// A single `DistClient` carrying the local identity + EPMD address;
@@ -759,7 +768,75 @@ pub struct DreamNode {
     _identity_runtime_owner: Option<VmIdentityRuntimeOwner>,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedNodePreparedSendFailure {
+    NoConnection {
+        peer: NodeName,
+        send: erly_erldist::PreparedDistSend,
+    },
+    Frame(erly_erldist::PreparedDistSendFailure),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedNodePreparedCommitFailure<PublicationError> {
+    NoConnection {
+        peer: NodeName,
+        frame: erly_erldist::PreparedDistFrame,
+    },
+    Peer(dreamvm_distribution::SelectedPreparedSendCommitFailure<PublicationError>),
+}
+
 impl DreamNode {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn prepare_selected_dist_send(
+        &mut self,
+        peer: &NodeName,
+        send: erly_erldist::PreparedDistSend,
+    ) -> Result<erly_erldist::PreparedDistFrame, SelectedNodePreparedSendFailure> {
+        let Some(connection) = self.pool.get_mut(peer) else {
+            return Err(SelectedNodePreparedSendFailure::NoConnection {
+                peer: peer.clone(),
+                send,
+            });
+        };
+        if connection
+            .conn
+            .preflight_selected_preencoded_send()
+            .is_err()
+        {
+            return Err(SelectedNodePreparedSendFailure::NoConnection {
+                peer: peer.clone(),
+                send,
+            });
+        }
+        connection
+            .conn
+            .prepare_selected_preencoded_send(send)
+            .map_err(SelectedNodePreparedSendFailure::Frame)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn commit_selected_dist_send<PublicationError>(
+        &mut self,
+        peer: &NodeName,
+        frame: erly_erldist::PreparedDistFrame,
+        from: &DreamPid,
+        publish: impl FnOnce() -> Result<(), PublicationError>,
+    ) -> Result<(), SelectedNodePreparedCommitFailure<PublicationError>> {
+        let Some(connection) = self.pool.get_mut(peer) else {
+            return Err(SelectedNodePreparedCommitFailure::NoConnection {
+                peer: peer.clone(),
+                frame,
+            });
+        };
+        connection
+            .conn
+            .commit_selected_prepared_send(frame, Some(from), publish)
+            .map_err(SelectedNodePreparedCommitFailure::Peer)
+    }
+
     pub(crate) fn shares_atom_table(&self, atom_table: &Arc<AtomTable>) -> bool {
         Arc::ptr_eq(&self.atom_table, atom_table)
     }
@@ -875,6 +952,10 @@ impl DreamNode {
             epmd_addr,
             published: false,
             pool: HashMap::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_dist_send_ingress: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_dist_send_head: None,
             dialer,
             acceptor: None,
             net_ticktime: std::time::Duration::from_secs(60),
@@ -3834,6 +3915,38 @@ impl DreamNode {
             .map_err(Into::into)
     }
 
+    /// Publish one completely encoded selected payload to a remote process.
+    ///
+    /// The scheduler-facing driver finishes its bounded, source-retaining ETF
+    /// session before entering this transport seam. No partial tree or owning
+    /// DREAM value can reach the peer queue.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn send_preencoded_owned(
+        &mut self,
+        to: &DreamPid,
+        message: EtfTerm,
+        from: Option<&DreamPid>,
+        trace_token: Option<EtfTerm>,
+    ) -> Result<(), NodeCoordError> {
+        let peer_name = NodeName::parse(to.node_atom().as_str()).map_err(|error| {
+            NodeCoordError::InvalidNodeName {
+                name: to.node_atom().as_str().to_owned(),
+                reason: error.to_string(),
+            }
+        })?;
+        let peer = self
+            .pool
+            .get_mut(&peer_name)
+            .ok_or_else(|| NodeCoordError::NoConnection {
+                peer: peer_name.clone(),
+            })?;
+        peer.conn
+            .send_preencoded_term(&to.to_erly(), message, from, trace_token)
+            .await
+            .map_err(Into::into)
+    }
+
     // -----------------------------------------------------------------------
     // Broadcast fan-out over the peer pool
     // -----------------------------------------------------------------------
@@ -3967,6 +4080,35 @@ impl DreamNode {
             })?;
         peer.conn
             .send_alias(alias.to_erly(), msg, from, priority, trace_token)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Publish one completely encoded selected payload to a remote alias.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn send_preencoded_alias_owned(
+        &mut self,
+        alias: DreamRef,
+        message: EtfTerm,
+        from: &DreamPid,
+        priority: bool,
+        trace_token: Option<EtfTerm>,
+    ) -> Result<bool, NodeCoordError> {
+        let peer_name = NodeName::parse(alias.node_atom().as_str()).map_err(|error| {
+            NodeCoordError::InvalidNodeName {
+                name: alias.node_atom().as_str().to_owned(),
+                reason: error.to_string(),
+            }
+        })?;
+        let peer = self
+            .pool
+            .get_mut(&peer_name)
+            .ok_or_else(|| NodeCoordError::NoConnection {
+                peer: peer_name.clone(),
+            })?;
+        peer.conn
+            .send_preencoded_alias(alias.to_erly(), message, from, priority, trace_token)
             .await
             .map_err(Into::into)
     }
