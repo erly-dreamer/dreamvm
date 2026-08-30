@@ -12,7 +12,7 @@ use std::sync::Arc;
 use dreamvm_code_server::ActivatedExecutionModule;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_interp::{
-    ModuleInfoMaterializationRequest, OperandMaterializationRequest,
+    ListDeconstructionRequest, ModuleInfoMaterializationRequest, OperandMaterializationRequest,
     PutRecordMaterializationRequest, ResidentReceiveRemovalRequest, ResidentStatelessBifRequest,
     SelectValMaterializationRequest, SelectedCallTraceEmissionRequest, SelectedSendRequest,
     SelectedTracePatternSourceRequest,
@@ -37,6 +37,7 @@ pub(crate) enum OnLoadCoordinatorDestination {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PendingResidentMaterialization {
     Operand(OperandMaterializationRequest),
+    ListDeconstruction(ListDeconstructionRequest),
     SelectVal(SelectValMaterializationRequest),
     PutRecord(PutRecordMaterializationRequest),
     ModuleInfo(ModuleInfoMaterializationRequest),

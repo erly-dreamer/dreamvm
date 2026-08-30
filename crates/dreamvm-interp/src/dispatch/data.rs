@@ -129,6 +129,7 @@ pub(crate) fn get_tuple_element<P: SchedulingPolicy>(
 /// get_hd {src, dst} -- extract the head of a cons cell.
 ///
 /// OTP source: erts/emulator/beam/emu/instrs.tab get_hd/2.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_hd<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -157,6 +158,7 @@ pub(crate) fn get_hd<P: SchedulingPolicy>(
 ///
 /// OTP source: erts/emulator/beam/emu/instrs.tab get_tl/2.
 /// Semantics: `$Tl = CDR(list_val($Src));`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_tl<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -184,6 +186,7 @@ pub(crate) fn get_tl<P: SchedulingPolicy>(
 ///
 /// OTP source: erts/emulator/beam/emu/instrs.tab get_list/3.
 /// Semantics: `$Hd = CAR(list_val($Src)); $Tl = CDR(list_val($Src));`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_list<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,

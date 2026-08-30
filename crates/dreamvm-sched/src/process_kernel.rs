@@ -11346,6 +11346,123 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Install and project one activated cons under the complete root scope.
+    ///
+    /// Every destination and the continuation IP were prevalidated before the
+    /// request left the interpreter. The scheduler installs the sole activated
+    /// root, projects both children into unpublished local slots, then consumes
+    /// the prepared target in an infallible register/IP commit. Root-inventory
+    /// refusal retains the exact request for a later service slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_list_deconstruction(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_interp::ListDeconstructionRequest,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::ListDeconstructionRequest,
+        dreamvm_interp::ListDeconstructionFailure,
+    > {
+        use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as PreparationFailure;
+        use dreamvm_interp::ListDeconstructionFailure;
+
+        let transaction = (|| {
+            let target = task.interp.prepare_list_deconstruction_target(&request)?;
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let built = self
+                .with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let literals = request.prepare_literal_batch(term_lease).map_err(
+                            |rejection| match rejection {
+                                dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
+                                    ListDeconstructionFailure::RootInventory
+                                }
+                                _ => ListDeconstructionFailure::ActivatedLiteralUnavailable,
+                            },
+                        )?;
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
+                            term_lease,
+                            literals,
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(PreparationFailure::Inventory(_))
+                            | Err(PreparationFailure::RootScratchAllocationFailure) => {
+                                return Err(ListDeconstructionFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::Literal(_)) => {
+                                return Err(
+                                    ListDeconstructionFailure::ActivatedLiteralUnavailable,
+                                );
+                            }
+                            Err(PreparationFailure::TermDomain(_)) => {
+                                return Err(ListDeconstructionFailure::HeapInstall);
+                            }
+                        };
+                        let retained_zero_roots = retained_zero_roots.expect(
+                            "a prepared list projection admitted its root inventory",
+                        );
+                        let commit = prepared
+                            .install()
+                            .map_err(|_| ListDeconstructionFailure::HeapInstall)?;
+                        let (built, _report, _retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        Ok::<_, ListDeconstructionFailure>(built)
+                    },
+                )
+                .map_err(|_| ListDeconstructionFailure::RootInventory)??;
+            let mut values = built.into_values();
+            let built = values
+                .next()
+                .expect("one activated list projection installs one exact root");
+            assert!(
+                values.next().is_none(),
+                "one activated list projection installs no extra root"
+            );
+            let mut tail = heap_scope.nil();
+            let mut head = heap_scope.nil();
+            built.publish_into(&mut tail);
+            let projection = heap_scope
+                .project_list_cell_into(&mut tail, &mut head)
+                .expect("the exact installed activated cons remains projectable");
+            assert_eq!(
+                projection,
+                dreamvm_term::RegionSetResidentListCell::Cons,
+                "the exact installed activated cons retains its qualified shape"
+            );
+            Ok::<_, ListDeconstructionFailure>((target, head, tail))
+        })();
+
+        match transaction {
+            Ok((target, head, tail)) => {
+                drop(request);
+                task.interp.finish_list_deconstruction(target, head, tail);
+                RunningResidentMaterialization::Installed
+            }
+            Err(ListDeconstructionFailure::RootInventory) => {
+                RunningResidentMaterialization::Retry(request)
+            }
+            Err(failure) => match task.interp.abort_list_deconstruction(request) {
+                Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
+            },
+        }
+    }
+
     /// Install and compare one exact resident `select_val` cohort.
     ///
     /// Qualification has already retained the activated execution generation.

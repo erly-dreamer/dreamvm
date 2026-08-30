@@ -1781,6 +1781,14 @@ trait CurrentProcessHeapBackend {
         &self,
         atom: &AtomIndex,
     ) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError>;
+    fn project_list_cell_into(
+        &mut self,
+        source_slot: &mut ExecutionWord,
+        head_slot: &mut ExecutionWord,
+    ) -> Result<
+        dreamvm_term::RegionSetResidentListCell,
+        dreamvm_term::RegionSetTermProjectionRejection,
+    >;
     fn observation(&self) -> ProcessHeapObservation;
     fn set_max_minor_gcs(&mut self, value: u16);
     fn set_min_bin_vheap_size(&mut self, value: usize);
@@ -1839,6 +1847,17 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         atom: &AtomIndex,
     ) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError> {
         self.atom(atom)
+    }
+
+    fn project_list_cell_into(
+        &mut self,
+        source_slot: &mut ExecutionWord,
+        head_slot: &mut ExecutionWord,
+    ) -> Result<
+        dreamvm_term::RegionSetResidentListCell,
+        dreamvm_term::RegionSetTermProjectionRejection,
+    > {
+        self.project_list_cell_into(source_slot, head_slot)
     }
 
     fn observation(&self) -> ProcessHeapObservation {
@@ -1992,6 +2011,25 @@ impl<'scope> ProcessTermContext<'scope> {
         atom: &AtomIndex,
     ) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError> {
         self.heap.borrow().atom_word(atom)
+    }
+
+    /// Project one resident cons into caller-owned unpublished slots.
+    ///
+    /// The exact process owner classifies and copies both children before
+    /// either caller slot changes. The operation performs no allocation and
+    /// no child word escapes a heap-owner borrow.
+    #[doc(hidden)]
+    pub fn project_list_cell_into(
+        &self,
+        source_slot: &mut ExecutionWord,
+        head_slot: &mut ExecutionWord,
+    ) -> Result<
+        dreamvm_term::RegionSetResidentListCell,
+        dreamvm_term::RegionSetTermProjectionRejection,
+    > {
+        self.heap
+            .borrow_mut()
+            .project_list_cell_into(source_slot, head_slot)
     }
 
     fn observation(&self) -> ProcessHeapObservation {

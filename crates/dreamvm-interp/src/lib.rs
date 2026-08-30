@@ -3015,6 +3015,26 @@ pub enum InterpError {
     #[error("operand materialization failed: {0}")]
     OperandMaterializationFailed(#[source] OperandMaterializationFailure),
 
+    /// One activated cons must be projected under scheduler root authority.
+    ///
+    /// The instruction has reserved every destination but has not written a
+    /// register or advanced its instruction pointer. The request retains the
+    /// exact activated owner and can be retried without replaying a committed
+    /// opcode effect.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("activated list deconstruction requires resident settlement")]
+    ListDeconstructionRequested {
+        /// Move-only exact-owner projection request.
+        request: ListDeconstructionRequest,
+    },
+
+    /// The activated list projection could not preserve its atomic terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("list deconstruction failed: {0}")]
+    ListDeconstructionFailed(#[source] ListDeconstructionFailure),
+
     /// The exact message selected by `loop_rec` must complete its trace-first
     /// removal under the scheduler's complete running root inventory.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -3534,6 +3554,13 @@ pub enum InterpError {
 impl From<OperandMaterializationFailure> for InterpError {
     fn from(failure: OperandMaterializationFailure) -> Self {
         Self::OperandMaterializationFailed(failure)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<ListDeconstructionFailure> for InterpError {
+    fn from(failure: ListDeconstructionFailure) -> Self {
+        Self::ListDeconstructionFailed(failure)
     }
 }
 
@@ -4295,6 +4322,34 @@ pub enum OperandMaterializationFailure {
     /// The prepared module-literal transaction could not commit.
     #[error("operand module-literal install failed")]
     HeapInstall,
+}
+
+/// Failure to preserve one exact selected list-deconstruction terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug, Error)]
+pub enum ListDeconstructionFailure {
+    /// The request no longer names the same instruction and execution owner.
+    #[error("stale list-deconstruction request")]
+    StaleRequest,
+    /// One destination could not be reserved before inspecting the source.
+    #[error("list-deconstruction destination reservation failed")]
+    DestinationReservation,
+    /// The literal does not belong to the retained activated execution owner.
+    #[error("list-deconstruction literal has a foreign activated locus")]
+    ForeignLocus,
+    /// The owner-qualified literal could not be selected for installation.
+    #[error("list-deconstruction activated literal is unavailable")]
+    ActivatedLiteralUnavailable,
+    /// The complete scheduler root inventory could not be admitted.
+    #[error("list-deconstruction root inventory admission failed")]
+    RootInventory,
+    /// The prepared module-literal transaction could not commit.
+    #[error("list-deconstruction module-literal install failed")]
+    HeapInstall,
+    /// The committed literal did not project as the qualified cons cell.
+    #[error("list-deconstruction projection failed")]
+    Projection,
 }
 
 /// Failure to preserve one exact selected receive candidate transaction.
@@ -6792,6 +6847,82 @@ struct ResidentReceiveCandidateHolder {
 enum ResidentOperandDestination {
     X { index: usize, required_len: usize },
     Y { physical_index: usize },
+}
+
+/// Exact register publication shape for one selected cons projection.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListDeconstructionDestination {
+    Head {
+        register: Register,
+        prepared: ResidentOperandDestination,
+    },
+    Tail {
+        register: Register,
+        prepared: ResidentOperandDestination,
+    },
+    HeadTail {
+        head_register: Register,
+        head_prepared: ResidentOperandDestination,
+        tail_register: Register,
+        tail_prepared: ResidentOperandDestination,
+    },
+}
+
+/// Move-only request for one activated-literal cons projection.
+///
+/// Destination capacity and the post-instruction IP are complete before this
+/// value exists. The scheduler installs the exact activated root under the
+/// complete running inventory, projects both children into unpublished local
+/// slots, then consumes a validated target in one infallible register/IP tail.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a list-deconstruction request must settle or terminate the resident"]
+pub struct ListDeconstructionRequest {
+    resume_ip: usize,
+    continuation_ip: usize,
+    owner: ExecutionModuleDispatchBorrow,
+    value: ModuleValue,
+    destination: ListDeconstructionDestination,
+    _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for ListDeconstructionRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ListDeconstructionRequest")
+            .field("resume_ip", &self.resume_ip)
+            .field("continuation_ip", &self.continuation_ip)
+            .field("module", &self.owner.module().module_name())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ListDeconstructionRequest {
+    /// Prepare the sole exact activated root under the withdrawn run lease.
+    #[must_use]
+    pub fn prepare_literal_batch(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
+        let coordinates = [ResidentActivatedOperandCoordinate {
+            owner: ResidentActivatedOperandOwner::Execution,
+            value: self.value,
+        }];
+        prepare_resident_module_literal_batch(&self.owner, None, &coordinates, lease)
+    }
+}
+
+/// Validated allocation-free commit credit for one list projection.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared list projection must publish exactly once"]
+pub struct PreparedListDeconstructionTarget {
+    continuation_ip: usize,
+    destination: ListDeconstructionDestination,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 /// Allocation-free postcommit coordinate for the reserved operand holder.
@@ -9371,6 +9502,15 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
             }
             suspended()
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::ListDeconstructionRequested { request } => {
+            if process.abort_list_deconstruction(request).is_err() {
+                panic!("inline list-deconstruction request rejected its exact abort")
+            }
+            suspended()
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::ListDeconstructionFailed(_) => suspended(),
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::SelectValMaterializationRequested { request } => {
             if process.abort_resident_select_val(request).is_err() {
@@ -15645,6 +15785,179 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepared_operand_destination_matches(
+        &self,
+        register: Register,
+        prepared: ResidentOperandDestination,
+    ) -> bool {
+        match (register, prepared) {
+            (
+                Register::X(register),
+                ResidentOperandDestination::X {
+                    index,
+                    required_len,
+                },
+            ) => {
+                usize::from(register) == index
+                    && required_len == index + 1
+                    && required_len <= self.x_regs.capacity()
+            }
+            (Register::Y(register), ResidentOperandDestination::Y { physical_index }) => {
+                let logical = usize::from(register);
+                logical < self.y_top && physical_index == self.y_top - 1 - logical
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn reserve_list_deconstruction_destination(
+        &mut self,
+        head: Option<Register>,
+        tail: Option<Register>,
+    ) -> Result<ListDeconstructionDestination, InterpError> {
+        match (head, tail) {
+            (Some(register), None) => Ok(ListDeconstructionDestination::Head {
+                register,
+                prepared: self.reserve_operand_destination(register)?,
+            }),
+            (None, Some(register)) => Ok(ListDeconstructionDestination::Tail {
+                register,
+                prepared: self.reserve_operand_destination(register)?,
+            }),
+            (Some(head_register), Some(tail_register)) => {
+                let head_prepared = self.reserve_operand_destination(head_register)?;
+                let tail_prepared = self.reserve_operand_destination(tail_register)?;
+                Ok(ListDeconstructionDestination::HeadTail {
+                    head_register,
+                    head_prepared,
+                    tail_register,
+                    tail_prepared,
+                })
+            }
+            (None, None) => Err(ListDeconstructionFailure::DestinationReservation.into()),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_list_deconstruction(
+        &mut self,
+        target: PreparedListDeconstructionTarget,
+        head: ProcessWord,
+        tail: ProcessWord,
+    ) {
+        match target.destination {
+            ListDeconstructionDestination::Head { prepared, .. } => {
+                *self.prepared_operand_destination_slot(prepared) = head;
+            }
+            ListDeconstructionDestination::Tail { prepared, .. } => {
+                *self.prepared_operand_destination_slot(prepared) = tail;
+            }
+            ListDeconstructionDestination::HeadTail {
+                head_prepared,
+                tail_prepared,
+                ..
+            } => {
+                *self.prepared_operand_destination_slot(head_prepared) = head;
+                *self.prepared_operand_destination_slot(tail_prepared) = tail;
+            }
+        }
+        self.ip = target.continuation_ip;
+    }
+
+    /// Execute one selected `get_hd`, `get_tl`, or `get_list` source.
+    ///
+    /// Resident sources project under the sole live process term context.
+    /// Activated conses return a rootless scheduler request after every
+    /// destination has been reserved. A mismatch constructs its resident
+    /// `badmatch` request only after the lexical source borrow has ended.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_list_deconstruction(
+        &mut self,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        owner: ExecutionModuleDispatchBorrow,
+        source: &Operand,
+        head: Option<Register>,
+        tail: Option<Register>,
+    ) -> Result<(), InterpError> {
+        let destination = self.reserve_list_deconstruction_destination(head, tail)?;
+        let continuation_ip = self
+            .ip
+            .checked_add(1)
+            .ok_or(ListDeconstructionFailure::DestinationReservation)?;
+        match source {
+            Operand::Literal(value) => {
+                let selected = owner
+                    .activated_module()
+                    .operand(value)
+                    .map_err(|_| ListDeconstructionFailure::ForeignLocus)?;
+                let is_cons = selected
+                    .with_term_ref(|term| {
+                        term.with_cons(|_, _| ())
+                            .map(|projection| projection.is_some())
+                    })
+                    .map_err(|_| ListDeconstructionFailure::ForeignLocus)?
+                    .map_err(|_| InterpError::MalformedLexicalOperand)?;
+                if !is_cons {
+                    return Err(self
+                        .request_tagged_operand_error_materialization(source, owner, "badmatch")
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                }
+                Err(InterpError::ListDeconstructionRequested {
+                    request: ListDeconstructionRequest {
+                        resume_ip: self.ip,
+                        continuation_ip,
+                        owner,
+                        value: **value,
+                        destination,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                })
+            }
+            Operand::Register(register) => {
+                let mut source_slot = match *register {
+                    Register::X(index) => {
+                        let index = usize::from(index);
+                        if let Some(source) = self.x_regs.get(index) {
+                            *source
+                        } else if index < X_REG_COUNT {
+                            self.nil_word
+                        } else {
+                            return Err(InterpError::RegisterOutOfBounds { reg: *register });
+                        }
+                    }
+                    Register::Y(index) => {
+                        let index = usize::from(index);
+                        if index >= self.y_top {
+                            return Err(InterpError::RegisterOutOfBounds { reg: *register });
+                        }
+                        self.y_stack[self.y_top - 1 - index]
+                    }
+                };
+                let mut head_slot = self.nil_word;
+                let projected = terms
+                    .project_list_cell_into(&mut source_slot, &mut head_slot)
+                    .map_err(|_| InterpError::MalformedLexicalOperand)?;
+                if projected != dreamvm_term::RegionSetResidentListCell::Cons {
+                    return Err(self
+                        .request_tagged_operand_error_materialization(source, owner, "badmatch")
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                }
+                self.commit_list_deconstruction(
+                    PreparedListDeconstructionTarget {
+                        continuation_ip,
+                        destination,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                    head_slot,
+                    source_slot,
+                );
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[allow(clippy::too_many_arguments)]
     fn reserve_resident_stateless_bif(
         &mut self,
@@ -19066,6 +19379,70 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder,
             _thread_bound: core::marker::PhantomData,
         }
+    }
+
+    /// Validate one activated list projection before its heap transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_list_deconstruction_target(
+        &self,
+        request: &ListDeconstructionRequest,
+    ) -> Result<PreparedListDeconstructionTarget, ListDeconstructionFailure> {
+        let same_owner = self
+            .dispatch_module
+            .as_ref()
+            .is_some_and(|owner| request.owner.same_owner(owner));
+        let destinations_valid = match request.destination {
+            ListDeconstructionDestination::Head { register, prepared }
+            | ListDeconstructionDestination::Tail { register, prepared } => {
+                self.prepared_operand_destination_matches(register, prepared)
+            }
+            ListDeconstructionDestination::HeadTail {
+                head_register,
+                head_prepared,
+                tail_register,
+                tail_prepared,
+            } => {
+                self.prepared_operand_destination_matches(head_register, head_prepared)
+                    && self.prepared_operand_destination_matches(tail_register, tail_prepared)
+            }
+        };
+        if self.ip != request.resume_ip
+            || request.continuation_ip != request.resume_ip.checked_add(1).unwrap_or(usize::MAX)
+            || !same_owner
+            || !destinations_valid
+        {
+            return Err(ListDeconstructionFailure::StaleRequest);
+        }
+        Ok(PreparedListDeconstructionTarget {
+            continuation_ip: request.continuation_ip,
+            destination: request.destination,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Retire one exact unpublished list projection after a precommit failure.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn abort_list_deconstruction(
+        &self,
+        request: ListDeconstructionRequest,
+    ) -> Result<(), ListDeconstructionFailure> {
+        self.prepare_list_deconstruction_target(&request)?;
+        drop(request);
+        Ok(())
+    }
+
+    /// Commit one already installed and projected cons without a failure edge.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_list_deconstruction(
+        &mut self,
+        target: PreparedListDeconstructionTarget,
+        head: ProcessWord,
+        tail: ProcessWord,
+    ) {
+        self.commit_list_deconstruction(target, head, tail);
     }
 
     /// Lend the exact task-private receive candidate and matched register word.
@@ -44848,6 +45225,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|context| context.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let owner = self.cur_module.owner().dispatch_borrow();
+            self.process
+                .selected_list_deconstruction(terms, owner, src, Some(*dst), None)?;
+            return Ok(DispatchStep::Continue);
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::data::get_hd(self.process, &self.cur_module, src, *dst)?;
         Ok(DispatchStep::Continue)
     }
@@ -44864,6 +45254,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|context| context.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let owner = self.cur_module.owner().dispatch_borrow();
+            self.process
+                .selected_list_deconstruction(terms, owner, src, None, Some(*dst))?;
+            return Ok(DispatchStep::Continue);
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::data::get_tl(self.process, &self.cur_module, src, *dst)?;
         Ok(DispatchStep::Continue)
     }
@@ -44881,6 +45284,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|context| context.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let owner = self.cur_module.owner().dispatch_borrow();
+            self.process
+                .selected_list_deconstruction(terms, owner, src, Some(*hd), Some(*tl))?;
+            return Ok(DispatchStep::Continue);
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::data::get_list(self.process, &self.cur_module, src, *hd, *tl)?;
         Ok(DispatchStep::Continue)
     }
