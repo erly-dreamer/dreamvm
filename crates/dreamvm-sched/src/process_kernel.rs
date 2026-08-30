@@ -30883,6 +30883,17 @@ impl ProcessKernel {
         self.install_selected_socket_deferred_builder(pid, Box::new(builder))
     }
 
+    /// Install one bounded classic inet port-data delivery while retaining its
+    /// typed scheduler source through destination admission.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_selected_socket_port_data_delivery(
+        &mut self,
+        pid: &DreamPid,
+        builder: dreamvm_resources::socket_delivery::SelectedDeferredSocketPortDataBuilder,
+    ) -> SelectedSocketDataAdmission {
+        self.install_selected_socket_deferred_builder(pid, Box::new(builder))
+    }
+
     /// Install one bounded framed binary delivery under the exact retained
     /// socket placeholder authority.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]

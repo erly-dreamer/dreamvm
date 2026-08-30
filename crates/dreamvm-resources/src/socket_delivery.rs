@@ -1594,6 +1594,174 @@ impl DeferredMessageBuilder for SelectedDeferredSocketPassiveBuilder {
     }
 }
 
+/// Selected bounded builder for one classic inet port-data delivery.
+///
+/// TCP and Unix streams carry their frame bytes directly. UDP and Unix
+/// datagrams prepend the driver's encoded peer bytes before entering this
+/// builder. The complete byte vector remains owned here while list or header
+/// prefixes are built in bounded reverse slices under the destination's root
+/// inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDeferredSocketPortDataBuilder {
+    data: Vec<u8>,
+    list: bool,
+    header: u32,
+    socket: ResourceRef,
+    kind: SocketKind,
+    emit_passive: bool,
+    next_prefix: usize,
+    started: bool,
+    current: ExecutionWord,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDeferredSocketPortDataBuilder {
+    /// Copy one typed port-data source while its scheduler FIFO head remains.
+    pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
+        let SocketMessage::PortData {
+            data: source,
+            list,
+            header,
+        } = &delivery.message
+        else {
+            return Err(());
+        };
+        let mut data = Vec::new();
+        data.try_reserve_exact(source.len()).map_err(|_| ())?;
+        data.extend_from_slice(source);
+        let next_prefix = if *list || (*header as usize) > data.len() {
+            data.len()
+        } else {
+            *header as usize
+        };
+        Ok(Self {
+            data,
+            list: *list,
+            header: *header,
+            socket: delivery.socket.clone(),
+            kind: delivery.kind,
+            emit_passive: delivery.emit_passive,
+            next_prefix,
+            started: false,
+            current: dreamvm_term::execution_word_proof().nil(),
+        })
+    }
+
+    fn prepare_slice(&self) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        let count = self.next_prefix.min(SOCKET_CHARLIST_CELLS_PER_SLICE);
+        let start = self.next_prefix - count;
+        let complete = start == 0;
+        let mut prefix = Vec::new();
+        prefix
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        prefix.extend_from_slice(&self.data[start..self.next_prefix]);
+        let tail = if !self.started && !self.list && (self.header as usize) <= self.data.len() {
+            let mut tail = Vec::new();
+            tail.try_reserve_exact(self.data.len() - self.next_prefix)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            tail.extend_from_slice(&self.data[self.next_prefix..]);
+            Some(tail)
+        } else {
+            None
+        };
+        let started = self.started;
+        let socket = self.socket.clone();
+        let kind = self.kind;
+        let emit_passive = self.emit_passive;
+        let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+            let mut payload = if started {
+                builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?
+            } else if let Some(tail) = tail {
+                builder.binary(OwnedBinaryBytes::from_vec(tail))?
+            } else {
+                builder.nil()?
+            };
+            for byte in prefix.iter().rev().copied() {
+                let byte = builder.small(i64::from(byte))?;
+                payload = builder.cons(byte, payload)?;
+            }
+            if !complete {
+                return builder.select_result(payload);
+            }
+            let data_tag = erly_symbols::Atom::from_utf8(b"data")
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let data_tag = builder.atom(data_tag)?;
+            let socket = builder.resource(socket)?;
+            let data = builder.tuple(&[data_tag, payload])?;
+            let port_data = builder.tuple(&[socket, data])?;
+            let messages = if emit_passive {
+                let passive_tag = erly_symbols::Atom::from_utf8(
+                    match kind {
+                        SocketKind::Tcp => "tcp_passive",
+                        SocketKind::Ssl => "ssl_passive",
+                        SocketKind::Udp => "udp_passive",
+                        SocketKind::Sctp => "sctp_passive",
+                    }
+                    .as_bytes(),
+                )
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let passive_tag = builder.atom(passive_tag)?;
+                let passive = builder.tuple(&[passive_tag, socket])?;
+                builder.tuple(&[port_data, passive])?
+            } else {
+                builder.tuple(&[port_data])?
+            };
+            builder.select_result(messages)
+        })?;
+        let mut local_roots = Vec::new();
+        local_roots
+            .try_reserve_exact(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        local_roots.push(0);
+        Ok(PreparedDeferredMessageBuild::new(
+            plan,
+            local_roots.into_boxed_slice(),
+            count as u32,
+            if complete {
+                DeferredMessageBuildDisposition::Complete {
+                    message_count: 1 + usize::from(emit_passive),
+                }
+            } else {
+                DeferredMessageBuildDisposition::Yielded
+            },
+        ))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl DeferredMessageBuilder for SelectedDeferredSocketPortDataBuilder {
+    fn prepare_selected(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        self.prepare_slice()
+    }
+
+    fn selected_partial_root_mut(&mut self) -> Option<&mut ExecutionWord> {
+        Some(&mut self.current)
+    }
+
+    fn commit_selected_yield(&mut self) {
+        self.next_prefix = self
+            .next_prefix
+            .saturating_sub(SOCKET_CHARLIST_CELLS_PER_SLICE);
+        self.started = true;
+    }
+
+    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
+        Box::new(std::iter::once(&mut self.current))
+    }
+
+    fn term_root_count(&self) -> usize {
+        1
+    }
+}
+
 /// Selected bounded builder for one active framed BINARY-mode delivery.
 ///
 /// The first slice establishes the binary or nil tail, then builds at most one
