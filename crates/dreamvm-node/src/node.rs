@@ -507,6 +507,15 @@ pub struct DreamNode {
     /// drive calls. While present, no later distribution operation may pass it.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) selected_dist_send_head: Option<crate::driver::SelectedDistSendHead>,
+    /// Durable selected distributed-spawn ingress. The retained iterator owns
+    /// the claimed scheduler batch until every request reaches the wire or its
+    /// requester receives the terminal local reply.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) selected_dist_spawn_ingress: Option<crate::driver::SelectedDistSpawnIngress>,
+    /// Sole selected distributed-spawn head retained across bounded ETF and
+    /// adapter drive calls.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) selected_dist_spawn_head: Option<crate::driver::SelectedDistSpawnHead>,
     /// The dialer used for outbound `connect`.
     ///
     /// A single `DistClient` carrying the local identity + EPMD address;
@@ -778,6 +787,15 @@ pub(crate) enum SelectedNodePreparedSendFailure {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedNodePreparedSpawnRequestFailure {
+    NoConnection {
+        peer: NodeName,
+        request: erly_erldist::PreparedDistSpawnRequest,
+    },
+    Frame(erly_erldist::PreparedDistSpawnRequestFailure),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum SelectedNodePreparedCommitFailure<PublicationError> {
     NoConnection {
         peer: NodeName,
@@ -801,6 +819,33 @@ impl DreamNode {
         connection
             .conn
             .selected_preencoded_send_term_budget(from, target, traced)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn selected_dist_spawn_request_term_budget(
+        &self,
+        peer: &NodeName,
+        request_id: &erly_symbols::Ref,
+        from: &erly_symbols::Pid,
+        group_leader: &erly_symbols::Pid,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> Result<usize, erly_erldist::PreparedDistSpawnRequestFailureKind> {
+        let Some(connection) = self.pool.get(peer) else {
+            return Err(erly_erldist::PreparedDistSpawnRequestFailureKind::ConnectionClosed);
+        };
+        connection
+            .conn
+            .selected_preencoded_spawn_request_term_budget(
+                request_id,
+                from,
+                group_leader,
+                module,
+                function,
+                arity,
+            )
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -830,6 +875,35 @@ impl DreamNode {
             .conn
             .prepare_selected_preencoded_send(send)
             .map_err(SelectedNodePreparedSendFailure::Frame)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn prepare_selected_dist_spawn_request(
+        &mut self,
+        peer: &NodeName,
+        request: erly_erldist::PreparedDistSpawnRequest,
+    ) -> Result<erly_erldist::PreparedDistFrame, SelectedNodePreparedSpawnRequestFailure> {
+        let Some(connection) = self.pool.get_mut(peer) else {
+            return Err(SelectedNodePreparedSpawnRequestFailure::NoConnection {
+                peer: peer.clone(),
+                request,
+            });
+        };
+        if connection
+            .conn
+            .preflight_selected_preencoded_send()
+            .is_err()
+        {
+            return Err(SelectedNodePreparedSpawnRequestFailure::NoConnection {
+                peer: peer.clone(),
+                request,
+            });
+        }
+        connection
+            .conn
+            .prepare_selected_preencoded_spawn_request(request)
+            .map_err(SelectedNodePreparedSpawnRequestFailure::Frame)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -979,6 +1053,10 @@ impl DreamNode {
             selected_dist_send_ingress: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_dist_send_head: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_dist_spawn_ingress: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_dist_spawn_head: None,
             dialer,
             acceptor: None,
             net_ticktime: std::time::Duration::from_secs(60),

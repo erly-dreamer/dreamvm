@@ -9389,18 +9389,257 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task.interp.complete_direct_yielding_tail_return();
                 }
                 task.interp.retire_resident_yielding_bif();
-                Ok(RunningYieldingSlice::Complete)
+                let dist_spawn = task
+                    .pending_selected_dist_spawn
+                    .take()
+                    .map(dreamvm_process::SelectedDistSpawnTicket::take_outcome);
+                Ok(RunningYieldingSlice::Complete { dist_spawn })
             }
             (Err(error), dreamvm_error::YieldingResumeTerminal::Active)
             | (Err(error), dreamvm_error::YieldingResumeTerminal::Failed) => {
                 task.interp.retire_resident_yielding_bif();
+                drop(task.pending_selected_dist_spawn.take());
                 Err(error)
             }
             _ => {
                 task.interp.retire_resident_yielding_bif();
+                drop(task.pending_selected_dist_spawn.take());
                 Err(dreamvm_error::YieldingResumeFailure::BackendInvariant)
             }
         }
+    }
+
+    /// Atomically install one completed selected distributed-spawn request.
+    ///
+    /// Both the daemon FIFO seat and the exact requester's reply-state map seat
+    /// are reserved while the current resident remains withdrawn. Only after
+    /// both reservations succeed are the detached argument, option, reply-tag,
+    /// and monitor-tag roles split from their source-conserving holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_selected_dist_spawn(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        pending: crate::task::PendingResidentDistSpawn,
+    ) -> RunningResidentMaterialization<
+        crate::task::PendingResidentDistSpawn,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+
+        let publication = pending.into_inner();
+        if let Some(local_error) = publication.ready.local_error.clone() {
+            let mut output = Vec::new();
+            if output.try_reserve_exact(1).is_err() || output.capacity() != 1 {
+                return RunningResidentMaterialization::Retry(
+                    crate::task::PendingResidentDistSpawn::new(publication),
+                );
+            }
+            output.push(heap_scope.non_value());
+            let mut output = output.into_boxed_slice();
+            let mut owned = Vec::new();
+            if owned.try_reserve_exact(1).is_err() || owned.capacity() != 1 {
+                return RunningResidentMaterialization::Retry(
+                    crate::task::PendingResidentDistSpawn::new(publication),
+                );
+            }
+            let request_ref = publication.request_ref.clone();
+            let plan = match dreamvm_term::PreparedTermBuildPlan::build(1, move |builder, roots| {
+                let reply_tag = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let request_ref = builder.reference(request_ref)?;
+                let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                let reason = builder.atom(local_error)?;
+                let reply = builder.tuple(&[reply_tag, request_ref, error, reason])?;
+                builder.select_result(reply)
+            }) {
+                Ok(plan) => plan,
+                Err(_) => {
+                    return RunningResidentMaterialization::Retry(
+                        crate::task::PendingResidentDistSpawn::new(publication),
+                    );
+                }
+            };
+            let reservation = match self.process_mut().inbox.reserve_message_insertion(
+                dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                false,
+                1,
+            ) {
+                Ok(reservation) => reservation,
+                Err(_) => {
+                    return RunningResidentMaterialization::Retry(
+                        crate::task::PendingResidentDistSpawn::new(publication),
+                    );
+                }
+            };
+            let dreamvm_process::SelectedDistSpawnPublication { ready, .. } = publication;
+            let (args, options, reply_tag, monitor_tag, retirement_incident) =
+                ready.roles.into_parts();
+            owned.push(reply_tag);
+            let retired_unused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop((args, options, monitor_tag));
+            }))
+            .err();
+            if retirement_incident || retired_unused.is_some() {
+                if let Some(incident) = retired_unused {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                let _ = self
+                    .process_mut()
+                    .inbox
+                    .cancel_message_insertion(reservation);
+                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(owned)
+                })) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return RunningResidentMaterialization::Fatal(
+                    ResidentStatelessBifFailure::TerminalInstall,
+                );
+            }
+            let atom_table = self.context.state.arc_atom_table();
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let installed = self.with_running_root_inventory(
+                task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    install_selected_owned_built_mailbox_message(
+                        heap_scope,
+                        term_lease,
+                        inventory,
+                        &atom_table,
+                        owned,
+                        plan,
+                        &mut output,
+                    )
+                },
+            );
+            let retirement_incident = match installed {
+                Ok(Ok(retirement_incident)) => retirement_incident,
+                Ok(Err(_)) | Err(_) => {
+                    let _ = self
+                        .process_mut()
+                        .inbox
+                        .cancel_message_insertion(reservation);
+                    return RunningResidentMaterialization::Fatal(
+                        ResidentStatelessBifFailure::TerminalInstall,
+                    );
+                }
+            };
+            self.process_mut()
+                .inbox
+                .publish_reserved_messages(reservation, output, None);
+            return if retirement_incident {
+                RunningResidentMaterialization::Fatal(
+                    ResidentStatelessBifFailure::TerminalInstall,
+                )
+            } else {
+                RunningResidentMaterialization::Installed
+            };
+        }
+        if self
+            .process()
+            .rare_opt()
+            .is_some_and(|rare| {
+                rare.dist_spawn_reply_state
+                    .contains_key(&publication.request_ref)
+            })
+        {
+            return RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::Dispatch);
+        }
+        if self
+            .context
+            .state
+            .pending_dist_spawn_requests
+            .try_reserve(1)
+            .is_err()
+        {
+            return RunningResidentMaterialization::Retry(
+                crate::task::PendingResidentDistSpawn::new(publication),
+            );
+        }
+        if self
+            .process_mut()
+            .try_reserve_selected_dist_spawn_reply_state()
+            .is_err()
+        {
+            return RunningResidentMaterialization::Retry(
+                crate::task::PendingResidentDistSpawn::new(publication),
+            );
+        }
+
+        let dreamvm_process::SelectedDistSpawnPublication {
+            target_node,
+            from,
+            group_leader,
+            module,
+            function,
+            request_ref,
+            spawn_request_tag: _,
+            ready,
+        } = publication;
+        let dreamvm_process::SelectedDistSpawnReady {
+            arity,
+            no_smsg,
+            no_emsg,
+            link,
+            monitor,
+            local_error: None,
+            roles,
+        } = ready
+        else {
+            unreachable!("a local dist-spawn error does not enter remote publication")
+        };
+        let (args, options, reply_tag, monitor_tag, retirement_incident) = roles.into_parts();
+        if retirement_incident {
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop((args, options, reply_tag, monitor_tag));
+                }))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return RunningResidentMaterialization::Fatal(
+                ResidentStatelessBifFailure::TerminalInstall,
+            );
+        }
+        let reply_state = dreamvm_process::DistSpawnReplyState {
+            peer_node: target_node.clone(),
+            reply_tag,
+            no_smsg,
+            no_emsg,
+            link,
+            monitor,
+            monitor_tag,
+        };
+        let request = dreamvm_process::PendingDistSpawnRequest {
+            target_node,
+            from,
+            group_leader,
+            module,
+            function,
+            arity,
+            args,
+            request_ref: request_ref.clone(),
+            options,
+        };
+        let replaced = self
+            .process_mut()
+            .rare_mut()
+            .dist_spawn_reply_state
+            .insert(request_ref, reply_state);
+        assert!(
+            replaced.is_none(),
+            "a selected dist-spawn reference is unique in its requester"
+        );
+        self.context.state.pending_dist_spawn_requests.push(request);
+        RunningResidentMaterialization::Installed
     }
 
     pub(crate) fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
@@ -16234,6 +16473,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentStatelessBifStagedTerminal,
         };
 
+        let (invocation, effect) = match (invocation, effect) {
+            (
+                ResidentStatelessBifInvocation::Yielding(start),
+                Some(dreamvm_process::SelectedProcessBifEffect::DistSpawnRequest(ticket)),
+            ) => {
+                if task.pending_selected_dist_spawn.is_some() {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                }
+                task.pending_selected_dist_spawn = Some(ticket);
+                match task.interp.finish_direct_process_bif_yielding(call, start) {
+                    Ok(resume_ip) => {
+                        return Ok(RunningSelectedProcessBifSettlement::Yield { resume_ip });
+                    }
+                    Err(failure) => {
+                        drop(task.pending_selected_dist_spawn.take());
+                        return Err(failure);
+                    }
+                }
+            }
+            pair => pair,
+        };
+
         let prepared_publication = match effect {
             Some(effect) => {
                 let effect = self
@@ -19907,7 +20168,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RunningYieldingSlice {
     Yielded,
-    Complete,
+    Complete {
+        dist_spawn: Option<dreamvm_process::SelectedDistSpawnTicketOutcome>,
+    },
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -20135,6 +20398,49 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         self.task
             .interp
             .resident_yielding_small_integer(self.heap_scope, root)
+    }
+
+    fn atom_identity(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<erly_symbols::Atom>, dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .resident_yielding_atom_identity(self.heap_scope, root)
+    }
+
+    fn take_owned_roots(
+        &mut self,
+        roots: &[dreamvm_error::YieldingRootId],
+    ) -> Result<Vec<dreamvm_term::OwnedTerm>, dreamvm_error::YieldingResumeFailure> {
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.task
+            .interp
+            .resident_yielding_root_category_ordinals(roots)?;
+        let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(
+            self.resident.process(),
+            &self.task.interp,
+            x_extent,
+            y_extent,
+        );
+        self.resident
+            .with_running_root_inventory(
+                self.task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    inventory.take_owned_yielding_roots(
+                        self.heap_scope,
+                        term_lease,
+                        roots,
+                    )
+                },
+            )
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
     }
 
     fn install_map_snapshot_step(

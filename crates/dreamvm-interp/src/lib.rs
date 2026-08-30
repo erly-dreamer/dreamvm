@@ -21234,6 +21234,75 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Project one retained yielding root as a canonical atom identity.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_atom_identity(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<erly_symbols::Atom>, dreamvm_error::YieldingResumeFailure> {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| term.as_atom())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Detach and release one exact ordered yielding-root cohort.
+    ///
+    /// The resident slots remain occupied until the complete immutable cohort
+    /// has been built. A failed detach therefore conserves the exact source,
+    /// while success makes later continuation retry independent of the
+    /// process heap without exposing an execution word.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_resident_yielding_owned_roots(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        roots: &[dreamvm_error::YieldingRootId],
+    ) -> Result<Vec<dreamvm_term::OwnedTerm>, dreamvm_error::YieldingResumeFailure> {
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wrapper = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(roots.len())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        for root in roots {
+            words.push(wrapper.roots.word(*root)?);
+        }
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(roots.len())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        let cohort = scope
+            .detach_owned_term_cohort(lease, &words)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        owned.extend(cohort.into_terms());
+        if owned.len() != roots.len() {
+            return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+        }
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        for root in roots {
+            wrapper.roots.release(*root)?;
+        }
+        Ok(owned)
+    }
+
     /// Compare two retained yielding roots under the requested BEAM relation.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]

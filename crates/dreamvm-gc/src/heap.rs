@@ -527,6 +527,22 @@ pub enum ProcessRecoverableOwnedTermBuildFailure {
     },
 }
 
+/// Prepublication failure of one recoverable owned-role resident install.
+///
+/// The exact immutable source roles and semantic plan remain caller-owned so
+/// an outer durable event can restore its original front without rebuilding
+/// or replaying any source hook.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRecoverableOwnedTermInstallFailure {
+    /// Exact caller-owned roles in their original order.
+    pub owned: Vec<OwnedTerm>,
+    /// Exact unconsumed enclosing semantic plan.
+    pub plan: PreparedTermBuildPlan,
+    /// Typed destination rejection before the resident owner swap.
+    pub failure: RegionSetFragmentInstallFailure,
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl core::fmt::Debug for ProcessRecoverableOwnedTermBuildFailure {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -3517,6 +3533,82 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
+    /// Commit one cloned destination preparation into an unpublished result.
+    ///
+    /// An install rejection returns the exact original roles and plan. A
+    /// successful swap retires those retry copies under panic containment and
+    /// folds that observation into the commit's retirement incident.
+    pub fn install_recoverable(
+        self,
+    ) -> Result<ProcessRegionTermBuildCommit, ProcessRecoverableOwnedTermInstallFailure> {
+        let Self {
+            heap,
+            lease,
+            mut roots,
+            root_words,
+            prepared,
+            retry_owned,
+            retry_plan,
+            _thread_bound: _,
+        } = self;
+        let prior_bin_vheap_size = heap.bin_vheap_sz;
+        let prior_bin_old_vheap_size = heap.bin_old_vheap_sz;
+        let prior_min_bin_vheap_size = heap.min_bin_vheap_size;
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: heap.bin_vheap,
+            old_binary_words: heap.bin_old_vheap,
+        };
+        let RegionSetOwnedTermTermBuildCommit {
+            rewritten_existing_roots,
+            exported_root,
+            report,
+            constructed_objects,
+            constructed_words,
+            retirement_incident,
+        } = match heap
+            .region_set
+            .install_prepared_same_vm_owned_term_term_build(lease, root_words, prepared, base)
+        {
+            Ok(commit) => commit,
+            Err(failure) => {
+                return Err(ProcessRecoverableOwnedTermInstallFailure {
+                    owned: retry_owned,
+                    plan: retry_plan,
+                    failure,
+                });
+            }
+        };
+        for (slot, word) in roots
+            .slots_mut()
+            .zip(rewritten_existing_roots.iter().copied())
+        {
+            **slot = word;
+        }
+        heap.bin_vheap = report.replacement_young_binary_words;
+        heap.bin_vheap_sz = prior_bin_vheap_size;
+        heap.bin_old_vheap = report.replacement_old_binary_words;
+        heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
+        heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        let retry_retirement_incident = match std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| drop((retry_owned, retry_plan))),
+        ) {
+            Ok(()) => false,
+            Err(payload) => {
+                core::mem::forget(payload);
+                true
+            }
+        };
+        Ok(ProcessRegionTermBuildCommit {
+            built_result: ProcessBuiltTerm {
+                word: exported_root,
+                _thread_bound: core::marker::PhantomData,
+            },
+            constructed_objects,
+            constructed_words,
+            retirement_incident: retirement_incident || retry_retirement_incident,
+        })
+    }
+
     /// Commit one cloned destination preparation, detach its enclosing result,
     /// and publish exact immutable ownership.
     ///

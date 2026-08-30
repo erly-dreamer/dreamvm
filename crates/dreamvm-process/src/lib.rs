@@ -305,6 +305,9 @@ pub use process::{
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use process_bif::{
     ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedIntrospectRequest,
+    SelectedDistSpawnAdmission, SelectedDistSpawnOwnedRoles, SelectedDistSpawnPublication,
+    SelectedDistSpawnReady, SelectedDistSpawnTicket, SelectedDistSpawnTicketOutcome,
+    SelectedDistSpawnTicketProducer,
     SelectedProcessBifEffect, SelectedProcessBifFn, SelectedProcessBifRegistration,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};

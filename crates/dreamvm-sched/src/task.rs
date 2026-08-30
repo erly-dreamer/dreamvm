@@ -45,6 +45,7 @@ pub(crate) enum PendingResidentMaterialization {
     PutRecord(PutRecordMaterializationRequest),
     ModuleInfo(ModuleInfoMaterializationRequest),
     StatelessBif(ResidentStatelessBifRequest),
+    DistSpawn(PendingResidentDistSpawn),
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(SelectedCallTraceEmissionRequest),
     FiberEval(PendingResidentFiberEval),
@@ -79,6 +80,38 @@ pub(crate) enum PendingResidentFiberRelationship {
     Demonitor {
         reference: dreamvm_term::Ref,
     },
+}
+
+/// Allocation-neutral holder for one completed selected distributed spawn.
+///
+/// The lexical continuation has already detached every semantic role. This
+/// holder keeps those exact owners alive while the scheduler reserves the
+/// outbound FIFO seat and the requester's reply-state entry as one transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentDistSpawn {
+    publication: Option<dreamvm_process::SelectedDistSpawnPublication>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentDistSpawn {
+    pub(crate) fn new(publication: dreamvm_process::SelectedDistSpawnPublication) -> Self {
+        Self {
+            publication: Some(publication),
+        }
+    }
+
+    pub(crate) fn into_inner(mut self) -> dreamvm_process::SelectedDistSpawnPublication {
+        self.publication
+            .take()
+            .expect("a pending distributed spawn retains its exact publication")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingResidentDistSpawn {
+    fn drop(&mut self) {
+        drop(self.publication.take());
+    }
 }
 
 /// One bounded selected native-fiber Eval argument transaction.
@@ -1552,6 +1585,15 @@ pub struct Task<P: SchedulingPolicy> {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_resident_materialization: Option<PendingResidentMaterialization>,
 
+    /// Consumer half of one selected yielding distributed-spawn admission.
+    ///
+    /// The interpreter owns only opaque resident root IDs while the lexical
+    /// continuation is active. On completion the matching ticket contains the
+    /// exact detached canonical roles and blocks bytecode progress until the
+    /// scheduler atomically publishes the request queue and reply state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_selected_dist_spawn: Option<dreamvm_process::SelectedDistSpawnTicket>,
+
     /// One selected fiber monitor or demonitor ahead of its later-pass poll.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_fiber_relationship: Option<PendingResidentFiberRelationship>,
@@ -1692,6 +1734,8 @@ impl<P: SchedulingPolicy> Task<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_resident_materialization: None,
             #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_dist_spawn: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
             pending_fiber_relationship: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_fiber_receive: None,
@@ -1714,6 +1758,8 @@ impl<P: SchedulingPolicy> Task<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_resident_materialization,
             #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_dist_spawn,
+            #[cfg(feature = "term-heap-kernel-migration")]
             pending_fiber_relationship,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_fiber_receive,
@@ -1726,6 +1772,9 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Option<OnLoadCoordinatorDestination> = on_load_destination;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<PendingResidentMaterialization> = pending_resident_materialization;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<dreamvm_process::SelectedDistSpawnTicket> =
+            pending_selected_dist_spawn;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<PendingResidentFiberRelationship> = pending_fiber_relationship;
         #[cfg(feature = "term-heap-kernel-migration")]

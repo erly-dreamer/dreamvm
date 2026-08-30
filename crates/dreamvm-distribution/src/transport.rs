@@ -48,7 +48,8 @@ use std::time::Duration;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_erldist::{
-    PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedFrameCommitFailure,
+    PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedDistSpawnRequest,
+    PreparedDistSpawnRequestFailure, PreparedFrameCommitFailure,
 };
 use erly_erldist_tls_tokio::{TlsDistConnection, TlsDistListener, TlsDistListenerNoEpmd};
 use erly_erldist_tokio::{
@@ -164,6 +165,21 @@ impl DistTransport {
         }
     }
 
+    /// Frame one spawn request with segmented options and arguments through
+    /// this exact negotiated connection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_preencoded_spawn_request(
+        &self,
+        request: PreparedDistSpawnRequest,
+    ) -> Result<PreparedDistFrame, PreparedDistSpawnRequestFailure> {
+        match self {
+            DistTransport::Plain(c, _) => c.prepare_preencoded_spawn_request(request),
+            DistTransport::Tls(c, _) => c.prepare_preencoded_spawn_request(request),
+        }
+    }
+
     /// Compute the exact combined ETF token and payload allowance for one
     /// prepared send on this live adapter.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -177,6 +193,40 @@ impl DistTransport {
         match self {
             DistTransport::Plain(c, _) => c.prepared_send_term_budget(from, target, traced),
             DistTransport::Tls(c, _) => c.prepared_send_term_budget(from, target, traced),
+        }
+    }
+
+    /// Compute the exact combined options and arguments allowance for one
+    /// prepared spawn request on this live adapter.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepared_spawn_request_term_budget(
+        &self,
+        request_id: &erly_symbols::Ref,
+        from: &erly_symbols::Pid,
+        group_leader: &erly_symbols::Pid,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> Result<usize, erly_erldist::PreparedDistSpawnRequestFailureKind> {
+        match self {
+            DistTransport::Plain(c, _) => c.prepared_spawn_request_term_budget(
+                request_id,
+                from,
+                group_leader,
+                module,
+                function,
+                arity,
+            ),
+            DistTransport::Tls(c, _) => c.prepared_spawn_request_term_budget(
+                request_id,
+                from,
+                group_leader,
+                module,
+                function,
+                arity,
+            ),
         }
     }
 

@@ -137,6 +137,7 @@ pub use heap::{
     ProcessDetachedTermDetachFailure, ProcessOwnedTermCohortDetachFailure,
     ProcessOwnedTermDetachFailure, ProcessOwnedTermFanoutDetachFailure,
     ProcessOwnedTupleElementDetachFailure, ProcessRecoverableOwnedTermBuildFailure,
+    ProcessRecoverableOwnedTermInstallFailure,
     ProcessRegionCollectionFailure, ProcessRegionFragmentInstallCommit,
     ProcessRegionFragmentInstallPreparationFailure, ProcessRegionFragmentInstaller,
     ProcessRegionModuleLiteralBatchInstallCommit,

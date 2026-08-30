@@ -624,7 +624,7 @@ impl SchedulerRuntimeService for DistributionRuntime {
 impl DistributionRuntime {
     async fn flush_worker_ops(&mut self, scheduler: &mut Scheduler, limit: usize) -> usize {
         #[cfg(feature = "term-heap-kernel-migration")]
-        if self.node.selected_dist_send_pending() {
+        if self.node.selected_dist_outbound_pending() {
             return 0;
         }
         let mut drained = 0;
@@ -655,6 +655,8 @@ impl DistributionRuntime {
                 WorkerDistOp::SpawnRequests(batch) => {
                     crate::driver::flush_dist_spawn_requests(&mut self.node, batch, scheduler)
                         .await;
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    return drained;
                 }
                 WorkerDistOp::SpawnReplies(batch) => {
                     crate::driver::flush_dist_spawn_replies(&mut self.node, batch).await;
@@ -702,7 +704,7 @@ impl DistributionRuntime {
         limit: usize,
     ) -> usize {
         #[cfg(feature = "term-heap-kernel-migration")]
-        if self.node.selected_dist_send_pending() {
+        if self.node.selected_dist_outbound_pending() {
             return 0;
         }
         let mut drained = 0;
@@ -733,6 +735,8 @@ impl DistributionRuntime {
                 WorkerDistOp::SpawnRequests(batch) => {
                     crate::driver::flush_dist_spawn_requests(&mut self.node, batch, scheduler)
                         .await;
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    return drained;
                 }
                 WorkerDistOp::SpawnReplies(batch) => {
                     crate::driver::flush_dist_spawn_replies(&mut self.node, batch).await;

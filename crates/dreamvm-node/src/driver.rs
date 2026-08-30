@@ -27,7 +27,8 @@ use dreamvm_term::{Pid as DreamPid, Term};
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_erldist::{
     PreencodedEtfTerm, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailureKind,
-    PreparedDistSendTarget, PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
+    PreparedDistSendTarget, PreparedDistSpawnRequest, PreparedDistSpawnRequestFailureKind,
+    PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
 };
 use erly_symbols::NodeName;
 
@@ -180,6 +181,109 @@ pub(crate) struct SelectedDistSendHead {
     from: DreamPid,
     target: dreamvm_process::DistSendTarget,
     stage: Option<SelectedDistSendStage>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedDistSpawnWireIdentity {
+    peer: NodeName,
+    request_id: erly_symbols::Ref,
+    from: erly_symbols::Pid,
+    group_leader: erly_symbols::Pid,
+    module: erly_symbols::Atom,
+    function: erly_symbols::Atom,
+    arity: u32,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedDistSpawnRetainedSources {
+    options: OwnedTerm,
+    arguments: OwnedTerm,
+    option_saves: std::vec::IntoIter<DeferredMagicReferenceSave>,
+    argument_saves: std::vec::IntoIter<DeferredMagicReferenceSave>,
+    retirement_incident: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDistSpawnStage {
+    Initial {
+        identity: SelectedDistSpawnWireIdentity,
+        options: OwnedTerm,
+        arguments: OwnedTerm,
+    },
+    EncodingOptions {
+        identity: SelectedDistSpawnWireIdentity,
+        term_budget: usize,
+        arguments: OwnedTerm,
+        session: SelectedOwnedEtfEncodeSession,
+    },
+    EncodingArguments {
+        identity: SelectedDistSpawnWireIdentity,
+        options: SelectedEncodedOwnedSource,
+        session: SelectedOwnedEtfEncodeSession,
+    },
+    Encoded {
+        identity: SelectedDistSpawnWireIdentity,
+        options: SelectedEncodedOwnedSource,
+        arguments: SelectedEncodedOwnedSource,
+    },
+    FrameSource {
+        peer: NodeName,
+        request: PreparedDistSpawnRequest,
+        retained: SelectedDistSpawnRetainedSources,
+    },
+    Prepared {
+        peer: NodeName,
+        frame: PreparedDistFrame,
+        retained: SelectedDistSpawnRetainedSources,
+    },
+    Installed {
+        peer: NodeName,
+    },
+}
+
+/// One durable selected distributed-spawn FIFO head.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedDistSpawnHead {
+    requester: DreamPid,
+    request_ref: dreamvm_term::Ref,
+    stage: Option<SelectedDistSpawnStage>,
+}
+
+/// Remaining selected spawn requests retained behind the sole active head.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedDistSpawnIngress {
+    pending: std::vec::IntoIter<PendingDistSpawnRequest>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistSpawnIngress {
+    fn new(pending: Vec<PendingDistSpawnRequest>) -> Self {
+        Self {
+            pending: pending.into_iter(),
+        }
+    }
+
+    fn as_slice(&self) -> &[PendingDistSpawnRequest] {
+        self.pending.as_slice()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Iterator for SelectedDistSpawnIngress {
+    type Item = PendingDistSpawnRequest;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.pending.next()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedDistSpawnIngress {
+    fn drop(&mut self) {
+        while let Some(request) = self.pending.next() {
+            retire_selected_dist_spawn_request(request);
+        }
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -632,6 +736,461 @@ impl SelectedDistSendHead {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistSpawnHead {
+    fn new(request: PendingDistSpawnRequest) -> Self {
+        let PendingDistSpawnRequest {
+            target_node,
+            from,
+            group_leader,
+            module,
+            function,
+            arity,
+            args,
+            request_ref,
+            options,
+        } = request;
+        Self {
+            requester: from.clone(),
+            request_ref: request_ref.clone(),
+            stage: Some(SelectedDistSpawnStage::Initial {
+                identity: SelectedDistSpawnWireIdentity {
+                    peer: target_node,
+                    request_id: request_ref.to_erly(),
+                    from: from.to_erly(),
+                    group_leader: group_leader.to_erly(),
+                    module,
+                    function,
+                    arity,
+                },
+                options,
+                arguments: args,
+            }),
+        }
+    }
+
+    fn drive(mut self, node: &mut DreamNode, scheduler: &mut Scheduler) -> SelectedDistSpawnDrive {
+        let stage = self
+            .stage
+            .take()
+            .expect("a retained selected dist-spawn head has one stage");
+        let next = match stage {
+            SelectedDistSpawnStage::Initial {
+                identity,
+                options,
+                arguments,
+            } => {
+                let Ok(term_budget) = node.selected_dist_spawn_request_term_budget(
+                    &identity.peer,
+                    &identity.request_id,
+                    &identity.from,
+                    &identity.group_leader,
+                    &identity.module,
+                    &identity.function,
+                    identity.arity,
+                ) else {
+                    retire_selected_dist_spawn_initial(options, arguments);
+                    return self.fail_noconnection(scheduler);
+                };
+                SelectedDistSpawnStage::EncodingOptions {
+                    identity,
+                    term_budget,
+                    arguments,
+                    session: SelectedOwnedEtfEncodeSession::new_with_wire_limit(
+                        options,
+                        term_budget,
+                    ),
+                }
+            }
+            SelectedDistSpawnStage::EncodingOptions {
+                identity,
+                term_budget,
+                arguments,
+                session,
+            } => match session.resume(SELECTED_DIST_ETF_WORK_BUDGET) {
+                SelectedOwnedEtfEncodeProgress::Pending {
+                    session,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    SelectedDistSpawnStage::EncodingOptions {
+                        identity,
+                        term_budget,
+                        arguments,
+                        session,
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::NeedCapacity {
+                    mut session,
+                    work_charged,
+                    required,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    if session.reserve_work_capacity(required).is_err() {
+                        retire_selected_dist_spawn_initial(session.into_source(), arguments);
+                        return self.fail_noconnection(scheduler);
+                    }
+                    SelectedDistSpawnStage::EncodingOptions {
+                        identity,
+                        term_budget,
+                        arguments,
+                        session,
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::Ready {
+                    encoded,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    let option_wire_len = encoded.wire_len();
+                    let (source, chunks, saves) = encoded.into_parts();
+                    let options = SelectedEncodedOwnedSource {
+                        source,
+                        chunks,
+                        saves,
+                    };
+                    let Some(argument_budget) = term_budget.checked_sub(option_wire_len) else {
+                        retire_selected_dist_encoded(options);
+                        retire_selected_owned(arguments);
+                        return self.fail_noconnection(scheduler);
+                    };
+                    SelectedDistSpawnStage::EncodingArguments {
+                        identity,
+                        options,
+                        session: SelectedOwnedEtfEncodeSession::new_with_wire_limit(
+                            arguments,
+                            argument_budget,
+                        ),
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::Failed {
+                    source,
+                    error,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_spawn_request",
+                        %error,
+                        "selected distribution spawn options rejected",
+                    );
+                    retire_selected_dist_spawn_initial(source, arguments);
+                    return self.fail_noconnection(scheduler);
+                }
+            },
+            SelectedDistSpawnStage::EncodingArguments {
+                identity,
+                options,
+                session,
+            } => match session.resume(SELECTED_DIST_ETF_WORK_BUDGET) {
+                SelectedOwnedEtfEncodeProgress::Pending {
+                    session,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    SelectedDistSpawnStage::EncodingArguments {
+                        identity,
+                        options,
+                        session,
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::NeedCapacity {
+                    mut session,
+                    work_charged,
+                    required,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    if session.reserve_work_capacity(required).is_err() {
+                        retire_selected_dist_encoded(options);
+                        retire_selected_owned(session.into_source());
+                        return self.fail_noconnection(scheduler);
+                    }
+                    SelectedDistSpawnStage::EncodingArguments {
+                        identity,
+                        options,
+                        session,
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::Ready {
+                    encoded,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    let (source, chunks, saves) = encoded.into_parts();
+                    SelectedDistSpawnStage::Encoded {
+                        identity,
+                        options,
+                        arguments: SelectedEncodedOwnedSource {
+                            source,
+                            chunks,
+                            saves,
+                        },
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::Failed {
+                    source,
+                    error,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_spawn_request",
+                        %error,
+                        "selected distribution spawn arguments rejected",
+                    );
+                    retire_selected_dist_encoded(options);
+                    retire_selected_owned(source);
+                    return self.fail_noconnection(scheduler);
+                }
+            },
+            SelectedDistSpawnStage::Encoded {
+                identity,
+                options,
+                arguments,
+            } => {
+                let SelectedEncodedOwnedSource {
+                    source: option_source,
+                    chunks: option_chunks,
+                    saves: option_saves,
+                } = options;
+                let options = match PreencodedEtfTerm::try_from_chunks(option_chunks) {
+                    Ok(options) => options,
+                    Err(error) => {
+                        let (_, chunks) = error.into_parts();
+                        drop(chunks);
+                        retire_selected_owned(option_source);
+                        retire_selected_dist_encoded(arguments);
+                        return self.fail_noconnection(scheduler);
+                    }
+                };
+                let SelectedEncodedOwnedSource {
+                    source: argument_source,
+                    chunks: argument_chunks,
+                    saves: argument_saves,
+                } = arguments;
+                let arguments = match PreencodedEtfTerm::try_from_chunks(argument_chunks) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        let (_, chunks) = error.into_parts();
+                        drop((options, chunks));
+                        retire_selected_owned(option_source);
+                        retire_selected_owned(argument_source);
+                        return self.fail_noconnection(scheduler);
+                    }
+                };
+                let SelectedDistSpawnWireIdentity {
+                    peer,
+                    request_id,
+                    from,
+                    group_leader,
+                    module,
+                    function,
+                    arity,
+                } = identity;
+                let request = PreparedDistSpawnRequest::new(
+                    request_id,
+                    from,
+                    group_leader,
+                    module,
+                    function,
+                    arity,
+                    options,
+                    arguments,
+                );
+                SelectedDistSpawnStage::FrameSource {
+                    peer,
+                    request,
+                    retained: SelectedDistSpawnRetainedSources {
+                        options: option_source,
+                        arguments: argument_source,
+                        option_saves: option_saves.into_iter(),
+                        argument_saves: argument_saves.into_iter(),
+                        retirement_incident: false,
+                    },
+                }
+            }
+            SelectedDistSpawnStage::FrameSource {
+                peer,
+                request,
+                retained,
+            } => match node.prepare_selected_dist_spawn_request(&peer, request) {
+                Ok(frame) => SelectedDistSpawnStage::Prepared {
+                    peer,
+                    frame,
+                    retained,
+                },
+                Err(crate::node::SelectedNodePreparedSpawnRequestFailure::NoConnection {
+                    request,
+                    ..
+                }) => {
+                    drop(request);
+                    retained.retire();
+                    return self.fail_noconnection(scheduler);
+                }
+                Err(crate::node::SelectedNodePreparedSpawnRequestFailure::Frame(error)) => {
+                    let (kind, request) = error.into_parts();
+                    if kind == PreparedDistSpawnRequestFailureKind::Allocation {
+                        SelectedDistSpawnStage::FrameSource {
+                            peer,
+                            request,
+                            retained,
+                        }
+                    } else {
+                        drop(request);
+                        retained.retire();
+                        return self.fail_noconnection(scheduler);
+                    }
+                }
+            },
+            SelectedDistSpawnStage::Prepared {
+                peer,
+                frame,
+                mut retained,
+            } => {
+                let commit = node.commit_selected_dist_send(&peer, frame, &self.requester, || {
+                    retained.publish_one_magic_reference()
+                });
+                match commit {
+                    Ok(()) => {
+                        retained.retire();
+                        SelectedDistSpawnStage::Installed { peer }
+                    }
+                    Err(crate::node::SelectedNodePreparedCommitFailure::NoConnection {
+                        frame,
+                        ..
+                    }) => {
+                        drop(frame);
+                        retained.retire();
+                        return self.fail_noconnection(scheduler);
+                    }
+                    Err(crate::node::SelectedNodePreparedCommitFailure::Peer(failure)) => {
+                        use dreamvm_distribution::SelectedPreparedSendCommitFailure as Failure;
+                        match failure {
+                            Failure::Routability { frame, .. } => {
+                                drop(frame);
+                                retained.retire();
+                                return self.fail_noconnection(scheduler);
+                            }
+                            Failure::BackpressureStorage { frame } => {
+                                SelectedDistSpawnStage::Prepared {
+                                    peer,
+                                    frame,
+                                    retained,
+                                }
+                            }
+                            Failure::Precommit(PreparedFrameCommitFailure::Admission(error)) => {
+                                let (kind, frame) = error.into_parts();
+                                if matches!(
+                                    kind,
+                                    PreparedFrameAdmissionFailureKind::QueueBusy { .. }
+                                ) {
+                                    SelectedDistSpawnStage::Prepared {
+                                        peer,
+                                        frame,
+                                        retained,
+                                    }
+                                } else {
+                                    drop(frame);
+                                    retained.retire();
+                                    return self.fail_noconnection(scheduler);
+                                }
+                            }
+                            Failure::Precommit(PreparedFrameCommitFailure::Publication {
+                                error: SelectedDistPublicationFailure::More,
+                                frame,
+                            }) => SelectedDistSpawnStage::Prepared {
+                                peer,
+                                frame,
+                                retained,
+                            },
+                            Failure::Precommit(PreparedFrameCommitFailure::Publication {
+                                error: SelectedDistPublicationFailure::Terminal { incident },
+                                frame,
+                            }) => {
+                                drop(frame);
+                                retained.retirement_incident |= incident;
+                                retained.retire();
+                                return self.fail_noconnection(scheduler);
+                            }
+                            Failure::Installed(error) => {
+                                tracing::trace!(
+                                    target: "dreamvm_distribution::dist_spawn_request",
+                                    %error,
+                                    "selected spawn frame installed before transport failure",
+                                );
+                                retained.retire();
+                                return self.fail_noconnection(scheduler);
+                            }
+                        }
+                    }
+                }
+            }
+            SelectedDistSpawnStage::Installed { peer } => {
+                if node.selected_dist_send_installed_pending(&peer) {
+                    SelectedDistSpawnStage::Installed { peer }
+                } else {
+                    return SelectedDistSpawnDrive::Complete;
+                }
+            }
+        };
+        self.stage = Some(next);
+        SelectedDistSpawnDrive::Pending(self)
+    }
+
+    fn fail_noconnection(self, scheduler: &mut Scheduler) -> SelectedDistSpawnDrive {
+        deliver_noconnection_spawn_reply(self.requester, self.request_ref, scheduler);
+        SelectedDistSpawnDrive::Complete
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedDistSpawnHead {
+    fn drop(&mut self) {
+        let Some(stage) = self.stage.take() else {
+            return;
+        };
+        match stage {
+            SelectedDistSpawnStage::Initial {
+                options, arguments, ..
+            } => retire_selected_dist_spawn_initial(options, arguments),
+            SelectedDistSpawnStage::EncodingOptions {
+                arguments, session, ..
+            } => retire_selected_dist_spawn_initial(session.into_source(), arguments),
+            SelectedDistSpawnStage::EncodingArguments {
+                options, session, ..
+            } => {
+                retire_selected_dist_encoded(options);
+                retire_selected_owned(session.into_source());
+            }
+            SelectedDistSpawnStage::Encoded {
+                options, arguments, ..
+            } => {
+                retire_selected_dist_encoded(options);
+                retire_selected_dist_encoded(arguments);
+            }
+            SelectedDistSpawnStage::FrameSource {
+                request, retained, ..
+            } => {
+                drop(request);
+                retained.retire();
+            }
+            SelectedDistSpawnStage::Prepared {
+                frame, retained, ..
+            } => {
+                drop(frame);
+                retained.retire();
+            }
+            SelectedDistSpawnStage::Installed { .. } => {}
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDistSpawnDrive {
+    Pending(SelectedDistSpawnHead),
+    Complete,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDistHeadDrive {
     Pending(SelectedDistSendHead),
     Complete,
@@ -676,6 +1235,37 @@ impl SelectedDistRetainedSources {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistSpawnRetainedSources {
+    fn publish_one_magic_reference(&mut self) -> Result<(), SelectedDistPublicationFailure> {
+        match publish_one_deferred(
+            &mut self.option_saves,
+            &mut self.argument_saves,
+            DeferredMagicReferenceSave::publish,
+        ) {
+            DeferredPublicationStep::Complete => Ok(()),
+            DeferredPublicationStep::More => Err(SelectedDistPublicationFailure::More),
+            DeferredPublicationStep::Rejected(_) => {
+                Err(SelectedDistPublicationFailure::Terminal { incident: false })
+            }
+            DeferredPublicationStep::Panicked => {
+                Err(SelectedDistPublicationFailure::Terminal { incident: true })
+            }
+        }
+    }
+
+    fn retire(self) {
+        let option_incident = retire_selected_owned(self.options);
+        let argument_incident = retire_selected_owned(self.arguments);
+        if self.retirement_incident || option_incident || argument_incident {
+            tracing::error!(
+                target: "dreamvm_distribution::dist_spawn_request",
+                "contained selected distribution spawn source retirement incident",
+            );
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_owned(source: OwnedTerm) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).is_err()
 }
@@ -709,6 +1299,43 @@ fn retire_selected_dist_initial(message: OwnedTerm, token: Option<SelectedSeqTok
             "contained selected distribution initial-source retirement incident",
         );
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_dist_spawn_initial(options: OwnedTerm, arguments: OwnedTerm) {
+    let option_incident = retire_selected_owned(options);
+    let argument_incident = retire_selected_owned(arguments);
+    if option_incident || argument_incident {
+        tracing::error!(
+            target: "dreamvm_distribution::dist_spawn_request",
+            "contained selected distribution spawn retirement incident",
+        );
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_dist_spawn_request(request: PendingDistSpawnRequest) {
+    let PendingDistSpawnRequest {
+        target_node,
+        from,
+        group_leader,
+        module,
+        function,
+        arity,
+        args,
+        request_ref,
+        options,
+    } = request;
+    retire_selected_dist_spawn_initial(options, args);
+    drop((
+        target_node,
+        from,
+        group_leader,
+        module,
+        function,
+        arity,
+        request_ref,
+    ));
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1169,7 +1796,7 @@ impl DreamNode {
         }
         self.advance_net_ticktime_change(&net_ticktime_state, &inbox);
         #[cfg(feature = "term-heap-kernel-migration")]
-        let admit_new_outbound = !self.selected_dist_send_pending();
+        let admit_new_outbound = !self.selected_dist_outbound_pending();
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let admit_new_outbound = true;
         if admit_new_outbound {
@@ -1190,10 +1817,12 @@ impl DreamNode {
         #[cfg(feature = "term-heap-kernel-migration")]
         if self.selected_dist_send_pending() {
             self.drive_selected_dist_send_once();
+        } else if self.selected_dist_spawn_pending() {
+            self.drive_selected_dist_spawn_once(scheduler);
         }
 
         #[cfg(feature = "term-heap-kernel-migration")]
-        let admit_later_outbound = !self.selected_dist_send_pending();
+        let admit_later_outbound = !self.selected_dist_outbound_pending();
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let admit_later_outbound = true;
         if admit_later_outbound {
@@ -1769,6 +2398,20 @@ impl DreamNode {
                 .is_some_and(|pending| !pending.as_slice().is_empty())
     }
 
+    #[must_use]
+    pub(crate) fn selected_dist_spawn_pending(&self) -> bool {
+        self.selected_dist_spawn_head.is_some()
+            || self
+                .selected_dist_spawn_ingress
+                .as_ref()
+                .is_some_and(|pending| !pending.as_slice().is_empty())
+    }
+
+    #[must_use]
+    pub(crate) fn selected_dist_outbound_pending(&self) -> bool {
+        self.selected_dist_send_pending() || self.selected_dist_spawn_pending()
+    }
+
     /// Advance one bounded step of the sole selected distribution FIFO head.
     pub(crate) fn drive_selected_dist_send_once(&mut self) {
         if self.selected_dist_send_head.is_none() {
@@ -1798,6 +2441,36 @@ impl DreamNode {
             self.selected_dist_send_ingress = None;
         }
     }
+
+    /// Advance one bounded step of the sole selected spawn-request FIFO head.
+    pub(crate) fn drive_selected_dist_spawn_once(&mut self, scheduler: &mut Scheduler) {
+        if self.selected_dist_spawn_head.is_none() {
+            self.selected_dist_spawn_head = self
+                .selected_dist_spawn_ingress
+                .as_mut()
+                .and_then(Iterator::next)
+                .map(SelectedDistSpawnHead::new);
+            if self.selected_dist_spawn_head.is_none() {
+                self.selected_dist_spawn_ingress = None;
+                return;
+            }
+        }
+        let head = self
+            .selected_dist_spawn_head
+            .take()
+            .expect("selected distribution spawn head was installed above");
+        if let SelectedDistSpawnDrive::Pending(head) = head.drive(self, scheduler) {
+            self.selected_dist_spawn_head = Some(head);
+        }
+        if self.selected_dist_spawn_head.is_none()
+            && self
+                .selected_dist_spawn_ingress
+                .as_ref()
+                .is_some_and(|pending| pending.as_slice().is_empty())
+        {
+            self.selected_dist_spawn_ingress = None;
+        }
+    }
 }
 
 /// Install one selected batch as durable FIFO ingress.
@@ -1811,11 +2484,27 @@ pub(crate) fn flush_dist_sends(
         return std::future::ready(());
     }
     assert!(
-        !node.selected_dist_send_pending(),
+        !node.selected_dist_outbound_pending(),
         "a later selected distribution batch cannot pass the durable FIFO head"
     );
     node.selected_dist_send_ingress = Some(pending.into_iter());
     std::future::ready(())
+}
+
+/// Install one selected distributed-spawn batch as durable FIFO ingress.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn install_selected_dist_spawn_requests(
+    node: &mut DreamNode,
+    pending: Vec<PendingDistSpawnRequest>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    assert!(
+        !node.selected_dist_outbound_pending(),
+        "a later selected distribution batch cannot pass the durable FIFO head"
+    );
+    node.selected_dist_spawn_ingress = Some(SelectedDistSpawnIngress::new(pending));
 }
 
 #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
@@ -2301,6 +2990,7 @@ async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut
 }
 
 /// Send distributed-spawn requests collected from any scheduler worker.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) async fn flush_dist_spawn_requests(
     node: &mut DreamNode,
     pending: Vec<PendingDistSpawnRequest>,
@@ -2345,6 +3035,16 @@ pub(crate) async fn flush_dist_spawn_requests(
             }
         }
     }
+}
+
+/// Retain selected distributed-spawn requests as one durable FIFO ingress.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) async fn flush_dist_spawn_requests(
+    node: &mut DreamNode,
+    pending: Vec<PendingDistSpawnRequest>,
+    _scheduler: &mut Scheduler,
+) {
+    install_selected_dist_spawn_requests(node, pending);
 }
 
 /// Deliver `{Tag, Ref, error, noconnection}` to a process waiting for a remote

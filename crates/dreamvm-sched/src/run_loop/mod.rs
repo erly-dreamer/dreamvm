@@ -3989,6 +3989,27 @@ impl Scheduler {
                                 }
                             }
                         }
+                        PendingResidentMaterialization::DistSpawn(pending) => {
+                            match active_kernel.install_running_selected_dist_spawn(
+                                task,
+                                &mut heap_scope,
+                                pending,
+                            ) {
+                                RunningResidentMaterialization::Installed => {
+                                    PendingResidentMaterializationAttempt::Installed
+                                }
+                                RunningResidentMaterialization::Retry(pending) => {
+                                    PendingResidentMaterializationAttempt::Retry(
+                                        PendingResidentMaterialization::DistSpawn(pending),
+                                    )
+                                }
+                                RunningResidentMaterialization::Fatal(failure) => {
+                                    PendingResidentMaterializationAttempt::Fatal(
+                                        InterpError::StatelessBifDispatchFailed(failure),
+                                    )
+                                }
+                            }
+                        }
                     };
                     if let Some(elapsed) = resume_start.map(|start| start.elapsed()) {
                         operand_materialization_elapsed += elapsed;
@@ -4194,7 +4215,39 @@ impl Scheduler {
                                 elapsed,
                             );
                         }
-                        Ok(crate::process_kernel::RunningYieldingSlice::Complete) => {}
+                        Ok(crate::process_kernel::RunningYieldingSlice::Complete {
+                            dist_spawn,
+                        }) => {
+                            if let Some(dist_spawn) = dist_spawn {
+                                match dist_spawn {
+                                    dreamvm_process::SelectedDistSpawnTicketOutcome::Ready(
+                                        publication,
+                                    ) => {
+                                        task.pending_resident_materialization = Some(
+                                            PendingResidentMaterialization::DistSpawn(
+                                                crate::task::PendingResidentDistSpawn::new(
+                                                    publication,
+                                                ),
+                                            ),
+                                        );
+                                        continue;
+                                    }
+                                    dreamvm_process::SelectedDistSpawnTicketOutcome::Canceled {
+                                        retirement_incident: false,
+                                    } => {}
+                                    dreamvm_process::SelectedDistSpawnTicketOutcome::Canceled {
+                                        retirement_incident: true,
+                                    }
+                                    | dreamvm_process::SelectedDistSpawnTicketOutcome::Pending => {
+                                        active_kernel
+                                            .install_running_resident_transaction_failure(
+                                                task,
+                                                &mut heap_scope,
+                                            );
+                                    }
+                                }
+                            }
+                        }
                         Err(_) => {
                             active_kernel.install_running_resident_transaction_failure(
                                 task,

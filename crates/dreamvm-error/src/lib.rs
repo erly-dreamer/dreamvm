@@ -1892,6 +1892,30 @@ pub trait YieldingResumeDestination {
     fn small_integer(&mut self, root: YieldingRootId)
     -> Result<Option<i64>, YieldingResumeFailure>;
 
+    /// Project one retained root as a canonical atom identity.
+    fn atom_identity(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<erly_symbols::Atom>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Detach one ordered retained-root cohort into canonical ownership.
+    ///
+    /// This operation is method-atomic. Rejection leaves every supplied root
+    /// occupied and unchanged. Success releases those exact root slots only
+    /// after the immutable cohort exists, so a yielding continuation can hand
+    /// a completed semantic recipe to a scheduler purpose holder without
+    /// storing a process word or replaying its traversal.
+    fn take_owned_roots(
+        &mut self,
+        roots: &[YieldingRootId],
+    ) -> Result<Vec<dreamvm_term::OwnedTerm>, YieldingResumeFailure> {
+        let _ = roots;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Atomically cons one Store-selected snapshot role onto a retained
     /// accumulator. The implementation publishes no owner or resident word.
     fn install_map_snapshot_step(
@@ -2241,6 +2265,34 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<Option<i64>, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.small_integer(root)
+    }
+
+    /// Project one retained root as a canonical atom identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root projection.
+    pub fn atom_identity(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<erly_symbols::Atom>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.atom_identity(root)
+    }
+
+    /// Consume an ordered retained-root cohort into canonical owned roles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] without releasing any root when the
+    /// destination cannot detach the complete cohort.
+    pub fn take_owned_roots(
+        &mut self,
+        roots: &[YieldingRootId],
+    ) -> Result<Vec<dreamvm_term::OwnedTerm>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.take_owned_roots(roots)
     }
 
     /// Advance one exact resident map snapshot and directly update the

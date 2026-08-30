@@ -3755,7 +3755,10 @@ impl<V> RefRegistryMap<V> {
         &self.domain
     }
 
-    fn try_reserve(&mut self, additional: usize) -> Result<(), std::collections::TryReserveError> {
+    pub(crate) fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
         self.entries.try_reserve(additional)
     }
 
@@ -6754,6 +6757,23 @@ impl Process {
                     .unwrap_or_else(|_| panic!("selected cold process state allocation failed"))
             })
         }
+    }
+
+    /// Reserve one selected distributed-spawn reply-state entry without a
+    /// panic-on-allocation cold-state fallback.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_dist_spawn_reply_state(&mut self) -> Result<(), ()> {
+        if self.rare.is_none() {
+            let rare = ProcessRareStateBox::try_new(self.identity_domain.clone()).map_err(|_| ())?;
+            self.rare = Some(rare);
+        }
+        self.rare
+            .as_deref_mut()
+            .expect("a selected dist-spawn reservation materialized cold state")
+            .dist_spawn_reply_state
+            .try_reserve(1)
+            .map_err(|_| ())
     }
 
     /// Record the complete target half of one incoming process monitor.

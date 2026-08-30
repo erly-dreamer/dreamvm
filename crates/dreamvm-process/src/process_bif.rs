@@ -27,6 +27,11 @@ use dreamvm_term::{Pid, Term};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome as SelectedNativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use crate::ResidentOps;
 
@@ -74,6 +79,263 @@ pub enum SelectedIntrospectRequest {
     },
 }
 
+/// One bounded distributed-spawn admission returned to the lexical BIF.
+///
+/// The scalar reference and group leader are already qualified under the
+/// exact current resident. The producer is moved into the yielding
+/// continuation, while the matching consumer remains in the selected
+/// process-BIF effect until the scheduler publishes the queue and reply state.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDistSpawnAdmission {
+    pub request_ref: dreamvm_term::Ref,
+    pub group_leader: Pid,
+    pub producer: SelectedDistSpawnTicketProducer,
+}
+
+/// Final canonical roles produced by the bounded spawn-option continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDistSpawnOwnedRoles {
+    args: Option<dreamvm_term::OwnedTerm>,
+    wire_options: Option<dreamvm_term::OwnedTerm>,
+    reply_tag: Option<dreamvm_term::OwnedTerm>,
+    monitor_tag: Option<dreamvm_term::OwnedTerm>,
+    retirement_incident: Rc<Cell<bool>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistSpawnOwnedRoles {
+    #[doc(hidden)]
+    pub fn new(
+        args: dreamvm_term::OwnedTerm,
+        wire_options: dreamvm_term::OwnedTerm,
+        reply_tag: dreamvm_term::OwnedTerm,
+        monitor_tag: Option<dreamvm_term::OwnedTerm>,
+        retirement_incident: Rc<Cell<bool>>,
+    ) -> Self {
+        Self {
+            args: Some(args),
+            wire_options: Some(wire_options),
+            reply_tag: Some(reply_tag),
+            monitor_tag,
+            retirement_incident,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn into_parts(
+        mut self,
+    ) -> (
+        dreamvm_term::OwnedTerm,
+        dreamvm_term::OwnedTerm,
+        dreamvm_term::OwnedTerm,
+        Option<dreamvm_term::OwnedTerm>,
+        bool,
+    ) {
+        (
+            self.args
+                .take()
+                .expect("a completed dist-spawn ticket retains its arguments"),
+            self.wire_options
+                .take()
+                .expect("a completed dist-spawn ticket retains its wire options"),
+            self.reply_tag
+                .take()
+                .expect("a completed dist-spawn ticket retains its reply tag"),
+            self.monitor_tag.take(),
+            self.retirement_incident.get(),
+        )
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedDistSpawnOwnedRoles {
+    fn drop(&mut self) {
+        let retirement = Rc::clone(&self.retirement_incident);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.args.take());
+            drop(self.wire_options.take());
+            drop(self.reply_tag.take());
+            drop(self.monitor_tag.take());
+        }))
+        .is_err()
+        {
+            retirement.set(true);
+        }
+    }
+}
+
+/// Semantics completed by one selected dist-spawn continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDistSpawnReady {
+    pub arity: u32,
+    pub no_smsg: bool,
+    pub no_emsg: bool,
+    pub link: bool,
+    pub monitor: bool,
+    /// A sender-local error reply that replaces wire publication.
+    pub local_error: Option<erly_symbols::Atom>,
+    pub roles: SelectedDistSpawnOwnedRoles,
+}
+
+/// Complete scalar request identity joined to its detached semantic roles.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDistSpawnPublication {
+    pub target_node: dreamvm_term::NodeName,
+    pub from: Pid,
+    pub group_leader: Pid,
+    pub module: erly_symbols::Atom,
+    pub function: erly_symbols::Atom,
+    pub request_ref: dreamvm_term::Ref,
+    pub spawn_request_tag: bool,
+    pub ready: SelectedDistSpawnReady,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDistSpawnTicketState {
+    Parsing,
+    Ready(SelectedDistSpawnReady),
+    Canceled,
+}
+
+/// Producer half retained by the CPU continuation only.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDistSpawnTicketProducer {
+    state: Rc<RefCell<SelectedDistSpawnTicketState>>,
+    retirement_incident: Rc<Cell<bool>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistSpawnTicketProducer {
+    /// Publish the exact canonical result after all resident roots detached.
+    #[doc(hidden)]
+    pub fn finish(
+        &self,
+        arity: u32,
+        no_smsg: bool,
+        no_emsg: bool,
+        link: bool,
+        monitor: bool,
+        local_error: Option<erly_symbols::Atom>,
+        args: dreamvm_term::OwnedTerm,
+        wire_options: dreamvm_term::OwnedTerm,
+        reply_tag: dreamvm_term::OwnedTerm,
+        monitor_tag: Option<dreamvm_term::OwnedTerm>,
+    ) -> Result<(), SelectedDistSpawnOwnedRoles> {
+        let roles = SelectedDistSpawnOwnedRoles::new(
+            args,
+            wire_options,
+            reply_tag,
+            monitor_tag,
+            Rc::clone(&self.retirement_incident),
+        );
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return Err(roles);
+        };
+        if !matches!(*state, SelectedDistSpawnTicketState::Parsing) {
+            return Err(roles);
+        }
+        *state = SelectedDistSpawnTicketState::Ready(SelectedDistSpawnReady {
+            arity,
+            no_smsg,
+            no_emsg,
+            link,
+            monitor,
+            local_error,
+            roles,
+        });
+        Ok(())
+    }
+
+    /// Cancel a semantically rejected request before any scheduler effect.
+    #[doc(hidden)]
+    pub fn cancel(&self) -> bool {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return false;
+        };
+        if !matches!(*state, SelectedDistSpawnTicketState::Parsing) {
+            return false;
+        }
+        *state = SelectedDistSpawnTicketState::Canceled;
+        true
+    }
+}
+
+/// Consumer half retained by the scheduler's selected process-BIF effect.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDistSpawnTicket {
+    pub target_node: dreamvm_term::NodeName,
+    pub from: Pid,
+    pub group_leader: Pid,
+    pub module: erly_symbols::Atom,
+    pub function: erly_symbols::Atom,
+    pub request_ref: dreamvm_term::Ref,
+    pub spawn_request_tag: bool,
+    state: Rc<RefCell<SelectedDistSpawnTicketState>>,
+    retirement_incident: Rc<Cell<bool>>,
+}
+
+/// Terminal state observed after one selected yielding BIF completes.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum SelectedDistSpawnTicketOutcome {
+    Ready(SelectedDistSpawnPublication),
+    Canceled { retirement_incident: bool },
+    Pending,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistSpawnTicket {
+    #[doc(hidden)]
+    pub fn take_outcome(self) -> SelectedDistSpawnTicketOutcome {
+        let Self {
+            target_node,
+            from,
+            group_leader,
+            module,
+            function,
+            request_ref,
+            spawn_request_tag,
+            state,
+            retirement_incident,
+        } = self;
+        let outcome = match state.try_borrow_mut() {
+            Ok(mut state) => match std::mem::replace(
+                &mut *state,
+                SelectedDistSpawnTicketState::Canceled,
+            ) {
+                SelectedDistSpawnTicketState::Ready(ready) => SelectedDistSpawnTicketOutcome::Ready(
+                    SelectedDistSpawnPublication {
+                        target_node,
+                        from,
+                        group_leader,
+                        module,
+                        function,
+                        request_ref,
+                        spawn_request_tag,
+                        ready,
+                    },
+                ),
+                SelectedDistSpawnTicketState::Canceled => {
+                    SelectedDistSpawnTicketOutcome::Canceled {
+                        retirement_incident: retirement_incident.get(),
+                    }
+                }
+                SelectedDistSpawnTicketState::Parsing => {
+                    SelectedDistSpawnTicketOutcome::Pending
+                }
+            },
+            Err(_) => SelectedDistSpawnTicketOutcome::Pending,
+        };
+        outcome
+    }
+}
+
 /// One purpose-bound post-call effect selected by a lexical process BIF.
 ///
 /// After panic and terminal validation, the scheduler prepares every
@@ -118,6 +380,9 @@ pub enum SelectedProcessBifEffect {
         /// One-shot reply authority retained until caller-ingress completion.
         ack: dreamvm_resources::ResidentIntrospectReplyAck,
     },
+    /// Retain one move-only distributed-spawn ticket through a bounded
+    /// yielding option traversal and publish it only after completion.
+    DistSpawnRequest(SelectedDistSpawnTicket),
 }
 
 /// Stable dense index of one process-aware BIF registration.
@@ -151,6 +416,7 @@ trait SelectedProcessBifResidents {
     fn current_pid(&self) -> Option<&Pid>;
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain;
     fn is_local_node(&self, node: &erly_symbols::Atom) -> bool;
+    fn group_leader(&self, pid: &Pid) -> Option<Pid>;
 }
 
 impl SelectedProcessBifResidents for ResidentOps<'_> {
@@ -168,6 +434,10 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
 
     fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
         ResidentOps::is_local_node(self, node)
+    }
+
+    fn group_leader(&self, pid: &Pid) -> Option<Pid> {
+        ResidentOps::group_leader(self, pid)
     }
 }
 
@@ -309,6 +579,56 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Arm one distributed-spawn ticket before the yielding option traversal.
+    #[doc(hidden)]
+    pub fn select_dist_spawn_request(
+        &mut self,
+        target_node: dreamvm_term::NodeName,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        spawn_request_tag: bool,
+    ) -> Result<SelectedDistSpawnAdmission, ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        let from = self.residents.current_pid().cloned().ok_or(())?;
+        let group_leader = self
+            .residents
+            .group_leader(&from)
+            .unwrap_or_else(|| from.clone());
+        let request_ref = self
+            .residents
+            .identity_domain()
+            .mint_ref(dreamvm_term::ref_counter_words(
+                dreamvm_term::next_ref_counter(),
+            ))
+            .map_err(|_| ())?;
+        let state = Rc::new(RefCell::new(SelectedDistSpawnTicketState::Parsing));
+        let retirement_incident = Rc::new(Cell::new(false));
+        let producer = SelectedDistSpawnTicketProducer {
+            state: Rc::clone(&state),
+            retirement_incident: Rc::clone(&retirement_incident),
+        };
+        self.effect = Some(SelectedProcessBifEffect::DistSpawnRequest(
+            SelectedDistSpawnTicket {
+                target_node,
+                from,
+                group_leader: group_leader.clone(),
+                module,
+                function,
+                request_ref: request_ref.clone(),
+                spawn_request_tag,
+                state,
+                retirement_incident,
+            },
+        ));
+        Ok(SelectedDistSpawnAdmission {
+            request_ref,
+            group_leader,
+            producer,
+        })
+    }
+
     /// Take the sole effect after the selected terminal passed validation.
     #[doc(hidden)]
     pub fn take_effect(&mut self) -> Option<SelectedProcessBifEffect> {
@@ -330,6 +650,10 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::Introspection { .. },
                 ),
                 SelectedNativeOutcome::TrapFuture(_),
+            ) => true,
+            (
+                Some(SelectedProcessBifEffect::DistSpawnRequest(_)),
+                SelectedNativeOutcome::YieldingBifStart(_),
             ) => true,
             (Some(_), _) => false,
         }

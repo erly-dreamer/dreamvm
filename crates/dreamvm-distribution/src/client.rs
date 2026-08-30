@@ -33,7 +33,8 @@ use erly_erldist::AltactTarget;
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_erldist::{
     PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedDistSendFailureKind,
-    PreparedDistSendTarget, PreparedFrameCommitFailure,
+    PreparedDistSendTarget, PreparedDistSpawnRequest, PreparedDistSpawnRequestFailure,
+    PreparedDistSpawnRequestFailureKind, PreparedFrameCommitFailure,
 };
 use erly_erldist_tls_tokio::{
     TlsConnectOptions, connect as tls_connect, connect_at as tls_connect_at,
@@ -392,6 +393,29 @@ impl PeerConnection {
         self.conn.prepared_send_term_budget(from, target, traced)
     }
 
+    /// Compute the exact combined ETF allowance for one selected spawn request.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn selected_preencoded_spawn_request_term_budget(
+        &self,
+        request_id: &erly_symbols::Ref,
+        from: &erly_symbols::Pid,
+        group_leader: &erly_symbols::Pid,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> Result<usize, PreparedDistSpawnRequestFailureKind> {
+        self.conn.prepared_spawn_request_term_budget(
+            request_id,
+            from,
+            group_leader,
+            module,
+            function,
+            arity,
+        )
+    }
+
     /// Frame one segmented ETF send through this exact negotiated peer.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -401,6 +425,17 @@ impl PeerConnection {
         send: PreparedDistSend,
     ) -> Result<PreparedDistFrame, PreparedDistSendFailure> {
         self.conn.prepare_preencoded_send(send)
+    }
+
+    /// Frame one selected spawn request through this exact negotiated peer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_selected_preencoded_spawn_request(
+        &self,
+        request: PreparedDistSpawnRequest,
+    ) -> Result<PreparedDistFrame, PreparedDistSpawnRequestFailure> {
+        self.conn.prepare_preencoded_spawn_request(request)
     }
 
     /// Admit one prepared FIFO head, run its irreversible publication exactly

@@ -46,6 +46,12 @@ use dreamvm_error::{
     BifCostMetadata, BifCostModel, BifCostPole, BifVisibility, EmbeddedBifCostOverlay, Exception,
     NativeOutcome, ResolvedBifCostProvenance,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
+    YieldingListCell, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
+    YieldingRootSeed,
+};
 // Cross-module `wants_process` shims (io / rand / trace / binary_to_term /
 // system_flag) are no longer imported here: the `#[bif]` macro now emits their
 // `ProcessBifRegistration` submission in each shim's owning module, so the
@@ -61,7 +67,7 @@ use dreamvm_process::{NodeTypeOpt, ProcessPriority, SpawnOpts};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
     ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedIntrospectRequest,
-    SelectedProcessBifFn, SelectedProcessBifRegistration,
+    SelectedProcessBifFn, SelectedProcessBifRegistration, SelectedDistSpawnTicketProducer,
 };
 #[cfg(test)]
 use dreamvm_process::{ProcessTable, Signal};
@@ -8047,6 +8053,660 @@ fn bif_erts_internal_group_leader_2(
 /// `erts_internal_dist_spawn_request_4` (line 5826) -- the `ok_result = ref`
 /// (bare ref) vs `ok_result = TUPLE2(hp, ref, spawns_monitor)` branch on
 /// `BIF_ARG_4 == am_spawn_request` (line 6070).
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erts_internal",
+    name = "dist_spawn_request",
+    arity = 4,
+    cost = 5,
+    wants_process = true
+)]
+fn bif_erts_internal_dist_spawn_request_4_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let target_node = match args.with_term_ref(0, |node| node.as_atom()) {
+        Ok(Ok(Some(node))) => match NodeName::parse(node.as_str()) {
+            Ok(node) => node,
+            Err(_) => {
+                return call
+                    .return_atom(args, Atom::known("badarg"))
+                    .unwrap_or_else(|_| {
+                        call.raise(ExceptionSpec::SystemLimit).expect(
+                            "a rejected dist-spawn badarg return leaves the terminal available",
+                        )
+                    });
+            }
+        },
+        Ok(Ok(None)) => {
+            return call
+                .return_atom(args, Atom::known("badarg"))
+                .unwrap_or_else(|_| {
+                    call.raise(ExceptionSpec::SystemLimit).expect(
+                        "a rejected dist-spawn badarg return leaves the terminal available",
+                    )
+                });
+        }
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected node projection leaves the exception terminal available");
+        }
+    };
+    let mfa = args.with_term_ref(1, |mfa| {
+        if mfa.tuple_arity().map_err(|_| ())? != Some(3) {
+            return Ok(None);
+        }
+        let module = mfa
+            .with_tuple_element(0, |module| module.as_atom())
+            .map_err(|_| ())?
+            .ok_or(())?
+            .map_err(|_| ())?;
+        let function = mfa
+            .with_tuple_element(1, |function| function.as_atom())
+            .map_err(|_| ())?
+            .ok_or(())?
+            .map_err(|_| ())?;
+        Ok(match (module, function) {
+            (Some(module), Some(function)) => Some((module, function)),
+            _ => None,
+        })
+    });
+    let (module, function) = match mfa {
+        Ok(Ok(Some(mfa))) => mfa,
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a malformed dist-spawn MFA leaves the exception terminal available");
+        }
+        Ok(Err(())) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected MFA projection leaves the exception terminal available");
+        }
+    };
+    let spawn_request_tag = match args.with_term_ref(3, |tag| tag.as_atom()) {
+        Ok(Ok(tag)) => tag.is_some_and(|tag| tag.as_str() == "spawn_request"),
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected spawn tag projection leaves the exception terminal available");
+        }
+    };
+    let admission = match process.select_dist_spawn_request(
+        target_node,
+        module,
+        function,
+        spawn_request_tag,
+    ) {
+        Ok(admission) => admission,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected dist-spawn effect leaves the exception terminal available");
+        }
+    };
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(SelectedDistSpawnSeed::start(
+        admission.producer,
+        admission.request_ref,
+        spawn_request_tag,
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const DIST_SPAWN_CELLS_PER_SLICE: usize = 1_024;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedDistSpawnSeed {
+    producer: SelectedDistSpawnTicketProducer,
+    request_ref: Ref,
+    spawn_request_tag: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistSpawnSeed {
+    fn start(
+        producer: SelectedDistSpawnTicketProducer,
+        request_ref: Ref,
+        spawn_request_tag: bool,
+    ) -> YieldingBifStart {
+        YieldingBifStart::new(Self {
+            producer,
+            request_ref,
+            spawn_request_tag,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedDistSpawnSeed {
+    fn root_seed_count(&self) -> usize {
+        5
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [
+            YieldingRootSeed::Argument(1),
+            YieldingRootSeed::Argument(2),
+            YieldingRootSeed::Nil,
+            YieldingRootSeed::Nil,
+            YieldingRootSeed::Nil,
+        ]
+        .get(index)
+        .copied()
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [mfa, options, reversed_options, wire_options, reply_tag] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedDistSpawnContinuation {
+            producer: self.producer,
+            request_ref: self.request_ref,
+            spawn_request_tag: self.spawn_request_tag,
+            phase: SelectedDistSpawnPhase::Mfa,
+            mfa: *mfa,
+            args: None,
+            args_cursor: None,
+            options: *options,
+            reversed_options: *reversed_options,
+            wire_options: *wire_options,
+            reply_tag: *reply_tag,
+            monitor_tag: None,
+            arity: 0,
+            has_link: false,
+            has_monitor: false,
+            add_link: false,
+            add_monitor: false,
+            no_smsg: false,
+            no_emsg: false,
+            local_error: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDistSpawnNestedOption {
+    Link { cursor: YieldingRootId },
+    Monitor { cursor: YieldingRootId },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDistSpawnPhase {
+    Mfa,
+    Args,
+    Options,
+    Nested(SelectedDistSpawnNestedOption),
+    Reverse,
+    Finish,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedDistSpawnContinuation {
+    producer: SelectedDistSpawnTicketProducer,
+    request_ref: Ref,
+    spawn_request_tag: bool,
+    phase: SelectedDistSpawnPhase,
+    mfa: YieldingRootId,
+    args: Option<YieldingRootId>,
+    args_cursor: Option<YieldingRootId>,
+    options: YieldingRootId,
+    reversed_options: YieldingRootId,
+    wire_options: YieldingRootId,
+    reply_tag: YieldingRootId,
+    monitor_tag: Option<YieldingRootId>,
+    arity: u32,
+    has_link: bool,
+    has_monitor: bool,
+    add_link: bool,
+    add_monitor: bool,
+    no_smsg: bool,
+    no_emsg: bool,
+    local_error: Option<Atom>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistSpawnContinuation {
+    fn prepend_root(
+        context: &mut YieldingResumeContext<'_>,
+        accumulator: YieldingRootId,
+        value: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure> {
+        context.replace_root(accumulator, &[value, accumulator], |builder, roots| {
+            let value = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let tail = builder.existing(
+                roots
+                    .get(1)
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let list = builder.cons(value, tail)?;
+            builder.select_result(list)
+        })
+    }
+
+    fn prepend_atom(
+        context: &mut YieldingResumeContext<'_>,
+        accumulator: YieldingRootId,
+        atom: &'static str,
+    ) -> Result<(), YieldingResumeFailure> {
+        context.replace_root(accumulator, &[accumulator], move |builder, roots| {
+            let tail = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let atom = builder.atom(Atom::known(atom))?;
+            let list = builder.cons(atom, tail)?;
+            builder.select_result(list)
+        })
+    }
+
+    fn replace_with_root(
+        context: &mut YieldingResumeContext<'_>,
+        target: YieldingRootId,
+        value: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure> {
+        context.replace_root(target, &[value], |builder, roots| {
+            let value = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            builder.select_result(value)
+        })
+    }
+
+    fn atom_is(
+        context: &mut YieldingResumeContext<'_>,
+        root: YieldingRootId,
+        expected: &str,
+    ) -> Result<bool, YieldingResumeFailure> {
+        Ok(context
+            .atom_identity(root)?
+            .is_some_and(|atom| atom.as_str() == expected))
+    }
+
+    fn semantic_badarg(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if !self.producer.cancel() {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        context.return_term(&[], |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let badarg = builder.atom(Atom::known("badarg"))?;
+            builder.select_result(badarg)
+        })?;
+        Ok(YieldingBifStep::Complete { reductions })
+    }
+
+    fn mfa_badarg(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if !self.producer.cancel() {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        context.raise_badarg()?;
+        Ok(YieldingBifStep::Complete { reductions })
+    }
+
+    fn option_badopt(&mut self) {
+        self.local_error = Some(Atom::known("badopt"));
+        self.phase = SelectedDistSpawnPhase::Finish;
+    }
+
+    fn set_reply_tag(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        value: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure> {
+        Self::replace_with_root(context, self.reply_tag, value)
+    }
+
+    fn set_monitor_tag(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        value: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure> {
+        if let Some(prior) = self.monitor_tag.replace(value) {
+            context.release_root(prior)?;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.local_error.is_some() && !self.spawn_request_tag {
+            return self.semantic_badarg(context, reductions);
+        }
+        if self.local_error.is_none() {
+            if self.add_monitor {
+                Self::prepend_atom(context, self.wire_options, "monitor")?;
+            }
+            if self.add_link {
+                Self::prepend_atom(context, self.wire_options, "link")?;
+            }
+        }
+        let args = self.args.ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let mut root_ids = vec![args, self.wire_options, self.reply_tag];
+        if let Some(monitor_tag) = self.monitor_tag {
+            root_ids.push(monitor_tag);
+        }
+        let mut owned = context.take_owned_roots(&root_ids)?.into_iter();
+        let args = owned
+            .next()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let wire_options = owned
+            .next()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let reply_tag = owned
+            .next()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let monitor_tag = if self.monitor_tag.is_some() {
+            Some(
+                owned
+                    .next()
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?,
+            )
+        } else {
+            None
+        };
+        if owned.next().is_some() {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        self.producer
+            .finish(
+                self.arity,
+                self.no_smsg,
+                self.no_emsg,
+                self.has_link,
+                self.has_monitor,
+                self.local_error.clone(),
+                args,
+                wire_options,
+                reply_tag,
+                monitor_tag,
+            )
+            .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+        let request_ref = self.request_ref.clone();
+        let return_tuple = !self.spawn_request_tag;
+        let has_monitor = self.has_monitor;
+        context.return_term(&[], move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reference = builder.reference(request_ref)?;
+            if return_tuple {
+                let monitor = builder.atom(Atom::known(if has_monitor {
+                    "true"
+                } else {
+                    "false"
+                }))?;
+                let result = builder.tuple(&[reference, monitor])?;
+                builder.select_result(result)
+            } else {
+                builder.select_result(reference)
+            }
+        })?;
+        Ok(YieldingBifStep::Complete { reductions })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedDistSpawnContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut work = 0usize;
+        while work < DIST_SPAWN_CELLS_PER_SLICE {
+            match &mut self.phase {
+                SelectedDistSpawnPhase::Mfa => {
+                    let args = context.retain_tuple_element(self.mfa, 2)?;
+                    let cursor = context.retain_root(args)?;
+                    context.release_root(self.mfa)?;
+                    context.replace_root(self.reply_tag, &[], |builder, roots| {
+                        debug_assert!(roots.is_empty());
+                        let tag = builder.atom(Atom::known("spawn_reply"))?;
+                        builder.select_result(tag)
+                    })?;
+                    self.args = Some(args);
+                    self.args_cursor = Some(cursor);
+                    self.phase = SelectedDistSpawnPhase::Args;
+                }
+                SelectedDistSpawnPhase::Args => {
+                    let cursor = self
+                        .args_cursor
+                        .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                    match context.pop_list_root(cursor)? {
+                        YieldingListCell::Cons { head } => {
+                            context.release_root(head)?;
+                            self.arity = self
+                                .arity
+                                .checked_add(1)
+                                .ok_or(YieldingResumeFailure::Build)?;
+                            work += 1;
+                        }
+                        YieldingListCell::Nil => {
+                            context.release_root(cursor)?;
+                            self.args_cursor = None;
+                            self.phase = SelectedDistSpawnPhase::Options;
+                        }
+                        YieldingListCell::Improper => {
+                            return self.mfa_badarg(context, (work as u32).div_ceil(16));
+                        }
+                    }
+                }
+                SelectedDistSpawnPhase::Options => {
+                    let cell = context.pop_list_root(self.options)?;
+                    let YieldingListCell::Cons { head } = cell else {
+                        match cell {
+                            YieldingListCell::Nil => {
+                                let cursor = context.retain_root(self.reversed_options)?;
+                                self.phase = SelectedDistSpawnPhase::Reverse;
+                                context.release_root(self.options)?;
+                                self.options = cursor;
+                                continue;
+                            }
+                            YieldingListCell::Improper => {
+                                return self
+                                    .semantic_badarg(context, (work as u32).div_ceil(16));
+                            }
+                            YieldingListCell::Cons { .. } => unreachable!(),
+                        }
+                    };
+                    work += 1;
+                    if let Some(atom) = context.atom_identity(head)? {
+                        match atom.as_str() {
+                            "link" => self.has_link = true,
+                            "monitor" => self.has_monitor = true,
+                            _ => {}
+                        }
+                        Self::prepend_root(context, self.reversed_options, head)?;
+                        context.release_root(head)?;
+                        continue;
+                    }
+                    if context.tuple_arity(head)? != Some(2) {
+                        Self::prepend_root(context, self.reversed_options, head)?;
+                        context.release_root(head)?;
+                        continue;
+                    }
+                    let key = context.retain_tuple_element(head, 0)?;
+                    let key_atom = context.atom_identity(key)?;
+                    let Some(key_atom) = key_atom else {
+                        context.release_root(key)?;
+                        Self::prepend_root(context, self.reversed_options, head)?;
+                        context.release_root(head)?;
+                        continue;
+                    };
+                    match key_atom.as_str() {
+                        "reply_tag" => {
+                            let value = context.retain_tuple_element(head, 1)?;
+                            self.set_reply_tag(context, value)?;
+                            context.release_root(value)?;
+                            context.release_root(key)?;
+                            context.release_root(head)?;
+                        }
+                        "reply" => {
+                            let value = context.retain_tuple_element(head, 1)?;
+                            match context.atom_identity(value)?.as_ref().map(Atom::as_str) {
+                                Some("error_only") => {
+                                    self.no_smsg = true;
+                                    self.no_emsg = false;
+                                }
+                                Some("success_only") => {
+                                    self.no_smsg = false;
+                                    self.no_emsg = true;
+                                }
+                                Some("no") => {
+                                    self.no_smsg = true;
+                                    self.no_emsg = true;
+                                }
+                                Some("yes") => {
+                                    self.no_smsg = false;
+                                    self.no_emsg = false;
+                                }
+                                _ => self.option_badopt(),
+                            }
+                            context.release_root(value)?;
+                            context.release_root(key)?;
+                            context.release_root(head)?;
+                        }
+                        "link" | "monitor" => {
+                            let cursor = context.retain_tuple_element(head, 1)?;
+                            let nested = if key_atom.as_str() == "link" {
+                                SelectedDistSpawnNestedOption::Link { cursor }
+                            } else {
+                                SelectedDistSpawnNestedOption::Monitor { cursor }
+                            };
+                            context.release_root(key)?;
+                            context.release_root(head)?;
+                            self.phase = SelectedDistSpawnPhase::Nested(nested);
+                        }
+                        _ => {
+                            context.release_root(key)?;
+                            Self::prepend_root(context, self.reversed_options, head)?;
+                            context.release_root(head)?;
+                        }
+                    }
+                }
+                SelectedDistSpawnPhase::Nested(nested) => {
+                    let cursor = match nested {
+                        SelectedDistSpawnNestedOption::Link { cursor }
+                        | SelectedDistSpawnNestedOption::Monitor { cursor } => *cursor,
+                    };
+                    match context.pop_list_root(cursor)? {
+                        YieldingListCell::Nil => {
+                            context.release_root(cursor)?;
+                            match nested {
+                                SelectedDistSpawnNestedOption::Link { .. } => {
+                                    self.has_link = true;
+                                    self.add_link = true;
+                                }
+                                SelectedDistSpawnNestedOption::Monitor { .. } => {
+                                    self.has_monitor = true;
+                                    self.add_monitor = true;
+                                }
+                            }
+                            self.phase = SelectedDistSpawnPhase::Options;
+                        }
+                        YieldingListCell::Improper => {
+                            self.option_badopt();
+                        }
+                        YieldingListCell::Cons { head } => {
+                            work += 1;
+                            match nested {
+                                SelectedDistSpawnNestedOption::Link { .. } => {
+                                    if !Self::atom_is(context, head, "priority")? {
+                                        self.option_badopt();
+                                    }
+                                    context.release_root(head)?;
+                                }
+                                SelectedDistSpawnNestedOption::Monitor { .. } => {
+                                    if Self::atom_is(context, head, "priority")? {
+                                        context.release_root(head)?;
+                                        continue;
+                                    }
+                                    if context.tuple_arity(head)? != Some(2) {
+                                        context.release_root(head)?;
+                                        self.option_badopt();
+                                        continue;
+                                    }
+                                    let key = context.retain_tuple_element(head, 0)?;
+                                    let value = context.retain_tuple_element(head, 1)?;
+                                    if Self::atom_is(context, key, "tag")? {
+                                        self.set_monitor_tag(context, value)?;
+                                    } else if Self::atom_is(context, key, "alias")?
+                                        && (Self::atom_is(context, value, "demonitor")?
+                                            || Self::atom_is(
+                                                context,
+                                                value,
+                                                "reply_demonitor",
+                                            )?
+                                            || Self::atom_is(
+                                                context,
+                                                value,
+                                                "explicit_unalias",
+                                            )?)
+                                    {
+                                        context.release_root(value)?;
+                                    } else {
+                                        context.release_root(value)?;
+                                        self.option_badopt();
+                                    }
+                                    context.release_root(key)?;
+                                    context.release_root(head)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                SelectedDistSpawnPhase::Reverse => {
+                    match context.pop_list_root(self.options)? {
+                        YieldingListCell::Cons { head } => {
+                            Self::prepend_root(context, self.wire_options, head)?;
+                            context.release_root(head)?;
+                            work += 1;
+                        }
+                        YieldingListCell::Nil => {
+                            context.release_root(self.options)?;
+                            context.release_root(self.reversed_options)?;
+                            self.phase = SelectedDistSpawnPhase::Finish;
+                        }
+                        YieldingListCell::Improper => {
+                            return Err(YieldingResumeFailure::BackendInvariant);
+                        }
+                    }
+                }
+                SelectedDistSpawnPhase::Finish => {
+                    return self.finish(context, (work as u32).div_ceil(16));
+                }
+            }
+        }
+        Ok(YieldingBifStep::Yielded {
+            reductions: (work as u32).div_ceil(16),
+        })
+    }
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
