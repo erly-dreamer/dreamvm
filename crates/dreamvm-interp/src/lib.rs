@@ -10850,6 +10850,7 @@ fn registered_process(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn deliver_heart_shutdown(
     residents: &mut ResidentOps<'_>,
     wakeups: &mut Vec<Wake>,
@@ -10869,6 +10870,7 @@ fn deliver_heart_shutdown(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn stop_heart(ctx: &mut ProcessBifCtx<'_>) {
     let Some(heart) = registered_process(&ctx.services, ctx.atom_table, "heart") else {
         return;
