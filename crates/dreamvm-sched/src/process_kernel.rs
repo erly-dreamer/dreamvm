@@ -30872,6 +30872,17 @@ impl ProcessKernel {
         self.install_selected_socket_deferred_builder(pid, Box::new(builder))
     }
 
+    /// Install one standalone active-count passive notice under its exact
+    /// retained socket placeholder authority.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_selected_socket_passive_delivery(
+        &mut self,
+        pid: &DreamPid,
+        builder: dreamvm_resources::socket_delivery::SelectedDeferredSocketPassiveBuilder,
+    ) -> SelectedSocketDataAdmission {
+        self.install_selected_socket_deferred_builder(pid, Box::new(builder))
+    }
+
     /// Install one bounded framed binary delivery under the exact retained
     /// socket placeholder authority.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]

@@ -1517,6 +1517,83 @@ impl DeferredMessageBuilder for SelectedDeferredSocketDataBuilder {
     }
 }
 
+/// Selected rootless builder for one standalone active-count passive notice.
+///
+/// The notification is independent of any reader delivery, so the scheduler
+/// retains its exact [`PendingDelivery`] until this builder acquires the
+/// destination placeholder. The destination then constructs and publishes the
+/// transport-specific tuple under one complete inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDeferredSocketPassiveBuilder {
+    socket: ResourceRef,
+    kind: SocketKind,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDeferredSocketPassiveBuilder {
+    /// Copy one passive notice without mutating the scheduler FIFO head.
+    pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
+        if !matches!(delivery.message, SocketMessage::Passive) {
+            return Err(());
+        }
+        Ok(Self {
+            socket: delivery.socket.clone(),
+            kind: delivery.kind,
+        })
+    }
+
+    fn prepare_complete(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        let socket = self.socket.clone();
+        let kind = self.kind;
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let passive_tag = erly_symbols::Atom::from_utf8(
+                match kind {
+                    SocketKind::Tcp => "tcp_passive",
+                    SocketKind::Ssl => "ssl_passive",
+                    SocketKind::Udp => "udp_passive",
+                    SocketKind::Sctp => "sctp_passive",
+                }
+                .as_bytes(),
+            )
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let passive_tag = builder.atom(passive_tag)?;
+            let socket = builder.resource(socket)?;
+            let passive = builder.tuple(&[passive_tag, socket])?;
+            let messages = builder.tuple(&[passive])?;
+            builder.select_result(messages)
+        })?;
+        Ok(PreparedDeferredMessageBuild::new(
+            plan,
+            Vec::new().into_boxed_slice(),
+            0,
+            DeferredMessageBuildDisposition::Complete { message_count: 1 },
+        ))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl DeferredMessageBuilder for SelectedDeferredSocketPassiveBuilder {
+    fn prepare_selected(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        self.prepare_complete()
+    }
+
+    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
+        Box::new(std::iter::empty())
+    }
+
+    fn term_root_count(&self) -> usize {
+        0
+    }
+}
+
 /// Selected bounded builder for one active framed BINARY-mode delivery.
 ///
 /// The first slice establishes the binary or nil tail, then builds at most one
