@@ -179,6 +179,38 @@ fn lexical_argument_pins_join_live_beam_producers_to_scheduler_terminals() {
         }
     }
 
+    let direct_invoke = section(
+        interp,
+        "pub fn invoke_direct_process_bif",
+        "fn validate_direct_process_bif_call",
+    );
+    assert_eq!(
+        direct_invoke
+            .matches("ResidentStatelessBifCallBackend::new(true)")
+            .count(),
+        1
+    );
+    let backend = direct_invoke
+        .find("ResidentStatelessBifCallBackend::new(true)")
+        .expect("one private terminal backend");
+    let lexical_scope = direct_invoke
+        .find("let asynchronous = {")
+        .expect("dispatch lexical scope");
+    let terminal = direct_invoke
+        .find("let invocation = match asynchronous")
+        .expect("owned outcome precedes terminal extraction");
+    assert!(backend < lexical_scope);
+    assert!(lexical_scope < terminal);
+    assert!(direct_invoke.contains("NativeCall::from_backend(&brand, &mut call_backend)"));
+    assert!(direct_invoke.contains("dispatch_selected(call.bif"));
+    assert!(direct_invoke.contains("process.take_effect()"));
+    for forbidden in ["Vec<Term>", "OffHeapTerm", "ResidentStatelessBifRequest"] {
+        assert!(
+            !direct_invoke.contains(forbidden),
+            "retired authority {forbidden}"
+        );
+    }
+
     let kernel = include_str!("../src/process_kernel.rs");
     let stateless_settlement = section(
         kernel,

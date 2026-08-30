@@ -18906,40 +18906,41 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if call.resume_ip != self.ip || self.resident_stateless_bif.is_some() {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
+        let mut call_backend = ResidentStatelessBifCallBackend::new(true);
         let Self { x_regs, fcalls, .. } = self;
         let arguments = x_regs
             .get(..call.argument_count)
             .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
-        let term_backend = DirectProcessBifTermBackend { arguments, context };
-        let brand = NativeCallBrand::new();
-        let term_scope = TermScope::from_backend(&brand, &term_backend);
-        let args = BifArgs::from_scope(term_scope);
         let transaction = (|| {
-            let raw_cost = table
-                .selected_cost(call.bif, args)
-                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-            let scaled = raw_cost
-                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                .unwrap_or(0)
-                .min(i32::MAX as u32) as i32;
-            *fcalls = fcalls.saturating_sub(scaled);
+            let asynchronous = {
+                let term_backend = DirectProcessBifTermBackend { arguments, context };
+                let brand = NativeCallBrand::new();
+                let term_scope = TermScope::from_backend(&brand, &term_backend);
+                let args = BifArgs::from_scope(term_scope);
+                let raw_cost = table
+                    .selected_cost(call.bif, args)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                let scaled = raw_cost
+                    .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                    .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                    .unwrap_or(0)
+                    .min(i32::MAX as u32) as i32;
+                *fcalls = fcalls.saturating_sub(scaled);
 
-            let mut call_backend = ResidentStatelessBifCallBackend::new(true);
-            let mut native_call = NativeCall::from_backend(&brand, &mut call_backend);
-            let dispatch = table
-                .dispatch_selected(call.bif, caller, &mut native_call, args, process)
-                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-            let asynchronous = match dispatch {
-                SelectedNativeOutcome::Return(_) | SelectedNativeOutcome::Except(_) => None,
-                SelectedNativeOutcome::TrapFuture(future) => {
-                    Some(ResidentStatelessBifInvocation::Trap(future))
-                }
-                SelectedNativeOutcome::YieldingBifStart(start) => {
-                    Some(ResidentStatelessBifInvocation::Yielding(start))
+                let mut native_call = NativeCall::from_backend(&brand, &mut call_backend);
+                let dispatch = table
+                    .dispatch_selected(call.bif, caller, &mut native_call, args, process)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                match dispatch {
+                    SelectedNativeOutcome::Return(_) | SelectedNativeOutcome::Except(_) => None,
+                    SelectedNativeOutcome::TrapFuture(future) => {
+                        Some(ResidentStatelessBifInvocation::Trap(future))
+                    }
+                    SelectedNativeOutcome::YieldingBifStart(start) => {
+                        Some(ResidentStatelessBifInvocation::Yielding(start))
+                    }
                 }
             };
-            drop(native_call);
             let invocation = match asynchronous {
                 Some(invocation) => invocation,
                 None => {
