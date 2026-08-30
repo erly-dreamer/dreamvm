@@ -25,6 +25,19 @@ fn selected_node_excludes_raw_term_spawn_transport() {
         assert!(attributes.contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"));
     }
 
+    let connection = include_str!("../../dreamvm-distribution/src/client.rs");
+    for method in [
+        "fn spawn_options_from_term(options: &Term)",
+        "pub async fn send_spawn_request(",
+        "pub async fn send_spawn_reply(",
+    ] {
+        let attributes = preceding_attributes(connection, method);
+        assert!(attributes.contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"));
+    }
+    assert!(connection.contains("pub fn prepare_selected_preencoded_spawn_request("));
+    assert!(connection.contains("pub fn prepare_selected_preencoded_spawn_reply("));
+    assert!(connection.contains("pub fn commit_selected_prepared_spawn_reply<"));
+
     let legacy_fixture = include_str!("daemon_spawn_reply_monitor.rs");
     assert!(legacy_fixture.starts_with("#![cfg(not(feature = \"term-heap-kernel-migration\"))]"));
 }
@@ -55,6 +68,8 @@ fn selected_driver_installs_canonical_request_and_reply_heads() {
     );
     assert!(request_head.contains("node.prepare_selected_dist_spawn_request"));
     assert!(request_head.contains("node.commit_selected_dist_send"));
+    assert!(request_head.contains("PreparedFrameAdmissionFailureKind::QueueBusy"));
+    assert!(request_head.contains("SelectedDistSpawnStage::Prepared {"));
 
     let reply_head = between(
         driver,
@@ -63,6 +78,8 @@ fn selected_driver_installs_canonical_request_and_reply_heads() {
     );
     assert!(reply_head.contains("node.prepare_selected_dist_spawn_reply"));
     assert!(reply_head.contains("node.commit_selected_dist_spawn_reply"));
+    assert!(reply_head.contains("PreparedFrameAdmissionFailureKind::QueueBusy"));
+    assert!(reply_head.contains("SelectedDistSpawnReplyStage::Prepared {"));
 }
 
 #[test]

@@ -24,10 +24,11 @@ use dreamvm_resources::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::ReprView;
 use dreamvm_term::{
     ExternalNodeLease, NodeIdentityReservation, OffHeapTerm, Pid as DreamPid, Ref as DreamRef,
-    ReprView, Term, VmIdentityDomain, VmIdentityIncarnationToken, VmIdentityLifecycleError,
-    VmWireIdentity,
+    Term, VmIdentityDomain, VmIdentityIncarnationToken, VmIdentityLifecycleError, VmWireIdentity,
 };
 use erly_erldist::AltactTarget;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -79,6 +80,7 @@ type PendingLocalIdentityReservation = Arc<Mutex<Option<NodeIdentityReservation>
 /// Returns `Err` when an option element cannot be ETF-encoded, or when the
 /// term is not a proper list (the BIF rejects an improper `Opts` before it can
 /// reach here, so a non-list is an internal inconsistency, not peer input).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn spawn_options_from_term(options: &Term) -> Result<Vec<erly_erldist::SpawnOption>, DistError> {
     use erly_erldist::SpawnOption;
     let mut out = Vec::new();
@@ -2618,6 +2620,7 @@ impl PeerConnection {
     /// 255-character atom cap), falls back to the literal `error` atom via
     /// `expect("error")`; `b"error"` is valid UTF-8, so that fallback always
     /// succeeds.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_reply(
         &mut self,
@@ -2668,6 +2671,7 @@ impl PeerConnection {
     /// Returns `Err` if `module` or `function` is not a valid atom, ETF
     /// encoding fails, or the wire send fails. Returns `Ok(false)` (no error)
     /// when the peer did not negotiate `DFLAG_SPAWN`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_request(
         &mut self,
