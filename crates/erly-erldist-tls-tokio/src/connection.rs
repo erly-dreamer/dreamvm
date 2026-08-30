@@ -28,7 +28,9 @@ use tokio_rustls::TlsStream;
 
 use erly_erldist::{
     AsyncAdapter, AtomCacheStats, Connection, DFlags, DistError, DistEvent, DistMessage,
-    EnqueueError, NodeDownReason, PeerInfo, TrafficObserver,
+    EnqueueError, NodeDownReason, PeerInfo, PreparedDistFrame, PreparedDistSend,
+    PreparedDistSendFailure, PreparedFrameAdmissionFailure, PreparedFrameAdmissionFailureKind,
+    TrafficObserver,
 };
 use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats};
 use erly_symbols::NodeName;
@@ -90,6 +92,8 @@ pub(crate) struct TlsDistState {
     /// `BytesMut::advance` consumes plaintext accepted by rustls without
     /// shifting the remaining plaintext after every partial write.
     pub(crate) write_buf: BytesMut,
+    /// One admitted preencoded frame at the FIFO head.
+    prepared_write: Option<PreparedDistFrame>,
     read_buf: BytesMut,
 }
 
@@ -145,6 +149,7 @@ impl TlsDistState {
             local_node_name,
             local_creation,
             write_buf: BytesMut::new(),
+            prepared_write: None,
             read_buf: BytesMut::with_capacity(4096),
         }
     }
@@ -170,7 +175,18 @@ impl TlsDistState {
     }
 
     pub(crate) fn write_buf_len(&self) -> usize {
-        self.write_buf.len()
+        self.pending_write_bytes()
+    }
+
+    fn pending_write_bytes(&self) -> usize {
+        self.prepared_write
+            .as_ref()
+            .map_or(0, PreparedDistFrame::remaining_len)
+            + self.write_buf.len()
+    }
+
+    fn has_pending_writes(&self) -> bool {
+        self.prepared_write.is_some() || !self.write_buf.is_empty()
     }
 
     pub(crate) fn set_traffic_observer(&mut self, observer: Arc<dyn TrafficObserver>) {
@@ -199,7 +215,7 @@ impl TlsDistState {
             ticks_received: self.ticks_received,
             last_event_at: self.last_event_at,
             connected_at: self.connected_at,
-            current_pending_write_bytes: self.write_buf.len(),
+            current_pending_write_bytes: self.pending_write_bytes(),
             negotiated_flags: self.negotiated_flags,
             atom_cache: self.connection.as_ref().and_then(|c| c.atom_cache_stats()),
         }
@@ -214,7 +230,7 @@ impl TlsDistState {
 
     pub(crate) fn check_backpressure(&mut self) {
         let cap = self.max_pending_writes_bytes;
-        let len = self.write_buf.len();
+        let len = self.pending_write_bytes();
         let warn_threshold = cap * self.backpressure_warn_pct as usize / 100;
         let recover_threshold = cap * self.backpressure_recover_pct as usize / 100;
 
@@ -243,7 +259,10 @@ impl TlsDistState {
         // OTP, whose `+zdbbl` check is `qsize >= erts_dist_buf_busy_limit`
         // in `erts/emulator/beam/dist.c`; the buffer may overshoot by at most
         // one message.
-        let pending_bytes = self.write_buf.len();
+        let pending_bytes = self.pending_write_bytes();
+        if self.prepared_write.is_some() {
+            return Err(TlsDistTokioError::WriteBufferFull { pending_bytes });
+        }
         if pending_bytes >= self.max_pending_writes_bytes {
             return Err(TlsDistTokioError::WriteBufferFull { pending_bytes });
         }
@@ -253,6 +272,53 @@ impl TlsDistState {
         self.write_buf.extend_from_slice(&encoded);
         self.check_backpressure();
         self.messages_sent += 1;
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
+    fn admit_prepared_frame(
+        &mut self,
+        frame: PreparedDistFrame,
+    ) -> Result<(), PreparedFrameAdmissionFailure> {
+        if self.closed_signaled {
+            return Err(PreparedFrameAdmissionFailure::new(
+                PreparedFrameAdmissionFailureKind::Closed,
+                frame,
+            ));
+        }
+        let Some(connection) = self.connection.as_ref() else {
+            return Err(PreparedFrameAdmissionFailure::new(
+                PreparedFrameAdmissionFailureKind::Closed,
+                frame,
+            ));
+        };
+        if !connection.owns_prepared_frame(&frame) {
+            return Err(PreparedFrameAdmissionFailure::new(
+                PreparedFrameAdmissionFailureKind::ForeignConnection,
+                frame,
+            ));
+        }
+        let pending_bytes = self.pending_write_bytes();
+        if pending_bytes != 0 {
+            return Err(PreparedFrameAdmissionFailure::new(
+                PreparedFrameAdmissionFailureKind::QueueBusy { pending_bytes },
+                frame,
+            ));
+        }
+        let frame_bytes = frame.remaining_len();
+        if frame_bytes > self.max_pending_writes_bytes {
+            return Err(PreparedFrameAdmissionFailure::new(
+                PreparedFrameAdmissionFailureKind::FrameExceedsLimit {
+                    frame_bytes,
+                    limit: self.max_pending_writes_bytes,
+                },
+                frame,
+            ));
+        }
+        connection.observe_prepared_outbound(&frame);
+        self.prepared_write = Some(frame);
+        self.messages_sent += 1;
+        self.check_backpressure();
         Ok(())
     }
 
@@ -400,7 +466,7 @@ impl TlsDistState {
             return false;
         }
         // Clauses 1 and 2: nothing pending -> tick unconditionally.
-        if self.write_buf.is_empty() {
+        if !self.has_pending_writes() {
             return true;
         }
         // Clause 3: hidden peer with no new data read since the last tick.
@@ -457,7 +523,7 @@ impl TlsDistState {
     /// has pending output. Hidden peers always receive the auxiliary tick,
     /// including while their output queue is backpressured.
     pub(crate) fn enqueue_aux_tick(&mut self) -> Result<bool, TlsDistTokioError> {
-        if !self.peer_is_hidden() && !self.write_buf.is_empty() {
+        if !self.peer_is_hidden() && self.has_pending_writes() {
             return Ok(false);
         }
         self.enqueue_tick()?;
@@ -546,7 +612,7 @@ where
         f.debug_struct("TlsDistConnection")
             .field("peer_info", &self.state.peer_info)
             .field("tls_version", &self.tls_version)
-            .field("write_buf_len", &self.state.write_buf.len())
+            .field("write_buf_len", &self.state.pending_write_bytes())
             .field("closed_signaled", &self.state.closed_signaled)
             .finish_non_exhaustive()
     }
@@ -687,6 +753,34 @@ where
         self.state.enqueue_message(msg)
     }
 
+    /// Frame one preencoded send through this exact negotiated connection.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)] // Exact source return must not allocate on rejection.
+    pub fn prepare_preencoded_send(
+        &self,
+        send: PreparedDistSend,
+    ) -> Result<PreparedDistFrame, PreparedDistSendFailure> {
+        let Some(connection) = self.state.connection.as_ref() else {
+            return Err(PreparedDistSendFailure::connection_closed(send));
+        };
+        connection.prepare_preencoded_send(send)
+    }
+
+    /// Admit one complete prepared frame as the durable FIFO write head.
+    ///
+    /// Admission is allocation-free and source-conserving. It succeeds only
+    /// when older output has drained and the frame fits the configured output
+    /// bound. [`Self::try_flush`] advances one retained chunk, capped to the
+    /// TLS plaintext feed window, per call.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
+    pub fn enqueue_prepared(
+        &mut self,
+        frame: PreparedDistFrame,
+    ) -> Result<(), PreparedFrameAdmissionFailure> {
+        self.state.admit_prepared_frame(frame)
+    }
+
     /// Queue one OTP net-ticktime transition auxiliary tick without flushing.
     ///
     /// The tick stays in the ordinary output buffer for [`Self::try_flush`] or
@@ -777,8 +871,10 @@ where
         // error out of `enqueue_tick()?` there would discard that turn's
         // inbound events. Same placement, and the same reasoning, as the
         // plaintext sibling's `health_check`.
-        let pending_bytes = self.state.write_buf.len();
-        if pending_bytes >= self.state.max_pending_writes_bytes {
+        let pending_bytes = self.state.pending_write_bytes();
+        if self.state.prepared_write.is_some()
+            || pending_bytes >= self.state.max_pending_writes_bytes
+        {
             return Err(TlsDistTokioError::WriteBufferFull { pending_bytes });
         }
         // A health check is a dedicated tick send. Capture idleness BEFORE
@@ -787,7 +883,7 @@ where
         // blocking driver and OTP's `{send_net_tick_failed, Error}`. When
         // user data is also queued the cause is unattributable
         // (`ConnectionClosed`).
-        let tick_was_idle = self.state.write_buf.is_empty();
+        let tick_was_idle = !self.state.has_pending_writes();
         self.state.enqueue_tick()?;
         let stream = self.tls_stream.as_mut().ok_or(TlsDistTokioError::Closed)?;
         match flush_tls_write_buf(stream, &mut self.state).await {
@@ -828,7 +924,7 @@ where
         // never block. A peer that stopped reading should not be able to hang
         // our shutdown; the residual is dropped on the floor (the socket close
         // below tears down the connection regardless).
-        if !self.state.write_buf.is_empty() {
+        if self.state.has_pending_writes() {
             let _ = try_flush_tls_write_buf(stream, &mut self.state);
         }
 
@@ -892,7 +988,9 @@ where
         // identical predicate, so its own `WriteBufferFull` is unreachable
         // once this one has passed.
         let pending_bytes = self.state.write_buf_len();
-        if pending_bytes >= self.state.max_pending_writes_bytes {
+        if self.state.prepared_write.is_some()
+            || pending_bytes >= self.state.max_pending_writes_bytes
+        {
             return Err(EnqueueError::BufferFull {
                 msg: Box::new(msg),
                 pending_bytes,
@@ -939,7 +1037,7 @@ where
         // `?shutdown2(Data, {send_net_tick_failed, Error})`
         // (`dist_util.erl:661`). When user data is also queued the failure is
         // unattributable and folds to `ConnectionClosed`, as OTP does.
-        let tick_was_idle = self.state.write_buf.is_empty();
+        let tick_was_idle = !self.state.has_pending_writes();
         let tick_sent = self.state.should_send_tick();
         if tick_sent {
             self.state.enqueue_tick()?;
@@ -958,7 +1056,7 @@ where
         // caught by the `is_peer_not_responding` net-tick deadline above, not by
         // blocking on the write side. WouldBlock is `Ok(_)`, not an error; only a
         // REAL transport error surfaces as `Err`, folded to a close as before.
-        let flush_result = if !self.state.write_buf.is_empty() || tls_wants_write(stream) {
+        let flush_result = if self.state.has_pending_writes() || tls_wants_write(stream) {
             Some(try_flush_tls_write_buf(stream, &mut self.state))
         } else {
             None
@@ -1087,6 +1185,10 @@ pub(crate) async fn flush_tls_write_buf<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    debug_assert!(
+        state.prepared_write.is_none(),
+        "blocking flush is not used for a bounded prepared frame"
+    );
     if state.write_buf.is_empty() {
         return Ok(());
     }
@@ -1173,6 +1275,33 @@ pub(crate) fn try_flush_tls_write_buf<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if let Some(frame) = state.prepared_write.as_mut() {
+        let mut cx = Context::from_waker(Waker::noop());
+        if tls_wants_write(stream) {
+            match Pin::new(&mut *stream).poll_flush(&mut cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Pending => return Ok(0),
+                Poll::Ready(Err(error)) => return Err(TlsDistTokioError::Write(error)),
+            }
+        }
+        let front = frame.front_chunk();
+        let offered = &front[..front.len().min(TLS_FEED_WINDOW)];
+        let written = match Pin::new(&mut *stream).poll_write(&mut cx, offered) {
+            Poll::Ready(Ok(n)) => n,
+            Poll::Pending => 0,
+            Poll::Ready(Err(error)) => return Err(TlsDistTokioError::Write(error)),
+        };
+        if written != 0 {
+            frame.advance_front(written);
+            state.bytes_sent += written as u64;
+            state.last_write_at = Instant::now();
+            if frame.is_empty() {
+                state.prepared_write = None;
+            }
+            state.check_backpressure();
+        }
+        return Ok(written);
+    }
     if state.write_buf.is_empty() && !tls_wants_write(stream) {
         return Ok(0);
     }
@@ -1234,10 +1363,12 @@ mod tests {
 
     use erly_erldist::{
         DFlags, DistEvent, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
-        PeerInfo,
+        PeerInfo, PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget,
+        PreparedFrameAdmissionFailureKind,
     };
     use erly_erldist_tokio::DistConnectionEvent;
-    use erly_symbols::NodeName;
+    use erly_etf::{Term, encode_term};
+    use erly_symbols::{Atom, NodeName, Pid};
 
     use super::{LIFECYCLE_QUEUE_CAPACITY, TlsDistState};
 
@@ -1355,6 +1486,78 @@ mod tests {
             NodeName::parse("initiator@127.0.0.1").expect("valid"),
             1,
         )
+    }
+
+    fn prepared_frame(state: &TlsDistState) -> erly_erldist::PreparedDistFrame {
+        let node = Atom::known("initiator@127.0.0.1");
+        let from = Pid::new(node.clone(), 7, 0, 1);
+        let to = Pid::new(node, 9, 0, 1);
+        let mut body = Vec::new();
+        encode_term(&Term::Atom(Atom::known("payload")), &mut body);
+        let message = PreencodedEtfTerm::try_from_chunks(vec![body.into_boxed_slice()])
+            .expect("non-empty ETF body");
+        state
+            .connection
+            .as_ref()
+            .expect("live connection")
+            .prepare_preencoded_send(PreparedDistSend::new(
+                from,
+                PreparedDistSendTarget::Pid(to),
+                None,
+                message,
+            ))
+            .expect("prepared frame")
+    }
+
+    #[test]
+    fn prepared_admission_returns_exact_frame_on_busy_and_limit() {
+        let (connection, _) = make_connection_pair();
+        let mut state = make_state(connection);
+        state.write_buf.extend_from_slice(&[0xff]);
+        let frame = prepared_frame(&state);
+        let failure = state
+            .admit_prepared_frame(frame)
+            .expect_err("older plaintext blocks admission");
+        let (kind, frame) = failure.into_parts();
+        assert_eq!(
+            kind,
+            PreparedFrameAdmissionFailureKind::QueueBusy { pending_bytes: 1 }
+        );
+        state.write_buf.clear();
+        state.max_pending_writes_bytes = frame.remaining_len() - 1;
+        let failure = state
+            .admit_prepared_frame(frame)
+            .expect_err("exact frame limit is enforced before TLS buffering");
+        let (kind, frame) = failure.into_parts();
+        assert_eq!(
+            kind,
+            PreparedFrameAdmissionFailureKind::FrameExceedsLimit {
+                frame_bytes: frame.remaining_len(),
+                limit: state.max_pending_writes_bytes,
+            }
+        );
+        state.max_pending_writes_bytes = frame.remaining_len();
+        state
+            .admit_prepared_frame(frame)
+            .expect("returned frame admits at the exact limit");
+        assert!(state.prepared_write.is_some());
+    }
+
+    #[test]
+    fn prepared_admission_rejects_foreign_connection_and_returns_exact_frame() {
+        let (owner_connection, _) = make_connection_pair();
+        let (foreign_connection, _) = make_connection_pair();
+        let mut owner = make_state(owner_connection);
+        let mut foreign = make_state(foreign_connection);
+        let frame = prepared_frame(&foreign);
+        let failure = owner
+            .admit_prepared_frame(frame)
+            .expect_err("foreign connection cannot admit prepared frame");
+        let (kind, frame) = failure.into_parts();
+        assert_eq!(kind, PreparedFrameAdmissionFailureKind::ForeignConnection);
+        foreign
+            .admit_prepared_frame(frame)
+            .expect("exact owner admits returned frame");
     }
 
     /// F-0003: a `DistEvent::Tick` in `event_queue` is counted in

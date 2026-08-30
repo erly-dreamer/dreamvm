@@ -14,7 +14,7 @@
 //! drop, bound, or buffer without limit. The `Connection` never buffers on the
 //! observer's behalf.
 
-use crate::{DistEvent, DistMessage};
+use crate::{DistEvent, DistMessage, PreparedDistFrame};
 
 /// A caller hook that observes distribution traffic frame by frame.
 ///
@@ -39,6 +39,14 @@ pub trait TrafficObserver: Send + Sync {
     /// (length prefix included); `message` is the control message that was
     /// encoded.
     fn on_outbound(&self, bytes: &[u8], message: &DistMessage);
+
+    /// A prepared, already encoded outbound frame was admitted.
+    ///
+    /// The frame remains segmented. Observers that record this integration
+    /// path copy each chunk in iteration order. Default: ignore.
+    fn on_outbound_prepared(&self, frame: &PreparedDistFrame) {
+        let _ = frame;
+    }
 
     /// An outbound keepalive tick was emitted (`Connection::send_tick`).
     ///

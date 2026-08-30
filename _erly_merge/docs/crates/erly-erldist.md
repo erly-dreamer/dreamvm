@@ -61,6 +61,17 @@ public surface and the OTP-source-cited subset each item maps to.
   acceptance, `Closed`, `UnsupportedVersion`).
 - Pass-through (`'p'`) and atom-cache (`'D'`) distribution-header
   paths.
+- Prepared send framing for runtimes that already own bounded ETF output.
+  `PreencodedEtfTerm` retains version-free chunks, `PreparedDistSend`
+  restricts the control family to process and alias message delivery, and
+  `Connection::prepare_preencoded_send` constructs an exact-connection,
+  cache-neutral frame
+  without rebuilding or flattening either term. When atom-cache headers or
+  fragments were negotiated, the frame carries an empty `'D'` header as OTP's
+  fallback transcoder does. Otherwise it carries the ordinary `'p'` header.
+  Capability, allocation, and wire-width failures return the exact source.
+  `PreparedDistFrame` exposes only retained front-chunk advancement for an I/O
+  adapter.
 - Differential oracle for handshake plus baseline control
   messages.
 - **Initiator-side dynamic node names** (`DFLAG_NAME_ME`).
@@ -86,7 +97,8 @@ public surface and the OTP-source-cited subset each item maps to.
   matchers handle it. Op 37 no longer surfaces as `UnsupportedOp`.
 - **Inflight traffic-capture hook.** `TrafficObserver` trait
   (`Send + Sync`): `on_inbound(bytes, &DistEvent)` /
-  `on_outbound(bytes, &DistMessage)`; registered via
+  `on_outbound(bytes, &DistMessage)` /
+  `on_outbound_prepared(&PreparedDistFrame)`; registered via
   `Connection::set_traffic_observer` / `clear_traffic_observer`,
   exposed also on the blocking and TLS-blocking `DistConnection`s.
   Frame-aligned full wire bytes; caller owns buffering; zero-cost

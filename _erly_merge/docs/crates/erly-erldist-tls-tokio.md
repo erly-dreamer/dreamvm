@@ -152,6 +152,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsDistConnection<S> {
     pub fn peer_certificate(&self)
         -> Option<&rustls::pki_types::CertificateDer<'static>>;
     pub fn pending_write_bytes(&self) -> usize;
+
+    #[doc(hidden)]
+    pub fn prepare_preencoded_send(
+        &self,
+        send: PreparedDistSend,
+    ) -> Result<PreparedDistFrame, PreparedDistSendFailure>;
+
+    #[doc(hidden)]
+    pub fn enqueue_prepared(
+        &mut self,
+        frame: PreparedDistFrame,
+    ) -> Result<(), PreparedFrameAdmissionFailure>;
     pub fn net_ticktime(&self) -> Duration;
     pub fn tick_interval(&self) -> Duration;
 
@@ -335,6 +347,11 @@ transports pattern-match on identical stage names.
   before any accept reads the handshake identity.
 - Pipelined bytes after the final handshake frame are preserved
   and surfaced as the first inbound events (no data loss).
+- Prepared-frame admission mirrors the plaintext adapter. The retained frame
+  becomes the FIFO plaintext head only after older output drains and the full
+  frame fits the configured bound. Each `try_flush` call feeds at most one
+  retained segment and at most the 16 KiB TLS feed window into rustls. Later
+  output stays behind it, and refusal returns the exact frame.
 
 ### What's in v0.1 (additions, unreleased): pluggable transport (dreamvm ADR 0035)
 

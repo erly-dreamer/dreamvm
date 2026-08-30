@@ -153,6 +153,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DistConnection<S> {
     pub fn clear_traffic_observer(&mut self);
     pub fn pending_write_bytes(&self) -> usize;
 
+    #[doc(hidden)]
+    pub fn prepare_preencoded_send(
+        &self,
+        send: PreparedDistSend,
+    ) -> Result<PreparedDistFrame, PreparedDistSendFailure>;
+
+    #[doc(hidden)]
+    pub fn enqueue_prepared(
+        &mut self,
+        frame: PreparedDistFrame,
+    ) -> Result<(), PreparedFrameAdmissionFailure>;
+
     /// Encode and queue a message without flushing (accumulating-producer seam).
     pub fn enqueue(&mut self, msg: DistMessage) -> Result<(), DistTokioError>;
 
@@ -380,6 +392,12 @@ so the type is defined locally rather than re-exported.
 - `set_net_ticktime` for changing the keepalive cadence on a live
   connection, with `net_ticktime` / `tick_interval` getters. See
   *Live net-ticktime changes* below.
+- Prepared-frame admission for a runtime that encoded ETF under its own
+  bounded scheduler lease. Admission succeeds only when older output has
+  drained and the complete frame fits `max_pending_writes_bytes`. The frame is
+  retained as the FIFO write head. `try_flush` advances one retained segment,
+  capped to 64 KiB, and later ordinary output cannot overtake it. Refusal
+  returns the exact frame.
 
 ### The read window is a window for *events*, not for one read
 

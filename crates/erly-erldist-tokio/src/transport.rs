@@ -21,7 +21,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use erly_erldist::{
     AtomCacheStats, Connection, DFlag, DFlags, DistError, DistEvent, DistMessage, NodeDownReason,
-    PeerInfo, TrafficObserver,
+    PeerInfo, PreparedDistFrame, PreparedFrameAdmissionFailure, PreparedFrameAdmissionFailureKind,
+    TrafficObserver,
 };
 use erly_symbols::NodeName;
 
@@ -95,6 +96,11 @@ pub(crate) struct AsyncDistState {
     /// `BytesMut::advance` consumes successfully written prefixes without
     /// shifting the remaining bytes on every partial socket write.
     pub(crate) write_buf: BytesMut,
+    /// One admitted preencoded frame at the FIFO head.
+    ///
+    /// Its retained chunks are written before `write_buf`. Admission requires
+    /// `write_buf` to be empty, so older ordinary output can never be overtaken.
+    pub(crate) prepared_write: Option<PreparedDistFrame>,
     /// Read scratch, reused across polls.
     ///
     /// Invariant: empty on entry to every read, and its window never
@@ -151,6 +157,7 @@ impl AsyncDistState {
             local_node_name,
             local_creation,
             write_buf: BytesMut::new(),
+            prepared_write: None,
             read_buf: BytesMut::with_capacity(4096),
         }
     }
@@ -176,7 +183,18 @@ impl AsyncDistState {
     }
 
     pub(crate) fn write_buf_len(&self) -> usize {
-        self.write_buf.len()
+        self.pending_write_bytes()
+    }
+
+    pub(crate) fn pending_write_bytes(&self) -> usize {
+        self.prepared_write
+            .as_ref()
+            .map_or(0, PreparedDistFrame::remaining_len)
+            + self.write_buf.len()
+    }
+
+    pub(crate) fn has_pending_writes(&self) -> bool {
+        self.prepared_write.is_some() || !self.write_buf.is_empty()
     }
 
     pub(crate) fn set_traffic_observer(&mut self, observer: std::sync::Arc<dyn TrafficObserver>) {
@@ -205,7 +223,7 @@ impl AsyncDistState {
             ticks_received: self.ticks_received,
             last_event_at: self.last_event_at,
             connected_at: self.connected_at,
-            current_pending_write_bytes: self.write_buf.len(),
+            current_pending_write_bytes: self.pending_write_bytes(),
             negotiated_flags: self.negotiated_flags,
             atom_cache: self.connection.as_ref().and_then(|c| c.atom_cache_stats()),
         }
@@ -220,7 +238,7 @@ impl AsyncDistState {
 
     pub(crate) fn check_backpressure(&mut self) {
         let cap = self.max_pending_writes_bytes;
-        let len = self.write_buf.len();
+        let len = self.pending_write_bytes();
         let warn_threshold = cap * self.backpressure_warn_pct as usize / 100;
         let recover_threshold = cap * self.backpressure_recover_pct as usize / 100;
 
@@ -253,7 +271,10 @@ impl AsyncDistState {
         // OTP, whose `+zdbbl` check is `qsize >= erts_dist_buf_busy_limit`
         // in `erts/emulator/beam/dist.c`; the buffer may overshoot by at most
         // one message.
-        let pending_bytes = self.write_buf.len();
+        let pending_bytes = self.pending_write_bytes();
+        if self.prepared_write.is_some() {
+            return Err(DistTokioError::WriteBufferFull { pending_bytes });
+        }
         if pending_bytes >= self.max_pending_writes_bytes {
             return Err(DistTokioError::WriteBufferFull { pending_bytes });
         }
@@ -263,6 +284,53 @@ impl AsyncDistState {
         self.write_buf.extend_from_slice(&encoded);
         self.check_backpressure();
         self.messages_sent += 1;
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
+    pub(crate) fn admit_prepared_frame(
+        &mut self,
+        frame: PreparedDistFrame,
+    ) -> Result<(), PreparedFrameAdmissionFailure> {
+        if self.closed_signaled {
+            return Err(PreparedFrameAdmissionFailure::new(
+                PreparedFrameAdmissionFailureKind::Closed,
+                frame,
+            ));
+        }
+        let Some(connection) = self.connection.as_ref() else {
+            return Err(PreparedFrameAdmissionFailure::new(
+                PreparedFrameAdmissionFailureKind::Closed,
+                frame,
+            ));
+        };
+        if !connection.owns_prepared_frame(&frame) {
+            return Err(PreparedFrameAdmissionFailure::new(
+                PreparedFrameAdmissionFailureKind::ForeignConnection,
+                frame,
+            ));
+        }
+        let pending_bytes = self.pending_write_bytes();
+        if pending_bytes != 0 {
+            return Err(PreparedFrameAdmissionFailure::new(
+                PreparedFrameAdmissionFailureKind::QueueBusy { pending_bytes },
+                frame,
+            ));
+        }
+        let frame_bytes = frame.remaining_len();
+        if frame_bytes > self.max_pending_writes_bytes {
+            return Err(PreparedFrameAdmissionFailure::new(
+                PreparedFrameAdmissionFailureKind::FrameExceedsLimit {
+                    frame_bytes,
+                    limit: self.max_pending_writes_bytes,
+                },
+                frame,
+            ));
+        }
+        connection.observe_prepared_outbound(&frame);
+        self.prepared_write = Some(frame);
+        self.messages_sent += 1;
+        self.check_backpressure();
         Ok(())
     }
 
@@ -455,7 +523,7 @@ impl AsyncDistState {
             return false;
         }
         // Clauses 1 and 2: nothing pending -> tick unconditionally.
-        if self.write_buf.is_empty() {
+        if !self.has_pending_writes() {
             return true;
         }
         // Clause 3: hidden peer with no new data read since the last tick.
@@ -484,7 +552,7 @@ impl AsyncDistState {
     /// has pending output. Hidden peers always receive the auxiliary tick,
     /// including while their output queue is backpressured.
     pub(crate) fn enqueue_aux_tick(&mut self) -> Result<bool, DistTokioError> {
-        if !self.peer_is_hidden() && !self.write_buf.is_empty() {
+        if !self.peer_is_hidden() && self.has_pending_writes() {
             return Ok(false);
         }
         self.enqueue_tick()?;
@@ -538,6 +606,10 @@ pub(crate) async fn flush_write_buf<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    debug_assert!(
+        state.prepared_write.is_none(),
+        "blocking flush is not used for a bounded prepared frame"
+    );
     if state.write_buf.is_empty() {
         return Ok(());
     }
@@ -579,6 +651,31 @@ pub(crate) fn try_flush_write_buf<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    if let Some(frame) = state.prepared_write.as_mut() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        const PREPARED_WRITE_QUANTUM: usize = 64 * 1024;
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let front = frame.front_chunk();
+        let offered = &front[..front.len().min(PREPARED_WRITE_QUANTUM)];
+        let written = match Pin::new(&mut *stream).poll_write(&mut cx, offered) {
+            Poll::Ready(Ok(n)) => n,
+            Poll::Pending => 0,
+            Poll::Ready(Err(error)) => return Err(DistTokioError::Write(error)),
+        };
+        if written != 0 {
+            frame.advance_front(written);
+            state.bytes_sent += written as u64;
+            state.last_write_at = Instant::now();
+            if frame.is_empty() {
+                state.prepared_write = None;
+            }
+            state.check_backpressure();
+        }
+        return Ok(written);
+    }
     if state.write_buf.is_empty() {
         return Ok(0);
     }
@@ -626,9 +723,11 @@ mod tests {
 
     use erly_erldist::{
         DFlag, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
-        PeerInfo,
+        PeerInfo, PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget,
+        PreparedFrameAdmissionFailureKind,
     };
-    use erly_symbols::NodeName;
+    use erly_etf::{Term, encode_term};
+    use erly_symbols::{Atom, NodeName, Pid};
     use tokio::io::AsyncWrite;
     use tokio::net::{TcpListener, TcpStream};
 
@@ -742,6 +841,85 @@ mod tests {
         written: Vec<u8>,
         chunk_len: usize,
         ready: bool,
+    }
+
+    fn prepared_frame(
+        state: &AsyncDistState,
+        payload_len: usize,
+    ) -> erly_erldist::PreparedDistFrame {
+        let node = Atom::known("initiator@127.0.0.1");
+        let from = Pid::new(node.clone(), 7, 0, 1);
+        let to = Pid::new(node, 9, 0, 1);
+        let mut body = Vec::new();
+        encode_term(&Term::Binary(vec![0xa5; payload_len]), &mut body);
+        let message = PreencodedEtfTerm::try_from_chunks(vec![body.into_boxed_slice()])
+            .expect("non-empty ETF body");
+        state
+            .connection
+            .as_ref()
+            .expect("live connection")
+            .prepare_preencoded_send(PreparedDistSend::new(
+                from,
+                PreparedDistSendTarget::Pid(to),
+                None,
+                message,
+            ))
+            .expect("prepared frame")
+    }
+
+    #[test]
+    fn prepared_admission_preserves_busy_source_and_flushes_one_quantum() {
+        let mut state = make_state_with_flags(DFlags::default());
+        state.write_buf.extend_from_slice(&[0xff]);
+        let frame = prepared_frame(&state, 128 * 1024);
+        let failure = state
+            .admit_prepared_frame(frame)
+            .expect_err("older output blocks admission");
+        let (kind, frame) = failure.into_parts();
+        assert_eq!(
+            kind,
+            PreparedFrameAdmissionFailureKind::QueueBusy { pending_bytes: 1 }
+        );
+        state.write_buf.clear();
+        let frame_len = frame.remaining_len();
+        state
+            .admit_prepared_frame(frame)
+            .expect("returned frame admits after drain");
+
+        let mut writer = OneChunkPerPoll {
+            written: Vec::new(),
+            chunk_len: usize::MAX,
+            ready: true,
+        };
+        let prefix = super::try_flush_write_buf(&mut writer, &mut state).expect("prefix write");
+        assert!(
+            prefix < 64 * 1024,
+            "first retained control chunk is bounded"
+        );
+        writer.ready = true;
+        let payload = super::try_flush_write_buf(&mut writer, &mut state).expect("payload write");
+        assert_eq!(
+            payload,
+            64 * 1024,
+            "one drive cannot drain the whole payload"
+        );
+        assert_eq!(state.pending_write_bytes(), frame_len - prefix - payload);
+        assert!(state.prepared_write.is_some(), "FIFO head remains durable");
+    }
+
+    #[test]
+    fn prepared_admission_rejects_foreign_connection_and_returns_exact_frame() {
+        let mut owner = make_state_with_flags(DFlags::default());
+        let mut foreign = make_state_with_flags(DFlags::default());
+        let frame = prepared_frame(&foreign, 64);
+        let failure = owner
+            .admit_prepared_frame(frame)
+            .expect_err("foreign connection cannot admit prepared frame");
+        let (kind, frame) = failure.into_parts();
+        assert_eq!(kind, PreparedFrameAdmissionFailureKind::ForeignConnection);
+        foreign
+            .admit_prepared_frame(frame)
+            .expect("exact owner admits returned frame");
     }
 
     impl AsyncWrite for OneChunkPerPoll {

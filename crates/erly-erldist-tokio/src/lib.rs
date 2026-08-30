@@ -130,7 +130,10 @@ mod transport;
 pub use erly_erldist::{
     AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag, DFlags, DistError,
     DistEvent, DistMessage, EnqueueError, HandshakeIdentity, HandshakeRole, LocalAsyncAdapter,
-    MonitorTarget, NodeDownReason, PeerInfo, TrafficObserver,
+    MonitorTarget, NodeDownReason, PeerInfo, PreencodedEtfTerm, PreencodedEtfTermRejection,
+    PreencodedEtfTermRejectionKind, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure,
+    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedFrameAdmissionFailure,
+    PreparedFrameAdmissionFailureKind, TrafficObserver,
 };
 
 // Re-export epmd types useful for configuration, plus the EPMD error

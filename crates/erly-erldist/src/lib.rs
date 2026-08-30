@@ -120,6 +120,7 @@ mod handshake;
 mod identity;
 mod message;
 mod observer;
+mod prepared;
 
 // The term and identity vocabulary this crate's own surface hands back:
 // `DistMessage::Send.message` is a `Term`, `DistError::EtfDecode`
@@ -145,3 +146,10 @@ pub use message::{
     SpawnResult,
 };
 pub use observer::TrafficObserver;
+#[doc(hidden)]
+pub use prepared::{
+    PreencodedEtfTerm, PreencodedEtfTermRejection, PreencodedEtfTermRejectionKind,
+    PreparedDistFrame, PreparedDistFrameChunks, PreparedDistSend, PreparedDistSendFailure,
+    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedFrameAdmissionFailure,
+    PreparedFrameAdmissionFailureKind,
+};

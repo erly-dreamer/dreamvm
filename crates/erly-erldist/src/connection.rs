@@ -17,7 +17,9 @@ use crate::atom_cache::{
 use crate::message::{
     AltactTarget, MonitorTarget, SpawnOptList, SpawnOption, SpawnReplyFlags, SpawnResult,
 };
+use crate::prepared::PreparedFrameOwner;
 use crate::{DFlag, DFlags, DistError, DistMessage, IdentityKind, TrafficObserver};
+use crate::{PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure};
 
 // ETF version magic byte.
 const ETF_VERSION: u8 = 131;
@@ -287,6 +289,8 @@ pub enum DistEvent {
 /// `erl_dist_protocol.md` message-protocol section) is consumed inside
 /// `feed_bytes`.
 pub struct Connection {
+    /// Exact ownership qualification for prepared outbound frames.
+    prepared_frame_owner: Arc<PreparedFrameOwner>,
     /// Partial-frame accumulator. Reused across `feed_bytes` calls to
     /// avoid per-call allocation.
     buffer: Vec<u8>,
@@ -354,6 +358,7 @@ impl Connection {
             None
         };
         Self {
+            prepared_frame_owner: Arc::new(PreparedFrameOwner),
             buffer: Vec::new(),
             negotiated_flags,
             local_creation,
@@ -379,6 +384,34 @@ impl Connection {
     /// Remove any registered [`TrafficObserver`].
     pub fn clear_traffic_observer(&mut self) {
         self.observer = None;
+    }
+
+    /// Frame one already encoded send without walking or flattening its ETF terms.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)] // Exact source return must not allocate on rejection.
+    pub fn prepare_preencoded_send(
+        &self,
+        send: PreparedDistSend,
+    ) -> Result<PreparedDistFrame, PreparedDistSendFailure> {
+        crate::prepared::prepare_dist_send(
+            self.negotiated_flags,
+            Arc::clone(&self.prepared_frame_owner),
+            send,
+        )
+    }
+
+    /// Whether `frame` was prepared by this exact negotiated connection.
+    #[doc(hidden)]
+    pub fn owns_prepared_frame(&self, frame: &PreparedDistFrame) -> bool {
+        frame.belongs_to(&self.prepared_frame_owner)
+    }
+
+    /// Notify the traffic observer after a prepared frame is admitted.
+    #[doc(hidden)]
+    pub fn observe_prepared_outbound(&self, frame: &PreparedDistFrame) {
+        if let Some(observer) = &self.observer {
+            observer.on_outbound_prepared(frame);
+        }
     }
 
     /// Construct a [`Connection`] from externally negotiated handshake values.

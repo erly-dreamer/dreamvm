@@ -14,7 +14,8 @@ use tokio::time;
 
 use erly_erldist::{
     AsyncAdapter, AtomCacheStats, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason,
-    PeerInfo, TrafficObserver,
+    PeerInfo, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure,
+    PreparedFrameAdmissionFailure, TrafficObserver,
 };
 use erly_symbols::NodeName;
 
@@ -69,7 +70,7 @@ where
             .field("local_node_name", &self.state.local_node_name)
             .field("local_creation", &self.state.local_creation)
             .field("negotiated_flags", &self.state.negotiated_flags)
-            .field("write_buf_len", &self.state.write_buf.len())
+            .field("write_buf_len", &self.state.pending_write_bytes())
             .field("closed_signaled", &self.state.closed_signaled)
             .field("bytes_sent", &self.state.bytes_sent)
             .field("bytes_received", &self.state.bytes_received)
@@ -214,6 +215,34 @@ where
         self.state.enqueue_message(msg)
     }
 
+    /// Frame one preencoded send through this exact negotiated connection.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)] // Exact source return must not allocate on rejection.
+    pub fn prepare_preencoded_send(
+        &self,
+        send: PreparedDistSend,
+    ) -> Result<PreparedDistFrame, PreparedDistSendFailure> {
+        let Some(connection) = self.state.connection.as_ref() else {
+            return Err(PreparedDistSendFailure::connection_closed(send));
+        };
+        connection.prepare_preencoded_send(send)
+    }
+
+    /// Admit one complete prepared frame as the durable FIFO write head.
+    ///
+    /// Admission is allocation-free and source-conserving. It succeeds only
+    /// when older output has drained and the full frame fits the configured
+    /// write bound. [`Self::try_flush`] advances at most one retained chunk or
+    /// 64 KiB per call.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
+    pub fn enqueue_prepared(
+        &mut self,
+        frame: PreparedDistFrame,
+    ) -> Result<(), PreparedFrameAdmissionFailure> {
+        self.state.admit_prepared_frame(frame)
+    }
+
     /// Queue one OTP net-ticktime transition auxiliary tick without flushing.
     ///
     /// The tick stays in the ordinary output buffer for [`Self::try_flush`] or
@@ -328,8 +357,10 @@ where
         // The TLS sibling can afford the check inside its own `enqueue_tick`
         // only because its `should_send_tick` requires an empty write buffer
         // and therefore never reaches it from the periodic path.
-        let pending_bytes = self.state.write_buf.len();
-        if pending_bytes >= self.state.max_pending_writes_bytes {
+        let pending_bytes = self.state.pending_write_bytes();
+        if self.state.prepared_write.is_some()
+            || pending_bytes >= self.state.max_pending_writes_bytes
+        {
             return Err(DistTokioError::WriteBufferFull { pending_bytes });
         }
         // A health check is a dedicated tick send. Capture idleness BEFORE
@@ -338,7 +369,7 @@ where
         // blocking driver and OTP's `{send_net_tick_failed, Error}`. When
         // user data is also queued the cause is unattributable
         // (`ConnectionClosed`).
-        let tick_was_idle = self.state.write_buf.is_empty();
+        let tick_was_idle = !self.state.has_pending_writes();
         self.state.enqueue_tick()?;
         let stream = self.socket.as_mut().ok_or(DistTokioError::Closed)?;
         match flush_write_buf(stream, &mut self.state).await {
@@ -429,7 +460,7 @@ where
         // `?shutdown2(Data, {send_net_tick_failed, Error})`
         // (`dist_util.erl:661`). When user data is also queued the failure is
         // unattributable and folds to `ConnectionClosed`, as OTP does.
-        let tick_was_idle = self.state.write_buf.is_empty();
+        let tick_was_idle = !self.state.has_pending_writes();
         let tick_sent = self.state.should_send_tick();
         if tick_sent {
             self.state.enqueue_tick()?;
@@ -452,7 +483,7 @@ where
         // A merely-not-writable socket returns `Ok(_)` (WouldBlock is not an
         // error); only a REAL transport error surfaces as `Err`, folded to a
         // close exactly as the blocking flush did.
-        let flush_result = if !self.state.write_buf.is_empty() {
+        let flush_result = if self.state.has_pending_writes() {
             Some(try_flush_write_buf(stream, &mut self.state))
         } else {
             None
@@ -593,7 +624,7 @@ where
         // never block. A peer that stopped reading should not be able to hang
         // our shutdown; the residual is dropped on the floor (the socket close
         // below tears down the connection regardless).
-        if !self.state.write_buf.is_empty() {
+        if self.state.has_pending_writes() {
             let _ = try_flush_write_buf(stream, &mut self.state);
         }
 
@@ -650,7 +681,9 @@ where
         // identical predicate, so its own `WriteBufferFull` is unreachable
         // once this one has passed.
         let pending_bytes = self.state.write_buf_len();
-        if pending_bytes >= self.state.max_pending_writes_bytes {
+        if self.state.prepared_write.is_some()
+            || pending_bytes >= self.state.max_pending_writes_bytes
+        {
             return Err(EnqueueError::BufferFull {
                 msg: Box::new(msg),
                 pending_bytes,
