@@ -12364,6 +12364,115 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Build one shallow selected tuple update under complete running roots.
+    ///
+    /// Destination and continuation admission, semantic plan allocation, the
+    /// exact register-root map, and activated-source qualification all precede
+    /// RegionSet mutation. Capacity refusal retains the rootless request. Once
+    /// the fused build commits, register and IP publication are infallible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_update_record_materialization(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_interp::UpdateRecordMaterializationRequest,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::UpdateRecordMaterializationRequest,
+        dreamvm_interp::UpdateRecordMaterializationFailure,
+    > {
+        use dreamvm_gc::ProcessRegionModuleLiteralTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::UpdateRecordMaterializationFailure;
+
+        let transaction = (|| {
+            let target = task
+                .interp
+                .prepare_update_record_materialization_target(&request)?;
+            let plan = request.prepare_plan()?;
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let root_map = root_plan
+                .update_record_term_build_root_map(request.registers())
+                .map_err(|_| UpdateRecordMaterializationFailure::RootInventory)?;
+            let atom_table = self.context.state.arc_atom_table();
+            let built = self
+                .with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let literals = request.prepare_literal_batch(term_lease).map_err(
+                            |rejection| match rejection {
+                                dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
+                                    UpdateRecordMaterializationFailure::RootInventory
+                                }
+                                _ => UpdateRecordMaterializationFailure::ForeignLocus,
+                            },
+                        )?;
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_same_vm_native_record_term_build(
+                            term_lease,
+                            literals,
+                            plan,
+                            root_map,
+                            |atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(PreparationFailure::Inventory(_))
+                            | Err(PreparationFailure::RootScratchAllocationFailure) => {
+                                return Err(UpdateRecordMaterializationFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::Build(_)) => {
+                                return Err(UpdateRecordMaterializationFailure::BuildPlan);
+                            }
+                            Err(PreparationFailure::TermDomain(_)) => {
+                                return Err(UpdateRecordMaterializationFailure::HeapInstall);
+                            }
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("an update_record build admitted its complete inventory");
+                        let commit = prepared
+                            .install()
+                            .map_err(|_| UpdateRecordMaterializationFailure::HeapInstall)?;
+                        let (built, _report, _objects, _words, _retirement_incident) =
+                            commit.into_parts();
+                        drop(retained_zero_roots);
+                        Ok::<_, UpdateRecordMaterializationFailure>(built)
+                    },
+                )
+                .map_err(|_| UpdateRecordMaterializationFailure::RootInventory)??;
+            Ok::<_, UpdateRecordMaterializationFailure>((target, built))
+        })();
+
+        match transaction {
+            Ok((target, built)) => {
+                let mut value = heap_scope.nil();
+                built.publish_into(&mut value);
+                drop(request);
+                task.interp
+                    .finish_update_record_materialization(target, value);
+                RunningResidentMaterialization::Installed
+            }
+            Err(
+                UpdateRecordMaterializationFailure::RootInventory
+                | UpdateRecordMaterializationFailure::BuildPlan,
+            ) => RunningResidentMaterialization::Retry(request),
+            Err(failure) => match task.interp.abort_update_record_materialization(request) {
+                Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
+            },
+        }
+    }
+
     /// Install and compare one exact resident `select_val` cohort.
     ///
     /// Qualification has already retained the activated execution generation.

@@ -1101,6 +1101,19 @@ pub(crate) enum PutRecordTermBuildRootMapRejection {
     Map(TermBuildRootMapRejection),
 }
 
+/// Why exact `update_record` register coordinates could not become one local
+/// build-root cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateRecordTermBuildRootMapRejection {
+    /// A logical register lies outside this exact suspended root extent.
+    RegisterOutOfRange,
+    /// Exact ordinal scratch or coordinate arithmetic was refused.
+    Allocation,
+    /// The term owner rejected the derived complete-inventory ordinals.
+    Map(TermBuildRootMapRejection),
+}
+
 /// Why a root-free scheduler terminal build could not be bound to the
 /// complete running inventory.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1382,6 +1395,55 @@ impl RootCountPlan {
             ordinals.into_boxed_slice(),
         )
         .map_err(PutRecordTermBuildRootMapRejection::Map)
+    }
+
+    /// Derive the exact local build roots for one shallow tuple update.
+    ///
+    /// Logical Y registers count down from the active stack top, while the
+    /// complete inventory enumerates the physical live slice bottom-up. This
+    /// translation is therefore performed only from the immutable root plan.
+    /// No execution word or mutable slot reference crosses into the request.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn update_record_term_build_root_map(
+        self,
+        registers: &[dreamvm_ir::Register],
+    ) -> Result<TermBuildRootMap, UpdateRecordTermBuildRootMapRejection> {
+        let mut ordinals = Vec::new();
+        ordinals
+            .try_reserve_exact(registers.len())
+            .map_err(|_| UpdateRecordTermBuildRootMapRejection::Allocation)?;
+        if ordinals.capacity() != registers.len() {
+            return Err(UpdateRecordTermBuildRootMapRejection::Allocation);
+        }
+        for register in registers {
+            let (category, local) = match register {
+                dreamvm_ir::Register::X(index) => {
+                    let local = usize::from(*index);
+                    if local >= self.x_extent {
+                        return Err(UpdateRecordTermBuildRootMapRejection::RegisterOutOfRange);
+                    }
+                    (RootCategory::XRegister, local)
+                }
+                dreamvm_ir::Register::Y(index) => {
+                    let logical = usize::from(*index);
+                    if logical >= self.y_extent {
+                        return Err(UpdateRecordTermBuildRootMapRejection::RegisterOutOfRange);
+                    }
+                    (RootCategory::YStack, self.y_extent - 1 - logical)
+                }
+            };
+            let ordinal = self
+                .category_start(category)
+                .ok_or(UpdateRecordTermBuildRootMapRejection::Allocation)?
+                .checked_add(local)
+                .ok_or(UpdateRecordTermBuildRootMapRejection::Allocation)?;
+            ordinals.push(ordinal);
+        }
+        TermBuildRootMap::from_complete_inventory_ordinals(
+            self.capacity(),
+            ordinals.into_boxed_slice(),
+        )
+        .map_err(UpdateRecordTermBuildRootMapRejection::Map)
     }
 
     /// Bind a scalar-only scheduler terminal build to this complete inventory.

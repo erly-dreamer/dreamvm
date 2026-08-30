@@ -3052,6 +3052,25 @@ pub enum InterpError {
     #[error("tuple-element projection failed: {0}")]
     TupleElementProjectionFailed(#[source] TupleElementProjectionFailure),
 
+    /// One validated `update_record` requires a scheduler-owned shallow build.
+    ///
+    /// Every source coordinate, destination reservation, and continuation is
+    /// complete before this request exists. No register or instruction effect
+    /// has committed, so capacity refusal may retry the exact request.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("update_record requires resident settlement")]
+    UpdateRecordMaterializationRequested {
+        /// Move-only exact-owner shallow tuple-update request.
+        request: UpdateRecordMaterializationRequest,
+    },
+
+    /// The selected shallow tuple-update transaction was rejected.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("update_record settlement failed: {0}")]
+    UpdateRecordMaterializationFailed(#[source] UpdateRecordMaterializationFailure),
+
     /// The exact message selected by `loop_rec` must complete its trace-first
     /// removal under the scheduler's complete running root inventory.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -3585,6 +3604,13 @@ impl From<ListDeconstructionFailure> for InterpError {
 impl From<TupleElementProjectionFailure> for InterpError {
     fn from(failure: TupleElementProjectionFailure) -> Self {
         Self::TupleElementProjectionFailed(failure)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<UpdateRecordMaterializationFailure> for InterpError {
+    fn from(failure: UpdateRecordMaterializationFailure) -> Self {
+        Self::UpdateRecordMaterializationFailed(failure)
     }
 }
 
@@ -4398,6 +4424,34 @@ pub enum TupleElementProjectionFailure {
     RootInventory,
     /// The prepared module-literal transaction could not commit.
     #[error("tuple-element module-literal install failed")]
+    HeapInstall,
+}
+
+/// Failure to preserve one atomic selected `update_record` transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug, Error)]
+pub enum UpdateRecordMaterializationFailure {
+    /// The request no longer names the same instruction and execution owner.
+    #[error("stale update_record request")]
+    StaleRequest,
+    /// The destination or continuation could not be reserved before reading.
+    #[error("update_record destination reservation failed")]
+    DestinationReservation,
+    /// Exact request, source-coordinate, or build-plan storage was refused.
+    #[error("update_record preparation allocation failed")]
+    Allocation,
+    /// An activated operand does not belong to the retained execution owner.
+    #[error("update_record operand has a foreign activated locus")]
+    ForeignLocus,
+    /// The prepared shallow tuple-update plan was rejected.
+    #[error("update_record term build plan failed")]
+    BuildPlan,
+    /// The complete scheduler root inventory could not be admitted.
+    #[error("update_record root inventory admission failed")]
+    RootInventory,
+    /// The fused resident and activated shallow build could not commit.
+    #[error("update_record heap transaction failed")]
     HeapInstall,
 }
 
@@ -7042,6 +7096,118 @@ pub struct PreparedTupleElementProjectionTarget {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+struct UpdateRecordBuildRecipe {
+    arity: usize,
+    source: usize,
+    updates: Box<[(usize, usize)]>,
+    local_root_count: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl UpdateRecordBuildRecipe {
+    fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, UpdateRecordMaterializationFailure> {
+        PreparedTermBuildPlan::build(self.local_root_count, |builder, roots| {
+            let source = builder.existing(
+                roots
+                    .get(self.source)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let mut updates = Vec::new();
+            updates
+                .try_reserve_exact(self.updates.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            if updates.capacity() != self.updates.len() {
+                return Err(RegionSetTermBuildRejection::Allocation);
+            }
+            for (field, ordinal) in self.updates.iter().copied() {
+                let value = builder.existing(
+                    roots
+                        .get(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                updates.push((field, value));
+            }
+            let result = builder.tuple_update(source, self.arity, &updates)?;
+            builder.select_result(result)
+        })
+        .map_err(|_| UpdateRecordMaterializationFailure::BuildPlan)
+    }
+}
+
+/// Rootless exact-owner request for one shallow `update_record` build.
+///
+/// Register coordinates remain scalar and activated values remain qualified
+/// by the retained execution owner. The scheduler derives the resident root
+/// map from its complete running inventory and imports the literal cohort in
+/// the same private RegionSet transaction. No execution word crosses this
+/// boundary or survives a capacity retry.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "an update_record request must settle or terminate the resident"]
+pub struct UpdateRecordMaterializationRequest {
+    resume_ip: usize,
+    continuation_ip: usize,
+    destination: Register,
+    prepared_destination: ResidentOperandDestination,
+    owner: ExecutionModuleDispatchBorrow,
+    registers: Box<[Register]>,
+    activated: Box<[ResidentActivatedOperandCoordinate]>,
+    recipe: UpdateRecordBuildRecipe,
+    _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for UpdateRecordMaterializationRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("UpdateRecordMaterializationRequest")
+            .field("resume_ip", &self.resume_ip)
+            .field("continuation_ip", &self.continuation_ip)
+            .field("destination", &self.destination)
+            .field("module", &self.owner.module().module_name())
+            .field("resident_inputs", &self.registers.len())
+            .field("activated_inputs", &self.activated.len())
+            .field("arity", &self.recipe.arity)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl UpdateRecordMaterializationRequest {
+    /// Exact logical register coordinates admitted by the semantic build.
+    #[must_use]
+    pub fn registers(&self) -> &[Register] {
+        &self.registers
+    }
+
+    /// Prepare every exact-owner activated source under the withdrawn lease.
+    #[must_use]
+    pub fn prepare_literal_batch(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
+        prepare_resident_module_literal_batch(&self.owner, None, &self.activated, lease)
+    }
+
+    /// Rebuild the sealed shallow-copy plan without consuming retry state.
+    pub fn prepare_plan(
+        &self,
+    ) -> Result<PreparedTermBuildPlan, UpdateRecordMaterializationFailure> {
+        self.recipe.prepare_plan()
+    }
+}
+
+/// Allocation-free publication credit for one validated tuple update.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared update_record target must publish exactly once"]
+pub struct PreparedUpdateRecordMaterializationTarget {
+    continuation_ip: usize,
+    prepared_destination: ResidentOperandDestination,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
 /// Allocation-free postcommit coordinate for the reserved operand holder.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -9637,6 +9803,18 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::TupleElementProjectionFailed(_) => suspended(),
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::UpdateRecordMaterializationRequested { request } => {
+            if process
+                .abort_update_record_materialization(request)
+                .is_err()
+            {
+                panic!("inline update_record request rejected its exact abort")
+            }
+            suspended()
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::UpdateRecordMaterializationFailed(_) => suspended(),
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::SelectValMaterializationRequested { request } => {
             if process.abort_resident_select_val(request).is_err() {
@@ -16033,6 +16211,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_update_record_materialization(
+        &mut self,
+        target: PreparedUpdateRecordMaterializationTarget,
+        value: ProcessWord,
+    ) {
+        *self.prepared_operand_destination_slot(target.prepared_destination) = value;
+        self.ip = target.continuation_ip;
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn tuple_element_source_error(index_out_of_bounds: bool) -> InterpError {
         InterpError::UnsupportedInstruction {
             opcode: 66,
@@ -16230,6 +16418,155 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Ok(())
             }
         }
+    }
+
+    /// Prepare one selected shallow tuple update without exporting words.
+    ///
+    /// All allocation and coordinate canonicalization complete before the one
+    /// lexical shape read. The request then retains only exact register and
+    /// activated-image coordinates, plus a sealed semantic recipe.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_update_record_materialization(
+        &mut self,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        owner: ExecutionModuleDispatchBorrow,
+        arity: usize,
+        source: &Operand,
+        destination: Register,
+        updates: &[(u32, Operand)],
+    ) -> Result<(), InterpError> {
+        #[derive(Clone, Copy)]
+        enum Coordinate {
+            Register(Register),
+            Activated(ModuleValue),
+        }
+
+        let prepared_destination = self.reserve_operand_destination(destination)?;
+        let continuation_ip = self
+            .ip
+            .checked_add(1)
+            .ok_or(UpdateRecordMaterializationFailure::DestinationReservation)?;
+        let input_count = updates
+            .len()
+            .checked_add(1)
+            .ok_or(UpdateRecordMaterializationFailure::Allocation)?;
+        let mut coordinates = Vec::new();
+        coordinates
+            .try_reserve_exact(input_count)
+            .map_err(|_| UpdateRecordMaterializationFailure::Allocation)?;
+        if coordinates.capacity() != input_count {
+            return Err(UpdateRecordMaterializationFailure::Allocation.into());
+        }
+        let mut registers = Vec::new();
+        registers
+            .try_reserve_exact(input_count)
+            .map_err(|_| UpdateRecordMaterializationFailure::Allocation)?;
+        let mut activated = Vec::new();
+        activated
+            .try_reserve_exact(input_count)
+            .map_err(|_| UpdateRecordMaterializationFailure::Allocation)?;
+        let mut push_coordinate = |operand: &Operand| {
+            let coordinate = match operand {
+                Operand::Register(register) => {
+                    if !registers.contains(register) {
+                        registers.push(*register);
+                    }
+                    Coordinate::Register(*register)
+                }
+                Operand::Literal(value) => {
+                    if !activated
+                        .iter()
+                        .any(|candidate: &ResidentActivatedOperandCoordinate| {
+                            candidate.value == **value
+                        })
+                    {
+                        activated.push(ResidentActivatedOperandCoordinate {
+                            owner: ResidentActivatedOperandOwner::Execution,
+                            value: **value,
+                        });
+                    }
+                    Coordinate::Activated(**value)
+                }
+            };
+            coordinates.push(coordinate);
+        };
+        push_coordinate(source);
+        for (_, value) in updates {
+            push_coordinate(value);
+        }
+        drop(push_coordinate);
+
+        let ordinal = |coordinate: Coordinate| match coordinate {
+            Coordinate::Register(register) => registers
+                .iter()
+                .position(|candidate| *candidate == register),
+            Coordinate::Activated(value) => activated
+                .iter()
+                .position(|candidate| candidate.value == value)
+                .and_then(|index| registers.len().checked_add(index)),
+        };
+        let source_ordinal =
+            ordinal(coordinates[0]).ok_or(UpdateRecordMaterializationFailure::Allocation)?;
+        let mut recipe_updates = Vec::new();
+        recipe_updates
+            .try_reserve_exact(updates.len())
+            .map_err(|_| UpdateRecordMaterializationFailure::Allocation)?;
+        if recipe_updates.capacity() != updates.len() {
+            return Err(UpdateRecordMaterializationFailure::Allocation.into());
+        }
+        for ((offset, _), coordinate) in updates.iter().zip(&coordinates[1..]) {
+            let Some(field) = usize::try_from(*offset)
+                .ok()
+                .and_then(|offset| offset.checked_sub(1))
+                .filter(|field| *field < arity)
+            else {
+                return Err(self
+                    .request_error_atom_materialization("badarg")
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+            };
+            let value =
+                ordinal(*coordinate).ok_or(UpdateRecordMaterializationFailure::Allocation)?;
+            recipe_updates.push((field, value));
+        }
+        let local_root_count = registers
+            .len()
+            .checked_add(activated.len())
+            .ok_or(UpdateRecordMaterializationFailure::Allocation)?;
+        let registers = registers.into_boxed_slice();
+        let activated = activated.into_boxed_slice();
+        let recipe = UpdateRecordBuildRecipe {
+            arity,
+            source: source_ordinal,
+            updates: recipe_updates.into_boxed_slice(),
+            local_root_count,
+        };
+        recipe.prepare_plan()?;
+
+        let source_matches =
+            with_lexical_operand(source, self, owner.activated_module(), terms, |term| {
+                term.tuple_arity()
+                    .map(|observed| observed == Some(arity))
+                    .map_err(|_| InterpError::MalformedLexicalOperand)
+            })?;
+        if !source_matches {
+            return Err(self
+                .request_error_atom_materialization("badarg")
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+        }
+
+        Err(InterpError::UpdateRecordMaterializationRequested {
+            request: UpdateRecordMaterializationRequest {
+                resume_ip: self.ip,
+                continuation_ip,
+                destination,
+                prepared_destination,
+                owner,
+                registers,
+                activated,
+                recipe,
+                _thread_bound: core::marker::PhantomData,
+            },
+        })
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -19769,6 +20106,57 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         value: ProcessWord,
     ) {
         self.commit_tuple_element_projection(target, value);
+    }
+
+    /// Validate one shallow tuple-update request before heap preparation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_update_record_materialization_target(
+        &self,
+        request: &UpdateRecordMaterializationRequest,
+    ) -> Result<PreparedUpdateRecordMaterializationTarget, UpdateRecordMaterializationFailure> {
+        let same_owner = self
+            .dispatch_module
+            .as_ref()
+            .is_some_and(|owner| request.owner.same_owner(owner));
+        if self.ip != request.resume_ip
+            || request.continuation_ip != request.resume_ip.checked_add(1).unwrap_or(usize::MAX)
+            || !same_owner
+            || !self.prepared_operand_destination_matches(
+                request.destination,
+                request.prepared_destination,
+            )
+        {
+            return Err(UpdateRecordMaterializationFailure::StaleRequest);
+        }
+        Ok(PreparedUpdateRecordMaterializationTarget {
+            continuation_ip: request.continuation_ip,
+            prepared_destination: request.prepared_destination,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Retire one exact unpublished tuple-update request.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn abort_update_record_materialization(
+        &self,
+        request: UpdateRecordMaterializationRequest,
+    ) -> Result<(), UpdateRecordMaterializationFailure> {
+        self.prepare_update_record_materialization_target(&request)?;
+        drop(request);
+        Ok(())
+    }
+
+    /// Publish one committed shallow tuple update with no failure edge.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_update_record_materialization(
+        &mut self,
+        target: PreparedUpdateRecordMaterializationTarget,
+        value: ProcessWord,
+    ) {
+        self.commit_update_record_materialization(target, value);
     }
 
     /// Lend the exact task-private receive candidate and matched register word.
@@ -45976,42 +46364,63 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let src_val = eval_operand(src, self.process, self.cur_module.as_ref())?;
-        let new_tuple = match src_val.view() {
-            ReprView::Tuple(elems) => {
-                if elems.len() != *size as usize {
-                    return Err(InterpError::Exception(
-                        dreamvm_error::Exception::badarg_no_interner(),
-                    ));
-                }
-                let mut resolved = SmallVec::<[(usize, Term); 4]>::new();
-                for (offset, val_op) in updates {
-                    let val = eval_operand(val_op, self.process, self.cur_module.as_ref())?;
-                    // offset is 1-based (BEAM tuple field index).
-                    let idx = (*offset as usize).saturating_sub(1);
-                    if idx >= elems.len() {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|context| context.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let owner = self.cur_module.owner().dispatch_borrow();
+            self.process.selected_update_record_materialization(
+                terms,
+                owner,
+                *size as usize,
+                src,
+                *dst,
+                updates,
+            )?;
+            return Ok(DispatchStep::Continue);
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let src_val = eval_operand(src, self.process, self.cur_module.as_ref())?;
+            let new_tuple = match src_val.view() {
+                ReprView::Tuple(elems) => {
+                    if elems.len() != *size as usize {
                         return Err(InterpError::Exception(
                             dreamvm_error::Exception::badarg_no_interner(),
                         ));
                     }
-                    resolved.push((idx, val));
-                }
+                    let mut resolved = SmallVec::<[(usize, Term); 4]>::new();
+                    for (offset, val_op) in updates {
+                        let val = eval_operand(val_op, self.process, self.cur_module.as_ref())?;
+                        // offset is 1-based (BEAM tuple field index).
+                        let idx = (*offset as usize).saturating_sub(1);
+                        if idx >= elems.len() {
+                            return Err(InterpError::Exception(
+                                dreamvm_error::Exception::badarg_no_interner(),
+                            ));
+                        }
+                        resolved.push((idx, val));
+                    }
 
-                let mut new_elems = elems.to_vec();
-                for (idx, val) in resolved {
-                    new_elems[idx] = val;
+                    let mut new_elems = elems.to_vec();
+                    for (idx, val) in resolved {
+                        new_elems[idx] = val;
+                    }
+                    Term::tuple(new_elems)
                 }
-                Term::tuple(new_elems)
-            }
-            _ => {
-                return Err(InterpError::Exception(
-                    dreamvm_error::Exception::badarg_no_interner(),
-                ));
-            }
-        };
-        store_register(*dst, new_tuple, self.process)?;
-        self.process.ip += 1;
-        Ok(DispatchStep::Continue)
+                _ => {
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::badarg_no_interner(),
+                    ));
+                }
+            };
+            store_register(*dst, new_tuple, self.process)?;
+            self.process.ip += 1;
+            Ok(DispatchStep::Continue)
+        }
     }
 
     /// wait_timeout {start, timeout} -- block until message or timeout.
@@ -50130,6 +50539,13 @@ fn charge_lexical_semantic_work(fcalls: &mut i32, work_charged: usize) {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl LexicalOperandRef<'_> {
+    fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        match self {
+            Self::Resident(term) => term.tuple_arity(),
+            Self::Activated(term) => term.tuple_arity(),
+        }
+    }
+
     fn class(&self) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
         match self {
             Self::Resident(term) => term.class(),

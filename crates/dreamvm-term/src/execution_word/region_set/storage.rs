@@ -1612,6 +1612,10 @@ enum TermBuildNode {
     Tuple {
         fields: Box<[usize]>,
     },
+    TupleUpdate {
+        source: usize,
+        fields: Box<[Option<usize>]>,
+    },
     NativeRecord {
         module: usize,
         name: usize,
@@ -2089,6 +2093,13 @@ pub enum RegionSetTermBuildRejection {
     PidIdentity,
     /// A built handle did not belong to the current lexical builder.
     InvalidBuiltTerm,
+    /// A shallow tuple-update source did not have the declared exact arity.
+    TupleUpdateSource {
+        /// Arity encoded by the validated instruction.
+        expected: usize,
+        /// Observed tuple arity, or `None` when the source was not a tuple.
+        observed: Option<usize>,
+    },
     /// Atom keys for one flat map were not in strict canonical order.
     FlatMapKeyOrder,
     /// No result root was selected, or a result was selected more than once.
@@ -4366,6 +4377,7 @@ impl TermBuildSemanticSource<'_> {
             Some(
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
+                | TermBuildNode::TupleUpdate { .. }
                 | TermBuildNode::NativeRecord { .. }
                 | TermBuildNode::FlatMap { .. },
             ) => Ok(SemanticValue::Object(node)),
@@ -4411,6 +4423,9 @@ impl ExactMapKeySemanticSource for TermBuildSemanticSource<'_> {
                 }),
             },
             Some(TermBuildNode::Tuple { fields }) => Ok(SemanticObjectHeader::Tuple {
+                arity: fields.len(),
+            }),
+            Some(TermBuildNode::TupleUpdate { fields, .. }) => Ok(SemanticObjectHeader::Tuple {
                 arity: fields.len(),
             }),
             Some(TermBuildNode::NativeRecord {
@@ -4467,6 +4482,11 @@ impl ExactMapKeySemanticSource for TermBuildSemanticSource<'_> {
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
             Some(TermBuildNode::Tuple { fields }) => *fields
                 .get(index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+            Some(TermBuildNode::TupleUpdate { fields, .. }) => fields
+                .get(index)
+                .copied()
+                .flatten()
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
             Some(TermBuildNode::NativeRecord { fields, .. }) => *fields
                 .get(index)
@@ -4626,6 +4646,12 @@ fn canonical_map_semantic_source_work(
                     }
                     TermBuildNode::Tuple { fields } => {
                         for field in fields.iter().copied() {
+                            push(field, 0)?;
+                        }
+                    }
+                    TermBuildNode::TupleUpdate { source, fields } => {
+                        push(*source, 0)?;
+                        for field in fields.iter().copied().flatten() {
                             push(field, 0)?;
                         }
                     }
@@ -5253,6 +5279,65 @@ impl<'build> TermBuilder<'build> {
         self.push_value(TermBuildValue::Node(node))
     }
 
+    /// Stage one fresh tuple as a shallow copy of an existing tuple root.
+    ///
+    /// `updates` use zero-based field indices. Every source is resolved before
+    /// the destination tuple is published, so a patch may name the register
+    /// that will later receive the result. Duplicate indices retain the final
+    /// supplied value, matching BEAM's ordered `update_record` continuation
+    /// writes. Unchanged fields remain exact shallow references to the source
+    /// tuple's children.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when a value belongs to another builder, an
+    /// index exceeds `arity`, or exact plan storage cannot be allocated.
+    #[doc(hidden)]
+    pub fn tuple_update(
+        &mut self,
+        source: BuiltTerm<'build>,
+        arity: usize,
+        updates: &[(usize, BuiltTerm<'build>)],
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let source = self.validate_value(source)?;
+        if !matches!(
+            self.values.get(source),
+            Some(TermBuildValue::ExistingRoot(_))
+        ) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(arity)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_capacity(&fields, arity) {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        fields.resize(arity, None);
+        for (index, value) in updates.iter().copied() {
+            let value = self.validate_value(value)?;
+            if !matches!(
+                self.values.get(value),
+                Some(TermBuildValue::ExistingRoot(_))
+            ) {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let field = fields
+                .get_mut(index)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            *field = Some(value);
+        }
+        let fields =
+            finish_exact_box(fields, arity).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes
+            .push(TermBuildNode::TupleUpdate { source, fields });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
     /// Stage one native record whose metadata and fields belong to this build.
     #[doc(hidden)]
     pub fn native_record(
@@ -5651,6 +5736,12 @@ impl<'build> TermBuilder<'build> {
                         visit(field)?;
                     }
                 }
+                TermBuildNode::TupleUpdate { source, fields } => {
+                    visit(*source)?;
+                    for field in fields.iter().copied().flatten() {
+                        visit(field)?;
+                    }
+                }
                 TermBuildNode::Fun {
                     module,
                     function,
@@ -5716,6 +5807,20 @@ impl<'build> TermBuilder<'build> {
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
                 TermBuildNode::Tuple { fields } => {
+                    placements.push(TermBuildNodePlacement::Direct {
+                        offset: direct_words,
+                        kind: DirectKind::Boxed,
+                    });
+                    direct_words = direct_words
+                        .checked_add(
+                            fields
+                                .len()
+                                .checked_add(1)
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                        )
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                }
+                TermBuildNode::TupleUpdate { fields, .. } => {
                     placements.push(TermBuildNodePlacement::Direct {
                         offset: direct_words,
                         kind: DirectKind::Boxed,
@@ -5819,6 +5924,13 @@ impl<'build> TermBuilder<'build> {
             let (first, words) = match node {
                 TermBuildNode::Cons { .. } => (DirectStartShape::Cons, 2),
                 TermBuildNode::Tuple { fields } => (
+                    DirectStartShape::Boxed,
+                    fields
+                        .len()
+                        .checked_add(1)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                ),
+                TermBuildNode::TupleUpdate { fields, .. } => (
                     DirectStartShape::Boxed,
                     fields
                         .len()
@@ -6305,6 +6417,10 @@ impl PreparedTermBuildPlan {
                     tail: *tail,
                 }),
                 TermBuildNode::Tuple { fields } => Ok(TermBuildNode::Tuple {
+                    fields: exact_copy_box(fields)?,
+                }),
+                TermBuildNode::TupleUpdate { source, fields } => Ok(TermBuildNode::TupleUpdate {
+                    source: *source,
                     fields: exact_copy_box(fields)?,
                 }),
                 TermBuildNode::NativeRecord {
@@ -13654,7 +13770,9 @@ impl RegionSetOwner {
                         record_kinds.push(DescriptorRecordKind::ResidentBinaryLease);
                     }
                 }
-                TermBuildNode::Cons { .. } | TermBuildNode::Tuple { .. } => {}
+                TermBuildNode::Cons { .. }
+                | TermBuildNode::Tuple { .. }
+                | TermBuildNode::TupleUpdate { .. } => {}
             }
         }
         if record_kinds.len() != cold_len {
@@ -13725,6 +13843,7 @@ impl RegionSetOwner {
                 ),
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
+                | TermBuildNode::TupleUpdate { .. }
                 | TermBuildNode::Fun { .. }
                 | TermBuildNode::FlatMap { .. }
                 | TermBuildNode::NativeRecord { .. }
@@ -13756,6 +13875,7 @@ impl RegionSetOwner {
                 | TermBuildNode::Fun { .. }
                 | TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
+                | TermBuildNode::TupleUpdate { .. }
                 | TermBuildNode::FlatMap { .. }
                 | TermBuildNode::NativeRecord { .. }
                 | TermBuildNode::BigInt { .. }
@@ -14015,6 +14135,33 @@ impl RegionSetOwner {
                         )
                         .map_err(map_term_build_relocation_rejection)?;
                     }
+                }
+                TermBuildNode::TupleUpdate {
+                    source: tuple_source,
+                    fields,
+                } => {
+                    let TermBuildNodePlacement::Direct {
+                        offset,
+                        kind: DirectKind::Boxed,
+                    } = placement
+                    else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    initialize_term_build_tuple_update(
+                        &mut draft,
+                        &source,
+                        &destination,
+                        &plan,
+                        existing_roots,
+                        &[],
+                        *tuple_source,
+                        fields,
+                        source.descriptor.young_len,
+                        source.descriptor.cold_len,
+                        offset,
+                        &faults,
+                        &mut work,
+                    )?;
                 }
                 TermBuildNode::BigInt { sign, limbs } => {
                     let TermBuildNodePlacement::Cold { ordinal } = placement else {
@@ -14778,7 +14925,9 @@ impl RegionSetOwner {
                                 record_kinds.push(DescriptorRecordKind::ResidentBinaryLease);
                             }
                         }
-                        TermBuildNode::Cons { .. } | TermBuildNode::Tuple { .. } => {}
+                        TermBuildNode::Cons { .. }
+                        | TermBuildNode::Tuple { .. }
+                        | TermBuildNode::TupleUpdate { .. } => {}
                     }
                 }
             }
@@ -19069,6 +19218,7 @@ fn validate_term_build_identities(
             TermBuildNode::Resource { .. }
             | TermBuildNode::Cons { .. }
             | TermBuildNode::Tuple { .. }
+            | TermBuildNode::TupleUpdate { .. }
             | TermBuildNode::FlatMap { .. }
             | TermBuildNode::NativeRecord { .. }
             | TermBuildNode::BigInt { .. }
@@ -19130,6 +19280,7 @@ fn map_term_build_fragment_rejection(
         | RegionSetTermBuildRejection::ResultSelection
         | RegionSetTermBuildRejection::UnreachableNode
         | RegionSetTermBuildRejection::ExistingValue(_)
+        | RegionSetTermBuildRejection::TupleUpdateSource { .. }
         | RegionSetTermBuildRejection::AtomIdentity
         | RegionSetTermBuildRejection::RefIdentity
         | RegionSetTermBuildRejection::PortIdentity
@@ -19545,6 +19696,206 @@ fn initialize_term_build_flat_map(
     .map_err(map_term_build_relocation_rejection)
 }
 
+fn initialized_draft_direct_coordinate(
+    draft: &B5Draft,
+    destination: &DirectLayout,
+    reference: DirectReference,
+) -> Result<(DirectSpace, usize), RegionSetTermBuildRejection> {
+    if reference.kind() != DirectKind::Boxed {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    }
+    let address = usize::try_from(reference.address())
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    for (space, words_offset, initialized) in [
+        (
+            DirectSpace::Young,
+            destination.young_words_offset,
+            draft.young_words_initialized,
+        ),
+        (
+            DirectSpace::Old,
+            destination.old_words_offset,
+            draft.old_words_initialized,
+        ),
+    ] {
+        let first = draft
+            .base()
+            .as_ptr()
+            .addr()
+            .checked_add(words_offset)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let bytes = initialized
+            .checked_mul(size_of::<ObjectStorageWord>())
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let end = first
+            .checked_add(bytes)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if address < first || address >= end {
+            continue;
+        }
+        let delta = address - first;
+        if !delta.is_multiple_of(size_of::<ObjectStorageWord>()) {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        }
+        return Ok((space, delta / size_of::<ObjectStorageWord>()));
+    }
+    Err(RegionSetTermBuildRejection::OwnerStorageInvariant)
+}
+
+fn read_initialized_draft_direct_word(
+    draft: &B5Draft,
+    destination: &DirectLayout,
+    space: DirectSpace,
+    index: usize,
+) -> Result<ObjectStorageWord, RegionSetTermBuildRejection> {
+    let initialized = match space {
+        DirectSpace::Young => draft.young_words_initialized,
+        DirectSpace::Old => draft.old_words_initialized,
+    };
+    if index >= initialized {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    }
+    let pointer = destination_direct_pointer(draft.base(), destination, space, index)
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    // SAFETY: the exact draft ledger proves this word belongs to the already
+    // initialized prefix. The draft remains private and immovable until its
+    // one publication terminal.
+    Ok(unsafe { pointer.as_ptr().read() })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one shallow tuple update keeps its exact source cohort, destination, and relocation evidence explicit"
+)]
+fn initialize_term_build_tuple_update(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    destination: &DirectLayout,
+    plan: &PreparedTermBuild,
+    existing_roots: &[ExecutionWord],
+    imported_module_literals: &[ExecutionWord],
+    tuple_source: usize,
+    fields: &[Option<usize>],
+    first_direct_index: usize,
+    first_descriptor_index: usize,
+    node_offset: usize,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let destination_index = first_direct_index
+        .checked_add(node_offset)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let tuple_word = resolve_term_build_value(
+        plan,
+        existing_roots,
+        imported_module_literals,
+        tuple_source,
+        source,
+        draft.base(),
+        destination,
+        first_direct_index,
+        first_descriptor_index,
+        RelocationWordLocation::Direct {
+            space: DirectSpace::Young,
+            index: destination_index,
+        },
+        work,
+    )?;
+    let DecodedExecutionWord::Direct(reference) = tuple_word
+        .decode()
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+    else {
+        return Err(RegionSetTermBuildRejection::TupleUpdateSource {
+            expected: fields.len(),
+            observed: None,
+        });
+    };
+    if reference.kind() != DirectKind::Boxed {
+        return Err(RegionSetTermBuildRejection::TupleUpdateSource {
+            expected: fields.len(),
+            observed: None,
+        });
+    }
+    let (source_space, source_index) =
+        initialized_draft_direct_coordinate(draft, destination, reference)?;
+    let header =
+        read_initialized_draft_direct_word(draft, destination, source_space, source_index)?
+            .decode_control()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    let ObjectStorageControl::Header(header) = header else {
+        return Err(RegionSetTermBuildRejection::TupleUpdateSource {
+            expected: fields.len(),
+            observed: None,
+        });
+    };
+    if header.kind() != ObjectKind::Tuple {
+        return Err(RegionSetTermBuildRejection::TupleUpdateSource {
+            expected: fields.len(),
+            observed: None,
+        });
+    }
+    let source_arity = usize::try_from(header.payload_words())
+        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+    if source_arity != fields.len() {
+        return Err(RegionSetTermBuildRejection::TupleUpdateSource {
+            expected: fields.len(),
+            observed: Some(source_arity),
+        });
+    }
+
+    let payload_words =
+        u64::try_from(fields.len()).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+    let header = ObjectStorageWord::header(ObjectKind::Tuple, payload_words)
+        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+    write_relocated_direct_word(draft, DirectSpace::Young, destination_index, header, faults)
+        .map_err(map_term_build_relocation_rejection)?;
+    for (offset, update) in fields.iter().copied().enumerate() {
+        let field_index = destination_index
+            .checked_add(offset)
+            .and_then(|index| index.checked_add(1))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let word = if let Some(update) = update {
+            resolve_term_build_value(
+                plan,
+                existing_roots,
+                imported_module_literals,
+                update,
+                source,
+                draft.base(),
+                destination,
+                first_direct_index,
+                first_descriptor_index,
+                RelocationWordLocation::Direct {
+                    space: DirectSpace::Young,
+                    index: field_index,
+                },
+                work,
+            )?
+        } else {
+            read_initialized_draft_direct_word(
+                draft,
+                destination,
+                source_space,
+                source_index
+                    .checked_add(offset)
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?,
+            )?
+            .decode_execution()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+        };
+        write_relocated_direct_word(
+            draft,
+            DirectSpace::Young,
+            field_index,
+            ObjectStorageWord::execution(word),
+            faults,
+        )
+        .map_err(map_term_build_relocation_rejection)?;
+    }
+    Ok(())
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "one fused draft keeps existing roots, imported roles, placement bases, and relocation evidence explicit"
@@ -19578,6 +19929,7 @@ fn initialize_term_build_nodes(
             ),
             TermBuildNode::Cons { .. }
             | TermBuildNode::Tuple { .. }
+            | TermBuildNode::TupleUpdate { .. }
             | TermBuildNode::Fun { .. }
             | TermBuildNode::FlatMap { .. }
             | TermBuildNode::NativeRecord { .. }
@@ -19609,6 +19961,7 @@ fn initialize_term_build_nodes(
             | TermBuildNode::Fun { .. }
             | TermBuildNode::Cons { .. }
             | TermBuildNode::Tuple { .. }
+            | TermBuildNode::TupleUpdate { .. }
             | TermBuildNode::FlatMap { .. }
             | TermBuildNode::NativeRecord { .. }
             | TermBuildNode::BigInt { .. }
@@ -19856,6 +20209,33 @@ fn initialize_term_build_nodes(
                     )
                     .map_err(map_term_build_relocation_rejection)?;
                 }
+            }
+            TermBuildNode::TupleUpdate {
+                source: tuple_source,
+                fields,
+            } => {
+                let TermBuildNodePlacement::Direct {
+                    offset,
+                    kind: DirectKind::Boxed,
+                } = placement
+                else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                initialize_term_build_tuple_update(
+                    draft,
+                    source,
+                    destination,
+                    plan,
+                    existing_roots,
+                    imported_module_literals,
+                    *tuple_source,
+                    fields,
+                    first_direct_index,
+                    first_descriptor_index,
+                    offset,
+                    faults,
+                    work,
+                )?;
             }
             TermBuildNode::BigInt { sign, limbs } => {
                 let TermBuildNodePlacement::Cold { ordinal } = placement else {
@@ -40567,6 +40947,105 @@ mod tests {
                     .unwrap()
                     .unwrap();
             })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn direct_term_builder_shallow_tuple_update_stages_values_and_rejects_shape() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input(4, DirectStartShape::Boxed),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let source = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let complete_roots = Box::new([
+            source,
+            ExecutionWord::small(17).unwrap(),
+            ExecutionWord::small(29).unwrap(),
+        ]);
+        let plan = PreparedTermBuildPlan::build(3, |builder, roots| {
+            let source = builder.existing(roots.get(0).unwrap())?;
+            let first = builder.existing(roots.get(1).unwrap())?;
+            let final_value = builder.existing(roots.get(2).unwrap())?;
+            let result = builder.tuple_update(source, 3, &[(1, first), (1, final_value)])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(3, Box::new([0, 1, 2])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                complete_roots,
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        assert_eq!(commit.constructed_objects, 1);
+        assert_eq!(commit.constructed_words, 4);
+        owner
+            .with_owner_term_ref(commit.exported_root, |tuple| {
+                assert_eq!(tuple.tuple_arity().unwrap(), Some(3));
+                tuple
+                    .with_tuple_element(0, |value| assert!(value.is_nil()))
+                    .unwrap()
+                    .unwrap();
+                tuple
+                    .with_tuple_element(1, |value| assert_eq!(value.as_small(), Some(29)))
+                    .unwrap()
+                    .unwrap();
+                tuple
+                    .with_tuple_element(2, |value| assert!(value.is_nil()))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+
+        let rewritten_source = commit.rewritten_existing_roots.unwrap()[0];
+        let before = owner_projection_state(&owner);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let invalid = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let source = builder.existing(roots.get(0).unwrap())?;
+            let result = builder.tuple_update(source, 4, &[])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap();
+        let failure = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([rewritten_source]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                invalid,
+            )
+            .unwrap_err();
+        assert_eq!(
+            failure,
+            RegionSetTermBuildRejection::TupleUpdateSource {
+                expected: 4,
+                observed: Some(3),
+            }
+        );
+        assert_eq!(owner_projection_state(&owner), before);
+        owner
+            .shallow_validate_root_word(&identity, rewritten_source)
             .unwrap();
         owner.close();
     }
