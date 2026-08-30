@@ -1,6 +1,6 @@
 //! Scheduler behavior for registered path-mutation `prim_file` BIFs.
 
-#![cfg(unix)]
+#![cfg(all(unix, not(feature = "term-heap-kernel-migration")))]
 
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
 use dreamvm_error::NativeOutcome;

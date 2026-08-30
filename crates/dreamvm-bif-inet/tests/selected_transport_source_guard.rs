@@ -22,6 +22,7 @@ fn canonical_tcp_and_udp_state_machines_remain_present() {
 #[test]
 fn selected_trap_adapters_use_destination_scoped_recipes() {
     let source = include_str!("../src/trap.rs");
+    let shared = include_str!("../../dreamvm-resources/src/native_trap.rs");
     let selected_async = source
         .split_once("pub fn trap_io<F, T, OffSlot, OffOutput, Build>(")
         .expect("selected async adapter")
@@ -41,6 +42,11 @@ fn selected_trap_adapters_use_destination_scoped_recipes() {
     assert!(!source.contains("InetDeadRecipe"));
     assert!(!selected_async.contains("OffHeapTerm::detach"));
     assert!(!selected_blocking.contains("OffHeapTerm::detach"));
+    assert!(!selected_async.contains("ExecutionWord"));
+    assert!(!selected_blocking.contains("ExecutionWord"));
+    assert!(shared.contains("Poll::Ready(TrapCompletion::Resume(build(data)))"));
+    assert!(shared.contains("guard: Option<CancelOnDrop>"));
+    assert!(shared.contains("let guard = CancelOnDrop::new(cancel.clone())"));
 }
 
 #[test]

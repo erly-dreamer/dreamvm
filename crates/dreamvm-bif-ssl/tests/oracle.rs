@@ -29,6 +29,8 @@
 //! - `expected = "{error, nooptions}"` etc. -- a flat `{error, Atom}` tuple.
 //! - `expected_exception = "error:function_clause"` -- class:reason.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_ssl::BifTable;
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};

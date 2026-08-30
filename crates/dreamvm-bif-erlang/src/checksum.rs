@@ -29,6 +29,8 @@
 
 use std::sync::OnceLock;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::extra_reductions::charge_extra_reductions;
 use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
@@ -487,6 +489,7 @@ pub fn bif_md5_final_1(context: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:crc32_1`.
 /// Backend: `crc32fast` crate (identical algorithm to zlib's CRC32).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "crc32",
@@ -498,12 +501,29 @@ pub fn bif_crc32_1(data: Term) -> Result<NativeOutcome, Exception> {
     Ok(start_crc32(crc32fast::Hasher::new(), data, 0))
 }
 
+/// Selected lexical `erlang:crc32/1` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "crc32",
+    arity = 1,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn bif_crc32_1_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_crc32(crc32fast::Hasher::new(), 0))
+}
+
 /// `erlang:crc32(PrevCRC, IoData) -> integer()`
 ///
 /// Continue CRC32 from a previous value.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:crc32_2`.
 /// Raises `error:badarg` if PrevCRC is not a non-negative integer fitting u32.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "crc32",
@@ -516,6 +536,45 @@ pub fn bif_crc32_2(prev_crc: Term, data: Term) -> Result<NativeOutcome, Exceptio
     Ok(start_crc32(
         crc32fast::Hasher::new_with_initial(prev),
         data,
+        1,
+    ))
+}
+
+/// Selected lexical `erlang:crc32/2` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "crc32",
+    arity = 2,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn bif_crc32_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let previous = match args.with_term_ref(0, |value| value.as_small()) {
+        Ok(Some(previous)) => match u32::try_from(previous) {
+            Ok(previous) => previous,
+            Err(_) => {
+                return call
+                    .raise(ExceptionSpec::Badarg)
+                    .expect("an invalid prior CRC leaves the exception terminal available");
+            }
+        },
+        Ok(None) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a non-integer prior CRC leaves the exception terminal available");
+        }
+        Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected prior-CRC projection leaves the exception terminal available");
+        }
+    };
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_crc32(
+        crc32fast::Hasher::new_with_initial(previous),
         1,
     ))
 }
@@ -667,11 +726,11 @@ impl YieldingBifContinuation for Crc32Continuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_crc32(hasher: crc32fast::Hasher, _data: Term, data_argument: usize) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(Crc32Seed {
+fn start_crc32(hasher: crc32fast::Hasher, data_argument: usize) -> YieldingBifStart {
+    YieldingBifStart::new(Crc32Seed {
         hasher,
         data_argument,
-    }))
+    })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]

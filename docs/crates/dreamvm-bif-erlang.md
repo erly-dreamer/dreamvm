@@ -21,8 +21,8 @@ There are three execution shapes:
 | Shape | Use | Registration |
 | --- | --- | --- |
 | Stateless BIF | The result depends only on detached arguments and explicit resource handles | `#[bif]` link-time inventory, resolved through `BifTable` |
-| Process BIF | The operation needs the caller pid and call-scoped semantic resident effects | Link-time `ProcessBifRegistration` inventory, dispatched through `ProcessBifTable` with `ResidentOps` |
-| Environment BIF | The operation needs the interpreter-owned `Env` abstraction | `ENV_BIF_REGISTRY`, dispatched through the environment pole of `ProcessBifTable` |
+| Process BIF | The operation needs the caller pid and call-scoped semantic resident effects | Default builds use `ProcessBifRegistration` and `ResidentOps`; selected builds admit only lexical `SelectedProcessBifRegistration` rows |
+| Environment BIF | The operation needs the interpreter-owned `Env` abstraction | Default builds use `ENV_BIF_REGISTRY`; the selected provider does not admit this term-slice pole |
 
 The `#[dreamvm_bif_macro::bif]` macro is the normal authoring surface. It
 generates the registry shim and complete inventory descriptor for one
@@ -100,17 +100,19 @@ violations return `StatelessDispatchFault`; selected dirty rows are rejected
 at admission. Process, environment, apply-fun, and mailbox operations retain
 their separate poles.
 
-The process table is mixed during the selected cut. Legacy process rows and
-environment rows keep their existing callback ABI and stable slot order.
-Explicit lexical process rows are appended from a separate inventory, share
-the same MFA collision check and cost overlay, and have no legacy shadow row.
-The rootless identity cluster is the first current consumer. `erlang:node/0`
-reads no `Term` argument slice and returns the exact node atom through the
-owner-local immediate atom terminal. `erlang:self/0` validates the scheduler's
-exact current process identity against its caller and returns that canonical
-PID through the ordinary destination-scoped build transaction. Cost, body,
-synchronous terminal, and panic contracts match the selected stateless table
-without merging the process capability pole into the stateless registry.
+The selected process table admits only explicit lexical process rows from
+`SelectedProcessBifRegistration`. Legacy process and environment registrations
+remain available in default builds, but neither the selected table builder nor
+its resolver reads those inventories. A linked crate therefore cannot restore
+the old callback ABI by contributing an inventory row. Process MFAs without a
+complete lexical producer and consumer boundary stay absent and fail closed.
+
+`erlang:node/0` reads no `Term` argument slice and returns the exact node atom
+through the owner-local immediate atom terminal. `erlang:self/0` validates the
+scheduler's exact current process identity against its caller and returns that
+canonical PID through the ordinary destination-scoped build transaction. Cost,
+body, synchronous terminal, and panic contracts match the selected stateless
+table without merging the process capability pole into the stateless registry.
 
 Selected `erts_internal:request_system_task/{3,4}` parses its request through
 lexical `BifArgs`, installs `ok`, and records only a purpose-bound post-call
@@ -150,6 +152,21 @@ mailboxes. Enabling a module or IP tracer under the selected feature returns
 `notsup` before trace state changes, and a pre-existing unsupported route is a
 loud terminal invariant instead of falling through to a lower-priority
 process tracer.
+
+Selected native-host receive tracing also resolves the system sequential
+tracer from the scheduler's explicit `VmRegistries`. The provider consumes the
+already detached message and arbitrary token label, applies the token's
+receive flag, and snapshots its serial, sender, receiver, and timestamp data
+into one process-owned recipe. The scheduler installs both owned term roles
+under the tracer's complete root inventory before publishing the event. A
+retry retains that exact recipe, and a fatal host exit cannot overtake the
+pending trace event. The event also publishes before the native callback runs.
+If an external terminal is already selected at this artificial retry boundary,
+its reason remains under the receiver's root inventory until publication. The
+terminal then takes precedence, and contained host teardown retires the
+retained callback message. This matches the receive ordering in OTP's
+`msg_instrs.tab` and `beam_jit_common.cpp`. This path performs no ambient VM
+lookup and reconstructs no legacy `Term` or `OffHeapTerm` value.
 
 Selected async routes whose worker already returns one complete `OwnedTerm`
 use `dreamvm-error`'s consuming owned-return adapter. The shared
@@ -602,12 +619,11 @@ resource and reader reference. It publishes a preserve-token
 `{select, TTY, Ref, ready_input}` inside the destination mailbox transaction
 and applies the ordinary FIFO and wake rules.
 
-The selected process-pole exit path remains pending at its argument boundary.
-An arbitrary `exit/2` reason currently reaches the legacy body as `Term`, while
-the resident signal recipe requires `OwnedTerm` before it can install an
-opaque `ResidentSignalRoot`. That cut must retain the exact lexical argument
-and detach it under the caller's complete roots. It does not use a raw inbox,
-`OffHeapTerm`, or an inactive owned-signal precursor.
+The selected process-pole exit path remains pending at its argument boundary
+and is not admitted by the selected process table. Its future lexical row must
+retain the exact `exit/2` reason and detach it under the caller's complete roots
+before installing an opaque `ResidentSignalRoot`. It does not use a raw inbox,
+`Term`, `OffHeapTerm`, or an inactive owned-signal precursor.
 
 ### BEAM environment
 
@@ -801,6 +817,20 @@ guarded external call, mirroring OTP's scheduled breakpoint code barrier.
 Meta-breakpoint execution and read-back remain a separate limitation; this
 contract does not claim that the stored meta source is executed yet.
 
+The selected call-trace surface uses explicit `VmRegistries` rather than the
+ambient compatibility registry. Its current `erlang:trace/3` contract accepts
+an exact pid, a boolean, and only `call`, `arity`, and one pid tracer option.
+Enabling requires both `call` and `arity`; every unsupported flag or option is
+rejected before process or registry mutation. Selected `trace_pattern` compiles
+nonempty source through the owned ETS compiler and publishes it only when the
+program is the live rootless local-call subset. Generation conflicts return the
+unpublished program intact for a same-instruction retry. The resulting
+breakpoint applies uniformly to labelled BEAM entry, local and external fun,
+higher-order callback, dynamic apply, native BIF, process BIF, and interpreter
+intercept routes. Exact export lookup rejects a missing target before holder or
+registry mutation; a matched route publishes through the scheduler before any
+callee body, stack, or instruction-pointer effect becomes visible.
+
 ## Current limitations
 
 - Distribution BIFs can queue connect, disconnect, node-flag,
@@ -829,6 +859,14 @@ belongs in the [backlog](../process/backlog.md), not in a per-release diary in
 this scope page.
 
 ## Scheduler continuation boundary
+
+At the selected pole, each continuation below is admitted by a canonical
+`NativeCall` and `BifArgs` stateless registration. The entry returns a
+`YieldingBifStart`; the interpreter then mints the declared argument roots and
+the scheduler alone resumes the continuation through `YieldingResumeContext`.
+The entry never projects a raw `Term`. `crc32/2` is the sole scalar preflight:
+it projects the previous unsigned checksum from argument zero before the
+iodata root is admitted, preserving the up-front `badarg` contract.
 
 The selected `binary:longest_common_prefix/1`,
 `binary:longest_common_suffix/1`, and `binary:join/2` continuations retain only

@@ -13,6 +13,8 @@
 //!   $ mise exec -- escript probe.escript
 //! against OTP 29.0.5 (see the per-case OTP source citation).
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_lists::BifTable;
 use dreamvm_error::{Class, Exception};
 use dreamvm_term::Term;

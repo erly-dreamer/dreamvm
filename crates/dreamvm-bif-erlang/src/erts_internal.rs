@@ -1261,6 +1261,7 @@ pub fn bif_erts_internal_get_creation() -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl` NIF stub.
 /// `kernel/src/trace.erl:1431` -> `erts_internal:trace_session_create(...)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "trace_session_create",
@@ -1332,6 +1333,7 @@ pub fn bif_erts_internal_trace_session_destroy(session: Term) -> Result<Term, Ex
 /// ...]}`).
 /// OTP source: `kernel/src/trace.erl:1253`,
 ///   `erts/emulator/beam/erl_bif_trace.c:erts_internal_trace_info_3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "trace_info",
@@ -1395,6 +1397,7 @@ pub fn bif_erts_internal_system_monitor_1(session: Term) -> Result<Term, Excepti
 ///
 /// OTP source: `erlang.erl::system_monitor/2` -> `erts_internal:system_monitor(legacy, Pid, Opts)`,
 /// whose C body is `erl_bif_trace.c` `system_monitor/4`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "system_monitor",
@@ -1502,6 +1505,7 @@ pub fn bif_erts_internal_breakpoint(
 /// `erts/preloaded/src/erlang.erl:5449` (`prepare_loading_1/2` calls
 /// `erts_internal:prepare_loading/2`); `erts/emulator/beam/erl_bif_code.c`
 /// (`prepare_loading_2`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "prepare_loading",

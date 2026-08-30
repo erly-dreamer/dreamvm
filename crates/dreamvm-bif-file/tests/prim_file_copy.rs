@@ -15,6 +15,8 @@
 //! - `erts/preloaded/src/prim_file.erl:124` `copy/3`.
 //! - `lib/kernel/src/file.erl:2141` `copy_opened_int/4`.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::io::{Read, Write};
 use std::sync::OnceLock;
 

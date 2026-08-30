@@ -28,6 +28,8 @@
 //! bug class this sweep guards against would be returning a BARE atom or a
 //! mis-shaped tuple that misses both arms.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_inet::BifTable;
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};

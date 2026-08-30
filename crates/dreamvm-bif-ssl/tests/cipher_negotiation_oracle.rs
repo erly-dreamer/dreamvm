@@ -21,6 +21,8 @@
 //! Dispatch goes through `BifTable` directly (the same pattern as `oracle.rs`):
 //! these answers are per-BIF behavioural facts that need no VM round-trip.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_ssl::BifTable;
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};

@@ -36,6 +36,8 @@
 //!
 //! See the comment at the top of `tests/oracles/tls_handshake_oracle.toml`.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::io::{BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;

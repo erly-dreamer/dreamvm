@@ -28,6 +28,8 @@
 //! `lib/ssl/src/ssl_config.erl:init_cacerts/2`,
 //! `lib/public_key/src/pubkey_os_cacerts.erl` (`#cert{}` shape).
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;

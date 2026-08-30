@@ -1,5 +1,7 @@
 //! Scheduler behavior for registered `prim_file:open/2` and `write/2`.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
 use dreamvm_error::NativeOutcome;
 use dreamvm_resources::async_bif;

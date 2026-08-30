@@ -34,6 +34,8 @@
 //! through the scheduler, and applies the shared exact value/exception oracle
 //! assertion.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_lists::BifTable;
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::Term;

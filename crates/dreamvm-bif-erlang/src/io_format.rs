@@ -568,6 +568,7 @@ fn stdio_default_encoding_atom() -> Term {
 /// falls back to the boot-installed locale-resolved default
 /// ([`stdio_default_encoding`]) -- `unicode` under a valid installed UTF-8
 /// locale, `latin1` otherwise -- matching OTP's standard_io default.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn caller_output_encoding(
     caller: &Pid,
     table: &dreamvm_process::ResidentOps<'_>,
@@ -609,6 +610,7 @@ fn encode_for_device(s: &str, enc: OutputEncoding) -> Vec<u8> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn format_and_write(
     device: Device,
     func: &str,
@@ -1103,6 +1105,7 @@ fn fresh_reply_ref(table: &dreamvm_process::ResidentOps<'_>) -> (DreamRef, Term)
 /// At N=1 (no cross-scheduler outbox installed) `home_is_local` is always true
 /// for a local-node pid, so this is byte-identical to the direct `deliver_send`
 /// fast path.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn deliver_io_request_to_local_pid(
     caller: &Pid,
     io_pid_term: &Term,
@@ -1148,6 +1151,7 @@ fn deliver_io_request_to_local_pid(
 ///
 /// DREAM replaces the blocking `receive` with `NativeOutcome::Trap(future)`
 /// polled by `Scheduler::resume_completed_traps`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn send_io_request_to_pid(
     caller: &Pid,
     io_pid_term: &Term,
@@ -1291,6 +1295,7 @@ fn send_io_request_to_pid(
 /// envelope sent is the 5-tuple function form verbatim. The CT consumer
 /// `test_server_gl:io_req({put_chars,Encoding,Mod,Func,[Format,Args]}, _, _)`
 /// (`lib/common_test/src/test_server_gl.erl:307`) matches exactly this shape.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn format_to_io_pid(
     caller: &Pid,
     io_pid_term: &Term,
@@ -1356,6 +1361,7 @@ fn put_chars_payload(chars: &Term) -> Term {
 /// OTP source: `lib/stdlib/src/io.erl::io_request(Pid, {put_chars,Enc,Chars})`
 /// -> `{put_chars, Enc, Binary}`; served by
 /// `erts/preloaded/src/file_io_server.erl::io_request({put_chars,Enc,Chars}, _)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn put_chars_to_io_pid(
     caller: &Pid,
     io_pid_term: &Term,
@@ -1397,6 +1403,7 @@ fn argument_list(args: &[&Term]) -> Term {
 ///
 /// OTP: `format/1 -> format(Format, [])` -> `default_output()` which is
 /// `group_leader()` (`lib/stdlib/src/io.erl`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "format",
@@ -1434,6 +1441,7 @@ pub fn bif_io_format_1(
 ///
 /// OTP: `format/2 -> format(default_output(), Format, Args)` where
 /// `default_output() = group_leader()` (`lib/stdlib/src/io.erl`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "format",
@@ -1473,6 +1481,7 @@ pub fn bif_io_format_2(
 /// All other devices fall through to stdout.
 ///
 /// OTP source: `lib/stdlib/src/io.erl` `format/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "format",
@@ -1546,6 +1555,7 @@ pub fn bif_io_format_3(
 /// `io:fwrite/1` -- alias for `io:format/1`.
 ///
 /// OTP source: `lib/stdlib/src/io.erl` `fwrite/1 -> format(...)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "fwrite",
@@ -1579,6 +1589,7 @@ pub fn bif_io_fwrite_1(
 }
 
 /// `io:fwrite/2` -- alias for `io:format/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "fwrite",
@@ -1612,6 +1623,7 @@ pub fn bif_io_fwrite_2(
 }
 
 /// `io:fwrite/3` -- alias for `io:format/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "fwrite",
@@ -1753,6 +1765,7 @@ fn put_chars_to(device: Device, chars: &Term) -> Result<Term, Exception> {
 /// `Output:` line) rather than seeing nothing.
 ///
 /// No custom GL => fast-path straight to host stdout.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "put_chars",
@@ -1808,6 +1821,7 @@ pub fn bif_io_printable_range_0() -> Result<Term, Exception> {
 /// OTP source: `lib/stdlib/src/io.erl` `put_chars/2 -> o_request(put_chars, [Io, Chars])`
 /// -> `request(Pid, {put_chars, latin1, Chars})` -> `io_request(Pid,
 /// {put_chars,Enc,Chars})` -> `{put_chars, Enc, Binary}` to the io_server.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "put_chars",
@@ -1870,6 +1884,7 @@ pub fn bif_io_put_chars_2(
 /// -> `execute_request/3` -> `{io_request, Self, Mref, {setopts, Opts}}` to
 /// the io_server.  The file_io_server handles it in `io_request({setopts, Opts}, State)`
 /// (`lib/kernel/src/file_io_server.erl:382`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "setopts",
@@ -1915,6 +1930,7 @@ pub fn bif_io_setopts_2(
 ///
 /// OTP source: `lib/stdlib/src/io.erl::setopts/1` -- delegates to
 /// `setopts(default_input(), Opts)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "setopts",
@@ -1945,6 +1961,7 @@ pub fn bif_io_setopts_1(
 /// -> `execute_request/3` -> `{io_request, Self, Mref, getopts}`.  The
 /// file_io_server handles it in `io_request(getopts, State)`
 /// (`lib/kernel/src/file_io_server.erl:386`) returning `[{binary,RM},{encoding,Unic}]`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "getopts",
@@ -1991,6 +2008,7 @@ pub fn bif_io_getopts_1(
 ///
 /// Equivalent to `io:getopts(default_input())`. OTP source:
 /// `lib/stdlib/src/io.erl::getopts/0` -> `getopts(default_input())`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "getopts",
@@ -2017,6 +2035,7 @@ pub fn bif_io_getopts_0(
 /// iex's `io:setopts([{expand_fun, _}])` is silently swallowed and the group
 /// keeps the default `edlin_expand:expand/2`, whose `shell:get_state()` blocks
 /// forever against an iex shell -- the TAB-completion freeze.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn forward_setopts_to_gl_or_store(
     caller: &Pid,
     opts: Term,
@@ -2034,6 +2053,7 @@ fn forward_setopts_to_gl_or_store(
 /// caller's per-process stored options. Mirrors `forward_setopts_to_gl_or_store`
 /// so a `getopts` after a forwarded `setopts` observes the io_server's state
 /// (OTP: both resolve `standard_io -> group_leader()`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn forward_getopts_to_gl_or_store(
     caller: &Pid,
     table: &mut dreamvm_process::ResidentOps<'_>,
@@ -2056,6 +2076,7 @@ fn forward_getopts_to_gl_or_store(
 /// caller's process slot is fetched via `ProcessTable::get_mut`; an
 /// exiting / unknown caller produces `ok` with no storage effect (matches
 /// the OTP behaviour where an io_request to a dead process is dropped).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_setopts(
     caller: &Pid,
     opts: &Term,
@@ -2119,6 +2140,7 @@ fn parse_setopts_list(opts: &Term) -> Option<Vec<(AtomIndex, Term)>> {
 
 /// Build the `io:getopts` reply list -- per-process stored values overriding
 /// the OTP-faithful defaults.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_getopts_reply(caller: &Pid, table: &mut dreamvm_process::ResidentOps<'_>) -> Term {
     let caller_key = local_pid_key(caller, table);
     let stored = caller_key
@@ -2327,6 +2349,7 @@ fn atom_index(name: &str) -> AtomIndex {
 ///
 /// `request_inner` is the tuple to place in position 4 of the io_request
 /// envelope, e.g. `{get_line, unicode, Prompt}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn send_input_request(
     caller: &Pid,
     table: &mut dreamvm_process::ResidentOps<'_>,
@@ -2424,6 +2447,7 @@ fn send_input_request(
 /// or dead device degrades to `eof` (the BEAM-compat safe answer). For
 /// `standard_io` / `user` / atom devices (any non-Pid term), the request falls
 /// through to the group-leader routing in [`send_input_request`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn send_input_request_to_device(
     caller: &Pid,
     device: &Term,
@@ -2475,6 +2499,7 @@ fn send_input_request_to_device(
 /// Returns `Data` (a string | binary) or `eof`.
 ///
 /// OTP source: `lib/stdlib/src/io.erl` `get_line/1,2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "get_line",
@@ -2500,6 +2525,7 @@ pub fn bif_io_get_line_1(
 ///
 /// OTP source: `lib/stdlib/src/io.erl` `get_line/2` ->
 /// `request(Pid, {get_line, unicode, Prompt})` -> `execute_request/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "get_line",
@@ -2529,6 +2555,7 @@ pub fn bif_io_get_line_2(
 /// Non-integer or negative N raises `error:badarg`.
 ///
 /// OTP source: `lib/stdlib/src/io.erl` `get_chars/2,3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "get_chars",
@@ -2577,6 +2604,7 @@ fn check_get_chars_count(count: &Term) -> Result<(), Exception> {
 /// `io:get_chars/3` -- read N characters from IoDevice, prompting with Prompt.
 ///
 /// OTP source: `lib/stdlib/src/io.erl` `get_chars/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "get_chars",
@@ -2631,6 +2659,7 @@ fn enotsup_tuple() -> Term {
     Term::tuple(vec![error, enotsup])
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn request_geometry(
     caller: &Pid,
     device: &Term,
@@ -2667,6 +2696,7 @@ fn request_geometry(
 /// OTP source: `lib/stdlib/src/io.erl::rows/0` -- sends `{get_geometry, rows}`
 /// to the group leader and returns `{ok, N}` for a real tty, `{error, enotsup}`
 /// otherwise.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "rows",
@@ -2684,6 +2714,7 @@ pub fn bif_io_rows_0(
 /// `io:rows/1` -- ask `device` for terminal height.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::rows/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "rows",
@@ -2702,6 +2733,7 @@ pub fn bif_io_rows_1(
 /// `io:columns/0` -- ask the caller's group leader for terminal width.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::columns/0`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "columns",
@@ -2719,6 +2751,7 @@ pub fn bif_io_columns_0(
 /// `io:columns/1` -- ask `device` for terminal width.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::columns/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "columns",

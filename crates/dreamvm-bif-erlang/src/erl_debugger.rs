@@ -186,6 +186,7 @@ pub fn bif_erl_debugger_toggle_instrumentations(toggles: Term) -> Result<Term, E
 /// `{error, already_exists}` when a debugger is already registered.
 ///
 /// OTP source: `erl_debugger.c::erl_debugger_register_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erl_debugger",
     name = "register",
@@ -219,6 +220,7 @@ pub fn bif_erl_debugger_register(
 /// is a no-op; a matching pid with the wrong session raises `badarg`.
 ///
 /// OTP source: `erl_debugger.c::erl_debugger_unregister_2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erl_debugger",
     name = "unregister",
@@ -250,6 +252,7 @@ pub fn bif_erl_debugger_unregister(
 /// `erl_debugger:whereis() -> undefined | pid()`.
 ///
 /// OTP source: `erl_debugger.c::erl_debugger_whereis_0`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erl_debugger",
     name = "whereis",

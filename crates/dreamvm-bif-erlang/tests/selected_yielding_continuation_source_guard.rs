@@ -1,5 +1,180 @@
 //! Selected resident yielding-BIF ownership and settlement guard.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_yielding_entries_are_live_in_the_runtime_table() {
+    let table = dreamvm_bif_erlang::BifTable::new();
+    for (module, function, arity) in [
+        ("binary", "longest_common_prefix", 1),
+        ("binary", "longest_common_suffix", 1),
+        ("binary", "join", 2),
+        ("erlang", "crc32", 1),
+        ("erlang", "crc32", 2),
+        ("erlang", "length", 1),
+        ("erlang", "binary_to_list", 1),
+    ] {
+        assert!(
+            table.lookup(module, function, arity).is_some(),
+            "selected yielding entry is missing: {module}:{function}/{arity}"
+        );
+    }
+}
+
+#[test]
+fn selected_entries_admit_the_existing_yielding_state_machines() {
+    let binary = include_str!("../src/binary_mod.rs");
+    let checksum = include_str!("../src/checksum.rs");
+    let stdlib = include_str!("../src/stdlib.rs");
+
+    for required in [
+        "pub fn bif_binary_longest_common_prefix_1_selected<'call>(",
+        "pub fn bif_binary_longest_common_suffix_1_selected<'call>(",
+        "pub fn bif_binary_join_2_selected<'call>(",
+        "pub fn bif_crc32_1_selected<'call>(",
+        "pub fn bif_crc32_2_selected<'call>(",
+        "pub fn bif_length_selected<'call>(",
+        "pub fn bif_binary_to_list_selected<'call>(",
+        ") -> dreamvm_bif_traits::NativeOutcome<'call> {",
+        "dreamvm_bif_traits::NativeOutcome::YieldingBifStart(",
+    ] {
+        assert!(
+            binary.contains(required) || checksum.contains(required) || stdlib.contains(required),
+            "missing selected yielding entry law: {required}"
+        );
+    }
+
+    for forbidden in [
+        "fn start_longest_common(\n    _bins: Term,",
+        "fn start_binary_join(_first: Term",
+        "fn start_crc32(hasher: crc32fast::Hasher, _data: Term",
+        "fn start_length(_list: Term)",
+        "fn start_binary_to_list(_binary: Term",
+    ] {
+        assert!(
+            !binary.contains(forbidden)
+                && !checksum.contains(forbidden)
+                && !stdlib.contains(forbidden),
+            "selected admission must not retain a dummy Term parameter: {forbidden}"
+        );
+    }
+
+    for selected in [
+        "bif_binary_longest_common_prefix_1_selected",
+        "bif_binary_longest_common_suffix_1_selected",
+        "bif_binary_join_2_selected",
+        "bif_crc32_1_selected",
+        "bif_crc32_2_selected",
+        "bif_length_selected",
+        "bif_binary_to_list_selected",
+    ] {
+        let source = if selected.starts_with("bif_binary_") && !selected.contains("to_list") {
+            binary
+        } else if selected.starts_with("bif_crc32") {
+            checksum
+        } else {
+            stdlib
+        };
+        let prefix = source
+            .split(&format!("pub fn {selected}"))
+            .next()
+            .expect("selected entry name is present");
+        let entry = prefix
+            .rsplit_once("#[cfg(feature = \"term-heap-kernel-migration\")]\n")
+            .map(|(_, entry)| entry)
+            .expect("selected entry remains feature-qualified");
+        assert!(
+            entry.starts_with("#[dreamvm_bif_macro::bif(\n") && entry.ends_with(")]\n"),
+            "selected entry must be emitted through the canonical BIF macro: {selected}"
+        );
+    }
+}
+
+#[test]
+fn selected_yielding_registration_census_is_exact() {
+    let binary = include_str!("../src/binary_mod.rs");
+    let checksum = include_str!("../src/checksum.rs");
+    let stdlib = include_str!("../src/stdlib.rs");
+
+    for (source, selected_entries, starts) in [(binary, 3, 3), (checksum, 2, 2), (stdlib, 2, 2)] {
+        assert_eq!(
+            source.matches("NativeCall<'call>").count(),
+            selected_entries
+        );
+        assert_eq!(
+            source
+                .matches("dreamvm_bif_traits::NativeOutcome::YieldingBifStart(")
+                .count(),
+            starts
+        );
+    }
+
+    for (source, legacy_entry) in [
+        (binary, "pub fn bif_binary_longest_common_prefix_1("),
+        (binary, "pub fn bif_binary_longest_common_suffix_1("),
+        (binary, "pub fn bif_binary_join_2("),
+        (checksum, "pub fn bif_crc32_1("),
+        (checksum, "pub fn bif_crc32_2("),
+        (stdlib, "pub fn bif_length("),
+        (stdlib, "pub fn bif_binary_to_list("),
+    ] {
+        let prefix = source
+            .split(legacy_entry)
+            .next()
+            .expect("legacy yielding entry name is present");
+        let entry = prefix
+            .rsplit_once("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n")
+            .map(|(_, entry)| entry)
+            .expect("legacy yielding entry remains feature-qualified");
+        assert!(
+            entry.starts_with("#[dreamvm_bif_macro::bif(") && entry.ends_with(")]\n"),
+            "legacy yielding entry remains selected-compiled: {legacy_entry}"
+        );
+    }
+
+    assert!(binary.contains("pub fn bif_binary_compile_pattern_1("));
+    assert!(binary.contains("MagicPayload::new(cp)"));
+    assert!(binary.contains("crate::magic_ref::mint_magic_ref("));
+    assert!(!binary.contains("bif_binary_compile_pattern_1_selected"));
+    assert!(binary.contains("fn selected_yielding_entries_are_registered()"));
+}
+
+#[test]
+fn selected_starts_reach_the_single_scheduler_resume_terminal() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let kernel = include_str!("../../dreamvm-sched/src/process_kernel.rs");
+    let run_loop = include_str!("../../dreamvm-sched/src/run_loop/mod.rs");
+
+    for required in [
+        "Ok(SelectedNativeOutcome::YieldingBifStart(start))",
+        "install_yielding_bif_from_arguments(start, &holder.arguments)",
+        "pub fn has_resident_yielding_bif(&self) -> bool",
+    ] {
+        assert!(
+            interp.contains(required),
+            "missing selected yielding interpreter consumer: {required}"
+        );
+    }
+    for required in [
+        "pub(crate) fn resume_running_yielding_bif(",
+        "let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);",
+        "task.interp.retire_resident_yielding_bif();",
+    ] {
+        assert!(
+            kernel.contains(required),
+            "missing selected yielding scheduler terminal: {required}"
+        );
+    }
+    for required in [
+        "if task.interp.has_resident_yielding_bif()",
+        "active_kernel.resume_running_yielding_bif(task, &mut heap_scope)",
+    ] {
+        assert!(
+            run_loop.contains(required),
+            "missing selected yielding run-loop consumer: {required}"
+        );
+    }
+}
+
 #[test]
 fn selected_continuations_keep_only_opaque_roots_and_host_state() {
     let binary = include_str!("../src/binary_mod.rs");

@@ -1687,6 +1687,7 @@ fn write_state(caller: &Pid, table: &mut dreamvm_process::ResidentOps<'_>, s: &R
 /// inline after each successful process-BIF dispatch.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `seed_put/1` line ~2113.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn queue_pdict_rand_seed(
     caller: &Pid,
     table: &mut dreamvm_process::ResidentOps<'_>,
@@ -2324,6 +2325,7 @@ fn list_to_u64s(t: &Term) -> Result<Vec<u64>, Exception> {
 /// `rand:seed/1` -- seed the per-process PRNG and return the new state.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `seed/1` -> `seed_put(seed_s/1)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "rand",
     name = "seed",
@@ -2358,6 +2360,7 @@ pub fn bif_rand_seed_1(
 /// the new state.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `seed/2` -> `seed_put(seed_s/2)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "rand",
     name = "seed",
@@ -2391,6 +2394,7 @@ pub fn bif_rand_seed_2(
 /// `rand:uniform/0` -- return a uniformly-distributed float in `[0.0, 1.0)`.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `uniform/0`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "rand",
     name = "uniform",
@@ -2417,6 +2421,7 @@ pub fn bif_rand_uniform_0(
 /// `rand:uniform/1` -- return a uniformly-distributed integer in `1..=N`.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `uniform/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "rand",
     name = "uniform",
@@ -2449,6 +2454,7 @@ pub fn bif_rand_uniform_1(
 /// see module-level pdict note).
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `export_seed/0` (line ~877).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "rand",
     name = "export_seed",
@@ -2553,6 +2559,7 @@ pub fn bif_rand_uniform_real_s_1(s_term: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `uniform_real/0` (line ~1275).
 #[allow(dead_code)] // _inner is only used in tests; the BIF is registered via inventory
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "rand",
     name = "uniform_real",
@@ -2621,6 +2628,7 @@ pub fn bif_rand_bytes_s_2(n: Term, s_term: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `bytes/1` (line ~1542).
 #[allow(dead_code)] // _inner is only used in tests; the BIF is registered via inventory
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "rand",
     name = "bytes",
@@ -2661,6 +2669,7 @@ pub fn bif_rand_jump_1(s_term: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `jump/0` (line ~1734).
 #[allow(dead_code)] // _inner is only used in tests; the BIF is registered via inventory
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "rand",
     name = "jump",
@@ -2850,6 +2859,7 @@ pub fn bif_rand_normal_s_3(mean: Term, variance: Term, s_term: Term) -> Result<T
 /// Reads state from pdict `rand_seed`, draws, writes updated state back.
 /// OTP source: `lib/stdlib/src/rand.erl` `normal/0` line ~1758.
 #[allow(dead_code)] // _inner is only used in tests; the BIF itself is registered via inventory
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "rand",
     name = "normal",
@@ -2873,6 +2883,7 @@ pub fn bif_rand_normal_0(
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `normal/2` line ~1762.
 #[allow(dead_code)] // _inner is only used in tests; the BIF itself is registered via inventory
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "rand",
     name = "normal",

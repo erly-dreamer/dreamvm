@@ -19,6 +19,8 @@ use std::sync::{Arc, OnceLock};
 
 use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, NativeCall};
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_error::{
     Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
@@ -192,6 +194,7 @@ pub fn bif_tl(list: Term) -> Result<Term, Exception> {
 /// used if an error is generated") are exactly this continuation's state. A
 /// long list therefore no longer occupies a scheduler thread for an unbounded
 /// stretch: it yields at slice boundaries and other processes run in between.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "length",
@@ -201,6 +204,22 @@ pub fn bif_tl(list: Term) -> Result<Term, Exception> {
 )]
 pub fn bif_length(list: Term) -> Result<NativeOutcome, Exception> {
     Ok(start_length(list))
+}
+
+/// Selected lexical `erlang:length/1` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "length",
+    arity = 1,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_length_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_length())
 }
 
 /// OTP's cells-per-reduction rate for `length/1`
@@ -338,8 +357,8 @@ impl YieldingBifContinuation for LengthContinuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_length(_list: Term) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(LengthSeed))
+fn start_length() -> YieldingBifStart {
+    YieldingBifStart::new(LengthSeed)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -761,6 +780,7 @@ pub fn bif_external_size_1(term: Term) -> Result<Term, Exception> {
 /// `external_size(T, [{compressed,6}])` returns the same value as
 /// `external_size(T)`, while `byte_size(term_to_binary(T, [{compressed,6}]))`
 /// is far smaller.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "external_size",
@@ -1537,6 +1557,7 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 /// unknown flags.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::system_flag_2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "system_flag",
@@ -2230,6 +2251,7 @@ pub fn bif_yield_0() -> Result<Term, Exception> {
 /// creation project from that domain at observation or wire-encoding time.
 ///
 /// OTP source: `bif.c` `make_ref_0` / `erts_make_ref_inplace`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "make_ref",
@@ -3201,6 +3223,7 @@ fn atom_term(name: &str) -> Term {
 /// raises `badarg` rather than fabricating a binary.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c` `fun_info_2` (line ~3912).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "fun_info",
@@ -3352,6 +3375,7 @@ fn fun_info_value(
 /// even though `fun_info/2` answers it.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl::fun_info/1` + `fun_info_1/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "fun_info",
@@ -5200,6 +5224,7 @@ pub fn bif_bitstring_to_list(bitstring: Term) -> Result<Term, Exception> {
 /// is scalar state. Invalid input and non-byte-aligned match contexts fail
 /// before any continuation is installed, matching OTP's up-front bitstring
 /// validation.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_list",
@@ -5235,6 +5260,22 @@ pub fn bif_binary_to_list(binary: Term) -> Result<NativeOutcome, Exception> {
     }
 
     Ok(start_binary_to_list(binary, remaining))
+}
+
+/// Selected lexical `erlang:binary_to_list/1` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "binary_to_list",
+    arity = 1,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_binary_to_list_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_binary_to_list())
 }
 
 const BINARY_TO_LIST_BYTES_PER_REDUCTION: usize = 256;
@@ -5324,8 +5365,8 @@ impl YieldingBifContinuation for BinaryToListContinuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_binary_to_list(_binary: Term, _remaining: usize) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(BinaryToListSeed))
+fn start_binary_to_list() -> YieldingBifStart {
+    YieldingBifStart::new(BinaryToListSeed)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -6252,6 +6293,7 @@ pub fn bif_load_nif_2(_path: Term, _load_info: Term) -> Result<Term, Exception> 
 /// OTP source: `erts/emulator/beam/erl_bif_code.c:prepare_loading_2` (also
 /// mirrored in `erts/emulator/beam/beam_load.c`): calls `erts_alloc_loader_state`,
 /// validates the BEAM binary, then returns the loader state as an opaque term.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "prepare_loading",

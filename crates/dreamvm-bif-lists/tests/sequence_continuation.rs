@@ -1,5 +1,7 @@
 //! Bounded `lists:seq/2,3` continuation contract.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_lists::BifTable;
 use dreamvm_error::{NativeOutcome, YieldingBifStep, extra_reductions::take_extra_reductions};
 use dreamvm_term::{ReprView, Term};

@@ -173,6 +173,7 @@ mod re;
 pub mod scheduler_wall_time;
 pub mod seq_trace;
 pub(crate) mod stdlib;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub mod system_profile;
 mod term_to_binary;
 pub(crate) mod time_calendar;
@@ -212,6 +213,7 @@ pub use time_calendar::os_system_time_us;
 // with `dreamvm-bif-ssl`, which cannot depend on this crate). Re-exported here
 // for backward compatibility with downstream consumers that referenced
 // `dreamvm_bif_erlang::ProcessBifFn`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dreamvm_process::{ProcessBifFn, ProcessBifRegistration};
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use process::SELECTED_PROCESS_BIF_REGISTRY;
@@ -221,7 +223,6 @@ pub use process::{
     CANCEL_TIMER_COST,
     DEMONITOR1_COST,
     DEMONITOR2_COST,
-    ENV_BIF_REGISTRY,
     // OTP 29.0 exit_signal/{2,3} cost.
     EXIT_SIGNAL_COST,
     EXIT2_COST,
@@ -233,7 +234,6 @@ pub use process::{
     LINK_COST,
     MONITOR2_COST,
     MONITOR3_COST,
-    PROCESS_BIF_REGISTRY,
     PROCESS_FLAG_COST,
     PROCESS_INFO_COST,
     ProcessBifEntryView,
@@ -256,10 +256,10 @@ pub use process::{
     // Cross-scheduler routing helpers exposed for the multi-scheduler integration
     // tests (the BIF bodies route a `CrossSchedSignal` when the target is owned by
     // a sibling scheduler; the tests drive these primitives across two real tables).
-    bif_group_leader_2_inner,
-    demonitor_impl,
-    // Public helper for exit/2 signal dispatch (used by the signal-queue integration).
-    do_exit_2,
+};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use process::{
+    ENV_BIF_REGISTRY, PROCESS_BIF_REGISTRY, bif_group_leader_2_inner, demonitor_impl, do_exit_2,
 };
 pub use vm_registries::{
     VmRegistries, clear_current_vm, current_vm, restore_current_vm, set_current_vm,

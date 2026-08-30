@@ -1,5 +1,7 @@
 //! Scheduler behavior for whole-file and directory BIF registrations.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 

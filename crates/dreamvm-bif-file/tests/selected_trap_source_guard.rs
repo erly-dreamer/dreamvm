@@ -28,7 +28,10 @@ fn selected_trap_crosses_workers_with_a_semantic_reply() {
     assert!(TRAP_SOURCE.contains("struct FileResumeRecipe"));
     assert!(TRAP_SOURCE.contains("context.return_term"));
     assert!(TRAP_SOURCE.contains("reply.build(builder)?"));
+    assert!(TRAP_SOURCE.contains("trap_blocking_resume_with"));
+    assert!(TRAP_SOURCE.contains("CancelToken"));
     assert!(!selected.contains("OffHeapTerm::detach"));
+    assert!(!selected.contains("ExecutionWord"));
 }
 
 #[test]

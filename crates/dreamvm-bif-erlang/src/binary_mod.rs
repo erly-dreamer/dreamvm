@@ -28,6 +28,8 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use num_bigint::{BigInt as NumBigInt, Sign};
 
 use dreamvm_bif_traits::EnvOps;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, NativeCall};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::extra_reductions::charge_extra_reductions;
 use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
@@ -582,6 +584,7 @@ fn build_list(parts: Vec<Term>) -> Term {
 /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
 /// `binary_compile_pattern_1` (~line 1103) + `do_binary_match_compile`
 /// (~line 1004).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "binary",
     name = "compile_pattern",
@@ -1174,6 +1177,7 @@ pub fn bif_binary_at_2(subject: Term, pos: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 
 /// `binary:longest_common_prefix(Bins) -> non_neg_integer()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "binary",
     name = "longest_common_prefix",
@@ -1183,6 +1187,24 @@ pub fn bif_binary_at_2(subject: Term, pos: Term) -> Result<Term, Exception> {
 )]
 pub fn bif_binary_longest_common_prefix_1(bins: Term) -> Result<NativeOutcome, Exception> {
     start_longest_common(bins, CommonDirection::Prefix)
+}
+
+/// Selected lexical `binary:longest_common_prefix/1` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "binary",
+    name = "longest_common_prefix",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_binary_longest_common_prefix_1_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_longest_common(
+        CommonDirection::Prefix,
+    ))
 }
 
 const COMMON_LOOP_FACTOR: usize = 10;
@@ -1324,13 +1346,8 @@ impl YieldingBifContinuation for LongestCommonContinuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_longest_common(
-    _bins: Term,
-    direction: CommonDirection,
-) -> Result<NativeOutcome, Exception> {
-    Ok(NativeOutcome::Yielding(YieldingBifStart::new(
-        LongestCommonSeed { direction },
-    )))
+fn start_longest_common(direction: CommonDirection) -> YieldingBifStart {
+    YieldingBifStart::new(LongestCommonSeed { direction })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1840,6 +1857,7 @@ fn resolve_scope(pos: i64, len: i64, size: usize) -> Result<(usize, usize), Exce
 /// `Separator` is not a binary.
 ///
 /// OTP source: `lib/stdlib/src/binary.erl` `join/2` (~line 1122).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "binary",
     name = "join",
@@ -1865,6 +1883,22 @@ pub fn bif_binary_join_2(bin_list: Term, separator: Term) -> Result<NativeOutcom
     }
 
     Ok(start_binary_join(first, tail, separator))
+}
+
+/// Selected lexical `binary:join/2` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "binary",
+    name = "join",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_binary_join_2_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_binary_join())
 }
 
 const JOIN_BYTES_PER_REDUCTION: usize = 256;
@@ -2044,8 +2078,8 @@ impl YieldingBifContinuation for BinaryJoinContinuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn start_binary_join(_first: Term, _list: Term, _separator: Term) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(BinaryJoinSeed))
+fn start_binary_join() -> YieldingBifStart {
+    YieldingBifStart::new(BinaryJoinSeed)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2326,6 +2360,25 @@ mod selected_binary_join_tests {
     };
 
     const WRAPPER_GENERATION: NonZeroU64 = NonZeroU64::MIN;
+
+    #[test]
+    fn selected_yielding_entries_are_registered() {
+        let table = crate::BifTable::new();
+        for (module, function, arity) in [
+            ("binary", "longest_common_prefix", 1),
+            ("binary", "longest_common_suffix", 1),
+            ("binary", "join", 2),
+            ("erlang", "crc32", 1),
+            ("erlang", "crc32", 2),
+            ("erlang", "length", 1),
+            ("erlang", "binary_to_list", 1),
+        ] {
+            assert!(
+                table.lookup(module, function, arity).is_some(),
+                "selected yielding entry is missing: {module}:{function}/{arity}"
+            );
+        }
+    }
 
     fn root(slot: usize, generation: u64) -> YieldingRootId {
         YieldingRootId::from_resident_parts(
@@ -2953,6 +3006,7 @@ pub fn bif_binary_list_to_bin_1(iolist: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
 /// `binary_longest_common_suffix_1` (~line 2282).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "binary",
     name = "longest_common_suffix",
@@ -2962,6 +3016,24 @@ pub fn bif_binary_list_to_bin_1(iolist: Term) -> Result<Term, Exception> {
 )]
 pub fn bif_binary_longest_common_suffix_1(bins: Term) -> Result<NativeOutcome, Exception> {
     start_longest_common(bins, CommonDirection::Suffix)
+}
+
+/// Selected lexical `binary:longest_common_suffix/1` admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "binary",
+    name = "longest_common_suffix",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_binary_longest_common_suffix_1_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_longest_common(
+        CommonDirection::Suffix,
+    ))
 }
 
 // ---------------------------------------------------------------------------

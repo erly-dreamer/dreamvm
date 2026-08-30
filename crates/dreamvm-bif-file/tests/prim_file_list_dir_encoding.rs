@@ -24,7 +24,7 @@
 //! a raw non-UTF-8 byte name, which only the Unix `OsStrExt` bytes path can
 //! stage.
 
-#![cfg(unix)]
+#![cfg(all(unix, not(feature = "term-heap-kernel-migration")))]
 
 use std::os::unix::ffi::OsStrExt;
 

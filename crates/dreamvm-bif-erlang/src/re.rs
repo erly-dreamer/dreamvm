@@ -681,6 +681,7 @@ fn error_tuple(reason: Term) -> Term {
 // ---------------------------------------------------------------------------
 
 /// `re:compile(Pattern) -> {ok, MP} | {error, Reason}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "re",
     name = "compile",
@@ -711,6 +712,7 @@ pub fn bif_re_compile_1(env: &mut dyn EnvOps, pattern: Term) -> Result<Term, Exc
 /// all honoured.
 ///
 /// Unrecognised options raise `error:badarg` (OTP's C BIF rejects them).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "re",
     name = "compile",
@@ -2183,6 +2185,7 @@ fn compile_error_reason(e: &RegexError) -> Term {
 /// Returns the same `mp()` resource shape as `re:compile/2`. Raises
 /// `error:badarg` if the input is not a 5-tuple with the expected head
 /// atom or the unwrapped pattern/options fail to compile.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "re", name = "import", arity = 1, cost = 10, wants_env = true)]
 pub fn bif_re_import_1(env: &mut dyn EnvOps, exported: Term) -> Result<Term, Exception> {
     import_inner_with_minter(&exported, &mut |program| {

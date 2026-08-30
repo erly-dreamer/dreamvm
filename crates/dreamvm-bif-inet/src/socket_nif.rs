@@ -72,6 +72,8 @@ use std::time::Duration;
 use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+use dreamvm_resources::OwnedMessagePayload;
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_resources::native_message_inbox::{self, NativeMessageInbox};
@@ -9660,6 +9662,35 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn assert_socket_abort_message(
+        message: &dreamvm_resources::PidMessage,
+        socket: &Term,
+        handle: &Term,
+    ) {
+        let expected_socket = socket_ref_identity(socket).expect("socket reference");
+        let ReprView::Ref(expected_handle) = handle.view() else {
+            panic!("select handle is a reference")
+        };
+        let (payload, token, priority) = message.message.clone().into_parts();
+        assert!(matches!(token, StagedToken::Preserve));
+        assert!(!priority);
+        let OwnedMessagePayload::Recipe(recipe) = payload else {
+            panic!("socket notification is a destination recipe")
+        };
+        match recipe.as_ref() {
+            OwnedMessageBuildRecipe::SocketSelect {
+                socket,
+                event: SocketSelectEvent::Abort { handle, reason },
+            } => {
+                assert_eq!(socket, &expected_socket);
+                assert_eq!(handle, expected_handle);
+                assert_eq!(reason.as_str(), "closed");
+            }
+            other => panic!("expected socket abort recipe, got {other:?}"),
+        }
+    }
+
     fn open_for_test(
         domain: Term,
         typ: Term,
@@ -10425,10 +10456,13 @@ mod tests {
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(
             messages[0].msg.as_term(),
             &socket_async_msg(&socket, "abort", Term::tuple(vec![handle, atom("closed")]))
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_socket_abort_message(&messages[0], &socket, &handle);
 
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
@@ -10611,6 +10645,7 @@ mod tests {
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(
             messages[0].msg.as_term(),
             &socket_async_msg(
@@ -10619,6 +10654,8 @@ mod tests {
                 Term::tuple(vec![handle, atom("closed")])
             )
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_socket_abort_message(&messages[0], &listener, &handle);
 
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
@@ -10847,6 +10884,7 @@ mod tests {
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(
             messages[0].msg.as_term(),
             &socket_async_msg(
@@ -10855,6 +10893,8 @@ mod tests {
                 Term::tuple(vec![close_handle, atom("closed")])
             )
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_socket_abort_message(&messages[0], &closed, &close_handle);
 
         let cleaned = bound_udp_for_select_test();
         let (cleanup_handle, _) = mint_ref();
@@ -11016,10 +11056,13 @@ mod tests {
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(
             messages[0].msg.as_term(),
             &socket_async_msg(&socket, "abort", Term::tuple(vec![handle, atom("closed")]))
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_socket_abort_message(&messages[0], &socket, &handle);
 
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
@@ -11160,10 +11203,13 @@ mod tests {
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(
             messages[0].msg.as_term(),
             &socket_async_msg(&socket, "abort", Term::tuple(vec![handle, atom("closed")]))
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_socket_abort_message(&messages[0], &socket, &handle);
 
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
@@ -11368,10 +11414,13 @@ mod tests {
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(
             messages[0].msg.as_term(),
             &socket_async_msg(&socket, "abort", Term::tuple(vec![handle, atom("closed")]))
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_socket_abort_message(&messages[0], &socket, &handle);
 
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
@@ -11528,6 +11577,7 @@ mod tests {
         );
         let close_messages = inbox.drain();
         assert_eq!(close_messages.len(), 1);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(
             close_messages[0].msg.as_term(),
             &socket_async_msg(
@@ -11536,6 +11586,8 @@ mod tests {
                 Term::tuple(vec![close_handle, atom("closed")])
             )
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_socket_abort_message(&close_messages[0], &closed_socket, &close_handle);
 
         let (owned_socket, _owned_peer) =
             connected_stream_for_select_test(&registry, &inbox, &owner);

@@ -533,6 +533,13 @@ pub struct VmRegistries {
     /// the four counters above and needs its own.
     pub sessions_with_on_load: AtomicU64,
 
+    /// Generation of the selected trace-pattern authority.
+    ///
+    /// A selected compiler snapshots this before detaching its source and
+    /// publishes only if the same generation is still current. A yielded
+    /// compiler therefore cannot overwrite a newer pattern.
+    pub selected_trace_pattern_generation: AtomicU64,
+
     /// The node-global sequential-trace system tracer.
     ///
     /// Set by `seq_trace:set_system_tracer/1` (which routes through
@@ -875,6 +882,7 @@ impl VmRegistries {
             sessions_with_call_time: AtomicU64::new(0),
             sessions_with_call_memory: AtomicU64::new(0),
             sessions_with_on_load: AtomicU64::new(0),
+            selected_trace_pattern_generation: AtomicU64::new(1),
             system_seq_tracer: RwLock::new(None),
             system_monitor: RwLock::new(None),
             system_monitor_features: AtomicUsize::new(0),

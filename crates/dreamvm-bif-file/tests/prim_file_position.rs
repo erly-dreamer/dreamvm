@@ -32,6 +32,8 @@
 //! offsets reached `lseek` (which produced `einval`); only the `bof` /
 //! bare-integer absolute path diverged.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::io::Write;
 use std::sync::OnceLock;
 

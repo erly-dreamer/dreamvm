@@ -21,6 +21,8 @@
 //!
 //! `erts/preloaded/src/prim_file.erl:420` `sendfile/8`.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::io::Write;
 use std::sync::OnceLock;
 

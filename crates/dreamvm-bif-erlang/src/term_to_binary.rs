@@ -402,6 +402,7 @@ pub fn bif_term_to_binary_1(term: Term) -> Result<Term, Exception> {
 /// Recognised options: `compressed`, `{compressed, Level}`, `{minor_version,
 /// V}`, `deterministic`, and `local`. Compression uses real zlib deflate when
 /// Level > 0; `local` emits VM-bound `LOCAL_EXT`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "term_to_binary",
@@ -470,6 +471,7 @@ pub fn bif_term_to_iovec_1(term: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `term_to_iovec/2` (NIF stub);
 /// `erts/emulator/beam/erl_bif_binary.c` `binary_term_to_iovec_2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "term_to_iovec",
@@ -579,6 +581,7 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
 ///
 /// OTP source: `external.c` `binary_to_term_1` -> `dec_term` -> `dec_atom`
 /// (`erts_atom_put` when the safe flag is clear, ~3055-3067).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_term",
@@ -670,6 +673,7 @@ pub fn bif_binary_to_term_1(
 /// inventory; the generated `bif_binary_to_term_2_shim` is wired into
 /// `PROCESS_BIF_REGISTRY` (in `process.rs`) so the BIF is reachable from BEAM
 /// bytecode.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_term",

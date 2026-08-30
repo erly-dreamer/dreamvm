@@ -17,6 +17,8 @@
 //! community NIFs emit byte-for-byte these formats, so verifying them proves
 //! the swap is credential-compatible.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_password::BifTable;
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};

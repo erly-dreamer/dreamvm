@@ -11,6 +11,8 @@
 //! 3. Builds the argument list as DREAM `Term`s.
 //! 4. Invokes the shim and asserts the reply term matches the OTP wire shape.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::fs;
 use std::io::Write;
 

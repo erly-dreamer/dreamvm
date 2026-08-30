@@ -18,6 +18,8 @@
 //! and is exercised by the `higher_order` unit tests + the interp-driven
 //! receive-park fixtures; it cannot be dispatched from this layer-6 test.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_lists::BifTable;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};

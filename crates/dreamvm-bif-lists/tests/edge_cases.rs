@@ -5,6 +5,8 @@
 //! term-notation oracle cannot easily express, and pin DREAM to OTP-observed
 //! results.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_lists::BifTable;
 use dreamvm_error::Class;
 use dreamvm_term::Term;
@@ -133,13 +135,14 @@ fn append_long_outer_list_does_not_use_the_native_stack() {
     let mut count = 0i64;
     let mut cur = got;
     loop {
-        match cur.view() {
-            dreamvm_term::ReprView::Nil => break,
-            dreamvm_term::ReprView::Cons(h, tail) => {
-                assert_eq!(h, &int(count), "element {count}");
+        // Consume each cell: cloning a borrowed tail structurally copies the
+        // remaining suffix under the safe backend and makes this check O(n^2).
+        match cur.into_repr_owned() {
+            dreamvm_term::ReprOwned::Nil => break,
+            dreamvm_term::ReprOwned::Cons(h, tail) => {
+                assert_eq!(h, int(count), "element {count}");
                 count += 1;
-                let next = tail.clone();
-                cur = next;
+                cur = tail;
             }
             other => panic!("improper result at {count}: {other:?}"),
         }

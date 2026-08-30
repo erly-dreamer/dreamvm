@@ -1334,6 +1334,25 @@ fn callback_requested_halt<P: BifProcess + ?Sized>(
     process.apply_fun_requested_halt(ctx.as_deref())
 }
 
+#[inline]
+fn synchronous_apply_fun<P: BifProcess + ?Sized>(
+    process: &mut P,
+    fun: &Term,
+    args: &[Term],
+    ctx: Option<&mut P::Ctx<'_>>,
+) -> Result<Term, Exception> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        process.apply_fun(fun, args, ctx)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let _ = (process, fun, args, ctx);
+        unreachable!("selected SSL callbacks always return an ApplyFunCall continuation")
+    }
+}
+
 /// Build `{error, Atom}`.
 fn error_tuple(reason: Term) -> Term {
     Term::tuple(vec![Term::atom(atom_error()), reason])
@@ -6822,8 +6841,12 @@ fn drive_ssl_filter_cipher_suites<P: BifProcess + ?Sized>(
             });
         }
 
-        callback_result =
-            Some(process.apply_fun(fun, std::slice::from_ref(&value), ctx.as_deref_mut())?);
+        callback_result = Some(synchronous_apply_fun(
+            process,
+            fun,
+            std::slice::from_ref(&value),
+            ctx.as_deref_mut(),
+        )?);
         if callback_requested_halt(process, ctx) {
             return Ok(NativeOutcome::Return(ok_term()));
         }

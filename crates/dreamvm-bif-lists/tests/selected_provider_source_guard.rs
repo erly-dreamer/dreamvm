@@ -1,3 +1,5 @@
+//! Guards the selected provider graph against legacy table re-entry.
+
 fn migration_feature(manifest: &str) -> &str {
     manifest
         .split("term-heap-kernel-migration = [")

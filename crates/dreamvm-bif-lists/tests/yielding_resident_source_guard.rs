@@ -142,6 +142,30 @@ fn selected_feature_forwards_only_to_term_and_error_owners() {
 }
 
 #[test]
+fn selected_test_graph_uses_only_the_oracle_harness_surface() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cargo = read(manifest.join("Cargo.toml"));
+    assert!(cargo.contains(
+        "dreamvm-test-harness = { path = \"../dreamvm-test-harness\", default-features = false }"
+    ));
+
+    let harness = read(manifest.join("../dreamvm-test-harness/Cargo.toml"));
+    assert!(harness.contains("default = [\"runtime\", \"unsafe-arena\"]"));
+    assert!(harness.contains("unsafe-arena = [\"runtime\", \"dreamvm/unsafe-arena\"]"));
+    for dependency in [
+        "dreamvm = { path = \"../dreamvm\", default-features = false, optional = true }",
+        "dreamvm-error = { path = \"../dreamvm-error\", optional = true }",
+        "dreamvm-interp = { path = \"../dreamvm-interp\", optional = true }",
+        "dreamvm-test-fixtures = { path = \"../dreamvm-test-fixtures\", optional = true }",
+    ] {
+        assert!(
+            harness.contains(dependency),
+            "minimal oracle harness must not activate {dependency}"
+        );
+    }
+}
+
+#[test]
 fn selected_yielding_mfas_use_only_canonical_stateless_admission() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let construction = read(manifest.join("src/construction.rs"));

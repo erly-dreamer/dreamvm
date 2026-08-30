@@ -965,9 +965,9 @@ mod tests {
         let waker = std::task::Waker::noop();
         let mut context = Context::from_waker(waker);
         let deadline = Instant::now() + Duration::from_secs(2);
-        let result = loop {
+        let completion = loop {
             match trap.as_mut().poll(&mut context) {
-                Poll::Ready(result) => break result.expect("reverse-lookup completion"),
+                Poll::Ready(completion) => break completion,
                 Poll::Pending if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
@@ -975,14 +975,24 @@ mod tests {
             }
         };
 
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let result = completion.expect("reverse-lookup completion");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let inner = ok_inner(&result);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let ReprView::Tuple(hostent) = inner.view() else {
             panic!("expected hostent, got {inner:?}");
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(
             crate::tcp::collect_list_bytes_pub(&hostent[1]).unwrap(),
             b"localhost"
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert!(matches!(
+            completion,
+            dreamvm_error::TrapCompletion::Resume(_)
+        ));
         assert_eq!(
             accounting.in_flight(),
             0,

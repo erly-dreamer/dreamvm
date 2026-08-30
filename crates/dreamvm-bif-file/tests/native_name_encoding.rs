@@ -6,6 +6,8 @@
 //! API retained for standalone BIF tests. Live schedulers use their VM-owned
 //! settings handle; this test drives the fallback lifecycle in one test.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry, NativeNameEncoding, set_native_name_encoding};
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::ReprView;

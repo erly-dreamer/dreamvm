@@ -47,6 +47,8 @@ use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+use dreamvm_resources::OwnedMessagePayload;
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -6344,10 +6346,33 @@ mod tests {
             if &c.to == caller {
                 ours.push(c);
             } else {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 dreamvm_resources::native_message_inbox::push(c.to, c.msg);
+                #[cfg(feature = "term-heap-kernel-migration")]
+                dreamvm_resources::native_message_inbox::push(c.to, c.message);
             }
         }
         ours
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn inet_async_recipe(
+        message: &dreamvm_resources::PidMessage,
+    ) -> (dreamvm_term::ResourceRef, i64, InetAsyncResult) {
+        let (payload, token, priority) = message.message.clone().into_parts();
+        assert!(matches!(token, StagedToken::Preserve));
+        assert!(!priority);
+        let OwnedMessagePayload::Recipe(recipe) = payload else {
+            panic!("inet_async completion is a destination recipe")
+        };
+        match recipe.as_ref() {
+            OwnedMessageBuildRecipe::InetAsync {
+                listener,
+                reference,
+                result,
+            } => (listener.clone(), *reference, result.clone()),
+            other => panic!("expected inet_async recipe, got {other:?}"),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -8417,6 +8442,7 @@ mod tests {
     ///
     /// Runs on a fresh OS thread with no `EnterGuard` so the absence of a
     /// runtime is deterministic regardless of what sibling tests entered.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn bif_without_runtime_returns_no_runtime_error() {
         let outcome = std::thread::spawn(|| {
@@ -9549,6 +9575,7 @@ mod tests {
         clear_current_tcp_registry();
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn connect_completion_registers_through_its_captured_vm_registry() {
         let rt = rt();
@@ -10382,7 +10409,6 @@ mod tests {
             ReprView::Tuple(e) => e[1].clone(),
             _ => panic!("expected {{ok, Ref}}, got {result:?}"),
         };
-
         // Wait for the tokio task to resolve (should be near-instant with Timeout=0).
         rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(100)));
 
@@ -10450,6 +10476,11 @@ mod tests {
             ReprView::Tuple(e) => e[1].clone(),
             _ => panic!("expected {{ok, Ref}}, got {result:?}"),
         };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let expected_reference = match expected_ref.view() {
+            ReprView::Int(reference) => reference,
+            _ => panic!("expected integer async reference, got {expected_ref:?}"),
+        };
 
         // Connect a client to trigger the accept.
         let _client_rref = raw_connect_and_register(port);
@@ -10466,10 +10497,15 @@ mod tests {
             // re-pushes everything else, so we never steal a concurrent test's
             // completion (per-listener refs are no longer globally unique).
             for c in drain_own(&caller) {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 if let ReprView::Tuple(elems) = c.msg.view()
                     && elems.len() == 4
                     && elems[2] == expected_ref
                 {
+                    ours.push(c);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if inet_async_recipe(&c).1 == expected_reference {
                     ours.push(c);
                 }
             }
@@ -10491,6 +10527,7 @@ mod tests {
         );
 
         // The message shape: {inet_async, ListenSocket, Ref, {ok, Socket}}.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let ReprView::Tuple(elems) = comp.msg.view() {
             assert_eq!(elems.len(), 4, "message must be 4-tuple");
             // elems[0] = inet_async atom
@@ -10525,6 +10562,16 @@ mod tests {
             }
         } else {
             panic!("completion message must be a 4-tuple, got {:?}", comp.msg);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let (listener, reference, accepted) = inet_async_recipe(comp);
+            let ReprView::Resource(expected_listener) = lrref.view() else {
+                panic!("listener is a resource")
+            };
+            assert!(listener.ptr_eq(expected_listener));
+            assert_eq!(reference, expected_reference);
+            assert!(matches!(accepted, InetAsyncResult::Accepted(_)));
         }
 
         let _ = bif_close_1_inner(lrref);
@@ -10566,12 +10613,20 @@ mod tests {
             );
             rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(10)));
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let accepted = match completion.msg.view() {
             ReprView::Tuple(message) if message.len() == 4 => match message[3].view() {
                 ReprView::Tuple(result) if result.len() == 2 => result[1].clone(),
                 _ => panic!("accept result must be {{ok, Socket}}"),
             },
             _ => panic!("completion must be an inet_async tuple"),
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let accepted = match inet_async_recipe(&completion).2 {
+            InetAsyncResult::Accepted(resource) => Term::resource(resource),
+            InetAsyncResult::Error(reason) => {
+                panic!("accept completion failed with {reason}")
+            }
         };
         let accepted_ref = match accepted.view() {
             ReprView::Resource(resource) => resource.clone(),
@@ -10656,6 +10711,7 @@ mod tests {
             // `drain_own` consumes only our caller's completions and re-pushes
             // the rest, so concurrent tests' completions are never stolen.
             for c in drain_own(&caller) {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 if let ReprView::Tuple(elems) = c.msg.view()
                     && elems.len() == 4
                 {
@@ -10666,6 +10722,21 @@ mod tests {
                         got_b = Some(c);
                     }
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let (listener, _, _) = inet_async_recipe(&c);
+                    let ReprView::Resource(listener_a) = la.view() else {
+                        panic!("listener A is a resource")
+                    };
+                    let ReprView::Resource(listener_b) = lb.view() else {
+                        panic!("listener B is a resource")
+                    };
+                    if listener.ptr_eq(listener_a) {
+                        got_a = Some(c);
+                    } else if listener.ptr_eq(listener_b) {
+                        got_b = Some(c);
+                    }
+                }
             }
         }
 
@@ -10673,6 +10744,7 @@ mod tests {
         let comp_b = got_b.expect("listener B completion must arrive");
 
         // Each completion carries its OWN listener's ref (both 0).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let ReprView::Tuple(elems) = comp_a.msg.view() {
             assert_eq!(
                 elems[2], ref_a,
@@ -10681,6 +10753,7 @@ mod tests {
         } else {
             panic!("A completion must be a 4-tuple");
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let ReprView::Tuple(elems) = comp_b.msg.view() {
             assert_eq!(
                 elems[2], ref_b,
@@ -10688,6 +10761,21 @@ mod tests {
             );
         } else {
             panic!("B completion must be a 4-tuple");
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let (_, reference_a, result_a) = inet_async_recipe(&comp_a);
+            let (_, reference_b, result_b) = inet_async_recipe(&comp_b);
+            let ReprView::Int(expected_a) = ref_a.view() else {
+                panic!("listener A reference is an integer")
+            };
+            let ReprView::Int(expected_b) = ref_b.view() else {
+                panic!("listener B reference is an integer")
+            };
+            assert_eq!(reference_a, expected_a);
+            assert_eq!(reference_b, expected_b);
+            assert!(matches!(result_a, InetAsyncResult::Accepted(_)));
+            assert!(matches!(result_b, InetAsyncResult::Accepted(_)));
         }
 
         let _ = bif_close_1_inner(la);

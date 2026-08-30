@@ -49,6 +49,7 @@ fn binary(s: &str) -> Term {
 /// unrelated mailbox message.
 ///
 /// stability: experimental
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "dreamvm_native",
     name = "get_state",
@@ -68,6 +69,7 @@ pub fn bif_dreamvm_native_get_state_1(
 /// explicit timeout in milliseconds or `infinity`.
 ///
 /// stability: experimental
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "dreamvm_native",
     name = "get_state",
@@ -89,6 +91,7 @@ pub fn bif_dreamvm_native_get_state_2(
     get_state(caller, target, timeout, table)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn get_state(
     caller: &Pid,
     target: Term,
@@ -269,6 +272,7 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
 ///
 /// stability: experimental -- the map is still growing (the `08-observability.md`
 /// wait-profile fields are not in it yet), so the shape is not settled.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "dreamvm",
     name = "blocking_pool_info",
@@ -304,6 +308,7 @@ pub fn bif_dreamvm_blocking_pool_info_0(
 /// compiled-in native crates), which is the honest answer, not an error.
 ///
 /// stability: experimental
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "dreamvm",
     name = "native_types",
@@ -356,6 +361,7 @@ pub fn bif_dreamvm_native_types_0(env: &mut dyn EnvOps) -> Result<Term, Exceptio
 /// acknowledge after pid/name/link creation and begin running after relocation.
 ///
 /// stability: experimental
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "dreamvm",
     name = "spawn_native",
@@ -376,6 +382,7 @@ pub fn bif_dreamvm_spawn_native_2(
 /// `gen:init_it` contract).
 ///
 /// stability: experimental
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "dreamvm",
     name = "spawn_native",
@@ -407,6 +414,7 @@ pub fn bif_dreamvm_spawn_native_3(
 /// Returns a TRAP, never a synchronous pid: the child factory needs
 /// `&mut Scheduler`, which only exists at a slot boundary, and this BIF is
 /// running INSIDE a slot. See `dreamvm_bif_traits::NativeSpawner`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn spawn_native(
     env: &mut dyn EnvOps,
     native_type: Term,
@@ -467,6 +475,7 @@ fn spawn_native(
     Ok(NativeOutcome::Trap(fut))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn await_native_spawn(
     spawn: dreamvm_bif_traits::NativeSpawnFuture,
 ) -> Result<Term, Exception> {

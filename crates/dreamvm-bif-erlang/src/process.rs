@@ -5,7 +5,7 @@
 //! timers, links and monitors, aliases, process flags and introspection, node
 //! monitoring, and scheduler-owned system tasks.
 //!
-//! Most entries use `#[bif(wants_process = true)]`. The macro registers the
+//! Most default entries use `#[bif(wants_process = true)]`. The macro registers the
 //! typed body, its reduction-cost function, and the scheduler wrapper in the
 //! process-BIF inventory. [`ProcessBifTable`] collects that inventory for one
 //! VM; the interpreter resolves calls through it before an OTP module's stub
@@ -40,6 +40,7 @@ use dreamvm_bif_traits::{
     BifArgs, BifCostModel as SelectedBifCostModel, ExceptionSpec, NativeCall, TermRef,
     TermRefListItem, TermRefListVisit,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::{EnvBifFn, EnvBifRegistration, EnvOps};
 use dreamvm_error::{
     BifCostMetadata, BifCostModel, BifCostPole, BifVisibility, EmbeddedBifCostOverlay, Exception,
@@ -51,11 +52,12 @@ use dreamvm_error::{
 // process-BIF collection picks them up via `inventory` without this module
 // naming them. Only the six hand-written process shims below (`exit/2`,
 // `exit_signal/{2,3}`, `alias/{0,1}`, `unalias/1`) carry explicit submits.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
-    ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, NodeTypeOpt, OutgoingMonitorTarget,
-    ProcessBifFn, ProcessBifRegistration, ProcessPriority, ProcessStatus, RegName, ResidentOps,
-    SpawnIntent, SpawnLimitError, SpawnOpts,
+    ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, OutgoingMonitorTarget, ProcessBifFn,
+    ProcessBifRegistration, ProcessStatus, RegName, ResidentOps, SpawnIntent, SpawnLimitError,
 };
+use dreamvm_process::{NodeTypeOpt, ProcessPriority, SpawnOpts};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
     ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedIntrospectRequest,
@@ -502,6 +504,7 @@ fn resolve_text_identity_node(
 /// Elixir's `Inspect.Reference.inspect/2` pattern-matches `#Ref` and runs
 /// the tail through `IO.iodata_to_binary`; the OTP-shape format is what
 /// Phoenix's logger crash-translator expects.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "ref_to_list",
@@ -579,6 +582,7 @@ fn bif_ref_to_list_proc(
 /// `erlang:pid_to_list/1` -- format a pid as the Erlang shell charlist
 /// `<NodeIdx.id.serial>`. `NodeIdx` follows the same OTP `0`-for-local
 /// rule as `ref_to_list/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "pid_to_list",
@@ -602,6 +606,7 @@ fn bif_pid_to_list_proc(
 /// `erlang:port_to_list/1` -- format a port as the Erlang shell charlist
 /// `#Port<NodeIdx.id>` where `NodeIdx` follows the same OTP `0`-for-local
 /// rule as `ref_to_list/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "port_to_list",
@@ -689,6 +694,7 @@ fn parse_decimal_u64(text: &str) -> Option<u64> {
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `list_to_port_1`; channel-number
 /// reverse-lookup via `erts_channel_no_to_dist_entry` (`erl_node_tables.c`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "list_to_port",
@@ -740,6 +746,7 @@ fn bif_list_to_port_proc(
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `list_to_ref_1`; channel-number
 /// reverse-lookup via `erts_channel_no_to_dist_entry` (`erl_node_tables.c`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "list_to_ref",
@@ -848,6 +855,7 @@ fn bif_list_to_ref_proc(
 /// Raises `error:badarg` on any malformed or invalid input.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `list_to_pid_1` (~line 4515).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "list_to_pid",
@@ -911,6 +919,7 @@ fn bif_list_to_pid_proc(
 /// atom or a value that is not a valid destination raises `error:badarg`.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::erl_send` and `do_send`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "send",
@@ -940,6 +949,7 @@ fn bif_send(
 /// -- the same path `send/2` takes. Without this registration every
 /// interpreted `A ! B` raises `undefined`, so shell / `-eval` message passing
 /// (and any spawned `fun () -> Pid ! Msg end`) silently breaks.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "!",
@@ -976,6 +986,7 @@ fn bif_bang(
 /// fall-through. The cross-scheduler arm is therefore never taken at N=1; the
 /// net behaviour is byte-identical to the pre-R1 path. The arm becomes live only
 /// when an outbox is installed (N>1, R6) or in the R2 routing unit test.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn route_send(
     caller: &Pid,
     to: Term,
@@ -1002,6 +1013,7 @@ fn route_send(
 /// `dreamvm-process` lets the BEAM `!` operator (`Instruction::Send` in
 /// `dreamvm-interp`) call the same logic without crossing a layer
 /// boundary back through this crate.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn deliver_send(
     caller: &Pid,
     to: &Term,
@@ -1057,6 +1069,7 @@ fn deliver_send(
 /// lists raise `badarg`.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::send_3` and `do_send`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "send",
@@ -1256,6 +1269,7 @@ pub fn parse_send_opts(opts: &Term) -> Result<(bool, bool, bool), Exception> {
 /// `erl_create_process`): `trace_proc_spawn(parent, am_spawn, ...)` then, when
 /// `SPO_LINK`, `trace_proc(parent, ..., am_link, child)`. The `spawn` event
 /// precedes the `link` event.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn maybe_emit_spawn_trace(
     table: &mut dreamvm_process::ResidentOps<'_>,
     parent: &Pid,
@@ -1312,6 +1326,7 @@ fn maybe_emit_spawn_trace(
 /// OTP: `erl_process.c:12889-12901` -- the `ERTS_IS_P_TRACED_FL(p,
 /// F_TRACE_PROCS)` branch emits `trace_proc_spawn(p, am_spawned, parent_id, ...)`
 /// then, when linked, `trace_proc(p, ..., am_getting_linked, parent_id)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn maybe_emit_spawned_trace(
     table: &mut dreamvm_process::ResidentOps<'_>,
     parent: &Pid,
@@ -1382,6 +1397,7 @@ fn maybe_emit_spawned_trace(
 /// gate, `c_ref->flags = p_ref->flags & TRACEE_FLAGS`, the tracer copy, and the
 /// `SOS1`/`SOL1` self-clearing on both child and parent. For the link path the
 /// same shape lives in `erl_proc_sig_queue.c:602-669` (`sig_enqueue_trace`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn inherit_spawn_trace(
     table: &mut dreamvm_process::ResidentOps<'_>,
     parent: &Pid,
@@ -1432,6 +1448,7 @@ fn inherit_spawn_trace(
 /// `ERTS_SIG_Q_OP_LINK`): `ti->flags_on = ref->flags & TRACEE_FLAGS`, the
 /// tracer copy, and the `flags_off = F_TRACE_SOL1|F_TRACE_SOL` + `ref->flags &=
 /// ~(...)` self-clearing on both receiver and sender for the `*_first_*` case.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn inherit_link_trace(table: &mut dreamvm_process::ResidentOps<'_>, linker: &Pid, target: &Pid) {
     use dreamvm_trace::flags::{TRACE_SOL, TRACE_SOL1, TRACEE_FLAGS};
 
@@ -1460,6 +1477,7 @@ fn inherit_link_trace(table: &mut dreamvm_process::ResidentOps<'_>, linker: &Pid
 ///
 /// OTP: `trace_proc` in `erl_trace.c:1351` -- the `IS_SESSION_TRACED_FL(ref,
 /// F_TRACE_PROCS)` gate before the send.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn maybe_emit_proc_event(
     table: &mut dreamvm_process::ResidentOps<'_>,
     pid: &Pid,
@@ -1503,6 +1521,7 @@ fn maybe_emit_proc_event(
 /// - `{M, F} :: {atom(), atom()}` -- legacy two-tuple form.
 ///
 /// Anything else raises `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "spawn",
@@ -1588,6 +1607,7 @@ fn bif_spawn_1(
 /// Returns `None` for any other shape (e.g. a non-atom tuple element, a tuple of
 /// the wrong size, a non-fun non-tuple); the caller raises `badarg` in the
 /// SPAWNING process, matching OTP's `spawn`/`spawn_opt` guards.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decompose_spawn_target(fun_or_mf: &Term) -> Option<SpawnIntent> {
     match fun_or_mf.view() {
         ReprView::Fun(closure) => {
@@ -1675,6 +1695,7 @@ fn seed_fun_initial_call(table: &mut dreamvm_process::ResidentOps<'_>, child: &P
 /// OTP source: `erts/emulator/beam/bif.c` `spawn_3` -- calls
 /// `erl_create_process` after validating BIF_ARG_1 (atom), BIF_ARG_2 (atom),
 /// BIF_ARG_3 (list).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "spawn",
@@ -1708,6 +1729,7 @@ fn bif_spawn(
 /// OTP source: `erts/emulator/beam/bif.c` `spawn_link_3` -- calls
 /// `create_process` with the link flag set. The bidirectional link is
 /// established atomically before the new process is enqueued.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "spawn_link",
@@ -1747,6 +1769,7 @@ fn bif_spawn_link(
 ///
 /// Raises `error:badarg` if `F` is not a fun or has arity != 0
 /// (OTP: `badarg_with_info([F])`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "spawn_link",
@@ -1817,6 +1840,7 @@ fn bif_spawn_link_1(
 /// `parent_pid`: the calling process. The spawner is always recorded so the
 ///               child inherits its group leader (OTP `erl_create_process`).
 /// `link`: whether to link the caller and the new process.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn spawn_mfa(
     module: Term,
     function: Term,
@@ -1918,6 +1942,7 @@ fn spawn_mfa(
 /// - `erts/emulator/beam/erl_init.c:436` -- `erts_internal_spawn_system_process_3`.
 ///   Sets `so.flags |= SPO_SYSTEM_PROC` before calling `erl_spawn_system_process`,
 ///   which propagates to `p->static_flags |= ERTS_STC_FLG_SYSTEM_PROC`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "spawn_system_process",
@@ -1990,6 +2015,7 @@ fn bif_erts_internal_spawn_system_process(
 /// OTP source:
 /// - `erts/emulator/beam/erl_bif_info.c::erts_internal_is_system_process_1`.
 ///   Reads `rp->static_flags & ERTS_STC_FLG_SYSTEM_PROC`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "is_system_process",
@@ -2062,6 +2088,7 @@ fn bif_erts_internal_is_system_process(
 ///   ```
 const SPAWN_OPT4_COST: u32 = 5;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "spawn_opt",
@@ -2246,6 +2273,7 @@ fn bif_spawn_opt_4(
 /// BIF the OTP body delegates to).
 const SPAWN_OPT2_COST: u32 = 5;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "spawn_opt",
@@ -2374,6 +2402,7 @@ fn bif_spawn_opt_2(
 /// so the closure-spawn + atomic-monitor wiring is shared.
 const SPAWN_MONITOR_1_COST: u32 = 5;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "spawn_monitor",
@@ -2433,6 +2462,7 @@ fn bif_spawn_monitor_1(
 /// `badarg_with_info` fallthrough.
 const SPAWN_MONITOR_3_COST: u32 = 5;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "spawn_monitor",
@@ -2617,6 +2647,7 @@ fn bif_is_process_alive_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/bif.c:424` `link_1`.
 /// `erl_proc_sig_queue.h:181` -- `ERTS_SIG_Q_OP_LINK (5)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "link",
@@ -2817,6 +2848,7 @@ fn bif_link(
 ///
 /// OTP source: `erts/emulator/beam/bif.c:429` `link_2` -- calls `link_opt`.
 /// `erts_link_opts` at `bif.c:670`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "link",
@@ -2902,6 +2934,7 @@ fn bif_link_2(
 /// OTP source: `erts/emulator/beam/bif.c` `unlink_1` (line 1213).
 /// `erl_proc_sig_queue.h:182` -- `ERTS_SIG_Q_OP_UNLINK (6)` (id 17 for ack).
 /// `erts_proc_sig_send_unlink` in `erl_proc_sig_queue.c:2629`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "unlink",
@@ -3083,6 +3116,7 @@ fn bif_unlink(
 /// local to `table` (checked via the internal `local_pid_key` helper), or --
 /// only for a non-local `target` -- if `target`'s node atom fails to parse
 /// as a [`NodeName`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn do_exit_2(
     caller: &Pid,
     target: &Pid,
@@ -3261,6 +3295,7 @@ pub fn do_exit_2(
 /// OTP source: `erts/emulator/beam/bif.c::send_exit_signal_bif`
 /// (`is_internal_pid(id) || is_internal_ref(id)` and `is_external_pid(id) ||
 /// is_external_ref(id)` arms; `erts_dsig_send_exit2` carries `prio`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn route_exit_to_alias(
     caller: &Pid,
     alias: &Ref,
@@ -3312,6 +3347,7 @@ fn route_exit_to_alias(
 ///
 /// OTP: the kill-atom check is in `erts_proc_sig_send_exit` for `exit/2`:
 /// `erl_proc_sig_queue.c` checks for `am_kill` before enqueueing.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn term_to_exit_reason(reason: &Term) -> ExitReason {
     // Mirror cached_atom!'s cleanup: no temporary AtomTable allocation, just
     // a pack of the canonical erly_symbols::Atom (AtomIndex equality is on
@@ -3357,6 +3393,7 @@ fn term_to_exit_reason(reason: &Term) -> ExitReason {
 ///
 /// Immediate terminal results are delivered into the caller's mailbox before
 /// this function returns, preserving monitor-reference and target identity.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "monitor",
@@ -3397,6 +3434,7 @@ fn bif_monitor_2(
 /// Returns `Err` with a `badarg` [`Exception`] when the local node is not
 /// distributed (OTP's tuple-form precheck in `bif.c`), or when `node_idx`'s
 /// atom fails to parse as a [`NodeName`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn setup_remote_name_monitor(
     table: &mut dreamvm_process::ResidentOps<'_>,
     watcher: &Pid,
@@ -3461,6 +3499,7 @@ pub fn setup_remote_name_monitor(
 /// `erts_monitor_create`, so `make_down_message` reads it on every DOWN,
 /// including the immediate `before_alive` one;
 /// `erts/emulator/beam/bif.c::erts_monitor` / `erl_proc_sig_queue.c`.)
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn monitor_setup(
     caller: &Pid,
     monitor_type: Term,
@@ -3803,6 +3842,7 @@ pub(crate) fn monitor_setup(
 }
 
 /// Release protocol-owned routing state after a native mailbox await resolves.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn cleanup_mailbox_await(
     caller: &Pid,
     spec: &dreamvm_error::MailboxAwait,
@@ -3864,6 +3904,7 @@ pub fn cleanup_mailbox_await(
 /// OTP source: `erts/emulator/beam/bif.c` -- `monitor_3` calls `erts_monitor`.
 /// Alias registration: `erl_proc_sig_queue.c` `erts_proc_sig_send_monitor`
 /// with `ERTS_ML_FLG_ALIAS` flag; `erts_monitor_tree_insert`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "monitor",
@@ -4144,6 +4185,7 @@ fn parse_monitor_opts_alias_demonitor(opts: &Term) -> Option<MonitorOpts> {
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `demonitor_1`.
 /// `erl_proc_sig_queue.h:180` -- `ERTS_SIG_Q_OP_DEMONITOR (4)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "demonitor",
@@ -4170,6 +4212,7 @@ fn bif_demonitor_1(
 /// `true` if the monitor was active, `false` if it was already cancelled.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `demonitor_2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "demonitor",
@@ -4217,6 +4260,7 @@ fn bif_demonitor_2(
 /// `local_pid_key` helper), or -- when the resolved monitor target is a
 /// non-local pid or an unresolved `{Name, Node}` target -- if the target
 /// node's atom fails to parse as a [`NodeName`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn demonitor_impl(
     caller: &Pid,
     mref_term: Term,
@@ -4346,6 +4390,7 @@ pub fn demonitor_impl(
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl::monitor_node/2` (NIF entry
 /// point); C body: `erts/emulator/beam/dist.c::monitor_node` (line 6481).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "monitor_node",
@@ -4385,6 +4430,7 @@ fn bif_monitor_node_2(
 /// OTP source: `erts/preloaded/src/erlang.erl::monitor_node/3` (NIF entry
 /// point); C body: `erts/emulator/beam/dist.c::monitor_node` (line 6481);
 /// `dmonitor_node/3` fallback: `erts/preloaded/src/erlang.erl` line 12546.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "monitor_node",
@@ -4527,6 +4573,7 @@ fn monitor_node_impl(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:523`
 /// (`flush_monitor_messages/3`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "flush_monitor_messages",
@@ -4591,6 +4638,7 @@ fn bif_erts_internal_flush_monitor_messages(
 /// `erl_process.h:1643` -- `F_TRAP_EXIT (1 << 22)`.
 /// `erl_process.h` -- `PRIORITY_MAX`, `PRIORITY_HIGH`, `PRIORITY_NORMAL`,
 /// `PRIORITY_LOW`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "process_flag",
@@ -6398,6 +6446,7 @@ fn terms_to_list(mut v: Vec<Term>) -> Term {
 ///      loads via `code:ensure_loaded`).
 ///
 /// Raises `badarg` if M or F is not an atom, or A is not a non-negative integer.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "function_exported",
@@ -6493,6 +6542,7 @@ pub(crate) fn is_builtin_atoms(
         }
     }
     // Check process BIF registry.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     for entry in PROCESS_BIF_REGISTRY.iter() {
         if entry.arity == arity
             && module_atom.as_str() == entry.module
@@ -6624,6 +6674,7 @@ fn timer_remaining_term(remaining: Option<u64>) -> Term {
 ///
 /// `tag` is `"cancel_timer"` or `"read_timer"`. Returns the synchronous BIF
 /// result; pushes any info message into the caller's mailbox + wakeups.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn timer_access_result(
     caller: &Pid,
     timer_ref: &Term,
@@ -6680,6 +6731,7 @@ fn timer_access_result(
 /// OTP `access_bif_timer` (`erl_hl_timer.c:2236`): `erts_get_ref_numbers_thr_id`
 /// picks the arming scheduler out of the ref; a match runs local, a mismatch
 /// schedules the access on that scheduler (`erts_schedule_misc_aux_work`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn access_timer(
     caller: &Pid,
     timer_ref: Term,
@@ -6751,6 +6803,7 @@ fn access_timer(
 ///
 /// OTP source: `erts/emulator/beam/erl_hl_timer.c:2649` `cancel_timer_2`;
 /// result table in `access_sched_local_btm` / `no_timer_result`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "cancel_timer",
@@ -6772,6 +6825,7 @@ fn bif_cancel_timer(
 /// `info=true`). Returns remaining ms or `false`.
 ///
 /// OTP source: `erl_hl_timer.c` `cancel_timer_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "cancel_timer",
@@ -6793,6 +6847,7 @@ fn bif_cancel_timer_1(
 /// standard `{read_timer, Ref, Result}` message.
 ///
 /// OTP source: `erts/emulator/beam/erl_hl_timer.c` `read_timer_2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "read_timer",
@@ -6814,6 +6869,7 @@ fn bif_read_timer(
 /// remaining ms or `false`.
 ///
 /// OTP source: `erl_hl_timer.c` `read_timer_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "read_timer",
@@ -6892,6 +6948,7 @@ fn validate_timer_dest(
 /// Signature: `start_timer(Time :: non_neg_integer(),
 ///                          Dest :: pid() | atom(),
 ///                          Msg :: term()) -> reference()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "start_timer",
@@ -6945,6 +7002,7 @@ fn bif_start_timer_3(
 /// in the `Abs == true` branch of `handle_timer`.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_timer.c` `start_timer_4`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "start_timer",
@@ -7004,6 +7062,7 @@ fn bif_start_timer_4(
 /// Signature: `send_after(Time :: non_neg_integer(),
 ///                        Dest :: pid() | atom(),
 ///                        Msg :: term()) -> reference()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "send_after",
@@ -7036,6 +7095,7 @@ fn bif_send_after_3(
 /// Only `{abs, Bool}` is recognised; all other options raise `badarg`.
 ///
 /// OTP source: `erts/emulator/beam/erl_hl_timer.c` `send_after_4`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "send_after",
@@ -7256,6 +7316,7 @@ pub const REGISTERED_COST: u32 = 2;
 /// an internal port (`is_not_internal_pid(id) && is_not_internal_port(id)`
 /// rejects everything else), and checks `proc->common.u.alive.reg` /
 /// `r.pt->common.u.alive.reg` for the already-named guard.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "register",
@@ -7357,6 +7418,7 @@ fn register_badarg_with_cause(cause: &str) -> Exception {
 /// OTP source: `erts/emulator/beam/bif.c::unregister_1` -- `is_not_atom`
 /// check then `erts_unregister_name`; if the function returns 0 (not
 /// registered), raises `BADARG`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "unregister",
@@ -7405,6 +7467,7 @@ fn bif_unregister_name(
 /// then `erts_whereis_name_to_id`, which returns either `rp->p->common.id`
 /// (a pid) or `rp->pt->common.id` (a port), or `am_undefined` when not found
 /// (`register.c::erts_whereis_name_to_id` initialises `res = am_undefined`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "whereis",
@@ -7441,6 +7504,7 @@ fn bif_whereis(
 ///
 /// OTP source: `erts/emulator/beam/register.c::registered_0` -- walks
 /// the `process_reg` hash table and collects all atom names.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "registered",
@@ -7483,6 +7547,7 @@ fn bif_registered(
 ///
 /// OTP source: `erts/emulator/beam/bif.c::processes_0` -- `erts_ptab_list`
 /// over the global `erts_proc` table.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "processes",
@@ -7536,6 +7601,7 @@ fn bif_processes(
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::processes_next_1`;
 /// `erts/preloaded/src/erlang.erl:5651` (wrapper);
 /// `erts/preloaded/src/erts_internal.erl:1176` (spec).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "processes_next",
@@ -7602,6 +7668,7 @@ pub fn bif_processes_iterator_0() -> Result<Term, Exception> {
 /// snapshot in a single batch (see `bif_erts_internal_processes_next`).
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl::processes_next/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "processes_next",
@@ -7689,6 +7756,7 @@ pub const GROUP_LEADER2_COST: u32 = 1;
 /// new processes with the parent's GL; the root process gets itself).
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `group_leader_0`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "group_leader",
@@ -7739,6 +7807,7 @@ fn bif_group_leader_0(
 /// `{Ref, badarg}` (`handle_group_leader`, `group_leader_reply`). So when the
 /// call returns `true` the change is already in effect, and a target that is
 /// not alive is a `badarg` exception rather than a queued no-op.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "group_leader",
@@ -7815,6 +7884,7 @@ pub const GARBAGE_COLLECT0_COST: u32 = 1;
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `erts_internal_garbage_collect_1`
 /// (the body `erlang:garbage_collect/0` expands to via `erlang.erl`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "garbage_collect",
@@ -7852,6 +7922,7 @@ fn bif_garbage_collect_0(
 ///             (`-spec garbage_collect(Mode) -> 'true'`);
 ///             `erts/preloaded/src/erlang.erl:3047`
 ///             (`erlang:garbage_collect() -> erts_internal:garbage_collect(major)`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "garbage_collect",
@@ -7905,6 +7976,7 @@ fn bif_erts_internal_garbage_collect_1(
 /// OTP source: `erts/preloaded/src/erts_internal.erl:787`
 ///             (`-spec group_leader(GL, Pid) -> true | false | badarg`);
 ///             `erts/preloaded/src/erlang.erl:3328` (caller).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "group_leader",
@@ -7975,6 +8047,7 @@ fn bif_erts_internal_group_leader_2(
 /// `erts_internal_dist_spawn_request_4` (line 5826) -- the `ok_result = ref`
 /// (bare ref) vs `ok_result = TUPLE2(hp, ref, spawns_monitor)` branch on
 /// `BIF_ARG_4 == am_spawn_request` (line 6070).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "dist_spawn_request",
@@ -8362,6 +8435,7 @@ fn bif_erts_internal_dist_spawn_request_4(
 /// (~11451 doc, 11497 stub); `erts/emulator/beam/dist.c`
 /// `spawn_request_abandon_1` removing the pending `ERTS_MON_TYPE_DIST_PROC`
 /// monitor.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "spawn_request_abandon",
@@ -8473,6 +8547,7 @@ fn proper_list_length(t: &Term) -> Option<usize> {
 /// `erts/emulator/beam/bif.c:1068` `erts_internal_spawn_request_4`;
 /// `erts/preloaded/src/erts_internal.erl:1011` `spawn_init({M,F,A}) ->
 /// apply(M, F, A)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "spawn_request",
@@ -8702,6 +8777,7 @@ fn map_sibling_ack(ack: &Term, kind: SiblingAckKind) -> Result<Term, Exception> 
 /// `CrossSchedSignal::IntrospectReply` fills that slot -- mapped through
 /// [`map_sibling_ack`]. Returns `None` (drop the slot, let the caller fall back
 /// to badarg) when the caller is not resident or routing fails.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trap_on_sibling_suspend_ack(
     caller: &Pid,
     table: &mut dreamvm_process::ResidentOps<'_>,
@@ -8909,6 +8985,7 @@ fn sibling_ack_trap(
 ///
 /// OTP source: `erts/emulator/beam/erl_process.c:erts_internal_suspend_process_2`,
 ///             `erts/preloaded/src/erlang.erl:suspend_process/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "suspend_process",
@@ -8988,6 +9065,7 @@ fn bif_suspend_process_1(
 ///   so the no-monitor branch fires).
 ///
 /// OTP source: `erts/emulator/beam/erl_process.c:resume_process_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "resume_process",
@@ -9284,6 +9362,7 @@ fn is_atom_named_idx(a: &dreamvm_term::AtomIndex, name: &str) -> bool {
 /// `noproc` immediately when the target PID is not found.
 ///
 /// OTP: `erl_proc_sig_queue.c::erts_proc_sig_send_monitor_down_before_alive`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn deliver_immediate_down(
     caller: &Pid,
     mref: &Ref,
@@ -9300,6 +9379,7 @@ fn deliver_immediate_down(
 /// the same shape the monitor was placed against -- a pid stays a pid,
 /// an atom name stays an atom -- so the receiving process can pattern-
 /// match the original target without round-tripping through the registry.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn deliver_immediate_down_term(
     caller: &Pid,
     mref: &Ref,
@@ -9951,6 +10031,7 @@ fn shim_unalias_1(
 // that `ProcessBifTable` expects. Each shim unpacks the args slice and calls
 // the corresponding macro-generated `_inner` function.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn shim_exit_2(
     caller: &Pid,
     args: &[Term],
@@ -10054,6 +10135,7 @@ fn shim_exit_2(
 /// owner traps exits, the `{'EXIT', ...}` message folds into the priority prefix.
 ///
 /// OTP: `erts/preloaded/src/erlang.erl` `exit_signal/2` (OTP 29.0).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn do_exit_signal_2(
     caller: &Pid,
     target: &Pid,
@@ -10089,6 +10171,7 @@ fn do_exit_signal_2(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn shim_exit_signal_2(
     caller: &Pid,
     args: &[Term],
@@ -10136,6 +10219,7 @@ fn shim_exit_signal_2(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn shim_exit_signal_3(
     caller: &Pid,
     args: &[Term],
@@ -10197,6 +10281,7 @@ fn shim_exit_signal_3(
 /// plain pid target -- the receiver reads the prio bit only in the alias-exit
 /// and link-exit branches (`erl_proc_sig_queue.c:4670`/`:4711`), so a plain-pid
 /// `exit(Pid, R, [priority])` is delivered ordinary.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn shim_exit_3(
     caller: &Pid,
     args: &[Term],
@@ -10313,6 +10398,7 @@ pub const ERTS_INTERNAL_PROCESS_FLAG_3_COST: u32 = 2;
 ///
 /// OTP source: `erts/emulator/beam/bif.c:2252` (`erts_internal_process_flag_3`);
 ///             `bif.c:1886` (`process_flag_aux`, `am_save_calls` arm).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "process_flag",
@@ -10434,6 +10520,7 @@ fn process_display_format_mfa(
 ///   recording is not enabled there are no recorded frames, so the dump is the
 ///   spawn point alone -- which is the deepest stack info DREAM can reach for a
 ///   cross-process target without layer-7 cooperation.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn process_display_backtrace_text(
     table: &dreamvm_process::ResidentOps<'_>,
     target_pid: &Pid,
@@ -10504,6 +10591,7 @@ fn process_display_backtrace_text(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c`
 ///             (`erts_internal_process_display_2`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "process_display",
@@ -10617,6 +10705,7 @@ fn parse_suspend_process_opts(opts: &Term) -> Result<SuspendProcessOpts, &'stati
 ///
 /// OTP source: `erts/emulator/beam/erl_process.c:9013`
 ///             (`erts_internal_suspend_process_2`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "suspend_process",
@@ -10759,6 +10848,7 @@ pub const ERTS_INTERNAL_IS_PROCESS_ALIVE_2_COST: u32 = 2;
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c:4049`
 ///             (`erts_internal_is_process_alive_2`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erts_internal",
     name = "is_process_alive",
@@ -10840,6 +10930,7 @@ fn bif_erts_internal_is_process_alive_2(
 /// (the resolver, `function_exported`) are correct with it included -- the same
 /// way `io:*` and `rand:*` (also non-BEAM-builtin, natively provided) already
 /// appear here.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub static PROCESS_BIF_REGISTRY: LazyLock<Vec<ProcessBifRegistration>> = LazyLock::new(|| {
     inventory::iter::<ProcessBifRegistration>()
         .copied()
@@ -10857,6 +10948,7 @@ pub static PROCESS_BIF_REGISTRY: LazyLock<Vec<ProcessBifRegistration>> = LazyLoc
 /// indices by registry offset, so appending (never interleaving) keeps every
 /// existing process-BIF slot index stable and gives each env BIF a slot the
 /// same resolver can hint.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub static ENV_BIF_REGISTRY: LazyLock<Vec<EnvBifRegistration>> =
     LazyLock::new(|| inventory::iter::<EnvBifRegistration>().copied().collect());
 
@@ -10883,6 +10975,7 @@ pub static SELECTED_PROCESS_BIF_REGISTRY: LazyLock<Vec<SelectedProcessBifRegistr
 // the two-origin collision diagnostic in `ProcessBifTable::new`.
 //
 // The cost each carries mirrors the constant the retired static array used.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 macro_rules! submit_legacy_process_bif {
     ($function:literal, $arity:literal, $cost:expr, $shim:path) => {
         inventory::submit! {
@@ -10900,12 +10993,19 @@ macro_rules! submit_legacy_process_bif {
     };
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 submit_legacy_process_bif!("exit", 2, EXIT2_COST, shim_exit_2);
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 submit_legacy_process_bif!("exit", 3, EXIT2_COST, shim_exit_3);
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 submit_legacy_process_bif!("exit_signal", 2, EXIT_SIGNAL_COST, shim_exit_signal_2);
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 submit_legacy_process_bif!("exit_signal", 3, EXIT_SIGNAL_COST, shim_exit_signal_3);
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 submit_legacy_process_bif!("alias", 0, ALIAS_COST, shim_alias_0);
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 submit_legacy_process_bif!("alias", 1, ALIAS_COST, shim_alias_1);
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 submit_legacy_process_bif!("unalias", 1, UNALIAS_COST, shim_unalias_1);
 
 /// A resolved process-BIF slot: the dispatchable function and its flat or
@@ -10925,15 +11025,8 @@ struct ProcessBifSlot {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     cost_model: BifCostModel,
     #[cfg(feature = "term-heap-kernel-migration")]
-    cost_model: SelectedProcessBifCostModel,
+    cost_model: SelectedBifCostModel,
     body: ProcessBifBody,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-#[derive(Clone, Copy)]
-enum SelectedProcessBifCostModel {
-    Legacy(BifCostModel),
-    Selected(SelectedBifCostModel),
 }
 
 /// Cold inspection record for one resolved process-context BIF slot.
@@ -10954,12 +11047,9 @@ pub struct ProcessBifEntryView {
     /// Executable model stored in the hot slot.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub cost_model: BifCostModel,
-    /// Legacy model retained by an unconverted selected row.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub legacy_cost_model: Option<BifCostModel>,
     /// Lexical model owned by a converted selected row.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub selected_cost_model: Option<SelectedBifCostModel>,
+    pub selected_cost_model: SelectedBifCostModel,
     /// Source declaration metadata retained for audit tooling.
     pub cost_metadata: BifCostMetadata,
     /// Why this executable model won during table construction.
@@ -10990,9 +11080,7 @@ enum ProcessBifBody {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum ProcessBifBody {
-    Legacy(ProcessBifFn),
     Selected(SelectedProcessBifFn),
-    Env(EnvBifFn),
 }
 
 /// Which borrow a process-context BIF slot's body needs, as reported by
@@ -11002,11 +11090,13 @@ enum ProcessBifBody {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessBifKind {
     /// `#[bif(wants_process = true)]`: the body drives `&mut dreamvm_process::ResidentOps<'_>`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Table,
     /// A selected lexical process body.
     #[cfg(feature = "term-heap-kernel-migration")]
     SelectedTable,
     /// `#[bif(wants_env = true)]`: the body drives `&mut dyn EnvOps`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Env,
 }
 
@@ -11016,18 +11106,11 @@ type ProcessBifModuleIndex = HashMap<&'static str, ProcessBifFunctionIndex>;
 
 /// Runtime dispatch table for process-aware BIFs.
 ///
-/// Built once at VM startup alongside `BifTable`. Preserved for backward
-/// compatibility with `dreamvm-interp`'s `ProcessBifCtx` dispatch path.
-/// The BIF bodies call macro-generated `_inner` functions.
-///
-/// The table is built by [`ProcessBifTable::new`] from
-/// [`PROCESS_BIF_REGISTRY`], the collected
-/// [`dreamvm_process::ProcessBifRegistration`] inventory view. Every linked
-/// crate's process-aware BIFs (`erlang:*` plus `dreamvm-bif-ssl`'s
-/// `ssl:controlling_process/2`) land there with no manual per-crate
-/// aggregation. `lookup` returns an index into the owned `slots` Vec; `dispatch`
-/// runs the slot at that index. The interpreter's `lookup`/`dispatch` consult
-/// API is unchanged.
+/// Default builds collect `PROCESS_BIF_REGISTRY` and `ENV_BIF_REGISTRY`
+/// and preserve the existing process and environment callback ABIs. Selected
+/// builds collect only `SELECTED_PROCESS_BIF_REGISTRY`. A legacy inventory
+/// contribution from any linked crate therefore cannot enter the selected
+/// resolver or table.
 pub struct ProcessBifTable {
     by_mfa: ProcessBifModuleIndex,
     slots: Vec<ProcessBifSlot>,
@@ -11035,15 +11118,11 @@ pub struct ProcessBifTable {
 }
 
 impl ProcessBifTable {
-    /// Build the table from the `ProcessBifRegistration` inventory.
+    /// Build the process table for the active provider.
     ///
-    /// Walks [`PROCESS_BIF_REGISTRY`], whose order is also used by
-    /// `BifTable::extend_process_bif_resolver`. That shared order lets IR
-    /// lowering cache a process-BIF table index for direct `call_ext` sites.
-    /// In a production node this aggregates `dreamvm-bif-erlang` and
-    /// `dreamvm-bif-ssl` with no manual step (the old per-crate `extend_from`
-    /// aggregation is gone: `inventory` collects the whole binary's
-    /// registrations).
+    /// Default builds walk the legacy process and environment inventories.
+    /// Selected builds walk only the lexical process inventory. The matching
+    /// resolver uses the same provider-specific traversal and slot order.
     pub fn new() -> Self {
         Self::with_cost_overlay(EmbeddedBifCostOverlay::EMPTY)
     }
@@ -11061,12 +11140,7 @@ impl ProcessBifTable {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         {
-            Self::build(
-                PROCESS_BIF_REGISTRY.iter().copied(),
-                ENV_BIF_REGISTRY.iter().copied(),
-                SELECTED_PROCESS_BIF_REGISTRY.iter().copied(),
-                cost_overlay,
-            )
+            Self::build(SELECTED_PROCESS_BIF_REGISTRY.iter().copied(), cost_overlay)
         }
     }
 
@@ -11082,49 +11156,25 @@ impl ProcessBifTable {
     /// submission site). A cross-crate collision -- two crates both claiming one
     /// MFA -- is exactly what the two-origin message pinpoints; the old
     /// static-array path could only name the last writer.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
     fn from_registrations(regs: impl IntoIterator<Item = ProcessBifRegistration>) -> Self {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            Self::build(regs, std::iter::empty(), EmbeddedBifCostOverlay::EMPTY)
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            Self::build(
-                regs,
-                std::iter::empty(),
-                std::iter::empty(),
-                EmbeddedBifCostOverlay::EMPTY,
-            )
-        }
+        Self::build(regs, std::iter::empty(), EmbeddedBifCostOverlay::EMPTY)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
     fn from_registrations_with_overlay(
         process_regs: impl IntoIterator<Item = ProcessBifRegistration>,
         env_regs: impl IntoIterator<Item = EnvBifRegistration>,
         cost_overlay: EmbeddedBifCostOverlay,
     ) -> Self {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            Self::build(process_regs, env_regs, cost_overlay)
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            Self::build(process_regs, env_regs, std::iter::empty(), cost_overlay)
-        }
+        Self::build(process_regs, env_regs, cost_overlay)
     }
 
     #[cfg(all(test, feature = "term-heap-kernel-migration"))]
     fn from_selected_registrations(
         regs: impl IntoIterator<Item = SelectedProcessBifRegistration>,
     ) -> Self {
-        Self::build(
-            std::iter::empty(),
-            std::iter::empty(),
-            regs,
-            EmbeddedBifCostOverlay::EMPTY,
-        )
+        Self::build(regs, EmbeddedBifCostOverlay::EMPTY)
     }
 
     /// Build the table from both poles' registrations: the `wants_process`
@@ -11224,8 +11274,6 @@ impl ProcessBifTable {
 
     #[cfg(feature = "term-heap-kernel-migration")]
     fn build(
-        process_regs: impl IntoIterator<Item = ProcessBifRegistration>,
-        env_regs: impl IntoIterator<Item = EnvBifRegistration>,
         selected_regs: impl IntoIterator<Item = SelectedProcessBifRegistration>,
         cost_overlay: EmbeddedBifCostOverlay,
     ) -> Self {
@@ -11237,97 +11285,6 @@ impl ProcessBifTable {
         };
         let mut origins: HashMap<(&'static str, &'static str, u32), &'static str> =
             HashMap::default();
-
-        for reg in process_regs {
-            let key = (reg.module, reg.function, reg.arity);
-            if let Some(first_origin) = origins.get(&key) {
-                panic!(
-                    "duplicate process BIF registration for {}:{}/{}: claimed by both `{}` and `{}`",
-                    reg.module, reg.function, reg.arity, first_origin, reg.origin,
-                );
-            }
-            origins.insert(key, reg.origin);
-            let idx = table.slots.len();
-            table
-                .by_mfa
-                .entry(reg.module)
-                .or_default()
-                .entry(reg.function)
-                .or_default()
-                .insert(reg.arity, idx);
-
-            let resolved = cost_overlay.resolve(
-                BifCostPole::Process,
-                reg.module,
-                reg.function,
-                reg.arity,
-                reg.native_impl,
-                reg.origin,
-                reg.cost_model,
-                reg.cost_metadata,
-            );
-            table.inspection.push(ProcessBifEntryView {
-                pole: BifCostPole::Process,
-                module: reg.module,
-                function: reg.function,
-                arity: reg.arity,
-                legacy_cost_model: Some(resolved.model),
-                selected_cost_model: None,
-                cost_metadata: reg.cost_metadata,
-                resolved_cost_provenance: resolved.provenance,
-                native_impl: reg.native_impl,
-                origin: reg.origin,
-            });
-            table.slots.push(ProcessBifSlot {
-                cost_model: SelectedProcessBifCostModel::Legacy(resolved.model),
-                body: ProcessBifBody::Legacy(reg.func),
-            });
-        }
-
-        for reg in env_regs {
-            let key = (reg.module, reg.function, reg.arity);
-            if let Some(first_origin) = origins.get(&key) {
-                panic!(
-                    "duplicate process BIF registration for {}:{}/{}: claimed by both `{}` and `{}`",
-                    reg.module, reg.function, reg.arity, first_origin, reg.origin,
-                );
-            }
-            origins.insert(key, reg.origin);
-            let idx = table.slots.len();
-            table
-                .by_mfa
-                .entry(reg.module)
-                .or_default()
-                .entry(reg.function)
-                .or_default()
-                .insert(reg.arity, idx);
-            let resolved = cost_overlay.resolve(
-                BifCostPole::Env,
-                reg.module,
-                reg.function,
-                reg.arity,
-                reg.native_impl,
-                reg.origin,
-                reg.cost_model,
-                reg.cost_metadata,
-            );
-            table.inspection.push(ProcessBifEntryView {
-                pole: BifCostPole::Env,
-                module: reg.module,
-                function: reg.function,
-                arity: reg.arity,
-                legacy_cost_model: Some(resolved.model),
-                selected_cost_model: None,
-                cost_metadata: reg.cost_metadata,
-                resolved_cost_provenance: resolved.provenance,
-                native_impl: reg.native_impl,
-                origin: reg.origin,
-            });
-            table.slots.push(ProcessBifSlot {
-                cost_model: SelectedProcessBifCostModel::Legacy(resolved.model),
-                body: ProcessBifBody::Env(reg.func),
-            });
-        }
 
         for reg in selected_regs {
             let key = (reg.module, reg.function, reg.arity);
@@ -11362,15 +11319,14 @@ impl ProcessBifTable {
                 module: reg.module,
                 function: reg.function,
                 arity: reg.arity,
-                legacy_cost_model: None,
-                selected_cost_model: Some(resolved.model),
+                selected_cost_model: resolved.model,
                 cost_metadata: reg.cost_metadata,
                 resolved_cost_provenance: resolved.provenance,
                 native_impl: reg.native_impl,
                 origin: reg.origin,
             });
             table.slots.push(ProcessBifSlot {
-                cost_model: SelectedProcessBifCostModel::Selected(resolved.model),
+                cost_model: resolved.model,
                 body: ProcessBifBody::Selected(reg.func),
             });
         }
@@ -11392,9 +11348,8 @@ impl ProcessBifTable {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             ProcessBifBody::Table(_) => ProcessBifKind::Table,
             #[cfg(feature = "term-heap-kernel-migration")]
-            ProcessBifBody::Legacy(_) => ProcessBifKind::Table,
-            #[cfg(feature = "term-heap-kernel-migration")]
             ProcessBifBody::Selected(_) => ProcessBifKind::SelectedTable,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ProcessBifBody::Env(_) => ProcessBifKind::Env,
         })
     }
@@ -11431,19 +11386,10 @@ impl ProcessBifTable {
     /// Evaluate the reduction cost for a process BIF against its live
     /// arguments. Dynamic registrations use their callback; flat registrations
     /// return the stored constant. `None` indicates an out-of-range index.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn cost(&self, idx: usize, args: &[Term]) -> Option<u32> {
         let slot = self.slots.get(idx)?;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            Some(slot.cost_model.evaluate(args))
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            match slot.cost_model {
-                SelectedProcessBifCostModel::Legacy(model) => Some(model.evaluate(args)),
-                SelectedProcessBifCostModel::Selected(_) => None,
-            }
-        }
+        Some(slot.cost_model.evaluate(args))
     }
 
     /// Evaluate one converted process row against its lexical arguments.
@@ -11461,13 +11407,7 @@ impl ProcessBifTable {
                 extension_len: 0,
             },
         )?;
-        let SelectedProcessBifCostModel::Selected(model) = slot.cost_model else {
-            return Err(
-                crate::dispatch::StatelessDispatchFault::ProcessBifSentinel {
-                    index: idx.slot() as u32,
-                },
-            );
-        };
+        let model = slot.cost_model;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.evaluate(args))).map_err(
             |_| crate::dispatch::StatelessDispatchFault::CostCallbackPanicked {
                 index: idx.slot() as u32,
@@ -11526,6 +11466,7 @@ impl ProcessBifTable {
     /// interpreter cannot reach from valid user bytecode, so they stay loud
     /// panics outside the `catch_unwind` boundary that isolates the BIF body
     /// itself.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn dispatch(
         &self,
         idx: usize,
@@ -11540,16 +11481,11 @@ impl ProcessBifTable {
                 self.slots.len()
             )
         });
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let ProcessBifBody::Table(func) = slot.body else {
             panic!(
                 "ProcessBifTable::dispatch on an Env-pole slot ({idx}) -- the interpreter must \
                  consult `kind` and route a `wants_env` body to `dispatch_env`"
             );
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let ProcessBifBody::Legacy(func) = slot.body else {
-            panic!("legacy ProcessBifTable::dispatch reached a converted or Env-pole slot ({idx})");
         };
         Self::dispatch_isolated(|| func(caller, args, residents))
     }
@@ -11635,6 +11571,7 @@ impl ProcessBifTable {
     /// `Env`-pole (`wants_env`) one -- the same framework-invariant
     /// violations [`Self::dispatch`] guards against, mirrored for the other
     /// pole.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn dispatch_env(&self, idx: usize, env: &mut dyn EnvOps, args: &[Term]) -> NativeOutcome {
         let slot = self.slots.get(idx).unwrap_or_else(|| {
             panic!(
@@ -11661,6 +11598,7 @@ impl ProcessBifTable {
     /// body to drive through the public API, so the test passes a panicking
     /// closure directly. On a caught panic the offending process raises and
     /// the scheduler thread (and VM) survives.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn dispatch_isolated(call: impl FnOnce() -> NativeOutcome) -> NativeOutcome {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
             Ok(outcome) => outcome,

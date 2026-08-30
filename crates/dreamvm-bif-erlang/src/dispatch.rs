@@ -830,7 +830,7 @@ impl BifTable {
     pub fn bind_rustler_dirty_vm(
         &mut self,
         atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
-        export_registry: std::sync::Arc<crate::ExportRegistry>,
+        export_lookup: std::sync::Arc<dyn dreamvm_bif_traits::ExportLookup>,
         identity_domain: VmIdentityDomain,
     ) {
         let Some(state) = self.rustler_dirty.as_mut() else {
@@ -841,7 +841,7 @@ impl BifTable {
         // state. Retaining the old binding would cross VM authority.
         state.vm = Some(crate::dirty_rustler_vm::bind(
             atom_table,
-            export_registry,
+            export_lookup,
             identity_domain,
         ));
     }
@@ -1675,10 +1675,11 @@ impl BifTable {
     /// Populate the resolver-only index for process-context BIFs.
     ///
     /// After this call, [`BifTable::resolve_bif`] returns `Some(BifRef)` for
-    /// every MFA in [`crate::process::PROCESS_BIF_REGISTRY`]. The returned
+    /// every process MFA admitted by the active provider. Default builds walk
+    /// `PROCESS_BIF_REGISTRY` followed by `ENV_BIF_REGISTRY`. Selected builds
+    /// walk only `SELECTED_PROCESS_BIF_REGISTRY`. The returned
     /// [`BifRef`] values use indices at or above the private process-BIF
-    /// sentinel base,
-    /// that are outside the normal dispatch range.
+    /// sentinel base, outside the normal dispatch range.
     ///
     /// **This does NOT touch the static BIF dispatch path.**
     /// [`BifTable::lookup`] is unchanged; the interpreter's `static_bif_ref`
@@ -1687,47 +1688,40 @@ impl BifTable {
     /// [`BifResolver::resolve_process_bif_index`], but dispatch still goes
     /// through `ProcessBifCtx`.
     ///
-    /// **Why resolver stubs, not real entries.** Process BIFs require `&Pid`
-    /// and `&mut dreamvm_process::ResidentOps<'_>` context that the `BifFn` signature
-    /// (`fn(&[Term]) -> Result<NativeOutcome, Exception>`) cannot carry. OTP never
-    /// emits `gc_bif*` / `bif1` / `bif2` for process-context BIFs (they
-    /// arrive via `call_ext` and are intercepted by `ProcessBifCtx`). If a
-    /// future OTP version changes that, [`BifTable::dispatch`] detects the
-    /// sentinel index and panics with a diagnostic rather than silently
-    /// corrupting state.
+    /// **Why resolver stubs, not real entries.** Process BIFs require process
+    /// context that the static `BifFn` signature cannot carry. OTP never emits
+    /// `gc_bif*` / `bif1` / `bif2` for process-context BIFs (they arrive via
+    /// `call_ext` and are intercepted by `ProcessBifCtx`). If a future OTP
+    /// version changes that, [`BifTable::dispatch`] detects the sentinel index
+    /// and panics with a diagnostic rather than silently corrupting state.
     ///
-    /// Both poles of the process-context surface are hinted here, in the SAME
-    /// order `ProcessBifTable::build` assigns slots: the `wants_process`
-    /// registrations first, the `wants_env` ones appended after, and any
-    /// explicitly converted lexical rows last. The sentinel's offset IS the
-    /// slot index, so the walks must not diverge.
+    /// Each provider is hinted in the same order its `ProcessBifTable` build
+    /// assigns slots. The sentinel's offset is the slot index, so the walks
+    /// must not diverge.
     ///
     /// # Panics
     ///
     /// Panics (always-on `assert!`, not debug-only) if called more than once
-    /// on the same table (`self.process_symbols` already non-empty), or if
-    /// [`crate::process::PROCESS_BIF_REGISTRY`] and
-    /// [`crate::process::ENV_BIF_REGISTRY`] together register the same
-    /// `(module, function, arity)` twice.
+    /// on the same table (`self.process_symbols` already non-empty), or if the
+    /// active provider registers the same `(module, function, arity)` twice.
     pub fn extend_process_bif_resolver(&mut self) {
         assert!(
             self.process_symbols.is_empty(),
             "process BIF resolver may be extended only once"
         );
-        let process = crate::process::PROCESS_BIF_REGISTRY
-            .iter()
-            .map(|e| (e.module, e.function, e.arity));
-        let env = crate::process::ENV_BIF_REGISTRY
-            .iter()
-            .map(|e| (e.module, e.function, e.arity));
         #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let registrations = process.chain(env);
+        let registrations = crate::process::PROCESS_BIF_REGISTRY
+            .iter()
+            .map(|e| (e.module, e.function, e.arity))
+            .chain(
+                crate::process::ENV_BIF_REGISTRY
+                    .iter()
+                    .map(|e| (e.module, e.function, e.arity)),
+            );
         #[cfg(feature = "term-heap-kernel-migration")]
-        let registrations = process.chain(env).chain(
-            crate::process::SELECTED_PROCESS_BIF_REGISTRY
-                .iter()
-                .map(|e| (e.module, e.function, e.arity)),
-        );
+        let registrations = crate::process::SELECTED_PROCESS_BIF_REGISTRY
+            .iter()
+            .map(|e| (e.module, e.function, e.arity));
         for (offset, (module, function, arity)) in registrations.enumerate() {
             let key = (module.to_string(), function.to_string(), arity);
             let sentinel = BifRef::new(PROCESS_BIF_SENTINEL_BASE + offset as u32);
@@ -1842,10 +1836,10 @@ impl BifResolver for BifTable {
     /// Process-BIF-table-only resolution for direct `call_ext` hints.
     ///
     /// [`BifTable::extend_process_bif_resolver`] stores sentinel [`BifRef`]
-    /// values whose offset from the private process-BIF sentinel base is the matching
-    /// [`crate::process::PROCESS_BIF_REGISTRY`] index. `ProcessBifTable::new`
-    /// builds from the same registry order, so the offset is also the dispatch
-    /// slot index.
+    /// values whose offset from the private process-BIF sentinel base is the
+    /// matching active-provider registry index. `ProcessBifTable::new` builds
+    /// from the same provider-specific registry order, so the offset is also
+    /// the dispatch slot index.
     fn resolve_process_bif_index(&self, module: &Atom, function: &Atom, arity: u32) -> Option<u32> {
         let bif = self.lookup_process_resolver(module.as_str(), function.as_str(), arity)?;
         debug_assert!(bif.index() >= PROCESS_BIF_SENTINEL_BASE);

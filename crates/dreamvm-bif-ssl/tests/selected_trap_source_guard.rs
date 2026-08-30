@@ -55,6 +55,8 @@ fn selected_ssl_traps_carry_only_host_replies() {
     assert!(TLS_SOURCE.contains("dreamvm_bif_inet::trap_io(\n        future,"));
     assert!(TLS_SOURCE.contains("struct ListenResumeRecipe"));
     assert!(TLS_SOURCE.contains("trap_blocking_resume_with"));
+    assert!(TLS_SOURCE.contains("CancelToken"));
+    assert!(TLS_SOURCE.contains("impl ResumeRecipe for SslResumeRecipe"));
     let legacy_blocking = TLS_SOURCE
         .find("dreamvm_resources::native_trap::trap_blocking_with(")
         .expect("default blocking adapter");
@@ -70,6 +72,7 @@ fn selected_ssl_traps_carry_only_host_replies() {
     );
     assert!(!selected_surface.contains("trap_io(async move"));
     assert!(!selected_surface.contains("OffHeapTerm"));
+    assert!(!selected_surface.contains("ExecutionWord"));
 }
 
 #[test]
