@@ -4155,38 +4155,6 @@ impl DreamNode {
             .map_err(Into::into)
     }
 
-    /// Publish one completely encoded selected payload to a remote process.
-    ///
-    /// The scheduler-facing driver finishes its bounded, source-retaining ETF
-    /// session before entering this transport seam. No partial tree or owning
-    /// DREAM value can reach the peer queue.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub async fn send_preencoded_owned(
-        &mut self,
-        to: &DreamPid,
-        message: EtfTerm,
-        from: Option<&DreamPid>,
-        trace_token: Option<EtfTerm>,
-    ) -> Result<(), NodeCoordError> {
-        let peer_name = NodeName::parse(to.node_atom().as_str()).map_err(|error| {
-            NodeCoordError::InvalidNodeName {
-                name: to.node_atom().as_str().to_owned(),
-                reason: error.to_string(),
-            }
-        })?;
-        let peer = self
-            .pool
-            .get_mut(&peer_name)
-            .ok_or_else(|| NodeCoordError::NoConnection {
-                peer: peer_name.clone(),
-            })?;
-        peer.conn
-            .send_preencoded_term(&to.to_erly(), message, from, trace_token)
-            .await
-            .map_err(Into::into)
-    }
-
     // -----------------------------------------------------------------------
     // Broadcast fan-out over the peer pool
     // -----------------------------------------------------------------------
@@ -4320,35 +4288,6 @@ impl DreamNode {
             })?;
         peer.conn
             .send_alias(alias.to_erly(), msg, from, priority, trace_token)
-            .await
-            .map_err(Into::into)
-    }
-
-    /// Publish one completely encoded selected payload to a remote alias.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub async fn send_preencoded_alias_owned(
-        &mut self,
-        alias: DreamRef,
-        message: EtfTerm,
-        from: &DreamPid,
-        priority: bool,
-        trace_token: Option<EtfTerm>,
-    ) -> Result<bool, NodeCoordError> {
-        let peer_name = NodeName::parse(alias.node_atom().as_str()).map_err(|error| {
-            NodeCoordError::InvalidNodeName {
-                name: alias.node_atom().as_str().to_owned(),
-                reason: error.to_string(),
-            }
-        })?;
-        let peer = self
-            .pool
-            .get_mut(&peer_name)
-            .ok_or_else(|| NodeCoordError::NoConnection {
-                peer: peer_name.clone(),
-            })?;
-        peer.conn
-            .send_preencoded_alias(alias.to_erly(), message, from, priority, trace_token)
             .await
             .map_err(Into::into)
     }

@@ -147,14 +147,14 @@ fn installed_prepared_head_blocks_later_operation_families_until_adapter_drain()
         "async fn pump_scheduler_until",
     );
     let first_gate = drive
-        .find("let admit_new_outbound = !self.selected_dist_send_pending()")
+        .find("let admit_new_outbound = !self.selected_dist_outbound_pending()")
         .expect("earlier operation-family cutoff");
     let selected_drive = drive[first_gate..]
         .find("self.drive_selected_dist_send_once()")
         .map(|offset| first_gate + offset)
         .expect("selected head advances once");
     let later_gate = drive[selected_drive..]
-        .find("let admit_later_outbound = !self.selected_dist_send_pending()")
+        .find("let admit_later_outbound = !self.selected_dist_outbound_pending()")
         .map(|offset| selected_drive + offset)
         .expect("later operation-family cutoff");
     assert!(first_gate < selected_drive && selected_drive < later_gate);
@@ -212,9 +212,23 @@ fn selected_ingress_never_loops_a_batch_to_completion() {
     let head = between(
         driver,
         "impl SelectedDistSendHead {",
-        "enum SelectedDistHeadDrive",
+        "impl SelectedDistSpawnHead {",
     );
     assert_eq!(head.matches("node.commit_selected_dist_send").count(), 1);
+}
+
+#[test]
+fn selected_node_has_no_direct_preencoded_transport_bypass() {
+    let node = include_str!("../src/node.rs");
+    assert!(!node.contains("pub async fn send_preencoded_owned("));
+    assert!(!node.contains("pub async fn send_preencoded_alias_owned("));
+    assert!(node.contains("pub(crate) fn prepare_selected_dist_send("));
+    assert!(node.contains("pub(crate) fn commit_selected_dist_send<"));
+
+    let driver = include_str!("../src/driver.rs");
+    assert!(driver.contains("impl SelectedDistSendHead"));
+    assert!(driver.contains("node.prepare_selected_dist_send"));
+    assert!(driver.contains("node.commit_selected_dist_send"));
 }
 
 #[test]
