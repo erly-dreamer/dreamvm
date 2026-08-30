@@ -35030,6 +35030,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// in `dreamvm-bif-password::nif` (the `ErlNifFunc` tables + `ERL_NIF_INIT`
     /// module atoms). Returns `None` for any non-password module so the
     /// dispatch chain continues.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_intercept_password_nif(
         &mut self,
         module_name: &str,
@@ -41181,6 +41182,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Some(Handled(res));
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let Some(res) =
             self.try_intercept_password_nif(module_name, func_name, dest_arity, arity, is_tail)
         {
