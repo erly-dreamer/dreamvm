@@ -427,6 +427,15 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
         self.kernel.install_parked_trap_return(self.pid, plan)
     }
 
+    fn install_pg_demonitor_return(
+        &mut self,
+        reference: dreamvm_term::Ref,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel
+            .install_parked_pg_demonitor_return(self.pid, reference, plan)
+    }
+
     fn install_return_owned_term(&mut self, value: OwnedTerm) -> Result<(), ResumeFailure> {
         self.kernel
             .install_parked_trap_owned_return(self.pid, value)
@@ -9960,6 +9969,9 @@ impl Scheduler {
     /// `packet_passive_message`); ports -- `erts/emulator/beam/io.c`
     /// `deliver_read_message`.
     pub(crate) fn deliver_async_io_messages(&mut self) {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.deliver_selected_pg_notifications();
+
         // Multi-scheduler correctness: the socket-delivery registry and the
         // inet_async inbox are per-VM (shared across the N scheduler threads),
         // but every socket-owning / accept-awaiting process lives in exactly
@@ -10458,6 +10470,38 @@ impl Scheduler {
         {
             for intent in dreamvm_bif_erlang::trace::drain_pending_module_traces() {
                 self.spawn_module_trace_enabled(intent);
+            }
+        }
+    }
+
+    /// Publish one bounded FIFO slice of installed process-group events.
+    ///
+    /// A failed recipe preparation or destination transaction restores the
+    /// exact notification to the service head. Dead subscribers consume their
+    /// event, matching ordinary send-to-dead-pid semantics.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn deliver_selected_pg_notifications(&mut self) {
+        const PG_NOTIFICATION_PASS_BOUND: usize = 64;
+
+        let services = Arc::clone(&self.env.vm_registries.services);
+        for _ in 0..PG_NOTIFICATION_PASS_BOUND {
+            let Some(notification) = services.take_pg_notification() else {
+                break;
+            };
+            let plan = match notification.payload.prepare_plan() {
+                Ok(plan) => plan,
+                Err(_) => {
+                    services.restore_pg_notification(notification);
+                    break;
+                }
+            };
+            if self
+                .kernel
+                .publish_selected_message_build_plan(&notification.subscriber, plan, true)
+                .is_err()
+            {
+                services.restore_pg_notification(notification);
+                break;
             }
         }
     }

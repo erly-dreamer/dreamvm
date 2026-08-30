@@ -20,17 +20,12 @@
 //!
 //! ## Why this lives at the `dreamvm escript` (bytecode) level
 //!
-//! DREAM runs OTP's real `pg.beam` as bytecode in the live VM: `pg:demonitor/2`
-//! is *not* a native host BIF on the live dispatch path (the
-//! `dreamvm-bif-pg::host_dispatch::PgHostBifDispatch` surface is not wired into
-//! the scheduler), so the flush is performed natively by the bytecode `flush/1`
-//! `receive ... after 0` loop via `loop_rec`. This test pins that behaviour so
-//! that the future "pg per-scope host isolation -- cross-node multi-scope
-//! routing" work -- which *would* wire `pg:demonitor/2` as a native host BIF and
-//! could drop the flush leg -- cannot regress it silently. Should that wiring
-//! land, this differential goes red unless the host-BIF path restores the flush
-//! (the self-mailbox sweep primitive + `flush_mailbox_matching`, as the inet
-//! `controlling_process/2` leg already does).
+//! The default runtime executes OTP's real `pg.beam`, including its bytecode
+//! `flush/1` loop. The selected runtime keeps those wrappers but overrides the
+//! host-dispatch arity and performs the same reference-specific mailbox sweep
+//! in its destination-owned resume terminal. This test is shared by both build
+//! shapes, so either implementation goes red if it leaks a queued membership
+//! notification or removes an unrelated message.
 //!
 //! The flush is driven deterministically: the caller queues a synthetic
 //! `{Ref, join, ...}` and `{Ref, leave, ...}` (the predicate matches by `Ref`
@@ -133,10 +128,8 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
 /// membership notifications flushed from the caller's mailbox, and the unrelated
 /// message left in place.
 ///
-/// If a future "cross-node multi-scope routing" change wires `pg:demonitor/2`
-/// as a native host BIF without restoring the flush leg, DREAM would print
-/// `join_after_demonitor=still_here` where OTP prints `flushed` -- this test
-/// catches that regression.
+/// A selected host terminal that omitted the mailbox sweep would print
+/// `join_after_demonitor=still_here` where OTP prints `flushed`.
 #[test]
 fn pg_demonitor_flush_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {

@@ -207,6 +207,26 @@ join-then-connect (the host's `local_data` snapshot reply to a peer's discover)
 and connect-then-join (the incremental `update` delta broadcast). The 3-node
 acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 
+### Selected lexical provider
+
+The selected term-heap runtime registers the external host arities for
+`join/3`, `leave/3`, `monitor_scope/1`, `monitor/2`, `demonitor/2`,
+`get_members/2`, `get_local_members/2`, and `which_groups/1`. OTP's real
+`pg.beam` remains loaded and owns its convenience wrappers. A distributed VM
+installs one concrete host only after its listener or dynamic remote-shell
+connection has established the final node identity, and before a boot script
+or application can call `pg`. A standalone VM has no synthetic node identity
+and installs no host; the selected registrations return `NotHandled` before
+reading arguments so the bytecode implementation remains authoritative.
+
+An arbitrary `group()` is detached only under the caller's complete running
+root inventory. The host request becomes visible after the caller's trap is
+durable, and a result is built only in the destination resident. Membership
+notifications retain FIFO order across publication retry. `demonitor/2`
+finishes host unsubscribe, removes queued notifications for the exact
+reference, and only then publishes `ok`. Process exit reports subscriber death
+before member death to the same installed host.
+
 ### Notes
 
 - **`group()` is every term, and the read BIFs never raise.** OTP declares
@@ -265,20 +285,20 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 ### Deferred (with engineering reason)
 
 - ~~**`pg:monitor_scope/1` and `pg:monitor/2` caller-pid sentinel.**~~
-  CLOSED: the real caller pid is now threaded through `dispatch(id, args,
-  caller_pid: &dreamvm_term::Pid)`. The host task maintains the
+  CLOSED: the real caller pid is now threaded through both dispatch shapes.
+  The host task maintains the
   provenance-preserving `Ref -> (caller_pid, scope)` map and accepts an ordered
   `SubscriberDown` command through `cleanup_dead_subscriber(pid)`. Keeping the
   map with the host makes cleanup correct even when the caller exits after its
-  monitor was admitted but before its reply future was polled. This mirrors OTP
+  monitor was admitted but before its reply future was polled. The selected
+  scheduler's exact owner-exit terminal invokes the same subscriber cleanup.
+  This mirrors OTP
   `data_publisher`'s `{'DOWN', subscribe}` -> `remove_subscribe` path
-  (`data_publisher.erl` line 261). The remaining interpreter wiring
-  (`Signal::Down` -> `cleanup_dead_subscriber`) is deferred until the
-  `PgHostBifDispatch` context slot lands in the scheduler; direct cleanup,
-  isolation, idempotence, and dropped-completion ordering have regressions.
+  (`data_publisher.erl` line 261). Direct cleanup, isolation, idempotence, and
+  dropped-completion ordering retain focused regressions.
 
-- **Member auto-removal on death (host-runtime mechanism complete; scheduler
-  exit-wiring deferred).** OTP's scope `gen_server` monitors every *member*
+- ~~**Member auto-removal on death.**~~ CLOSED: OTP's scope `gen_server`
+  monitors every *member*
   pid and removes it from all its groups on the member's `{'DOWN', ...}`
   (`pg.erl::handle_info({'DOWN', ...})`). Each scope now takes that monitor
   from its own resident pid through `DreamSubstrateTx`, so the scheduler's
@@ -290,13 +310,9 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
   notifications and the merged-overlay broadcast match OTP exactly (verified
   against OTP 29.0.5: a pid joined N times fires N `leave` notifications on
   death)). Covered by `dreamvm-host-runtime`'s `dead_member_*` and
-  `duplicate_join_is_observed_with_multiplicity` tests. The remaining open wire
-  is the scheduler driving `member_down` from a member process's exit: the
-  same deferred cross-layer seam as the subscriber-cleanup `Signal::Down` hook
-  above, gated on the live `PgHostBifDispatch` interpreter wiring (the
-  single-node `pg:*` BIF path from bytecode is not yet plugged into the
-  interpreter; the host BIF dispatch is exercised directly by the wiring/oracle
-  tests).
+  `duplicate_join_is_observed_with_multiplicity` tests. The selected
+  scheduler's exact owner-exit terminal now drives `member_down` after
+  subscriber cleanup.
 
 ## Dependencies
 

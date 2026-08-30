@@ -152,6 +152,16 @@ pub trait ResumeDestination {
         plan: dreamvm_term::PreparedTermBuildPlan,
     ) -> Result<(), ResumeFailure>;
 
+    /// Atomically install `pg:demonitor/2`'s `ok` and flush queued events for
+    /// the exact subscription reference before the caller becomes runnable.
+    fn install_pg_demonitor_return(
+        &mut self,
+        _reference: dreamvm_term::Ref,
+        _plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Install, false))
+    }
+
     /// Atomically build and install one fresh generic exception reason.
     fn install_raise_term(
         &mut self,
@@ -248,6 +258,47 @@ impl<'resume> ResumeContext<'resume> {
         let plan = dreamvm_term::PreparedTermBuildPlan::build(0, build)
             .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
         self.destination.install_return_term(plan)?;
+        self.terminal = ResumeContextTerminal::Returned;
+        Ok(ResumeDisposition::committed_return())
+    }
+
+    /// Install one already sealed destination-independent result plan.
+    ///
+    /// Semantic providers use this after compiling a process-independent wire
+    /// value. The plan still joins the exact destination inventory only inside
+    /// [`ResumeDestination::install_return_term`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination's typed prepublication rejection. Calling a
+    /// second terminal operation rejects without consuming another plan.
+    #[doc(hidden)]
+    pub fn return_prepared_term(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        self.destination.install_return_term(plan)?;
+        self.terminal = ResumeContextTerminal::Returned;
+        Ok(ResumeDisposition::committed_return())
+    }
+
+    /// Install `pg:demonitor/2`'s prepared `ok` result only after the
+    /// destination has removed every already-queued notification for `reference`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed prepublication rejection. Calling a second terminal
+    /// operation rejects without consuming another plan.
+    #[doc(hidden)]
+    pub fn return_pg_demonitor(
+        &mut self,
+        reference: dreamvm_term::Ref,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        self.destination
+            .install_pg_demonitor_return(reference, plan)?;
         self.terminal = ResumeContextTerminal::Returned;
         Ok(ResumeDisposition::committed_return())
     }

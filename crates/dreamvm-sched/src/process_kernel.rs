@@ -97,9 +97,9 @@ use crate::resident_store::{
 #[cfg(feature = "beam")]
 use crate::resident_store::{BeamResidentStoreRootAuthority, TasklessResidentStoreRootAuthority};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use crate::root_inventory::{HibernateRootInventory, RunningRootInventory};
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use crate::root_inventory::{DeferredMessageSliceOutcome, RustHostRootInventory};
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use crate::root_inventory::{HibernateRootInventory, RunningRootInventory};
 #[cfg(feature = "beam")]
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 #[cfg(feature = "beam")]
@@ -112,6 +112,23 @@ use crate::{LatencyPolicy, Task};
 /// lane so a producer which outruns the VM waits instead of growing memory or
 /// extending one scheduler pass without limit.
 pub(crate) const EXTERNAL_INGRESS_BOUND: usize = 1024;
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_pg_notification_matches(
+    message: &dreamvm_term::RegionSetTermRef<'_>,
+    reference: &DreamRef,
+) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection> {
+    if message.tuple_arity()? != Some(4) {
+        return Ok(false);
+    }
+    let Some(matches) = message.with_tuple_element(0, |candidate| {
+        candidate.with_ordinary_ref(|queued| queued == reference)
+    })?
+    else {
+        return Ok(false);
+    };
+    Ok(matches?.unwrap_or(false))
+}
 
 /// Outcome of one selected prepublication materialization attempt.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -1195,6 +1212,10 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
 pub(crate) struct PreparedSelectedProcessBifEffect {
     request: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     failure_reply: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    pg_request: Option<(
+        dreamvm_resources::pg_service::SelectedPgRequestProducer,
+        Option<dreamvm_term::OwnedTerm>,
+    )>,
 }
 
 /// Prevalidated owner-exit authority held across one visible direct-BIF effect.
@@ -16819,6 +16840,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .interp
                 .invoke_resident_stateless_bif(target, heap_scope, table)?;
             match invocation {
+                ResidentStatelessBifInvocation::NotHandled => {
+                    Err(ResidentStatelessBifFailure::Dispatch)
+                }
                 ResidentStatelessBifInvocation::Trap(future) => task
                     .interp
                     .finish_resident_stateless_bif_trap(target, future),
@@ -16917,6 +16941,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             }
                             dreamvm_bif_traits::selected::ExceptionSpec::CaseClause => {
                                 ("case_clause", 7)
+                            }
+                            dreamvm_bif_traits::selected::ExceptionSpec::PgNotLocal => {
+                                ("nolocal", 3)
                             }
                         };
                         let mut selected = Vec::new();
@@ -17064,6 +17091,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         match invocation {
+            ResidentStatelessBifInvocation::NotHandled => {
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
             ResidentStatelessBifInvocation::Trap(future) => {
                 Ok(RunningSelectedProcessBifSettlement::Trap {
                     call,
@@ -17176,6 +17206,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 }
                                 dreamvm_bif_traits::selected::ExceptionSpec::CaseClause => {
                                     ("case_clause", 7)
+                                }
+                                dreamvm_bif_traits::selected::ExceptionSpec::PgNotLocal => {
+                                    ("nolocal", 3)
                                 }
                             };
                             let mut selected = Vec::new();
@@ -19300,6 +19333,47 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure;
 
         match effect {
+            dreamvm_process::SelectedProcessBifEffect::PgHost {
+                group_argument,
+                producer,
+            } => {
+                let group = match group_argument {
+                    Some(group_argument) => {
+                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                        let root_plan = RootCountPlan::running(
+                            self.process(),
+                            &task.interp,
+                            x_extent,
+                            y_extent,
+                        );
+                        Some(
+                            self.with_running_root_inventory(
+                                task,
+                                x_extent,
+                                y_extent,
+                                root_plan,
+                                |term_lease, inventory| {
+                                    let detached = task.interp.detach_direct_process_bif_argument(
+                                        call,
+                                        heap_scope,
+                                        term_lease,
+                                        group_argument,
+                                    );
+                                    drop(inventory);
+                                    detached
+                                },
+                            )
+                            .map_err(|_| ResidentStatelessBifFailure::RootInventory)??,
+                        )
+                    }
+                    None => None,
+                };
+                Ok(PreparedSelectedProcessBifEffect {
+                    request: None,
+                    failure_reply: None,
+                    pg_request: Some((producer, group)),
+                })
+            }
             dreamvm_process::SelectedProcessBifEffect::SystemTask {
                 target: task_target,
                 requester,
@@ -19368,6 +19442,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(PreparedSelectedProcessBifEffect {
                     request,
                     failure_reply,
+                    pg_request: None,
                 })
             }
             dreamvm_process::SelectedProcessBifEffect::ProcessLiveness {
@@ -19397,10 +19472,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
                         ),
                         failure_reply: None,
+                        pg_request: None,
                     }),
                     None => Ok(PreparedSelectedProcessBifEffect {
                         request: None,
                         failure_reply: Some(reply),
+                        pg_request: None,
                     }),
                 }
             }
@@ -19556,10 +19633,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
                         ),
                         failure_reply: None,
+                        pg_request: None,
                     }),
                     None => Ok(PreparedSelectedProcessBifEffect {
                         request: None,
                         failure_reply: Some(reply),
+                        pg_request: None,
                     }),
                 }
             }
@@ -19574,7 +19653,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let PreparedSelectedProcessBifEffect {
             request,
             failure_reply,
+            pg_request,
         } = effect;
+        if let Some((producer, group)) = pg_request {
+            producer.publish(group)?;
+        }
         if let Some(request) = request {
             match dreamvm_process::commit_prepared_resident_signal_delivery(
                 &mut self.context,
@@ -25153,6 +25236,28 @@ impl ProcessKernel {
         pid: &DreamPid,
         plan: PreparedTermBuildPlan,
     ) -> Result<(), dreamvm_error::ResumeFailure> {
+        self.install_parked_trap_return_with_pg_flush(pid, None, plan)
+    }
+
+    /// Flush queued `pg` membership events and publish `pg:demonitor/2`'s
+    /// prepared `ok` in one parked-resident terminal.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_parked_pg_demonitor_return(
+        &mut self,
+        pid: &DreamPid,
+        reference: DreamRef,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        self.install_parked_trap_return_with_pg_flush(pid, Some(reference), plan)
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn install_parked_trap_return_with_pg_flush(
+        &mut self,
+        pid: &DreamPid,
+        pg_reference: Option<DreamRef>,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
         use dreamvm_error::{ResumeFailure, ResumeFailureKind};
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
 
@@ -25183,6 +25288,23 @@ impl ProcessKernel {
                     false,
                 ));
             }
+            let prepared_pg_flush = pg_reference
+                .as_ref()
+                .map(|reference| {
+                    resident
+                        .process()
+                        .inbox
+                        .prepare_resident_message_flush(|word| {
+                            heap_scope
+                                .with_term_ref(word, |message| {
+                                    selected_pg_notification_matches(&message, reference)
+                                })
+                                .map_err(|_| ())?
+                                .map_err(|_| ())
+                        })
+                })
+                .transpose()
+                .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
@@ -25243,6 +25365,12 @@ impl ProcessKernel {
                 .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
             let (built, _objects, _words, retirement_incident) = commit.into_parts();
             drop(retained_zero_roots);
+            if let Some(prepared_pg_flush) = prepared_pg_flush {
+                resident
+                    .process_mut()
+                    .inbox
+                    .commit_resident_message_flush(prepared_pg_flush);
+            }
             task.interp.trap_resume_result_partition().publish(built);
             if retirement_incident {
                 tracing::error!(
@@ -27408,6 +27536,10 @@ impl ProcessKernel {
         let pid = prepared.pid.clone();
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
+        let pg_services = self
+            .vm_registries
+            .as_ref()
+            .map(|registries| Arc::clone(&registries.services));
         let Self {
             state,
             residents,
@@ -27427,6 +27559,12 @@ impl ProcessKernel {
             resource_owner_registry.fire_owner_down(&pid);
         }));
         retain_first_panic(owner_down, &mut first);
+        if let Some(pg_services) = pg_services {
+            let pg_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pg_services.cleanup_pg_process(&pid);
+            }));
+            retain_first_panic(pg_cleanup, &mut first);
+        }
         let (retirement, notification) = lease.with_exact_resident(|resident, _heap_scope| {
             let mut context = ResidentCallbackContext {
                 state,
@@ -27476,6 +27614,10 @@ impl ProcessKernel {
         let pid = prepared.pid.clone();
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
+        let pg_services = self
+            .vm_registries
+            .as_ref()
+            .map(|registries| Arc::clone(&registries.services));
         let Self {
             state,
             residents,
@@ -27500,6 +27642,12 @@ impl ProcessKernel {
             resource_owner_registry.fire_owner_down(&pid);
         }));
         retain_first_panic(owner_down, &mut first);
+        if let Some(pg_services) = pg_services {
+            let pg_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pg_services.cleanup_pg_process(&pid);
+            }));
+            retain_first_panic(pg_cleanup, &mut first);
+        }
         let (retirement, notification) = lease.with_exact_resident(|resident, _heap_scope| {
             let mut context = ResidentCallbackContext {
                 state,

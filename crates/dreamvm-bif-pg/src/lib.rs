@@ -92,6 +92,8 @@ pub mod dispatch;
 pub mod error;
 pub mod host_dispatch;
 pub mod scope;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected;
 pub mod term_conv;
 
 pub use dispatch::{PgBifDispatch, PgBifDispatchProd, PgBifId};
@@ -102,3 +104,6 @@ pub use dreamvm_etf::EtfError;
 pub use dreamvm_term::IdentityClassificationError;
 pub use host_dispatch::{PgHostBifDispatch, PgHostBifId};
 pub use scope::{PgScope, PgScopeProd};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use selected::{SelectedPgService, install_selected_pg_service};

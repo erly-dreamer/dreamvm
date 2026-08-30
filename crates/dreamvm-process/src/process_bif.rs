@@ -345,6 +345,14 @@ impl SelectedDistSpawnTicket {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum SelectedProcessBifEffect {
+    /// Detach one arbitrary `pg` group argument and admit the host request only
+    /// after the caller's trap is durably installed.
+    PgHost {
+        /// Lexical group argument, absent for scope-only operations.
+        group_argument: Option<usize>,
+        /// One-shot publication authority retained by the scheduler effect.
+        producer: dreamvm_resources::pg_service::SelectedPgRequestProducer,
+    },
     /// Queue one ordered system task or deliver its immediate false reply.
     SystemTask {
         /// Local process that must execute the task.
@@ -456,6 +464,26 @@ pub struct ProcessBifContext<'resident> {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl<'resident> ProcessBifContext<'resident> {
+    /// Select one process-group host request with an optional arbitrary group.
+    ///
+    /// The group is detached later by the scheduler under the complete running
+    /// root inventory. The returned wait carries no process word and becomes
+    /// ready only after the native trap is durably installed.
+    pub fn pg_host_request(
+        &mut self,
+        group_argument: Option<usize>,
+    ) -> Option<dreamvm_resources::pg_service::SelectedPgRequestWait> {
+        if self.effect.is_some() {
+            return None;
+        }
+        let (producer, wait) = dreamvm_resources::pg_service::SelectedPgRequestProducer::channel();
+        self.effect = Some(SelectedProcessBifEffect::PgHost {
+            group_argument,
+            producer,
+        });
+        Some(wait)
+    }
+
     /// Join one heapless resident-operation facade to a lexical native call.
     #[doc(hidden)]
     #[must_use]
@@ -646,7 +674,8 @@ impl<'resident> ProcessBifContext<'resident> {
             ) => true,
             (
                 Some(
-                    SelectedProcessBifEffect::ProcessLiveness { .. }
+                    SelectedProcessBifEffect::PgHost { .. }
+                    | SelectedProcessBifEffect::ProcessLiveness { .. }
                     | SelectedProcessBifEffect::Introspection { .. },
                 ),
                 SelectedNativeOutcome::TrapFuture(_),

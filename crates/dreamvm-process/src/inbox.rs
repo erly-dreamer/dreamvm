@@ -162,6 +162,34 @@ pub enum InboxEntry {
     Signal(Box<Signal>),
 }
 
+/// Preallocated selected mailbox rewrite for one purpose-specific flush.
+///
+/// Classification and every allocation complete before the caller mutates the
+/// process heap. The later commit only moves retained entries into the exact
+/// reserved deques and updates scalar accounting.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentMessageFlush {
+    priority_remove: Box<[bool]>,
+    ordinary_remove: Box<[bool]>,
+    priority_kept: VecDeque<InboxEntry>,
+    ordinary_kept: VecDeque<InboxEntry>,
+    final_removals: u64,
+}
+
+/// Why a selected mailbox flush could not be prepared without mutation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentMessageFlushPreparationFailure<E> {
+    /// Exact decision or retained-entry scratch could not be reserved.
+    Capacity,
+    /// One resident message could not be classified under its owner borrow.
+    Classify(E),
+    /// The nonrepeating mailbox removal generation would be exhausted.
+    GenerationExhausted,
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[inline]
 fn message_gc_root_count(token: &MsgToken, off_heap: bool) -> usize {
@@ -11881,6 +11909,137 @@ impl Inbox {
         } else {
             false
         }
+    }
+
+    /// Classify one complete selected mailbox for an allocation-free flush.
+    ///
+    /// The callback receives only message payload words. Signals are retained
+    /// without inspection. Every decision and retained-entry seat is reserved
+    /// before this method returns, so a later heap transaction can commit the
+    /// exact rewrite without allocation or semantic projection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_message_flush<E>(
+        &self,
+        mut remove: impl FnMut(ExecutionWord) -> Result<bool, E>,
+    ) -> Result<PreparedResidentMessageFlush, ResidentMessageFlushPreparationFailure<E>> {
+        let mut priority_remove = Vec::new();
+        priority_remove
+            .try_reserve_exact(self.priority_messages.len())
+            .map_err(|_| ResidentMessageFlushPreparationFailure::Capacity)?;
+        let mut ordinary_remove = Vec::new();
+        ordinary_remove
+            .try_reserve_exact(self.entries.len())
+            .map_err(|_| ResidentMessageFlushPreparationFailure::Capacity)?;
+        let mut priority_kept = VecDeque::new();
+        priority_kept
+            .try_reserve_exact(self.priority_messages.len())
+            .map_err(|_| ResidentMessageFlushPreparationFailure::Capacity)?;
+        let mut ordinary_kept = VecDeque::new();
+        ordinary_kept
+            .try_reserve_exact(self.entries.len())
+            .map_err(|_| ResidentMessageFlushPreparationFailure::Capacity)?;
+
+        let mut removed = 0usize;
+        for entry in &self.priority_messages {
+            let decision = match entry {
+                InboxEntry::Message { term, .. } => {
+                    remove(*term).map_err(ResidentMessageFlushPreparationFailure::Classify)?
+                }
+                InboxEntry::Signal(_) => {
+                    unreachable!("the selected priority lane contains only messages")
+                }
+            };
+            removed += usize::from(decision);
+            priority_remove.push(decision);
+        }
+        for entry in &self.entries {
+            let decision = match entry {
+                InboxEntry::Message { term, .. } => {
+                    remove(*term).map_err(ResidentMessageFlushPreparationFailure::Classify)?
+                }
+                InboxEntry::Signal(_) => false,
+            };
+            removed += usize::from(decision);
+            ordinary_remove.push(decision);
+        }
+        let removed = u64::try_from(removed)
+            .map_err(|_| ResidentMessageFlushPreparationFailure::GenerationExhausted)?;
+        let final_removals = self
+            .removals
+            .checked_add(removed)
+            .ok_or(ResidentMessageFlushPreparationFailure::GenerationExhausted)?;
+        Ok(PreparedResidentMessageFlush {
+            priority_remove: priority_remove.into_boxed_slice(),
+            ordinary_remove: ordinary_remove.into_boxed_slice(),
+            priority_kept,
+            ordinary_kept,
+            final_removals,
+        })
+    }
+
+    /// Commit one fully classified selected mailbox flush.
+    ///
+    /// No allocation, term read, or failure remains. Kept messages and every
+    /// signal preserve their relative lane order, while all receive cursors
+    /// restart at the queue head exactly as OTP's zero-time flush receive does.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_resident_message_flush(
+        &mut self,
+        mut prepared: PreparedResidentMessageFlush,
+    ) -> usize {
+        assert_eq!(
+            prepared.priority_remove.len(),
+            self.priority_messages.len(),
+            "a prepared priority flush retains the exact mailbox generation"
+        );
+        assert_eq!(
+            prepared.ordinary_remove.len(),
+            self.entries.len(),
+            "a prepared ordinary flush retains the exact mailbox generation"
+        );
+        let mut removed = 0usize;
+        for (entry, remove) in std::mem::take(&mut self.priority_messages)
+            .into_iter()
+            .zip(prepared.priority_remove)
+        {
+            if remove {
+                let InboxEntry::Message { token, .. } = entry else {
+                    unreachable!("the selected priority lane contains only messages")
+                };
+                self.remove_message_counts(1, message_gc_root_count(&token));
+                removed += 1;
+            } else {
+                prepared.priority_kept.push_back(entry);
+            }
+        }
+
+        let mut first_signal = None;
+        for (entry, remove) in std::mem::take(&mut self.entries)
+            .into_iter()
+            .zip(prepared.ordinary_remove)
+        {
+            if remove {
+                let InboxEntry::Message { token, .. } = entry else {
+                    unreachable!("a selected flush never removes a signal")
+                };
+                self.remove_message_counts(1, message_gc_root_count(&token));
+                removed += 1;
+            } else {
+                if matches!(entry, InboxEntry::Signal(_)) {
+                    first_signal.get_or_insert(prepared.ordinary_kept.len());
+                }
+                prepared.ordinary_kept.push_back(entry);
+            }
+        }
+        self.priority_messages = prepared.priority_kept;
+        self.entries = prepared.ordinary_kept;
+        self.priority_save_ptr = 0;
+        self.save_ptr = 0;
+        self.signal_floor = first_signal.unwrap_or(self.entries.len());
+        self.removals = prepared.final_removals;
+        removed
     }
 
     /// Synchronous self-mailbox sweep in receive order.

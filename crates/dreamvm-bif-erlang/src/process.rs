@@ -12082,6 +12082,7 @@ impl ProcessBifTable {
         outcome: &dreamvm_bif_traits::NativeOutcome<'call>,
     ) -> Result<(), crate::dispatch::StatelessDispatchFault> {
         let (name, synchronous) = match outcome {
+            dreamvm_bif_traits::NativeOutcome::NotHandled => ("NotHandled", false),
             dreamvm_bif_traits::NativeOutcome::Return(_) => ("Return", true),
             dreamvm_bif_traits::NativeOutcome::Except(_) => ("Except", true),
             dreamvm_bif_traits::NativeOutcome::TrapFuture(_) => ("TrapFuture", false),

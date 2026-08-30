@@ -33,6 +33,7 @@ dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # OS-resolver access rather than inventing a second rule for them. Layer 6 dep,
 # downward from the CLI at layer 9.
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+dreamvm-bif-pg = { path = "../dreamvm-bif-pg", default-features = false, optional = true }
 # Runtime code search path: -pa/-pz/ERL_LIBS resolve a module name to a .beam
 # on disk (ADR 0010). Layer 7 dep, downward from the CLI at layer 9.
 dreamvm-code-server = { path = "../dreamvm-code-server" }
@@ -208,7 +209,9 @@ unsafe-arena = ["dreamvm/unsafe-arena"]
 # vertical. It must be selected with `--no-default-features`; the default arena
 # and generated-native execution features are intentionally incompatible.
 term-heap-kernel-migration = [
+    "dep:dreamvm-bif-pg",
     "dreamvm/term-heap-kernel-migration",
+    "dreamvm-bif-pg/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-jit-cranelift/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",

@@ -144,6 +144,9 @@ mod owner_grant;
 pub mod owner_grant;
 #[doc(hidden)]
 pub mod owner_grant_runtime;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub mod pg_service;
 #[doc(hidden)]
 pub mod process_exit;
 mod resource;

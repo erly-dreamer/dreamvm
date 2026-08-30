@@ -3280,6 +3280,12 @@ pub enum InterpError {
         failure: ResidentStatelessBifFailure,
     },
 
+    /// One optional selected provider declined before argument mutation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("selected process BIF provider is not installed")]
+    ProcessBifNotHandled,
+
     /// One selected port call has completed lexical decoding and destination
     /// reservation without publishing a terminal or mutating the port table.
     ///
@@ -6311,6 +6317,8 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum ResidentStatelessBifInvocation {
+    /// The optional provider was absent before any terminal or effect.
+    NotHandled,
     /// One synchronous terminal and its still-private retained pins.
     Synchronous {
         /// Staged terminal recipe.
@@ -10152,6 +10160,8 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
             completion.contain_inline();
             suspended()
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::ProcessBifNotHandled => suspended(),
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::ResidentPortSettlementRequested { request } => {
             contain_inline_owned_drop(request);
@@ -18856,6 +18866,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
         let dispatch = table.dispatch(bif, &mut call, args);
         let asynchronous = match dispatch {
+            Ok(SelectedNativeOutcome::NotHandled) => {
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
             Ok(SelectedNativeOutcome::Return(_)) | Ok(SelectedNativeOutcome::Except(_)) => None,
             Ok(SelectedNativeOutcome::TrapFuture(future)) => {
                 Some(ResidentStatelessBifInvocation::Trap(future))
@@ -18943,13 +18956,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
                     .unwrap_or(0)
                     .min(i32::MAX as u32) as i32;
-                *fcalls = fcalls.saturating_sub(scaled);
-
                 let mut native_call = NativeCall::from_backend(&brand, &mut call_backend);
                 let dispatch = table
                     .dispatch_selected(call.bif, caller, &mut native_call, args, process)
                     .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                if matches!(dispatch, SelectedNativeOutcome::NotHandled) {
+                    return Ok((ResidentStatelessBifInvocation::NotHandled, None));
+                }
+                *fcalls = fcalls.saturating_sub(scaled);
                 match dispatch {
+                    SelectedNativeOutcome::NotHandled => unreachable!("handled above"),
                     SelectedNativeOutcome::Return(_) | SelectedNativeOutcome::Except(_) => None,
                     SelectedNativeOutcome::TrapFuture(future) => {
                         Some(ResidentStatelessBifInvocation::Trap(future))
@@ -41734,6 +41750,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.cur_module.owner().dispatch_borrow(),
                         arg_count,
                     );
+                    if matches!(result, Err(InterpError::ProcessBifNotHandled)) {
+                        return FallThrough;
+                    }
                     return Handled(result);
                 }
                 let requires_committed_activation =
@@ -42381,6 +42400,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )
         })();
         match invocation {
+            Ok((ResidentStatelessBifInvocation::NotHandled, effect)) => {
+                debug_assert!(effect.is_none());
+                Err(InterpError::ProcessBifNotHandled)
+            }
             Ok((invocation, effect)) => Err(InterpError::ProcessBifSettlementReady {
                 completion: ResidentProcessBifCompletion {
                     call,

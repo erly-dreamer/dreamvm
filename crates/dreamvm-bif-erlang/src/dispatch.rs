@@ -1591,6 +1591,7 @@ impl BifTable {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (entry.func)(call, args))) {
             Ok(outcome) => {
                 let (name, synchronous) = match &outcome {
+                    NativeOutcome::NotHandled => ("NotHandled", false),
                     NativeOutcome::Return(_) => ("Return", true),
                     NativeOutcome::Except(_) => ("Except", true),
                     NativeOutcome::TrapFuture(_) => ("TrapFuture", false),

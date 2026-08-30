@@ -770,6 +770,8 @@ pub enum ExceptionSpec {
     RustPanic,
     /// Case-clause failure carrying one lexical resident value.
     CaseClause,
+    /// OTP `pg` locality failure carrying the first offending lexical value.
+    PgNotLocal,
 }
 
 /// One opaque value staged inside a destination-scoped native build.
@@ -1350,6 +1352,36 @@ impl<'call> NativeCall<'call> {
         }))
     }
 
+    /// Install `error:{nolocal, Value}` for one lexical `pg` PID role.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallInstallRejection`] for a foreign value, duplicate
+    /// terminal, or private backend invariant failure.
+    pub fn raise_pg_not_local(
+        &mut self,
+        value: TermRef<'_>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, value.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        let value = value
+            .joined
+            .pin()
+            .map_err(|_| NativeCallInstallRejection::BackendInvariant)?;
+        if !self
+            .backend
+            .install_exception(ExceptionSpec::PgNotLocal, Some(value))
+        {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.terminal_installed = true;
+        Ok(NativeOutcome::Except(InstalledException {
+            _brand: PhantomData,
+        }))
+    }
+
     /// Whether this call has staged exactly one synchronous terminal.
     #[doc(hidden)]
     #[must_use]
@@ -1375,6 +1407,11 @@ pub struct InstalledException<'call> {
 /// Synchronous arms contain only installation proofs. Every value-bearing
 /// terminal is already staged in an owner-minted private holder.
 pub enum NativeOutcome<'call> {
+    /// The optional provider is absent; resolve the original bytecode body.
+    ///
+    /// This arm carries no terminal proof and is valid only before argument
+    /// mutation or effect selection.
+    NotHandled,
     /// One synchronous return is staged.
     Return(InstalledReturn<'call>),
     /// One synchronous resident exception is staged.
@@ -1388,6 +1425,7 @@ pub enum NativeOutcome<'call> {
 impl core::fmt::Debug for NativeOutcome<'_> {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::NotHandled => formatter.write_str("NotHandled"),
             Self::Return(value) => formatter.debug_tuple("Return").field(value).finish(),
             Self::Except(value) => formatter.debug_tuple("Except").field(value).finish(),
             Self::TrapFuture(_) => formatter.write_str("TrapFuture(<future>)"),

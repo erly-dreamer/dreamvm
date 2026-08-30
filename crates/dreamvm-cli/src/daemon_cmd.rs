@@ -3872,6 +3872,28 @@ fn seed_epmd_port_init_arg(scheduler: &mut Scheduler, epmd_addr: SocketAddr) {
 /// the boot script because OTP's `file_server` and `user_sup` synchronously RPC
 /// to the master while `kernel` starts. The returned runtime is retained and
 /// reused by the normal sync/start/serve phases; no second transport is built.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn install_selected_pg_runtime(
+    scheduler: &Scheduler,
+    node: &mut DreamNode,
+) -> Result<(), DaemonError> {
+    let (handle, events, outbound) = dreamvm_host_runtime::PgHostHandle::spawn_in_domain(
+        scheduler.vm_identity_domain().clone(),
+        erly_symbols::Atom::known("pg"),
+        dreamvm_host_runtime::PgSchedulerWiring::from_scheduler(scheduler),
+        tokio::runtime::Handle::current(),
+    )
+    .map_err(|error| DaemonError::load(format!("cannot start selected pg host: {error}")))?;
+    node.attach_pg_host(handle.clone(), outbound)
+        .map_err(|error| DaemonError::load(format!("cannot attach selected pg host: {error}")))?;
+    let service = Arc::new(dreamvm_bif_pg::SelectedPgService::new(handle, events));
+    dreamvm_bif_pg::install_selected_pg_service(
+        scheduler.vm_registries().services.as_ref(),
+        service,
+    )
+    .map_err(|_| DaemonError::load("selected pg host was installed more than once"))
+}
+
 async fn start_static_configured_distribution(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
@@ -3949,6 +3971,8 @@ async fn start_static_configured_distribution(
         listen_result.map_err(|error| DaemonError::load(format!("dist listen failed: {error}")))?;
     let creation = node.node_creation();
     dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    install_selected_pg_runtime(scheduler, &mut node)?;
 
     if config.dist.erl_dist_port.is_some() {
         daemon_note!(
@@ -3971,6 +3995,60 @@ async fn start_static_configured_distribution(
     }
 
     Ok(DistributionRuntime::new(node, epmd))
+}
+
+async fn start_dynamic_remsh_distribution(
+    scheduler: &mut Scheduler,
+    config: &VmConfig,
+    host: &str,
+    target: &str,
+) -> Result<(DistributionRuntime, String), DaemonError> {
+    let cookie = resolve_configured_cookie(config)?;
+    let configured_epmd_addr = config
+        .dist
+        .epmd
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
+    seed_epmd_port_init_arg(scheduler, configured_epmd_addr);
+    let mut node = DreamNode::dynamic_with_epmd_in_domain(
+        host,
+        &cookie,
+        scheduler.arc_atom_table(),
+        configured_epmd_addr,
+        scheduler.vm_identity_domain().clone(),
+    )
+    .map_err(|error| DaemonError::usage(format!("invalid dynamic node configuration: {error}")))?
+    .with_io_accounting(scheduler.io_accounting())
+    .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
+    if let Some(tls_params) = &config.dist.tls {
+        node = node.with_tls(build_tls_config(tls_params));
+    }
+    let target_name = NodeName::parse(target).map_err(|error| {
+        DaemonError::usage(format!("invalid remote-shell target {target:?}: {error}"))
+    })?;
+    node.connect(&target_name).await.map_err(|error| {
+        DaemonError::load(format!(
+            "remote-shell connection to {target} failed: {error}"
+        ))
+    })?;
+    let canonical_name = node.local_name().clone();
+    let creation = node.node_creation();
+    let node_name = canonical_name.as_str().to_owned();
+    let vm_regs = scheduler.vm_registries();
+    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
+    dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
+    dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&vm_regs, true);
+    dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
+    dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
+    // A peer-named remote-shell client takes its name domain from the target,
+    // not from its own flags. Keep the init-flag fallback rather than seeding
+    // an unmeasured long-name answer here.
+    install_native_net_kernel_host(scheduler, &node_name, false);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    install_selected_pg_runtime(scheduler, &mut node)?;
+    daemon_note!(
+        "dreamvm daemon: remote shell connected to {target} as hidden dynamic node {node_name}"
+    );
+    Ok((DistributionRuntime::new(node, None), node_name))
 }
 
 /// Boot the scheduler + node and run the lifecycle until a shutdown signal.
@@ -4442,7 +4520,24 @@ async fn run_node(
             },
             _ => None,
         });
-    let mut early_master_distribution = if let Some(master) = master_node.as_deref() {
+    let dynamic_target = match deferred_remsh.as_ref() {
+        Some(DeferredRemoteShell::Erlang(target)) if dynamic_remsh => Some(target.clone()),
+        _ => None,
+    };
+    let dynamic_host = dynamic_remsh.then(|| local_hostname_for_node(config.node_name_mode));
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut node_name = config.node.clone().or_else(|| {
+        dynamic_host
+            .as_ref()
+            .map(|host| format!("undefined@{host}"))
+    });
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let node_name = config.node.clone().or_else(|| {
+        dynamic_host
+            .as_ref()
+            .map(|host| format!("undefined@{host}"))
+    });
+    let mut early_distribution = if let Some(master) = master_node.as_deref() {
         let node_name = config.node.as_deref().ok_or_else(|| {
             DaemonError::usage(format!(
                 "erl -master {master} requires -name or -sname so the child can \
@@ -4485,13 +4580,43 @@ async fn run_node(
         serve_master_distribution_boot_step(&mut distribution, &mut scheduler).await;
         Some(distribution)
     } else {
-        None
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            if let (Some(host), Some(target)) = (dynamic_host.as_deref(), dynamic_target.as_deref())
+            {
+                let (distribution, assigned_name) =
+                    start_dynamic_remsh_distribution(&mut scheduler, &config, host, target).await?;
+                node_name = Some(assigned_name);
+                Some(distribution)
+            } else if let Some(name) = node_name.as_deref() {
+                if config.dist.erl_dist_port.is_none()
+                    && config.dist.effective_epmd_module() != "erl_epmd"
+                {
+                    return Err(DaemonError::usage(format!(
+                        "selected pg startup with custom BEAM epmd_module {} is not \
+                         supported: pg must bind its final node identity before the \
+                         OTP boot script can invoke pg; use erl_epmd or ERL_DIST_PORT",
+                        config.dist.effective_epmd_module()
+                    )));
+                }
+                Some(
+                    start_static_configured_distribution(&mut scheduler, &args, &config, name)
+                        .await?,
+                )
+            } else {
+                None
+            }
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            None
+        }
     };
 
     // `init` first, because every application master started below decides once
     // and for all what to relay its io_requests to and never revisits it. See
     // `register_init_relay`.
-    register_init_relay(&mut scheduler, early_master_distribution.as_mut())?;
+    register_init_relay(&mut scheduler, early_distribution.as_mut())?;
 
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
@@ -4502,7 +4627,7 @@ async fn run_node(
         &config,
         &env_tuples,
         &bundle,
-        early_master_distribution.as_mut(),
+        early_distribution.as_mut(),
     )?;
 
     // Phase 6.0: auto-start apps via `application:ensure_all_started/1`.
@@ -4533,7 +4658,7 @@ async fn run_node(
         boot_script_ran,
         &env_tuples,
         native_dist_owns,
-        early_master_distribution.as_mut(),
+        early_distribution.as_mut(),
     )?;
 
     // `user_sup` has now started `user_drv` in the temporary no-shell mode
@@ -4559,7 +4684,7 @@ async fn run_node(
     // `standard_error` always gets a host-backed io_server. `user` gets the
     // no-TTY server unless an interactive or custom user process already owns
     // it. Each registration is guarded, so this is safe after a boot script.
-    register_kernel_io_processes(&mut scheduler, early_master_distribution.as_mut())?;
+    register_kernel_io_processes(&mut scheduler, early_distribution.as_mut())?;
 
     // OTP erl-shim flags: `-s M F [Args...]`, `-run M F [Args...]`, `-eval Expr`.
     // These are executed in source order after boot, before the node enters its
@@ -4626,7 +4751,7 @@ async fn run_node(
     // distributed path runs this before the deferred concurrent shim too;
     // `.erlang` does not depend on distribution.
     if args.eval_erlangrc {
-        read_erlang_startup_file(&mut scheduler, early_master_distribution.as_mut());
+        read_erlang_startup_file(&mut scheduler, early_distribution.as_mut());
         // The interactive REPL gates its first evaluated line on
         // erlangrc completion. OTP's `shell:server/1` parks in
         // `init:wait_until_started/0` until `init` reports `started` (which OTP
@@ -4819,16 +4944,7 @@ async fn run_node(
     // substrate gap behind a "dist is always on" confound; the dist-less
     // drive loop lets a Phase 6.3 single-daemon test isolate dist as a
     // variable.
-    let dynamic_target = match deferred_remsh.as_ref() {
-        Some(DeferredRemoteShell::Erlang(target)) if dynamic_remsh => Some(target.clone()),
-        _ => None,
-    };
-    let dynamic_host = dynamic_remsh.then(|| local_hostname_for_node(config.node_name_mode));
-    let Some(node_name) = config.node.clone().or_else(|| {
-        dynamic_host
-            .as_ref()
-            .map(|host| format!("undefined@{host}"))
-    }) else {
+    let Some(node_name) = node_name else {
         // RELEASE_DISTRIBUTION=none is the canonical reason for forced
         // non-distributed mode from a mix/Elixir release script; log it
         // explicitly so the operator can distinguish "forgot to set DREAM_NODE"
@@ -4890,7 +5006,7 @@ async fn run_node(
     // via `inet:gethostname/0`). The daemon's `--name dnode@host` path is already
     // fully qualified, so this is a no-op there; only the erl-mode `-sname`/short
     // path needs it. A name that already contains `@` is left untouched.
-    let mut node_name = if node_name.contains('@') {
+    let node_name = if node_name.contains('@') {
         node_name
     } else {
         let host = local_hostname_for_node(config.node_name_mode);
@@ -4899,66 +5015,19 @@ async fn run_node(
         qualified
     };
 
-    let mut distribution = if let Some(distribution) = early_master_distribution.take() {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut distribution = early_distribution
+        .take()
+        .expect("selected named startup installs distribution before BEAM boot");
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let mut distribution = if let Some(distribution) = early_distribution.take() {
         debug_assert!(!dynamic_remsh, "-master selects an explicit user relay");
         distribution
     } else if let (Some(host), Some(target)) = (dynamic_host.as_deref(), dynamic_target.as_deref())
     {
-        // Dynamic remote-shell clients are named by the target and never
-        // listen or register with EPMD. Their established post-boot ordering is
-        // unchanged by the static `-master` path.
-        let cookie = resolve_configured_cookie(&config)?;
-        let configured_epmd_addr = config
-            .dist
-            .epmd
-            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
-        seed_epmd_port_init_arg(&mut scheduler, configured_epmd_addr);
-        let mut node = DreamNode::dynamic_with_epmd_in_domain(
-            host,
-            &cookie,
-            scheduler.arc_atom_table(),
-            configured_epmd_addr,
-            scheduler.vm_identity_domain().clone(),
-        )
-        .map_err(|error| {
-            DaemonError::usage(format!("invalid dynamic node configuration: {error}"))
-        })?
-        .with_io_accounting(scheduler.io_accounting())
-        .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
-        if let Some(tls_params) = &config.dist.tls {
-            node = node.with_tls(build_tls_config(tls_params));
-        }
-        let target_name = NodeName::parse(target).map_err(|error| {
-            DaemonError::usage(format!("invalid remote-shell target {target:?}: {error}"))
-        })?;
-        node.connect(&target_name).await.map_err(|error| {
-            DaemonError::load(format!(
-                "remote-shell connection to {target} failed: {error}"
-            ))
-        })?;
-        let canonical_name = node.local_name().clone();
-        let creation = node.node_creation();
-        node_name = canonical_name.as_str().to_owned();
-        let vm_regs = scheduler.vm_registries();
-        dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
-        dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
-        dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&vm_regs, true);
-        dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
-        dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
-        // No name-domain seed here on purpose. A peer-named remote shell client
-        // takes its domain from the target rather than from its own flags, and
-        // the `false` handed to the host below is a standing assumption rather
-        // than a measured one. Seeding it would change what
-        // `net_kernel:longnames/0` answers on this path with nothing pinning
-        // the new answer, so the init-flag fallback keeps it as it was.
-        // The node coordinator committed the immutable handshake result before
-        // pooling the connection. Assigned-name validation and registry seeding
-        // are now complete; install the remaining BEAM-side host.
-        install_native_net_kernel_host(&mut scheduler, &node_name, false);
-        daemon_note!(
-            "dreamvm daemon: remote shell connected to {target} as hidden dynamic node {node_name}"
-        );
-        DistributionRuntime::new(node, None)
+        let (distribution, _assigned_name) =
+            start_dynamic_remsh_distribution(&mut scheduler, &config, host, target).await?;
+        distribution
     } else {
         start_static_configured_distribution(&mut scheduler, &args, &config, &node_name).await?
     };

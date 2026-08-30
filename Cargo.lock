@@ -1560,6 +1560,8 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
+ "dreamvm-bif-macro",
+ "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-host-runtime",
@@ -1681,6 +1683,7 @@ dependencies = [
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
  "dreamvm-bif-inet",
+ "dreamvm-bif-pg",
  "dreamvm-bif-traits",
  "dreamvm-boot-image",
  "dreamvm-build",
