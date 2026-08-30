@@ -10325,14 +10325,14 @@ fn do_hibernate0<P: SchedulingPolicy>(
 #[cfg(feature = "term-heap-kernel-migration")]
 fn do_hibernate0<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
-    residents: &mut ResidentOps<'_>,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
     ok: &AtomIndex,
     resume_ip: usize,
 ) -> HibernateContinuation {
     process.assert_hibernate_entry_quiescent();
-    process.prepare_hibernate0_result(residents, ok);
+    process.prepare_hibernate0_result(terms, ok);
     let continuation = HibernateContinuation::ResumeCaller { resume_ip };
-    process.assert_hibernate_handoff_with_current_terms(continuation, residents, ok);
+    process.assert_hibernate_handoff_with_current_terms(continuation, terms, ok);
     continuation
 }
 
@@ -15855,26 +15855,33 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Assert the hibernate handoff against the exact current heap owner.
     ///
     /// The migration representation cannot inspect a direct X-register word
-    /// without its owning RegionSet. The scheduler therefore repeats the
-    /// structural handoff check and lends X0 through its exact current
-    /// [`ResidentOps`] facade immediately before hibernate collection.
+    /// without its owning RegionSet. The dispatcher therefore repeats the
+    /// structural handoff check and lends X0 through the exact current
+    /// [`dreamvm_process::ProcessTermContext`] immediately before hibernate
+    /// collection.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn assert_hibernate_handoff_with_current_terms(
         &self,
         continuation: HibernateContinuation,
-        residents: &mut ResidentOps<'_>,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
         ok: &AtomIndex,
     ) {
         self.assert_hibernate_handoff(continuation);
         if let HibernateContinuation::ResumeCaller { .. } = continuation {
-            let registry_index = residents
-                .exact_current_atom_registry_index(self.x_regs[0])
-                .expect("hibernate/0 X0 must belong to the exact current process heap")
-                .expect("hibernate/0 must carry an atom in X0");
+            let mut observed = None;
+            terms
+                .with_term_ref(self.x_regs[0], &mut |value| {
+                    observed = Some(
+                        value
+                            .as_atom()
+                            .expect("hibernate/0 X0 must remain structurally valid"),
+                    );
+                })
+                .expect("hibernate/0 X0 must belong to the exact current process heap");
             assert_eq!(
-                registry_index,
-                ok.index(),
+                observed.flatten().as_ref(),
+                Some(ok.atom()),
                 "hibernate/0 must carry the VM atom registry's ok entry in X0"
             );
         }
@@ -15882,16 +15889,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Install the hibernate/0 result directly into private X0.
     ///
-    /// The exact-current resident facade mints the scalar word and lends it
-    /// only to this assignment. No register word or construction authority is
+    /// The exact current term context mints the scalar word and lends it only
+    /// to this assignment. No register word or construction authority is
     /// returned to the scheduler.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn prepare_hibernate0_result(&mut self, residents: &mut ResidentOps<'_>, ok: &AtomIndex) {
-        residents
-            .with_exact_current_atom_word(ok, |word| {
-                self.x_regs[0] = word;
-            })
+    pub fn prepare_hibernate0_result(
+        &mut self,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        ok: &AtomIndex,
+    ) {
+        self.x_regs[0] = terms
+            .atom_word(ok)
             .expect("the admitted ok atom must fit one execution word");
     }
 
@@ -39140,14 +39149,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let resume_ip = self.process.ip + 1;
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let continuation = {
-                    let context = self.proc_ctx.as_deref_mut().expect(
+                    let context = self.proc_ctx.as_deref().expect(
                         "hibernate/0 migration dispatch requires the exact current process context",
+                    );
+                    let terms = context.term_context.expect(
+                        "hibernate/0 migration dispatch requires the exact current term context",
                     );
                     let ok = context
                         .atom_table
                         .existing("ok")
                         .expect("the VM atom table must retain the hibernate result atom");
-                    do_hibernate0(self.process, &mut context.resident_ops, &ok, resume_ip)
+                    do_hibernate0(self.process, terms, &ok, resume_ip)
                 };
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let continuation = do_hibernate0(self.process, resume_ip);
