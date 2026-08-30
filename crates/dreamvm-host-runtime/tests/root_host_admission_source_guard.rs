@@ -301,6 +301,86 @@ fn selected_global_host_mailbox_consumes_calls_and_monitor_downs() {
 }
 
 #[test]
+fn selected_net_kernel_host_consumes_owned_calls_and_node_events() {
+    let root = workspace_root();
+    let net_kernel = read(root.join("crates/dreamvm-host-runtime/src/net_kernel_host.rs"));
+    let host = rust_item(
+        &net_kernel,
+        "impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost",
+    );
+    assert!(
+        host.contains(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn handle_message("
+        )
+    );
+    assert!(host.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn handle_message_owned("
+    ));
+
+    let selected_callback = rust_item(host, "fn handle_message_owned(");
+    assert!(selected_callback.contains("self.pending.track(msg)"));
+    for forbidden in ["OffHeapTerm", "detach(", "DreamTerm", "dream_to_etf"] {
+        assert!(
+            !selected_callback.contains(forbidden),
+            "selected net_kernel callback retained raw authority: {forbidden}"
+        );
+    }
+
+    let drive = rust_item(&net_kernel, "async fn drive(");
+    assert!(drive.contains("PendingMessage<OwnedTerm>"));
+    assert!(drive.contains("() = lifecycle.cancelled() => break"));
+    assert!(drive.contains("let dream_term = dream_term.into_inner();"));
+    assert!(drive.contains("let Ok(etf_term) = owned_to_etf(dream_term)"));
+    let conversion = drive
+        .find("owned_to_etf(dream_term)")
+        .expect("owned conversion");
+    let node_event = drive
+        .find("node_event_of(&etf_term)")
+        .expect("node-event terminal");
+    let call = drive
+        .find("GenCallEnvelope::try_from_term(&etf_term)")
+        .expect("gen-call decode");
+    let reply = drive
+        .find("tx.reply_gen_call(&envelope, reply)")
+        .expect("synchronous reply terminal");
+    assert!(conversion < node_event && node_event < call && call < reply);
+    for required in [
+        "let reply_to = Some(envelope.clone());",
+        "spawn_connect_reply(",
+        "spawn_net_ticktime_reply(",
+    ] {
+        assert!(
+            drive.contains(required),
+            "missing net_kernel route: {required}"
+        );
+    }
+
+    let connect = rust_item(&net_kernel, "fn spawn_connect_reply(");
+    assert!(connect.contains("() = lifecycle.cancelled() => false"));
+    assert!(connect.contains("tx.reply_gen_call("));
+    let ticktime = rust_item(&net_kernel, "fn spawn_net_ticktime_reply(");
+    assert!(ticktime.contains("() = lifecycle.cancelled() => NetTicktimeReply::Unchanged"));
+    assert!(ticktime.contains("tx.reply_gen_call(&reply_to, reply)"));
+
+    let drop = rust_item(&net_kernel, "impl Drop for SupervisedNetKernelHost");
+    assert!(drop.contains("Dropping `inbound_tx` is the signal"));
+
+    let installer = rust_item(&net_kernel, "pub fn install_net_kernel_host_with_lifecycle");
+    assert!(installer.contains("admit_root_rust_host("));
+    assert!(installer.contains("finish_root_host_start("));
+
+    let host_source = read(root.join("crates/dreamvm-rust-process/src/host.rs"));
+    let selected_drive = rust_item(&host_source, "fn drive_selected_with_residents(");
+    assert_eq!(
+        selected_drive
+            .matches("impl_ref.handle_message_owned(message)")
+            .count(),
+        2,
+        "retained and freshly removed messages must use the owned callback"
+    );
+}
+
+#[test]
 fn gen_server_uses_service_surfaces_around_typed_admission() {
     let source = read(workspace_root().join("crates/dreamvm-host-runtime/src/gen_server_host.rs"));
     let prepare = rust_item(&source, "fn prepare_gen_server");

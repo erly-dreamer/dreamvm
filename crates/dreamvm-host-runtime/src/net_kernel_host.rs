@@ -37,14 +37,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_etf::dream_to_etf;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{
     DreamSubstrateTx, HostOp, HostOpSender, NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL,
 };
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_resources::connect_queue::{ConnectReq, ConnectState};
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
-use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+use dreamvm_term::Pid as DreamPid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SendTarget, SubstrateEvent};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid};
@@ -71,7 +78,12 @@ const NET_KERNEL: &[u8] = b"net_kernel";
 pub struct SupervisedNetKernelHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope or a node-event sentinel) is forwarded here.
-    inbound_tx: UnboundedSender<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    inbound_tx: UnboundedSender<PendingMessage<OffHeapTerm>>,
+    /// The selected bridge retains the exact mailbox owner until the drive
+    /// task consumes it for ETF projection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    inbound_tx: UnboundedSender<PendingMessage<OwnedTerm>>,
     pending: PendingMessageTracker,
 }
 
@@ -79,7 +91,10 @@ pub struct SupervisedNetKernelHost {
 /// [`SupervisedNetKernelHost::new`] and consumed by
 /// [`SupervisedNetKernelHost::start`].
 pub struct NetKernelHostInbound {
-    rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    rx: UnboundedReceiver<PendingMessage<OffHeapTerm>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
     connect_state: Arc<ConnectState>,
     lifecycle: NetKernelHostLifecycle,
 }
@@ -321,10 +336,20 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
     /// the scheduler thread does minimal work. A send failure means the drive
     /// task has already ended, so the message is dropped. Replies return through
     /// the host-operation channel rather than inline.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
-            .send(self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg)));
+            .send(self.pending.track(OffHeapTerm::detach(&msg)));
+        Vec::new()
+    }
+
+    /// Move one selected mailbox owner into the drive task. Dropping the
+    /// channel or stopping the lifecycle retires every pending owner exactly
+    /// once through the channel and tracker drop paths.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+        let _ = self.inbound_tx.send(self.pending.track(msg));
         Vec::new()
     }
 }
@@ -471,7 +496,12 @@ impl NetKernelState {
 /// anything else (dropped without reply, like any non-protocol info message).
 #[allow(clippy::too_many_arguments)]
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))] mut inbound_rx: UnboundedReceiver<
+        PendingMessage<OffHeapTerm>,
+    >,
+    #[cfg(feature = "term-heap-kernel-migration")] mut inbound_rx: UnboundedReceiver<
+        PendingMessage<OwnedTerm>,
+    >,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
@@ -500,11 +530,17 @@ async fn drive(
             }
         };
         let dream_term = dream_term.into_inner();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let reply_to = gen_call_reply_to(dream_term.as_term());
         // Convert the DREAM mailbox term to erly's etf::Term, then route it. A
         // term that does not convert is dropped (a non-protocol info message
         // gets no reply).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let Ok(etf_term) = dream_to_etf(dream_term.as_term()) else {
+            continue;
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let Ok(etf_term) = owned_to_etf(dream_term) else {
             continue;
         };
 
@@ -518,6 +554,8 @@ async fn drive(
         // error means the scheduler-side channel has closed; the inbound side
         // will close as the process is torn down.
         if let Some(envelope) = GenCallEnvelope::try_from_term(&etf_term) {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let reply_to = Some(envelope.clone());
             // Connection control: `{connect, _Type, Node}` -- the
             // `net_kernel:connect_node/1` front door. DREAM owns the dist
             // transport outside this gen_server, so this cannot be answered from
@@ -573,6 +611,7 @@ async fn drive(
 
 /// Preserve the exact local reply authority before crossing the source-erased
 /// ETF request seam.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn gen_call_reply_to(term: &DreamTerm) -> Option<dreamvm_messaging::ReplyTo> {
     let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
         return None;
@@ -584,6 +623,12 @@ fn gen_call_reply_to(term: &DreamTerm) -> Option<dreamvm_messaging::ReplyTo> {
     }
     dreamvm_messaging::runtime::reply_to_from_wire(&elements[1])
 }
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type NetKernelReplyTo = dreamvm_messaging::ReplyTo;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+type NetKernelReplyTo = GenCallEnvelope;
 
 /// Decode a `{connect, _Type, Node}` net_kernel `'$gen_call'` into the target
 /// node name.
@@ -629,7 +674,7 @@ fn spawn_connect_reply(
     pid_gen: &Arc<PidGenerator>,
     atom_table: &Arc<AtomTable>,
     supervisor_pid: &DreamPid,
-    reply_to: dreamvm_messaging::ReplyTo,
+    reply_to: NetKernelReplyTo,
     node: NodeName,
     lifecycle: &NetKernelHostLifecycle,
 ) {
@@ -667,8 +712,15 @@ fn spawn_connect_reply(
             };
             let mut tx =
                 DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, atom_table, supervisor_pid);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let reply = DreamTerm::atom(Atom::known(if connected { "true" } else { "false" }));
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let _ = tx.reply_term(reply_to, reply);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let _ = tx.reply_gen_call(
+                &reply_to,
+                EtfTerm::Atom(Atom::known(if connected { "true" } else { "false" })),
+            );
         },
     );
     Handle::current().spawn(async move {
@@ -686,7 +738,7 @@ fn spawn_net_ticktime_reply(
     pid_gen: &Arc<PidGenerator>,
     atom_table: &Arc<AtomTable>,
     supervisor_pid: &DreamPid,
-    reply_to: dreamvm_messaging::ReplyTo,
+    reply_to: NetKernelReplyTo,
     milliseconds: u64,
     transition_milliseconds: u64,
     lifecycle: &NetKernelHostLifecycle,
@@ -711,11 +763,15 @@ fn spawn_net_ticktime_reply(
                 result = receiver => result.unwrap_or(NetTicktimeReply::SystemLimit),
             };
             let reply = net_ticktime_reply_term(reply);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let reply = dreamvm_etf::etf_to_dream(&reply, &atom_table)
                 .expect("net ticktime reply is always a supported ETF shape");
             let mut tx =
                 DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, atom_table, supervisor_pid);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let _ = tx.reply_term(reply_to, reply);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let _ = tx.reply_gen_call(&reply_to, reply);
         },
     );
     Handle::current().spawn(async move {
