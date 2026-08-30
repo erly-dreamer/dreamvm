@@ -9106,21 +9106,13 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// exception -- AFTER the stacktrace is materialised and stored in `X[2]`
     /// for the catch handler. Holds the same value as `X[2]` at catch time.
     ///
-    /// `erlang:get_stacktrace/0` (deprecated since OTP 18, removed from the
-    /// export surface in OTP 24, but still called by legacy OTP preloaded code
-    /// in some paths) returns this field via the interpreter intercept so the
-    /// BIF does not need to access `X[2]` directly (which would be overwritten
-    /// by the BIF argument marshalling).
-    ///
     /// OTP source: `beam_common.c::handle_error` stores `s` (the stacktrace
-    /// bignum) on `c_p->ftrace`; `erlang:get_stacktrace/0` (removed OTP 24)
-    /// read `c_p->ftrace` before `build_stacktrace`.  DREAM stores the already-
-    /// built list rather than a raw handle, matching the value a handler would
-    /// see via `__STACKTRACE__`.
+    /// bignum) on `c_p->ftrace`. DREAM stores the already-built list rather than
+    /// a raw handle, matching the value a handler receives via `__STACKTRACE__`
+    /// and retaining it for the two-argument raise instruction.
     ///
-    /// Initialised to `Nil` (empty list).  Never cleared after being set, so
-    /// `get_stacktrace/0` returns `[]` before the first exception is caught --
-    /// the same as OTP's documented behaviour (`erlang.erl`).
+    /// Initialised to `Nil` (empty list) and replaced after each caught
+    /// exception.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub caught_stacktrace: ProcessWord,
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -39218,32 +39210,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.bif_trap_step(trap_future, is_tail))
     }
 
-    /// Try the `erlang:get_stacktrace/0` intercept.
-    ///
-    /// Returns `Some(stacktrace)` when `module == "erlang"`, `func == "get_stacktrace"`,
-    /// `arity == 0`.  Returns `None` otherwise.
-    ///
-    /// OTP behaviour: `erlang:get_stacktrace/0` was deprecated in OTP 18 and
-    /// removed from the public export surface in OTP 24+ (now in `-removed`).
-    /// It returned the stacktrace of the most recently caught exception in the
-    /// calling process (`c_p->ftrace` via `build_stacktrace`).  DREAM stores the
-    /// equivalent built list in `ProcessImpl::caught_stacktrace` each time
-    /// `raise_exception` catches; this intercept returns that field.
-    ///
-    /// The BIF returns `[]` before any exception has been caught in this process,
-    /// which is the OTP-documented default (`erlang.erl` contract).
-    fn try_intercept_get_stacktrace(
-        &self,
-        module_name: &str,
-        func_name: &str,
-        arity: u32,
-    ) -> Option<Term> {
-        if module_name != "erlang" || func_name != "get_stacktrace" || arity != 0 {
-            return None;
-        }
-        Some(self.process.caught_stacktrace.clone())
-    }
-
     /// Try the `erlang:hibernate/{0,3}` intercepts. Returns `None` when the
     /// MFA is not a hibernate call; `Some(_)` consumes the call (the caller
     /// returns the inner `Result` directly).
@@ -40114,7 +40080,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// Resolve an MFA through the one shared dispatch chain: the ordered
-    /// intercept families (`hibernate`, pdict, `get_stacktrace`,
+    /// intercept families (`hibernate`, pdict,
     /// `process_info`, `apply/{2,3}`, `check_process_code`, `code` / `init` /
     /// `net_kernel` / `erl_prim_loader` / `file` / password-NIF / os_mon /
     /// `application_controller` / `standard_error`, runtime-BIF, port, send,
@@ -40171,7 +40137,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         matches!(
             module_name,
             // erlang / erts_internal / dreamvm: hibernate, pdict,
-            // get_stacktrace, process_info, apply/2,3, check_process_code,
+            // process_info, apply/2,3, check_process_code,
             // runtime BIFs, ports, send, monitor, demonitor.
             "erlang"
                 | "erts_internal"
@@ -40244,10 +40210,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // the intercept must fire before the BIF lookup below.
         if module_name == "erlang" && Self::is_pdict_intercept(func_name, arity) {
             self.dispatch_pdict_intercept(func_name, arity);
-            return Some(Handled(self.advance_after_intercept(is_tail)));
-        }
-        if let Some(reply) = self.try_intercept_get_stacktrace(module_name, func_name, arity) {
-            self.process.x_regs[0] = reply;
             return Some(Handled(self.advance_after_intercept(is_tail)));
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -53757,8 +53719,8 @@ fn raise_exception<P: SchedulingPolicy>(
         // (now superseded by the `try ... catch ... -> Stacktrace` syntax) returns
         // this value. The catch handler receives it directly as X[2].
         //
-        // Also saved to `caught_stacktrace` so the `get_stacktrace/0` intercept
-        // can return it even after X[2] is overwritten by BIF argument setup.
+        // Also saved to `caught_stacktrace` because the two-argument raise
+        // instruction may need it after X[2] is overwritten.
         process.caught_stacktrace = stacktrace_term.clone();
         // Preserve the class alongside the trace, mirroring OTP's
         // `c_p->freason`.  The 2-arg `raise` instruction (`op_raise`) reads

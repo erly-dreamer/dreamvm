@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-30T12:33:27Z"
-git_commit       = "6b476801e0b0bae671c70d8ea73d66d561167d52"
+generated_at     = "2026-08-30T12:53:35Z"
+git_commit       = "13322cf3d9a95fe81eae9b9baac75946bee54c4e"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -311,6 +311,7 @@ registered_name_monitor_identity = "be3ee816708900f7ee19ea6b73ced55d233a88b24805
 release_restart_intercept_test = "18e5dc6c29ae181c021e0afa3e0f5fcac5c3cc2315d841e444574ee172eedc59"
 remote_call_probe_helper = "68b69d1d4f176d909ebcd6d9d704d4752a7cdfac1191844056268ebb7a18863f"
 remote_monitor_unnamed = "0c9ce4642470fa6dabfb1d64a31818428d65767f1149c7240e011e16774d3f5f"
+removed_get_stacktrace_probe = "2ba4e5a2412a9af05b7aab2c853b08684a03e3b7c4ef79d8331480ae8afca772"
 resource_reference_test = "005956cb54c17b781eb87cdbb4894d91b3d8b46021396b7448299d43e08413f0"
 ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"
 run_queue_probe = "e800b659f198eb317370768f2cbfe5e5ba7b218efa648f49ea4c921c58d97e38"

@@ -30,6 +30,8 @@ use std::path::PathBuf;
 static ARITH_BEAM: &[u8] = include_bytes!("../fixtures/arith.beam");
 static APPLICATION_GET_ENV_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/application_get_env_probe.beam");
+static REMOVED_GET_STACKTRACE_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/removed_get_stacktrace_probe.beam");
 static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
 static COMPILED_MAGIC_REF_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/compiled_magic_ref_test.beam");
@@ -2039,6 +2041,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "os_cmd_trap_parity" => OS_CMD_TRAP_PARITY_BEAM,
         "lists_parity_edges" => LISTS_PARITY_EDGES_BEAM,
         "remote_monitor_unnamed" => REMOTE_MONITOR_UNNAMED_BEAM,
+        "removed_get_stacktrace_probe" => REMOVED_GET_STACKTRACE_PROBE_BEAM,
         "rand_max_parity" => RAND_MAX_PARITY_BEAM,
         "crypto_info_completeness" => CRYPTO_INFO_COMPLETENESS_BEAM,
         "crypto_negative_key_integer" => CRYPTO_NEGATIVE_KEY_INTEGER_BEAM,
@@ -2947,6 +2950,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "release_restart_intercept_test",
         "remote_call_probe_helper",
         "remote_monitor_unnamed",
+        "removed_get_stacktrace_probe",
         "resource_reference_test",
         "ring",
         "run_queue_probe",
