@@ -3682,6 +3682,28 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
+    /// Bind one allocation-complete inbound distribution group-leader signal.
+    ///
+    /// The route and its boxed identity signal are both prepared before the
+    /// caller removes the durable distribution front. No process heap root is
+    /// involved because both identities are canonical pids.
+    #[doc(hidden)]
+    pub fn prepare_dist_group_leader(
+        self,
+        new_leader: Pid,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
+        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::SetGroupLeader { new_leader },
+        ) {
+            Ok(batch) => batch,
+            Err(_) => return Err(self),
+        };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Bind one source-conserving resident user message to this stable route.
     #[doc(hidden)]
     pub fn prepare_user_message(

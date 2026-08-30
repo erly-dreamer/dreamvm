@@ -23590,6 +23590,28 @@ impl ProcessKernel {
         self.commit_selected_dist_relationship_delivery(delivery)
     }
 
+    /// Publish one inbound group-leader update after exact route preparation.
+    ///
+    /// Both identities are rootless. The destination route and boxed signal
+    /// are nevertheless reserved before the durable distribution front may
+    /// advance, so inbox pressure returns `Retry` without losing the event.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_dist_group_leader(
+        &mut self,
+        target: &DreamPid,
+        leader: &DreamPid,
+    ) -> SelectedInboundRelationshipPublication {
+        let delivery = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => match route.prepare_dist_group_leader(leader.clone()) {
+                Ok(delivery) => Some(delivery),
+                Err(_) => return SelectedInboundRelationshipPublication::Retry,
+            },
+            Ok(None) => None,
+            Err(()) => return SelectedInboundRelationshipPublication::Retry,
+        };
+        self.commit_selected_dist_relationship_delivery(delivery)
+    }
+
     /// Publish one inbound registered-name monitor against its resolved pid.
     ///
     /// Both the wire `noproc` outcome and the ref-to-pid binding are prepared

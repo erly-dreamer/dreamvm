@@ -1940,6 +1940,12 @@ connection already completed its unlink half and acknowledgement duty. An
 allocation rejection restores the exact event and id at the FIFO head; a
 committed signal remains ordered with the target's other relationship effects.
 
+Inbound group-leader changes use the same rootless identity transaction. The
+scheduler reserves the exact resident route and boxed `SetGroupLeader` signal
+before advancing the distribution front. A missing target is a settled no-op;
+route or signal capacity restores the unchanged event, and successful
+publication remains ordered with every other signal for that process.
+
 Inbound pid and registered-name monitors share that one-front transaction.
 The scheduler reserves the exact `noproc` outcome before preparing the target's
 monitor signal. Name routing performs one authoritative lookup, then retains an

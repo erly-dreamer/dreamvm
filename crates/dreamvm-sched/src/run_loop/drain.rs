@@ -8191,6 +8191,28 @@ impl Scheduler {
                     }
                 }
             }
+            DistEvent::SetGroupLeader { to, leader } => {
+                if self.forward_dist_event_to_owner(&event, to) {
+                    return Ok(());
+                }
+                match self.kernel.publish_selected_dist_group_leader(to, leader) {
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Settled {
+                        incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "inbound group-leader signal published with a contained wake incident"
+                            );
+                        }
+                        Ok(())
+                    }
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Retry => {
+                        Err(event)
+                    }
+                }
+            }
             DistEvent::MonitorP {
                 peer_node: _,
                 to,

@@ -52,6 +52,8 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
         "DistEvent::AliasExit",
         "DistEvent::Link",
         "publish_selected_dist_link",
+        "DistEvent::SetGroupLeader",
+        "publish_selected_dist_group_leader",
         "DistEvent::MonitorP",
         "publish_selected_dist_monitor",
         "DistEvent::DemonitorP",
@@ -86,6 +88,56 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
         .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
         .expect("legacy batch applier is default-only");
     assert!(legacy_at - cfg_at < 160);
+}
+
+#[test]
+fn inbound_group_leader_reserves_identity_signal_before_fifo_advance() {
+    let table = include_str!("../../dreamvm-process/src/table.rs");
+    let prepare = rust_item(table, "pub fn prepare_dist_group_leader(");
+    assert!(prepare.contains("PreparedResidentSignalBatch::try_identity"));
+    assert!(prepare.contains("Signal::SetGroupLeader { new_leader }"));
+    assert!(!prepare.contains("OffHeapTerm"));
+    assert!(!prepare.contains("ExecutionWord"));
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let publish = rust_item(kernel, "pub(crate) fn publish_selected_dist_group_leader(");
+    let route_at = publish
+        .find("prepare_resident_delivery_route(target)")
+        .expect("the exact destination route is reserved");
+    let signal_at = publish
+        .find("route.prepare_dist_group_leader(leader.clone())")
+        .expect("the identity signal is sealed");
+    let commit_at = publish
+        .find("commit_selected_dist_relationship_delivery(delivery)")
+        .expect("the prepared signal commits once");
+    assert!(route_at < signal_at && signal_at < commit_at);
+    assert!(publish.contains("SelectedInboundRelationshipPublication::Retry"));
+
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let selected = rust_item(drain, "fn apply_selected_dist_event(");
+    let group = selected
+        .split("DistEvent::SetGroupLeader { to, leader } =>")
+        .nth(1)
+        .expect("selected group-leader arm")
+        .split("DistEvent::MonitorP")
+        .next()
+        .expect("group-leader arm boundary");
+    for required in [
+        "forward_dist_event_to_owner(&event, to)",
+        "publish_selected_dist_group_leader(to, leader)",
+        "SelectedInboundRelationshipPublication::Retry =>",
+        "Err(event)",
+    ] {
+        assert!(
+            group.contains(required),
+            "missing group-leader law: {required}"
+        );
+    }
+
+    let differential = include_str!("../../dreamvm-node/tests/inbound_group_leader.rs");
+    assert!(differential.contains("EPMD-backed peer"));
+    assert!(differential.contains("DistMessage::GroupLeader"));
+    assert!(differential.contains("Signal::SetGroupLeader"));
 }
 
 #[test]
