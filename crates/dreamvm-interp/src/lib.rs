@@ -28572,9 +28572,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.op_is_eq_exact_local(fail, a, b, module, ip, fcalls)
             }
 
-            Instruction::IsGe { fail, a, b } => self.op_is_ge_local(fail, a, b, module, ip),
+            Instruction::IsGe { fail, a, b } => self.op_is_ge_local(fail, a, b, module, ip, fcalls),
 
-            Instruction::IsLt { fail, a, b } => self.op_is_lt_local(fail, a, b, module, ip),
+            Instruction::IsLt { fail, a, b } => self.op_is_lt_local(fail, a, b, module, ip, fcalls),
 
             Instruction::IsInteger { fail, src } => self.op_is_integer_local(fail, src, module, ip),
 
@@ -28783,14 +28783,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn selected_equality(
+    fn selected_semantic_pair(
         &mut self,
         left: &Operand,
         right: &Operand,
         ip: usize,
         fcalls: &mut i32,
         purpose: PreparedLexicalSemanticPurpose,
-    ) -> Result<bool, InterpError> {
+    ) -> Result<PreparedLexicalSemanticResult, InterpError> {
         const SEMANTIC_SLICE_WORK: usize = 64;
 
         let Self {
@@ -28915,21 +28915,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                 work_charged,
-                result: PreparedLexicalSemanticResult::Equality(equal),
+                result,
             }) => {
                 charge_lexical_semantic_work(fcalls, work_charged);
                 context.workspace.finish_instruction_barrier();
-                Ok(equal)
-            }
-            Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
-                work_charged,
-                result: _,
-            }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
-                context.workspace.finish_instruction_barrier();
-                Err(InterpError::LexicalSemanticFailure(
-                    PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
-                ))
+                Ok(result)
             }
             Err(failure) => {
                 charge_lexical_semantic_work(fcalls, failure.work_charged);
@@ -28950,6 +28940,45 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_equality(
+        &mut self,
+        left: &Operand,
+        right: &Operand,
+        ip: usize,
+        fcalls: &mut i32,
+        purpose: PreparedLexicalSemanticPurpose,
+    ) -> Result<bool, InterpError> {
+        match self.selected_semantic_pair(left, right, ip, fcalls, purpose)? {
+            PreparedLexicalSemanticResult::Equality(equal) => Ok(equal),
+            _ => Err(InterpError::LexicalSemanticFailure(
+                PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+            )),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_arithmetic_order(
+        &mut self,
+        left: &Operand,
+        right: &Operand,
+        ip: usize,
+        fcalls: &mut i32,
+    ) -> Result<std::cmp::Ordering, InterpError> {
+        match self.selected_semantic_pair(
+            left,
+            right,
+            ip,
+            fcalls,
+            PreparedLexicalSemanticPurpose::ArithmeticOrder,
+        )? {
+            PreparedLexicalSemanticResult::Ordering(order) => Ok(order),
+            _ => Err(InterpError::LexicalSemanticFailure(
+                PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+            )),
+        }
+    }
+
     #[inline(always)]
     fn op_is_ge_local(
         &mut self,
@@ -28958,7 +28987,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         b: &Operand,
         module: &DreamModule,
         ip: &mut usize,
+        _fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let passed = self
+            .selected_arithmetic_order(a, b, *ip, _fcalls)
+            .map(|order| order != std::cmp::Ordering::Less)
+            .map_err(DispatchStop::Error)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let passed = match (
             peek_int_operand(a, self.process),
             peek_int_operand(b, self.process),
@@ -28994,7 +29030,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         b: &Operand,
         module: &DreamModule,
         ip: &mut usize,
+        _fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let passed = self
+            .selected_arithmetic_order(a, b, *ip, _fcalls)
+            .map(|order| order == std::cmp::Ordering::Less)
+            .map_err(DispatchStop::Error)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let passed = match (
             peek_int_operand(a, self.process),
             peek_int_operand(b, self.process),
@@ -43392,7 +43435,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let ip = self.process.ip;
+            let mut fcalls = self.process.fcalls;
+            let result = self.selected_arithmetic_order(a, b, ip, &mut fcalls);
+            self.process.fcalls = fcalls;
+            let passed = result? != std::cmp::Ordering::Less;
+            return if passed {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            } else {
+                self.record_guard_fail(fail)
+            };
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::guards::is_ge(self.process, &self.cur_module, *fail, a, b)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Ok(DispatchStep::Continue)
     }
 
@@ -43406,7 +43465,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let ip = self.process.ip;
+            let mut fcalls = self.process.fcalls;
+            let result = self.selected_arithmetic_order(a, b, ip, &mut fcalls);
+            self.process.fcalls = fcalls;
+            let passed = result? == std::cmp::Ordering::Less;
+            return if passed {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            } else {
+                self.record_guard_fail(fail)
+            };
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::guards::is_lt(self.process, &self.cur_module, *fail, a, b)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Ok(DispatchStep::Continue)
     }
 
@@ -51962,11 +52037,13 @@ fn eval_operand<P: SchedulingPolicy, M: ActivatedOperandAuthority + ?Sized>(
 // peek_operand -- inspect a source operand with exact atom authority
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum PeekedOperand<'a> {
     Borrowed(&'a Term),
     Inline(Term),
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl PeekedOperand<'_> {
     fn term(&self) -> &Term {
         match self {
@@ -51988,12 +52065,14 @@ impl PeekedOperand<'_> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl PartialEq for PeekedOperand<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.term() == other.term()
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl std::ops::Deref for PeekedOperand<'_> {
     type Target = Term;
 
@@ -52017,6 +52096,7 @@ impl std::ops::Deref for PeekedOperand<'_> {
 /// paths. The returned borrow ties to `process`; the predicate must be computed
 /// (releasing the borrow) before any `&mut process` advance/branch call.
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn peek_operand<'a, P: SchedulingPolicy, M: ActivatedOperandAuthority + ?Sized>(
     op: &'a Operand,
     process: &'a ProcessImpl<P>,
@@ -52060,6 +52140,7 @@ fn peek_operand<'a, P: SchedulingPolicy, M: ActivatedOperandAuthority + ?Sized>(
 /// `u64` newtype, so the shared instance is `Sync` and lives in a `OnceLock`
 /// -- no `unsafe`, no per-thread duplication.
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn unwritten_x_nil() -> &'static Term {
     static NIL: std::sync::OnceLock<dreamvm_term::OffHeapTerm> = std::sync::OnceLock::new();
     NIL.get_or_init(|| dreamvm_term::OffHeapTerm::detach(&Term::nil()))

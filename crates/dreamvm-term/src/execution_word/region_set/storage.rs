@@ -100,10 +100,10 @@ use super::super::persistent_map_store::{
     PersistentNestedStoreEdge, PersistentSemanticForest, PreparedSemanticObject,
     PreparedSemanticOperation, SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity,
     SemanticEquality, SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar,
-    SemanticValue, SemanticWorkspaceScratchBudget, lexical_callable_arity, lexical_exact_f64,
-    lexical_fconv_f64, lexical_function_arity_argument, lexical_is_tagged_tuple, scalar_equal_with,
-    semantic_compare_prepared_operation, semantic_equal_prepared_operation,
-    semantic_hash_prepared_operation,
+    SemanticValue, SemanticWorkspaceScratchBudget, compare_scalars, lexical_callable_arity,
+    lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument, lexical_is_tagged_tuple,
+    scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
+    semantic_equal_prepared_operation, semantic_hash_prepared_operation,
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
@@ -2351,7 +2351,7 @@ pub struct PreparedLexicalSemanticWorkspace {
         (
             PreparedLexicalSemanticObjectLocus,
             PreparedLexicalSemanticObjectLocus,
-            PreparedLexicalSemanticEquality,
+            PreparedLexicalSemanticRelation,
         ),
         PreparedLexicalSemanticPairVisit,
     >,
@@ -2492,46 +2492,62 @@ enum PreparedLexicalSemanticPairTask {
     Values {
         left: PreparedLexicalSemanticValueLocus,
         right: PreparedLexicalSemanticValueLocus,
-        equality: PreparedLexicalSemanticEquality,
+        relation: PreparedLexicalSemanticRelation,
     },
     Finish(
         PreparedLexicalSemanticObjectLocus,
         PreparedLexicalSemanticObjectLocus,
-        PreparedLexicalSemanticEquality,
+        PreparedLexicalSemanticRelation,
     ),
     Expand {
         left: PreparedLexicalSemanticObjectLocus,
         right: PreparedLexicalSemanticObjectLocus,
         next_child: usize,
+        arity: usize,
         exact_prefix: usize,
-        equality: PreparedLexicalSemanticEquality,
+        relation: PreparedLexicalSemanticRelation,
     },
     Install {
         left: PreparedLexicalSemanticObjectLocus,
         right: PreparedLexicalSemanticObjectLocus,
         arity: usize,
         exact_prefix: usize,
-        equality: PreparedLexicalSemanticEquality,
+        relation: PreparedLexicalSemanticRelation,
     },
 }
 
-/// Equality relation carried by every pair task.
+/// Semantic relation carried by every pair task.
 ///
-/// Map keys occupy the first `pair_count` semantic children and always use
-/// exact equality, even while the map values use BEAM equivalent equality.
+/// Map keys occupy the first `pair_count` semantic children and always use an
+/// exact relation, even while the map values use BEAM equivalent equality or
+/// arithmetic ordering.
 /// Keeping the relation in the task and visit key also makes shared subgraphs
 /// safe when one object is reached through both a key and a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PreparedLexicalSemanticEquality {
-    Exact,
-    Equivalent,
+enum PreparedLexicalSemanticRelation {
+    ExactEquality,
+    EquivalentEquality,
+    TotalOrder,
+    ArithmeticOrder,
 }
 
-impl PreparedLexicalSemanticEquality {
-    const fn relation(self) -> SemanticEquality {
+impl PreparedLexicalSemanticRelation {
+    const fn equality(self) -> Option<SemanticEquality> {
         match self {
-            Self::Exact => SemanticEquality::Exact,
-            Self::Equivalent => SemanticEquality::Equivalent,
+            Self::ExactEquality => Some(SemanticEquality::Exact),
+            Self::EquivalentEquality => Some(SemanticEquality::Equivalent),
+            Self::TotalOrder | Self::ArithmeticOrder => None,
+        }
+    }
+
+    const fn orders(self) -> bool {
+        matches!(self, Self::TotalOrder | Self::ArithmeticOrder)
+    }
+
+    const fn exact_child(self) -> Self {
+        match self {
+            Self::ExactEquality | Self::EquivalentEquality => Self::ExactEquality,
+            Self::TotalOrder | Self::ArithmeticOrder => Self::TotalOrder,
         }
     }
 }
@@ -2568,7 +2584,7 @@ enum PreparedLexicalSemanticScalarCursor {
         left: PreparedLexicalSemanticValueLocus,
         right: PreparedLexicalSemanticValueLocus,
         offset: u64,
-        equality: PreparedLexicalSemanticEquality,
+        relation: PreparedLexicalSemanticRelation,
     },
     Hash {
         value: PreparedLexicalSemanticValueLocus,
@@ -2580,7 +2596,7 @@ enum PreparedLexicalSemanticScalarCursor {
         right: PreparedLexicalSemanticObjectLocus,
         field: usize,
         offset: u64,
-        equality: PreparedLexicalSemanticEquality,
+        relation: PreparedLexicalSemanticRelation,
     },
     HeaderHash {
         object: PreparedLexicalSemanticObjectLocus,
@@ -17560,17 +17576,24 @@ impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
 
 enum PreparedLexicalScalarPairStep {
     Pending { next_offset: u64 },
-    Done(bool),
+    Equality(bool),
+    Ordering(Ordering),
 }
 
 enum PreparedLexicalHeaderPairStep {
     Pending { field: usize, next_offset: u64 },
-    Done(bool),
+    Equality(bool),
+    Ordering(Ordering),
 }
 
 enum PreparedLexicalNamePairStep {
     Pending { next_offset: u64 },
     Done(bool),
+}
+
+enum PreparedLexicalNameOrderStep {
+    Pending { next_offset: u64 },
+    Done(Ordering),
 }
 
 fn resume_lexical_name_pair(
@@ -17601,6 +17624,35 @@ fn resume_lexical_name_pair(
     })
 }
 
+fn resume_lexical_name_order(
+    left: &str,
+    right: &str,
+    offset: u64,
+) -> Result<PreparedLexicalNameOrderStep, PersistentMapRejection> {
+    let offset = usize::try_from(offset).map_err(|_| PersistentMapRejection::CounterOverflow)?;
+    let shared = left.len().min(right.len());
+    if offset >= shared {
+        return Ok(PreparedLexicalNameOrderStep::Done(
+            left.len().cmp(&right.len()),
+        ));
+    }
+    let end = offset
+        .checked_add(64)
+        .ok_or(PersistentMapRejection::CounterOverflow)?
+        .min(shared);
+    let order = left.as_bytes()[offset..end].cmp(&right.as_bytes()[offset..end]);
+    if order != Ordering::Equal {
+        return Ok(PreparedLexicalNameOrderStep::Done(order));
+    }
+    Ok(if end == shared {
+        PreparedLexicalNameOrderStep::Done(left.len().cmp(&right.len()))
+    } else {
+        PreparedLexicalNameOrderStep::Pending {
+            next_offset: u64::try_from(end).map_err(|_| PersistentMapRejection::CounterOverflow)?,
+        }
+    })
+}
+
 fn resume_exact_header_pair(
     left_source: &PreparedLexicalSemanticSource<'_>,
     right_source: &PreparedLexicalSemanticSource<'_>,
@@ -17612,14 +17664,16 @@ fn resume_exact_header_pair(
     let left = left_source.object_header(left_object)?;
     let right = right_source.object_header(right_object)?;
     if left.rank() != right.rank() {
-        return Ok(PreparedLexicalHeaderPairStep::Done(false));
+        return Ok(PreparedLexicalHeaderPairStep::Equality(false));
     }
     let name = |left: &str, right: &str, next_field: usize| {
         Ok(match resume_lexical_name_pair(left, right, offset)? {
             PreparedLexicalNamePairStep::Pending { next_offset } => {
                 PreparedLexicalHeaderPairStep::Pending { field, next_offset }
             }
-            PreparedLexicalNamePairStep::Done(false) => PreparedLexicalHeaderPairStep::Done(false),
+            PreparedLexicalNamePairStep::Done(false) => {
+                PreparedLexicalHeaderPairStep::Equality(false)
+            }
             PreparedLexicalNamePairStep::Done(true) => PreparedLexicalHeaderPairStep::Pending {
                 field: next_field,
                 next_offset: 0,
@@ -17644,7 +17698,7 @@ fn resume_exact_header_pair(
             },
         ) => match field {
             0 => name(left_module, right_module, 1),
-            _ => Ok(PreparedLexicalHeaderPairStep::Done(
+            _ => Ok(PreparedLexicalHeaderPairStep::Equality(
                 left_index == right_index && left_uniq == right_uniq && left_env == right_env,
             )),
         },
@@ -17662,20 +17716,20 @@ fn resume_exact_header_pair(
         ) => match field {
             0 => name(left_module, right_module, 1),
             1 => name(left_function, right_function, 2),
-            _ => Ok(PreparedLexicalHeaderPairStep::Done(
+            _ => Ok(PreparedLexicalHeaderPairStep::Equality(
                 left_arity == right_arity,
             )),
         },
         (SemanticObjectHeader::FunLocal { .. }, SemanticObjectHeader::FunExternal { .. })
         | (SemanticObjectHeader::FunExternal { .. }, SemanticObjectHeader::FunLocal { .. }) => {
-            Ok(PreparedLexicalHeaderPairStep::Done(false))
+            Ok(PreparedLexicalHeaderPairStep::Equality(false))
         }
         (
             SemanticObjectHeader::Tuple { arity: left },
             SemanticObjectHeader::Tuple { arity: right },
-        ) => Ok(PreparedLexicalHeaderPairStep::Done(left == right)),
+        ) => Ok(PreparedLexicalHeaderPairStep::Equality(left == right)),
         (SemanticObjectHeader::Cons, SemanticObjectHeader::Cons) => {
-            Ok(PreparedLexicalHeaderPairStep::Done(true))
+            Ok(PreparedLexicalHeaderPairStep::Equality(true))
         }
         (
             SemanticObjectHeader::NativeRecord {
@@ -17692,7 +17746,7 @@ fn resume_exact_header_pair(
             },
         ) => {
             if left_exported != right_exported || left_count != right_count {
-                return Ok(PreparedLexicalHeaderPairStep::Done(false));
+                return Ok(PreparedLexicalHeaderPairStep::Equality(false));
             }
             match field {
                 0 => name(left_module, right_module, 1),
@@ -17707,7 +17761,7 @@ fn resume_exact_header_pair(
                             .ok_or(PersistentMapRejection::CounterOverflow)?,
                     )
                 }
-                _ => Ok(PreparedLexicalHeaderPairStep::Done(true)),
+                _ => Ok(PreparedLexicalHeaderPairStep::Equality(true)),
             }
         }
         (
@@ -17719,20 +17773,313 @@ fn resume_exact_header_pair(
                 pair_count: right_pairs,
                 field_count: right_fields,
             },
-        ) => Ok(PreparedLexicalHeaderPairStep::Done(
+        ) => Ok(PreparedLexicalHeaderPairStep::Equality(
             left_pairs == right_pairs && left_fields == right_fields,
         )),
         _ => Err(PersistentMapRejection::InvalidFragmentProjection),
     }
 }
 
-fn resume_lexical_scalar_pair(
+fn resume_ordered_header_pair(
+    left_source: &PreparedLexicalSemanticSource<'_>,
+    right_source: &PreparedLexicalSemanticSource<'_>,
+    left_object: PreparedLexicalSemanticObjectLocus,
+    right_object: PreparedLexicalSemanticObjectLocus,
+    field: usize,
+    offset: u64,
+) -> Result<PreparedLexicalHeaderPairStep, PersistentMapRejection> {
+    let left = left_source.object_header(left_object)?;
+    let right = right_source.object_header(right_object)?;
+    let rank = left.rank().cmp(&right.rank());
+    if rank != Ordering::Equal {
+        return Ok(PreparedLexicalHeaderPairStep::Ordering(rank));
+    }
+    let name = |left: &str, right: &str, next_field: usize| {
+        Ok(match resume_lexical_name_order(left, right, offset)? {
+            PreparedLexicalNameOrderStep::Pending { next_offset } => {
+                PreparedLexicalHeaderPairStep::Pending { field, next_offset }
+            }
+            PreparedLexicalNameOrderStep::Done(Ordering::Equal) => {
+                PreparedLexicalHeaderPairStep::Pending {
+                    field: next_field,
+                    next_offset: 0,
+                }
+            }
+            PreparedLexicalNameOrderStep::Done(order) => {
+                PreparedLexicalHeaderPairStep::Ordering(order)
+            }
+        })
+    };
+    match (left, right) {
+        (
+            SemanticObjectHeader::FunLocal {
+                module: left_module,
+                index: left_index,
+                old_uniq: left_uniq,
+                arity: _,
+                env_count: left_env,
+            },
+            SemanticObjectHeader::FunLocal {
+                module: right_module,
+                index: right_index,
+                old_uniq: right_uniq,
+                arity: _,
+                env_count: right_env,
+            },
+        ) => match field {
+            0 => name(left_module, right_module, 1),
+            _ => Ok(PreparedLexicalHeaderPairStep::Ordering(
+                left_index
+                    .cmp(&right_index)
+                    .then_with(|| left_uniq.cmp(&right_uniq))
+                    .then_with(|| left_env.cmp(&right_env)),
+            )),
+        },
+        (
+            SemanticObjectHeader::FunExternal {
+                module: left_module,
+                function: left_function,
+                arity: left_arity,
+            },
+            SemanticObjectHeader::FunExternal {
+                module: right_module,
+                function: right_function,
+                arity: right_arity,
+            },
+        ) => match field {
+            0 => name(left_module, right_module, 1),
+            1 => name(left_function, right_function, 2),
+            _ => Ok(PreparedLexicalHeaderPairStep::Ordering(
+                left_arity.cmp(&right_arity),
+            )),
+        },
+        (SemanticObjectHeader::FunLocal { .. }, SemanticObjectHeader::FunExternal { .. }) => {
+            Ok(PreparedLexicalHeaderPairStep::Ordering(Ordering::Less))
+        }
+        (SemanticObjectHeader::FunExternal { .. }, SemanticObjectHeader::FunLocal { .. }) => {
+            Ok(PreparedLexicalHeaderPairStep::Ordering(Ordering::Greater))
+        }
+        (
+            SemanticObjectHeader::Tuple { arity: left },
+            SemanticObjectHeader::Tuple { arity: right },
+        ) => Ok(PreparedLexicalHeaderPairStep::Ordering(left.cmp(&right))),
+        (SemanticObjectHeader::Cons, SemanticObjectHeader::Cons) => {
+            Ok(PreparedLexicalHeaderPairStep::Ordering(Ordering::Equal))
+        }
+        (
+            SemanticObjectHeader::NativeRecord {
+                module: left_module,
+                name: left_name,
+                is_exported: left_exported,
+                field_count: left_count,
+            },
+            SemanticObjectHeader::NativeRecord {
+                module: right_module,
+                name: right_name,
+                is_exported: right_exported,
+                field_count: right_count,
+            },
+        ) => match field {
+            0 => name(left_module, right_module, 1),
+            1 => name(left_name, right_name, 2),
+            2 => {
+                let metadata = left_exported
+                    .cmp(&right_exported)
+                    .then_with(|| left_count.cmp(&right_count));
+                if metadata == Ordering::Equal {
+                    Ok(PreparedLexicalHeaderPairStep::Pending {
+                        field: 3,
+                        next_offset: 0,
+                    })
+                } else {
+                    Ok(PreparedLexicalHeaderPairStep::Ordering(metadata))
+                }
+            }
+            field if field < left_count.saturating_add(3) => {
+                let index = field - 3;
+                name(
+                    left_source.native_record_field_name(left_object, index)?,
+                    right_source.native_record_field_name(right_object, index)?,
+                    field
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                )
+            }
+            _ => Ok(PreparedLexicalHeaderPairStep::Ordering(Ordering::Equal)),
+        },
+        (
+            SemanticObjectHeader::Map {
+                pair_count: left, ..
+            },
+            SemanticObjectHeader::Map {
+                pair_count: right, ..
+            },
+        ) => Ok(PreparedLexicalHeaderPairStep::Ordering(left.cmp(&right))),
+        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+    }
+}
+
+fn compare_small_magnitude_to_float(magnitude: u64, float: ExactFiniteFloat) -> Ordering {
+    let bits = float.0;
+    let raw_exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & 0x000f_ffff_ffff_ffff;
+    let significand = if raw_exponent == 0 {
+        fraction
+    } else {
+        fraction | 0x0010_0000_0000_0000
+    };
+    let exponent = if raw_exponent == 0 {
+        -1074
+    } else {
+        raw_exponent - 1075
+    };
+    if exponent < 0 {
+        let right_shift = u32::try_from(-exponent).expect("finite f64 exponent fits u32");
+        if right_shift >= 64 {
+            return if magnitude == 0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let integer = significand >> right_shift;
+        let remainder = significand & ((1_u64 << right_shift) - 1);
+        return magnitude.cmp(&integer).then_with(|| {
+            if remainder == 0 {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            }
+        });
+    }
+    let shift = exponent as u32;
+    if shift >= 64 || significand > (u64::MAX >> shift) {
+        Ordering::Less
+    } else {
+        magnitude.cmp(&(significand << shift))
+    }
+}
+
+fn shifted_significand_shape(float: ExactFiniteFloat) -> Option<(u64, u32, usize)> {
+    let bits = float.0;
+    let raw_exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & 0x000f_ffff_ffff_ffff;
+    let significand = if raw_exponent == 0 {
+        fraction
+    } else {
+        fraction | 0x0010_0000_0000_0000
+    };
+    let exponent = if raw_exponent == 0 {
+        -1074
+    } else {
+        raw_exponent - 1075
+    };
+    let shift = u32::try_from(exponent).ok()?;
+    let low_zeros = usize::try_from(shift / 64).ok()?;
+    let intra = shift % 64;
+    let significant_limbs = usize::from(intra != 0 && significand > (u64::MAX >> intra)) + 1;
+    let limb_count = low_zeros.checked_add(significant_limbs)?;
+    Some((significand, shift, limb_count))
+}
+
+fn shifted_significand_limb(significand: u64, shift: u32, index: usize) -> u64 {
+    let low_zeros = (shift / 64) as usize;
+    let intra = shift % 64;
+    if index < low_zeros {
+        0
+    } else if index == low_zeros {
+        significand << intra
+    } else if index == low_zeros + 1 && intra != 0 {
+        significand >> (64 - intra)
+    } else {
+        0
+    }
+}
+
+fn compare_integer_float_step(
+    small: Option<i64>,
+    big: Option<CanonicalBigInt<'_>>,
+    float: ExactFiniteFloat,
+    offset: u64,
+) -> Result<PreparedLexicalScalarPairStep, PersistentMapRejection> {
+    let float_value = f64::from_bits(float.0);
+    if float_value == 0.0 {
+        let order = match (small, big) {
+            (Some(value), None) => value.cmp(&0),
+            (None, Some(value)) if value.negative() => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+        };
+        return Ok(PreparedLexicalScalarPairStep::Ordering(order));
+    }
+    let integer_negative = small
+        .map(i64::is_negative)
+        .or_else(|| big.map(CanonicalBigInt::negative));
+    let integer_negative =
+        integer_negative.ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+    let float_negative = float.0 >> 63 != 0;
+    if integer_negative != float_negative {
+        return Ok(PreparedLexicalScalarPairStep::Ordering(
+            if integer_negative {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            },
+        ));
+    }
+    let magnitude = if let Some(value) = small {
+        compare_small_magnitude_to_float(value.unsigned_abs(), float)
+    } else {
+        let big = big.ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if let Some((significand, shift, expected_len)) = shifted_significand_shape(float) {
+            let len_order = big.limb_count().cmp(&expected_len);
+            if len_order != Ordering::Equal {
+                len_order
+            } else {
+                let offset =
+                    usize::try_from(offset).map_err(|_| PersistentMapRejection::CounterOverflow)?;
+                if offset >= expected_len {
+                    Ordering::Equal
+                } else {
+                    let index = expected_len - 1 - offset;
+                    let order = big
+                        .limb(index)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                        .cmp(&shifted_significand_limb(significand, shift, index));
+                    if order != Ordering::Equal {
+                        order
+                    } else if offset + 1 < expected_len {
+                        return Ok(PreparedLexicalScalarPairStep::Pending {
+                            next_offset: offset
+                                .checked_add(1)
+                                .and_then(|next| u64::try_from(next).ok())
+                                .ok_or(PersistentMapRejection::CounterOverflow)?,
+                        });
+                    } else {
+                        Ordering::Equal
+                    }
+                }
+            }
+        } else {
+            Ordering::Greater
+        }
+    };
+    Ok(PreparedLexicalScalarPairStep::Ordering(
+        if integer_negative {
+            magnitude.reverse()
+        } else {
+            magnitude
+        },
+    ))
+}
+
+fn resume_lexical_scalar_order(
     left_source: &PreparedLexicalSemanticSource<'_>,
     right_source: &PreparedLexicalSemanticSource<'_>,
     left_locus: PreparedLexicalSemanticValueLocus,
     right_locus: PreparedLexicalSemanticValueLocus,
     offset: u64,
-    equality: PreparedLexicalSemanticEquality,
+    arithmetic: bool,
 ) -> Result<PreparedLexicalScalarPairStep, PersistentMapRejection> {
     let (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) = (
         left_source.value(left_locus)?,
@@ -17742,11 +18089,157 @@ fn resume_lexical_scalar_pair(
     };
     match (left, right) {
         (SemanticScalar::Binary(left), SemanticScalar::Binary(right)) => {
+            let shared = left.bit_len().min(right.bit_len());
+            if offset >= shared {
+                return Ok(PreparedLexicalScalarPairStep::Ordering(
+                    left.bit_len().cmp(&right.bit_len()),
+                ));
+            }
+            let (left_chunk, left_width) = left
+                .chunk_bits(offset)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let (right_chunk, right_width) = right
+                .chunk_bits(offset)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let width = left_width
+                .min(right_width)
+                .min(u8::try_from(shared - offset).unwrap_or(64));
+            let mask = u64::MAX << (64 - u32::from(width));
+            let order = (left_chunk & mask).cmp(&(right_chunk & mask));
+            if order != Ordering::Equal {
+                return Ok(PreparedLexicalScalarPairStep::Ordering(order));
+            }
+            let next_offset = offset
+                .checked_add(u64::from(width))
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            Ok(if next_offset == shared {
+                PreparedLexicalScalarPairStep::Ordering(left.bit_len().cmp(&right.bit_len()))
+            } else {
+                PreparedLexicalScalarPairStep::Pending { next_offset }
+            })
+        }
+        (SemanticScalar::BigInt(left), SemanticScalar::BigInt(right)) => {
+            let sign_order = left.negative().cmp(&right.negative()).reverse();
+            if sign_order != Ordering::Equal {
+                return Ok(PreparedLexicalScalarPairStep::Ordering(sign_order));
+            }
+            let len_order = left.limb_count().cmp(&right.limb_count());
+            if len_order != Ordering::Equal {
+                return Ok(PreparedLexicalScalarPairStep::Ordering(
+                    if left.negative() {
+                        len_order.reverse()
+                    } else {
+                        len_order
+                    },
+                ));
+            }
+            let offset =
+                usize::try_from(offset).map_err(|_| PersistentMapRejection::CounterOverflow)?;
+            if offset >= left.limb_count() {
+                return Ok(PreparedLexicalScalarPairStep::Ordering(Ordering::Equal));
+            }
+            let index = left.limb_count() - 1 - offset;
+            let order = left
+                .limb(index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                .cmp(
+                    &right
+                        .limb(index)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+                );
+            if order != Ordering::Equal {
+                return Ok(PreparedLexicalScalarPairStep::Ordering(
+                    if left.negative() {
+                        order.reverse()
+                    } else {
+                        order
+                    },
+                ));
+            }
+            Ok(if offset + 1 == left.limb_count() {
+                PreparedLexicalScalarPairStep::Ordering(Ordering::Equal)
+            } else {
+                PreparedLexicalScalarPairStep::Pending {
+                    next_offset: u64::try_from(offset + 1)
+                        .map_err(|_| PersistentMapRejection::CounterOverflow)?,
+                }
+            })
+        }
+        (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => {
+            Ok(match resume_lexical_name_order(left, right, offset)? {
+                PreparedLexicalNameOrderStep::Pending { next_offset } => {
+                    PreparedLexicalScalarPairStep::Pending { next_offset }
+                }
+                PreparedLexicalNameOrderStep::Done(order) => {
+                    PreparedLexicalScalarPairStep::Ordering(order)
+                }
+            })
+        }
+        (SemanticScalar::Small(left), SemanticScalar::Float(right)) if arithmetic => {
+            compare_integer_float_step(Some(left.value()), None, right, offset)
+        }
+        (SemanticScalar::BigInt(left), SemanticScalar::Float(right)) if arithmetic => {
+            compare_integer_float_step(None, Some(left), right, offset)
+        }
+        (SemanticScalar::Float(left), SemanticScalar::Small(right)) if arithmetic => Ok(
+            match compare_integer_float_step(Some(right.value()), None, left, offset)? {
+                PreparedLexicalScalarPairStep::Pending { next_offset } => {
+                    PreparedLexicalScalarPairStep::Pending { next_offset }
+                }
+                PreparedLexicalScalarPairStep::Ordering(order) => {
+                    PreparedLexicalScalarPairStep::Ordering(order.reverse())
+                }
+                PreparedLexicalScalarPairStep::Equality(_) => unreachable!(),
+            },
+        ),
+        (SemanticScalar::Float(left), SemanticScalar::BigInt(right)) if arithmetic => Ok(
+            match compare_integer_float_step(None, Some(right), left, offset)? {
+                PreparedLexicalScalarPairStep::Pending { next_offset } => {
+                    PreparedLexicalScalarPairStep::Pending { next_offset }
+                }
+                PreparedLexicalScalarPairStep::Ordering(order) => {
+                    PreparedLexicalScalarPairStep::Ordering(order.reverse())
+                }
+                PreparedLexicalScalarPairStep::Equality(_) => unreachable!(),
+            },
+        ),
+        (SemanticScalar::Float(left), SemanticScalar::Float(right)) if arithmetic => {
+            Ok(PreparedLexicalScalarPairStep::Ordering(
+                f64::from_bits(left.0)
+                    .partial_cmp(&f64::from_bits(right.0))
+                    .expect("selected finite floats have a total arithmetic order"),
+            ))
+        }
+        (left, right) => Ok(PreparedLexicalScalarPairStep::Ordering(compare_scalars(
+            &left, &right,
+        ))),
+    }
+}
+
+fn resume_lexical_scalar_pair(
+    left_source: &PreparedLexicalSemanticSource<'_>,
+    right_source: &PreparedLexicalSemanticSource<'_>,
+    left_locus: PreparedLexicalSemanticValueLocus,
+    right_locus: PreparedLexicalSemanticValueLocus,
+    offset: u64,
+    relation: PreparedLexicalSemanticRelation,
+) -> Result<PreparedLexicalScalarPairStep, PersistentMapRejection> {
+    let equality = relation
+        .equality()
+        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+    let (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) = (
+        left_source.value(left_locus)?,
+        right_source.value(right_locus)?,
+    ) else {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    };
+    match (left, right) {
+        (SemanticScalar::Binary(left), SemanticScalar::Binary(right)) => {
             if left.bit_len() != right.bit_len() {
-                return Ok(PreparedLexicalScalarPairStep::Done(false));
+                return Ok(PreparedLexicalScalarPairStep::Equality(false));
             }
             if offset >= left.bit_len() {
-                return Ok(PreparedLexicalScalarPairStep::Done(true));
+                return Ok(PreparedLexicalScalarPairStep::Equality(true));
             }
             let (left_chunk, left_width) = left
                 .chunk_bits(offset)
@@ -17755,7 +18248,7 @@ fn resume_lexical_scalar_pair(
                 .chunk_bits(offset)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
             if left_width != right_width || left_chunk != right_chunk {
-                return Ok(PreparedLexicalScalarPairStep::Done(false));
+                return Ok(PreparedLexicalScalarPairStep::Equality(false));
             }
             Ok(
                 if offset
@@ -17763,7 +18256,7 @@ fn resume_lexical_scalar_pair(
                     .ok_or(PersistentMapRejection::CounterOverflow)?
                     >= left.bit_len()
                 {
-                    PreparedLexicalScalarPairStep::Done(true)
+                    PreparedLexicalScalarPairStep::Equality(true)
                 } else {
                     PreparedLexicalScalarPairStep::Pending {
                         next_offset: offset
@@ -17775,18 +18268,18 @@ fn resume_lexical_scalar_pair(
         }
         (SemanticScalar::BigInt(left), SemanticScalar::BigInt(right)) => {
             if left.negative() != right.negative() || left.limb_count() != right.limb_count() {
-                return Ok(PreparedLexicalScalarPairStep::Done(false));
+                return Ok(PreparedLexicalScalarPairStep::Equality(false));
             }
             let index =
                 usize::try_from(offset).map_err(|_| PersistentMapRejection::CounterOverflow)?;
             if index >= left.limb_count() {
-                return Ok(PreparedLexicalScalarPairStep::Done(true));
+                return Ok(PreparedLexicalScalarPairStep::Equality(true));
             }
             if left.limb(index) != right.limb(index) {
-                return Ok(PreparedLexicalScalarPairStep::Done(false));
+                return Ok(PreparedLexicalScalarPairStep::Equality(false));
             }
             Ok(if index + 1 == left.limb_count() {
-                PreparedLexicalScalarPairStep::Done(true)
+                PreparedLexicalScalarPairStep::Equality(true)
             } else {
                 PreparedLexicalScalarPairStep::Pending {
                     next_offset: offset
@@ -17801,14 +18294,12 @@ fn resume_lexical_scalar_pair(
                     PreparedLexicalScalarPairStep::Pending { next_offset }
                 }
                 PreparedLexicalNamePairStep::Done(equal) => {
-                    PreparedLexicalScalarPairStep::Done(equal)
+                    PreparedLexicalScalarPairStep::Equality(equal)
                 }
             })
         }
-        (left, right) => Ok(PreparedLexicalScalarPairStep::Done(scalar_equal_with(
-            &left,
-            &right,
-            equality.relation(),
+        (left, right) => Ok(PreparedLexicalScalarPairStep::Equality(scalar_equal_with(
+            &left, &right, equality,
         ))),
     }
 }
@@ -17837,9 +18328,9 @@ fn install_no_growth_lexical_pair_object(
     right: PreparedLexicalSemanticObjectLocus,
     arity: usize,
     exact_prefix: usize,
-    equality: PreparedLexicalSemanticEquality,
+    relation: PreparedLexicalSemanticRelation,
 ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
-    match workspace.pair_seen.get(&(left, right, equality)).copied() {
+    match workspace.pair_seen.get(&(left, right, relation)).copied() {
         Some(PreparedLexicalSemanticPairVisit::Active) => {
             return Err(PreparedLexicalSemanticWorkspaceRejection::CyclicSemanticSource);
         }
@@ -17860,14 +18351,14 @@ fn install_no_growth_lexical_pair_object(
                 return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
             }
             workspace.pair_seen.insert(
-                (left, right, equality),
+                (left, right, relation),
                 PreparedLexicalSemanticPairVisit::Active,
             );
             workspace.pair_tasks.pop();
             workspace
                 .pair_tasks
                 .push(PreparedLexicalSemanticPairTask::Finish(
-                    left, right, equality,
+                    left, right, relation,
                 ));
             if arity != 0 {
                 workspace
@@ -17875,9 +18366,10 @@ fn install_no_growth_lexical_pair_object(
                     .push(PreparedLexicalSemanticPairTask::Expand {
                         left,
                         right,
-                        next_child: arity,
+                        next_child: if relation.orders() { 0 } else { arity },
+                        arity,
                         exact_prefix,
-                        equality,
+                        relation,
                     });
             }
         }
@@ -17955,13 +18447,17 @@ impl RegionSetOwner {
         if work_budget == 0 {
             return Err(PreparedLexicalSemanticWorkspaceRejection::EmptyWorkBudget);
         }
-        let equality = match purpose {
-            PreparedLexicalSemanticPurpose::ExactEquality => PreparedLexicalSemanticEquality::Exact,
+        let relation = match purpose {
+            PreparedLexicalSemanticPurpose::ExactEquality => {
+                PreparedLexicalSemanticRelation::ExactEquality
+            }
             PreparedLexicalSemanticPurpose::EquivalentEquality => {
-                PreparedLexicalSemanticEquality::Equivalent
+                PreparedLexicalSemanticRelation::EquivalentEquality
+            }
+            PreparedLexicalSemanticPurpose::ArithmeticOrder => {
+                PreparedLexicalSemanticRelation::ArithmeticOrder
             }
             PreparedLexicalSemanticPurpose::TotalOrder
-            | PreparedLexicalSemanticPurpose::ArithmeticOrder
             | PreparedLexicalSemanticPurpose::ExactHash => {
                 workspace.clear();
                 return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
@@ -18005,7 +18501,7 @@ impl RegionSetOwner {
                 .push(PreparedLexicalSemanticPairTask::Values {
                     left: PreparedLexicalSemanticValueLocus::Root,
                     right: PreparedLexicalSemanticValueLocus::Root,
-                    equality,
+                    relation,
                 });
         }
         let left_source = self
@@ -18022,17 +18518,28 @@ impl RegionSetOwner {
                     left,
                     right,
                     offset,
-                    equality,
+                    relation,
                 }) => {
                     *failure_work_charged = work_charged + 1;
-                    let step = resume_lexical_scalar_pair(
-                        &left_source,
-                        &right_source,
-                        left,
-                        right,
-                        offset,
-                        equality,
-                    )
+                    let step = if relation.orders() {
+                        resume_lexical_scalar_order(
+                            &left_source,
+                            &right_source,
+                            left,
+                            right,
+                            offset,
+                            relation == PreparedLexicalSemanticRelation::ArithmeticOrder,
+                        )
+                    } else {
+                        resume_lexical_scalar_pair(
+                            &left_source,
+                            &right_source,
+                            left,
+                            right,
+                            offset,
+                            relation,
+                        )
+                    }
                     .map_err(map_lexical_semantic_rejection)?;
                     work_charged += 1;
                     *failure_work_charged = work_charged;
@@ -18043,19 +18550,27 @@ impl RegionSetOwner {
                                     left,
                                     right,
                                     offset: next_offset,
-                                    equality,
+                                    relation,
                                 });
                             continue;
                         }
-                        PreparedLexicalScalarPairStep::Done(true) => {
+                        PreparedLexicalScalarPairStep::Equality(true)
+                        | PreparedLexicalScalarPairStep::Ordering(Ordering::Equal) => {
                             workspace.scalar_cursor = None;
                             workspace.pair_tasks.pop();
                         }
-                        PreparedLexicalScalarPairStep::Done(false) => {
+                        PreparedLexicalScalarPairStep::Equality(false) => {
                             workspace.clear();
                             return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                                 work_charged,
                                 result: PreparedLexicalSemanticResult::Equality(false),
+                            });
+                        }
+                        PreparedLexicalScalarPairStep::Ordering(order) => {
+                            workspace.clear();
+                            return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                                work_charged,
+                                result: PreparedLexicalSemanticResult::Ordering(order),
                             });
                         }
                     }
@@ -18065,17 +18580,28 @@ impl RegionSetOwner {
                     right,
                     field,
                     offset,
-                    equality,
+                    relation,
                 }) => {
                     *failure_work_charged = work_charged + 1;
-                    let step = resume_exact_header_pair(
-                        &left_source,
-                        &right_source,
-                        left,
-                        right,
-                        field,
-                        offset,
-                    )
+                    let step = if relation.orders() {
+                        resume_ordered_header_pair(
+                            &left_source,
+                            &right_source,
+                            left,
+                            right,
+                            field,
+                            offset,
+                        )
+                    } else {
+                        resume_exact_header_pair(
+                            &left_source,
+                            &right_source,
+                            left,
+                            right,
+                            field,
+                            offset,
+                        )
+                    }
                     .map_err(map_lexical_semantic_rejection)?;
                     work_charged += 1;
                     *failure_work_charged = work_charged;
@@ -18087,18 +18613,28 @@ impl RegionSetOwner {
                                     right,
                                     field,
                                     offset: next_offset,
-                                    equality,
+                                    relation,
                                 });
                             continue;
                         }
-                        PreparedLexicalHeaderPairStep::Done(false) => {
+                        PreparedLexicalHeaderPairStep::Equality(false) => {
                             workspace.clear();
                             return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                                 work_charged,
                                 result: PreparedLexicalSemanticResult::Equality(false),
                             });
                         }
-                        PreparedLexicalHeaderPairStep::Done(true) => {
+                        PreparedLexicalHeaderPairStep::Ordering(
+                            order @ (Ordering::Less | Ordering::Greater),
+                        ) => {
+                            workspace.clear();
+                            return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                                work_charged,
+                                result: PreparedLexicalSemanticResult::Ordering(order),
+                            });
+                        }
+                        PreparedLexicalHeaderPairStep::Equality(true)
+                        | PreparedLexicalHeaderPairStep::Ordering(Ordering::Equal) => {
                             workspace.scalar_cursor = None;
                             let left_header = left_source
                                 .object_header(left)
@@ -18123,7 +18659,7 @@ impl RegionSetOwner {
                                         SemanticObjectHeader::Map { pair_count, .. } => pair_count,
                                         _ => 0,
                                     },
-                                    equality,
+                                    relation,
                                 };
                             continue;
                         }
@@ -18141,15 +18677,19 @@ impl RegionSetOwner {
                         workspace.clear();
                         return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                             work_charged,
-                            result: PreparedLexicalSemanticResult::Equality(true),
+                            result: if relation.orders() {
+                                PreparedLexicalSemanticResult::Ordering(Ordering::Equal)
+                            } else {
+                                PreparedLexicalSemanticResult::Equality(true)
+                            },
                         });
                     };
                     *failure_work_charged = work_charged + 1;
                     match task {
-                        PreparedLexicalSemanticPairTask::Finish(left, right, equality) => {
+                        PreparedLexicalSemanticPairTask::Finish(left, right, relation) => {
                             workspace.pair_tasks.pop();
                             workspace.pair_seen.insert(
-                                (left, right, equality),
+                                (left, right, relation),
                                 PreparedLexicalSemanticPairVisit::Done,
                             );
                             work_charged += 1;
@@ -18160,9 +18700,9 @@ impl RegionSetOwner {
                             right,
                             arity,
                             exact_prefix,
-                            equality,
+                            relation,
                         } => {
-                            if workspace.pair_seen.get(&(left, right, equality)).is_none() {
+                            if workspace.pair_seen.get(&(left, right, relation)).is_none() {
                                 let required_tasks = workspace
                                     .pair_tasks
                                     .len()
@@ -18192,7 +18732,7 @@ impl RegionSetOwner {
                                 right,
                                 arity,
                                 exact_prefix,
-                                equality,
+                                relation,
                             ) {
                                 workspace.clear();
                                 return Err(rejection);
@@ -18204,10 +18744,16 @@ impl RegionSetOwner {
                             left,
                             right,
                             next_child,
+                            arity,
                             exact_prefix,
-                            equality,
+                            relation,
                         } => {
-                            if next_child == 0 {
+                            let complete = if relation.orders() {
+                                next_child == arity
+                            } else {
+                                next_child == 0
+                            };
+                            if complete {
                                 workspace.pair_tasks.pop();
                             } else {
                                 let required =
@@ -18225,7 +18771,18 @@ impl RegionSetOwner {
                                         },
                                     );
                                 }
-                                let index = next_child - 1;
+                                let index = if relation.orders() {
+                                    next_child
+                                } else {
+                                    next_child - 1
+                                };
+                                let following = if relation.orders() {
+                                    next_child.checked_add(1).ok_or(
+                                        PreparedLexicalSemanticWorkspaceRejection::Capacity,
+                                    )?
+                                } else {
+                                    index
+                                };
                                 *workspace
                                     .pair_tasks
                                     .last_mut()
@@ -18233,14 +18790,15 @@ impl RegionSetOwner {
                                     PreparedLexicalSemanticPairTask::Expand {
                                         left,
                                         right,
-                                        next_child: index,
+                                        next_child: following,
+                                        arity,
                                         exact_prefix,
-                                        equality,
+                                        relation,
                                     };
-                                let child_equality = if index < exact_prefix {
-                                    PreparedLexicalSemanticEquality::Exact
+                                let child_relation = if index < exact_prefix {
+                                    relation.exact_child()
                                 } else {
-                                    equality
+                                    relation
                                 };
                                 workspace.pair_tasks.push(
                                     PreparedLexicalSemanticPairTask::Values {
@@ -18252,7 +18810,7 @@ impl RegionSetOwner {
                                             object: right,
                                             index,
                                         },
-                                        equality: child_equality,
+                                        relation: child_relation,
                                     },
                                 );
                             }
@@ -18262,42 +18820,93 @@ impl RegionSetOwner {
                         PreparedLexicalSemanticPairTask::Values {
                             left: left_locus,
                             right: right_locus,
-                            equality,
+                            relation,
                         } => {
-                            match (
-                                left_source
-                                    .value(left_locus)
-                                    .map_err(map_lexical_semantic_rejection)?,
-                                right_source
-                                    .value(right_locus)
-                                    .map_err(map_lexical_semantic_rejection)?,
-                            ) {
+                            let left_value = left_source
+                                .value(left_locus)
+                                .map_err(map_lexical_semantic_rejection)?;
+                            let right_value = right_source
+                                .value(right_locus)
+                                .map_err(map_lexical_semantic_rejection)?;
+                            if relation.orders() {
+                                let arithmetic =
+                                    relation == PreparedLexicalSemanticRelation::ArithmeticOrder;
+                                let left_rank = match left_value {
+                                    SemanticValue::Scalar(ref scalar)
+                                        if arithmetic
+                                            && matches!(
+                                                scalar,
+                                                SemanticScalar::Small(_)
+                                                    | SemanticScalar::BigInt(_)
+                                                    | SemanticScalar::Float(_)
+                                            ) =>
+                                    {
+                                        0
+                                    }
+                                    SemanticValue::Scalar(ref scalar) => scalar_rank(scalar),
+                                    SemanticValue::Object(object) => left_source
+                                        .object_header(object)
+                                        .map_err(map_lexical_semantic_rejection)?
+                                        .rank(),
+                                };
+                                let right_rank = match right_value {
+                                    SemanticValue::Scalar(ref scalar)
+                                        if arithmetic
+                                            && matches!(
+                                                scalar,
+                                                SemanticScalar::Small(_)
+                                                    | SemanticScalar::BigInt(_)
+                                                    | SemanticScalar::Float(_)
+                                            ) =>
+                                    {
+                                        0
+                                    }
+                                    SemanticValue::Scalar(ref scalar) => scalar_rank(scalar),
+                                    SemanticValue::Object(object) => right_source
+                                        .object_header(object)
+                                        .map_err(map_lexical_semantic_rejection)?
+                                        .rank(),
+                                };
+                                let rank = left_rank.cmp(&right_rank);
+                                if rank != Ordering::Equal {
+                                    workspace.clear();
+                                    return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                                        work_charged: work_charged + 1,
+                                        result: PreparedLexicalSemanticResult::Ordering(rank),
+                                    });
+                                }
+                            }
+                            match (left_value, right_value) {
                                 (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) => {
-                                    let chunked = matches!(
-                                        left,
-                                        SemanticScalar::Binary(_)
-                                            | SemanticScalar::BigInt(_)
-                                            | SemanticScalar::Atom(_)
-                                    ) && matches!(
-                                        right,
-                                        SemanticScalar::Binary(_)
-                                            | SemanticScalar::BigInt(_)
-                                            | SemanticScalar::Atom(_)
-                                    );
+                                    let chunked = relation.orders()
+                                        || matches!(
+                                            left,
+                                            SemanticScalar::Binary(_)
+                                                | SemanticScalar::BigInt(_)
+                                                | SemanticScalar::Atom(_)
+                                        ) && matches!(
+                                            right,
+                                            SemanticScalar::Binary(_)
+                                                | SemanticScalar::BigInt(_)
+                                                | SemanticScalar::Atom(_)
+                                        );
                                     if chunked {
                                         workspace.scalar_cursor =
                                             Some(PreparedLexicalSemanticScalarCursor::Pair {
                                                 left: left_locus,
                                                 right: right_locus,
                                                 offset: 0,
-                                                equality,
+                                                relation,
                                             });
                                         continue;
                                     }
                                     workspace.pair_tasks.pop();
                                     work_charged += 1;
                                     *failure_work_charged = work_charged;
-                                    if !scalar_equal_with(&left, &right, equality.relation()) {
+                                    let equality = relation.equality().ok_or(
+                                        PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                                    )?;
+                                    if !scalar_equal_with(&left, &right, equality) {
                                         workspace.clear();
                                         return Ok(
                                             PreparedLexicalSemanticWorkspaceProgress::Ready {
@@ -18316,9 +18925,15 @@ impl RegionSetOwner {
                                             right,
                                             field: 0,
                                             offset: 0,
-                                            equality,
+                                            relation,
                                         });
                                     continue;
+                                }
+                                _ if relation.orders() => {
+                                    workspace.clear();
+                                    return Err(
+                                        PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed,
+                                    );
                                 }
                                 _ => {
                                     workspace.clear();
@@ -18337,7 +18952,11 @@ impl RegionSetOwner {
                 workspace.clear();
                 return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                     work_charged,
-                    result: PreparedLexicalSemanticResult::Equality(true),
+                    result: if relation.orders() {
+                        PreparedLexicalSemanticResult::Ordering(Ordering::Equal)
+                    } else {
+                        PreparedLexicalSemanticResult::Equality(true)
+                    },
                 });
             }
         }
@@ -48797,5 +49416,220 @@ mod tests {
         assert!(finish(&owner, resident, &equal_value));
         assert!(!finish(&owner, resident, &unlike_key));
         owner.close();
+    }
+
+    #[test]
+    fn operand_local_arithmetic_order_is_bounded_and_keeps_map_keys_exact() {
+        fn activate(
+            domain: &Domain,
+            literal: &EtfTerm,
+            generation: u64,
+        ) -> crate::ActivatedModuleLiteralCohort {
+            domain
+                .lease
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(literal)],
+                    crate::ModuleLiteralActivationIdentity::new(
+                        NonZeroU64::new(1).unwrap(),
+                        NonZeroU64::new(generation).unwrap(),
+                    ),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap()
+        }
+
+        fn finish(
+            owner: &RegionSetOwner,
+            resident: ExecutionWord,
+            cohort: &crate::ActivatedModuleLiteralCohort,
+        ) -> std::cmp::Ordering {
+            let mut workspace = PreparedLexicalSemanticWorkspace::new();
+            workspace.try_reserve_pair_capacity(8, 4).unwrap();
+            loop {
+                match resume_activated_equality(
+                    owner,
+                    &mut workspace,
+                    resident,
+                    cohort,
+                    PreparedLexicalSemanticPurpose::ArithmeticOrder,
+                    1,
+                )
+                .unwrap()
+                {
+                    PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged } => {
+                        assert_eq!(work_charged, 1);
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                        work_charged, ..
+                    } => {
+                        assert!(work_charged <= 1);
+                        workspace.try_reserve_pending_pair_capacity().unwrap();
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::Ready {
+                        result: PreparedLexicalSemanticResult::Ordering(order),
+                        ..
+                    } => return order,
+                    PreparedLexicalSemanticWorkspaceProgress::Ready { result, .. } => {
+                        panic!("arithmetic ordering returned {result:?}")
+                    }
+                }
+            }
+        }
+
+        let domain = Domain::new();
+        let empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let one_float = activate(
+            &domain,
+            &EtfTerm::Float(erly_etf::EtfFloat::try_from(1.0).unwrap()),
+            1,
+        );
+        let one_and_half = activate(
+            &domain,
+            &EtfTerm::Float(erly_etf::EtfFloat::try_from(1.5).unwrap()),
+            2,
+        );
+        assert_eq!(
+            finish(&empty, ExecutionWord::small(1).unwrap(), &one_float),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            finish(&empty, ExecutionWord::small(2).unwrap(), &one_and_half),
+            std::cmp::Ordering::Greater
+        );
+        let two_pow_53 = activate(
+            &domain,
+            &EtfTerm::Float(erly_etf::EtfFloat::try_from(9_007_199_254_740_992.0).unwrap()),
+            8,
+        );
+        assert_eq!(
+            finish(
+                &empty,
+                ExecutionWord::small(9_007_199_254_740_993).unwrap(),
+                &two_pow_53,
+            ),
+            std::cmp::Ordering::Greater
+        );
+        let negative_one_and_half = activate(
+            &domain,
+            &EtfTerm::Float(erly_etf::EtfFloat::try_from(-1.5).unwrap()),
+            7,
+        );
+        assert_eq!(
+            finish(
+                &empty,
+                ExecutionWord::small(-1).unwrap(),
+                &negative_one_and_half,
+            ),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            finish(
+                &empty,
+                ExecutionWord::small(-2).unwrap(),
+                &negative_one_and_half,
+            ),
+            std::cmp::Ordering::Less
+        );
+        empty.close();
+
+        let resident_big = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(big_int(ResidentBigIntSign::Positive, &[128, 1]))]
+                    .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let resident_big_word = ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap();
+        let two_pow_64 = activate(
+            &domain,
+            &EtfTerm::Float(erly_etf::EtfFloat::try_from(18_446_744_073_709_551_616.0).unwrap()),
+            3,
+        );
+        assert_eq!(
+            finish(&resident_big, resident_big_word, &two_pow_64),
+            std::cmp::Ordering::Greater
+        );
+        resident_big.close();
+
+        let resident_float = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(float(18_446_744_073_709_551_616.0))]
+                    .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let bigger_integer = activate(
+            &domain,
+            &EtfTerm::BigInt(erly_etf::BigInt {
+                sign: erly_etf::Sign::Positive,
+                digits: vec![128, 0, 0, 0, 0, 0, 0, 0, 1],
+            }),
+            4,
+        );
+        assert_eq!(
+            finish(&resident_float, resident_big_word, &bigger_integer),
+            std::cmp::Ordering::Less
+        );
+        resident_float.close();
+
+        let resident_map = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
+                    ResidentFlatMapDescriptor::new(
+                        1,
+                        FlatMapPhysicalOrder::CanonicalAtBuild,
+                        vec![
+                            ExecutionWord::small(1).unwrap(),
+                            ExecutionWord::small(1).unwrap(),
+                        ]
+                        .into_boxed_slice(),
+                    )
+                    .unwrap(),
+                ))]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let resident_map_word = ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap();
+        let equal_value = activate(
+            &domain,
+            &EtfTerm::Map(vec![(
+                EtfTerm::SmallInteger(1),
+                EtfTerm::Float(erly_etf::EtfFloat::try_from(1.0).unwrap()),
+            )]),
+            5,
+        );
+        let unlike_key = activate(
+            &domain,
+            &EtfTerm::Map(vec![(
+                EtfTerm::Float(erly_etf::EtfFloat::try_from(1.0).unwrap()),
+                EtfTerm::SmallInteger(1),
+            )]),
+            6,
+        );
+        assert_eq!(
+            finish(&resident_map, resident_map_word, &equal_value),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            finish(&resident_map, resident_map_word, &unlike_key),
+            std::cmp::Ordering::Less
+        );
+        resident_map.close();
     }
 }

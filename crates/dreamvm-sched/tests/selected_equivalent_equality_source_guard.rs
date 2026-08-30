@@ -1,4 +1,4 @@
-//! Source guard for selected BEAM equivalent equality.
+//! Source guard for selected BEAM equality and arithmetic ordering.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -91,9 +91,46 @@ fn selected_guards_use_one_bounded_equivalent_equality_request() {
 }
 
 #[test]
+fn selected_order_guards_use_one_bounded_arithmetic_order_request() {
+    let interp = read(workspace_root().join("crates/dreamvm-interp/src/lib.rs"));
+    for marker in [
+        "fn op_is_ge_local(",
+        "fn op_is_lt_local(",
+        "fn op_is_ge(",
+        "fn op_is_lt(",
+    ] {
+        let operation = rust_item(&interp, marker);
+        let selected = selected_arm(operation, marker);
+        assert_eq!(
+            selected.matches(".selected_arithmetic_order(").count(),
+            1,
+            "selected {marker} must route through one arithmetic request"
+        );
+        for forbidden in [
+            "dispatch::guards",
+            "eval_operand",
+            "peek_operand",
+            "cmp_arith",
+            "PeekedOperand",
+            "TermBuilder",
+        ] {
+            assert!(
+                !selected.contains(forbidden),
+                "selected {marker} retains forbidden authority: {forbidden}",
+            );
+        }
+    }
+
+    let order = rust_item(&interp, "fn selected_arithmetic_order(");
+    assert!(order.contains("PreparedLexicalSemanticPurpose::ArithmeticOrder"));
+    assert!(order.contains("PreparedLexicalSemanticResult::Ordering(order)"));
+    assert!(!order.contains("TermBuilder"));
+}
+
+#[test]
 fn interpreter_reserves_before_one_lexical_read_and_charges_every_outcome() {
     let interp = read(workspace_root().join("crates/dreamvm-interp/src/lib.rs"));
-    let operation = rust_item(&interp, "fn selected_equality(");
+    let operation = rust_item(&interp, "fn selected_semantic_pair(");
     let barrier = position(operation, ".begin_instruction_barrier(ip, purpose)");
     let reserve = position(operation, ".try_reserve_pair_capacity(1, 0)");
     let read_gate = position(operation, "if *context.read_used_this_lease");
@@ -136,16 +173,29 @@ fn lexical_pair_engine_keeps_map_keys_exact_and_value_relation_in_retry_state() 
     let operation = rust_item(&storage, "fn start_or_resume_lexical_semantic_pair_inner(");
     assert!(operation.contains("PreparedLexicalSemanticPurpose::ExactEquality"));
     assert!(operation.contains("PreparedLexicalSemanticPurpose::EquivalentEquality"));
-    assert!(operation.contains("PreparedLexicalSemanticEquality::Equivalent"));
+    assert!(operation.contains("PreparedLexicalSemanticPurpose::ArithmeticOrder"));
+    assert!(operation.contains("PreparedLexicalSemanticRelation::EquivalentEquality"));
+    assert!(operation.contains("PreparedLexicalSemanticRelation::ArithmeticOrder"));
     assert!(operation.contains("SemanticObjectHeader::Map { pair_count, .. } => pair_count"));
-    assert!(operation.contains("let child_equality = if index < exact_prefix"));
-    assert!(operation.contains("PreparedLexicalSemanticEquality::Exact"));
-    assert!(operation.contains("equality.relation()"));
+    assert!(operation.contains("let child_relation = if index < exact_prefix"));
+    assert!(operation.contains("relation.exact_child()"));
+    assert!(operation.contains("resume_lexical_scalar_order("));
 
     let workspace = rust_item(&storage, "pub struct PreparedLexicalSemanticWorkspace");
-    assert!(workspace.contains("PreparedLexicalSemanticEquality"));
+    assert!(workspace.contains("PreparedLexicalSemanticRelation"));
     assert!(!workspace.contains("ExecutionWord"));
     assert!(!workspace.contains("TermBuilder"));
+}
+
+#[test]
+fn selected_ordering_cfg_closes_the_raw_term_comparison_lane() {
+    let interp = read(workspace_root().join("crates/dreamvm-interp/src/lib.rs"));
+    let dispatch = read(workspace_root().join("crates/dreamvm-interp/src/dispatch/mod.rs"));
+    let cfg = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
+    assert!(dispatch.contains(&format!("{cfg}\npub(crate) mod guards;")));
+    assert!(interp.contains(&format!("{cfg}\nenum PeekedOperand<'a>")));
+    assert!(interp.contains(&format!("{cfg}\nfn peek_operand<'a, P: SchedulingPolicy")));
+    assert!(interp.contains(&format!("{cfg}\nfn unwritten_x_nil()")));
 }
 
 #[test]
@@ -168,5 +218,7 @@ fn real_compare_fixture_covers_numeric_values_and_exact_map_keys() {
     assert!(oracle.contains("Term::int(1)"));
     assert!(oracle.contains("Term::float(1.0)"));
     assert!(oracle.contains("Term::map_from_pairs"));
+    assert!(oracle.contains("(\"ge\", vec![Term::int(1), Term::float(1.0)], true)"));
+    assert!(oracle.contains("(\"lt\", vec![Term::int(1), Term::float(1.5)], true)"));
     assert!(oracle.contains("run_pinned_otp"));
 }

@@ -1,4 +1,4 @@
-//! Real-BEAM differential for selected `==` and `/=` guards.
+//! Real-BEAM differential for selected equality and arithmetic-order guards.
 
 use std::process::Command;
 use std::sync::Arc;
@@ -57,6 +57,41 @@ fn cases() -> Vec<(&'static str, Vec<Term>, bool)> {
         ),
         (
             "eq",
+            vec![
+                Term::map_from_pairs(vec![(atom_a(), Term::int(1))]),
+                Term::map_from_pairs(vec![(atom_a(), Term::float(1.0))]),
+            ],
+            true,
+        ),
+        ("ge", vec![Term::int(1), Term::float(1.0)], true),
+        ("lt", vec![Term::int(1), Term::float(1.5)], true),
+        (
+            "ge",
+            vec![
+                Term::int(9_007_199_254_740_993),
+                Term::float(9_007_199_254_740_992.0),
+            ],
+            true,
+        ),
+        ("lt", vec![Term::int(-2), Term::float(-1.5)], true),
+        (
+            "lt",
+            vec![
+                Term::tuple2(Term::int(1), Term::cons(Term::int(1), Term::nil())),
+                Term::tuple2(Term::float(1.0), Term::cons(Term::int(2), Term::nil())),
+            ],
+            true,
+        ),
+        (
+            "lt",
+            vec![
+                Term::map_from_pairs(vec![(Term::int(1), Term::int(1))]),
+                Term::map_from_pairs(vec![(Term::float(1.0), Term::int(1))]),
+            ],
+            true,
+        ),
+        (
+            "ge",
             vec![
                 Term::map_from_pairs(vec![(atom_a(), Term::int(1))]),
                 Term::map_from_pairs(vec![(atom_a(), Term::float(1.0))]),
@@ -182,11 +217,17 @@ fn run_pinned_otp() -> Option<String> {
     let fixture_stem = fixture.with_extension("");
     let eval = format!(
         "{{module,compare}} = code:load_abs(\"{}\"), \
-         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
+         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
          [compare:eq(1,1.0), compare:neq(1,1.0), compare:exact_eq(1,1.0), \
           compare:eq({{1,[1]}},{{1.0,[1.0]}}), \
           compare:eq(#{{1=>1}},#{{1.0=>1.0}}), \
-          compare:eq(#{{a=>1}},#{{a=>1.0}})]), halt().",
+          compare:eq(#{{a=>1}},#{{a=>1.0}}), \
+          compare:ge(1,1.0), compare:lt(1,1.5), \
+          compare:ge(9007199254740993,9007199254740992.0), \
+          compare:lt(-2,-1.5), \
+          compare:lt({{1,[1]}},{{1.0,[2]}}), \
+          compare:lt(#{{1=>1}},#{{1.0=>1}}), \
+          compare:ge(#{{a=>1}},#{{a=>1.0}})]), halt().",
         fixture_stem.display(),
     );
     let output = Command::new(erl)
@@ -208,5 +249,8 @@ fn compare_cases_match_pinned_otp() {
         eprintln!("pinned OTP unavailable; compare oracle excluded precisely");
         return;
     };
-    assert_eq!(output, "true\nfalse\nfalse\ntrue\nfalse\ntrue\n");
+    assert_eq!(
+        output,
+        "true\nfalse\nfalse\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"
+    );
 }

@@ -19,6 +19,7 @@
 
 pub(crate) mod binary;
 pub(crate) mod data;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) mod guards;
 pub(crate) mod maps;
 pub(crate) mod runtime_atom;

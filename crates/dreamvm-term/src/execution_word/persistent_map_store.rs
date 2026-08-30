@@ -5073,7 +5073,7 @@ fn compare_bigints(left: CanonicalBigInt<'_>, right: CanonicalBigInt<'_>) -> Ord
     }
 }
 
-fn scalar_rank(value: &SemanticScalar<'_>) -> u8 {
+pub(in crate::execution_word) fn scalar_rank(value: &SemanticScalar<'_>) -> u8 {
     match value {
         SemanticScalar::Small(_) | SemanticScalar::BigInt(_) => 0,
         SemanticScalar::Float(_) => 1,
@@ -5087,7 +5087,10 @@ fn scalar_rank(value: &SemanticScalar<'_>) -> u8 {
     }
 }
 
-fn compare_scalars(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> Ordering {
+pub(in crate::execution_word) fn compare_scalars(
+    left: &SemanticScalar<'_>,
+    right: &SemanticScalar<'_>,
+) -> Ordering {
     let rank = scalar_rank(left).cmp(&scalar_rank(right));
     if rank != Ordering::Equal {
         return rank;

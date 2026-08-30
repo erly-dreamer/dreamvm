@@ -12,11 +12,15 @@
 //! parameter needed (none of them resolve a label).
 
 use dreamvm_ir::{Operand, Register};
-use dreamvm_term::{ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::ReprView;
+use dreamvm_term::Term;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::peek_operand;
 use crate::{
     ActiveExecutionModule as DreamModule, InterpError, ProcessImpl, SchedulingPolicy, eval_operand,
-    eval_register, peek_operand, store_register,
+    eval_register, store_register,
 };
 
 /// Charge `words` heap words to the process's cumulative allocated-word counter
