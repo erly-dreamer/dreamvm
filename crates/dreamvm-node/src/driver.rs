@@ -13,8 +13,6 @@ use std::time::Duration;
 use dreamvm_distribution::term_conv::{
     SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_process::OwnedSeqTraceToken;
 use dreamvm_process::{
     OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
     PendingDistLink, PendingDistLinkExit, PendingDistMonitor, PendingDistRelationshipNoproc,
@@ -101,8 +99,8 @@ struct SelectedEncodedOwnedSource {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct SelectedEncodedSeqToken {
-    label: SelectedEncodedOwnedSource,
+struct SelectedSeqTokenParts {
+    label: OwnedTerm,
     flags: i64,
     serial: i64,
     sender: DreamPid,
@@ -110,29 +108,52 @@ struct SelectedEncodedSeqToken {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedSeqTokenEnvelope {
+    label: OwnedTerm,
+    prefix: Box<[u8]>,
+    suffix: Box<[u8]>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedEncodedSeqToken {
+    label: SelectedEncodedOwnedSource,
+    prefix: Box<[u8]>,
+    suffix: Box<[u8]>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedDistRetainedSources {
     message: OwnedTerm,
     token_label: Option<OwnedTerm>,
-    message_saves: Vec<DeferredMagicReferenceSave>,
-    token_saves: Vec<DeferredMagicReferenceSave>,
+    message_saves: std::vec::IntoIter<DeferredMagicReferenceSave>,
+    token_saves: std::vec::IntoIter<DeferredMagicReferenceSave>,
     retirement_incident: bool,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDistSendStage {
+    Initial {
+        message: OwnedTerm,
+        token: Option<SelectedSeqTokenParts>,
+    },
     EncodingMessage {
+        peer: NodeName,
+        wire_target: PreparedDistSendTarget,
+        term_budget: usize,
         session: SelectedOwnedEtfEncodeSession,
-        token: Option<OwnedSeqTraceToken>,
+        token: Option<SelectedSeqTokenEnvelope>,
     },
     EncodingTokenLabel {
+        peer: NodeName,
+        wire_target: PreparedDistSendTarget,
         message: SelectedEncodedOwnedSource,
-        flags: i64,
-        serial: i64,
-        sender: DreamPid,
-        last_count: i64,
+        prefix: Box<[u8]>,
+        suffix: Box<[u8]>,
         session: SelectedOwnedEtfEncodeSession,
     },
     Encoded {
+        peer: NodeName,
+        wire_target: PreparedDistSendTarget,
         message: SelectedEncodedOwnedSource,
         token: Option<SelectedEncodedSeqToken>,
     },
@@ -153,7 +174,7 @@ enum SelectedDistSendStage {
 pub(crate) struct SelectedDistSendHead {
     from: DreamPid,
     target: dreamvm_process::DistSendTarget,
-    stage: SelectedDistSendStage,
+    stage: Option<SelectedDistSendStage>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -165,15 +186,658 @@ impl SelectedDistSendHead {
             payload,
         } = send;
         let (message, token) = payload.into_owned_parts();
+        let token = token.map(|token| {
+            let (label, flags, serial, sender, last_count) = token.into_wire_parts(from.clone());
+            SelectedSeqTokenParts {
+                label,
+                flags,
+                serial,
+                sender,
+                last_count,
+            }
+        });
         Self {
             from,
             target,
-            stage: SelectedDistSendStage::EncodingMessage {
-                session: SelectedOwnedEtfEncodeSession::new(message),
-                token,
-            },
+            stage: Some(SelectedDistSendStage::Initial { message, token }),
         }
     }
+
+    fn drive(mut self, node: &mut DreamNode) -> SelectedDistHeadDrive {
+        let stage = self
+            .stage
+            .take()
+            .expect("a retained selected distribution head has one stage");
+        let next = match stage {
+            SelectedDistSendStage::Initial { message, token } => {
+                let Some((peer, wire_target)) = selected_dist_wire_target(&self.target) else {
+                    retire_selected_dist_initial(message, token);
+                    return SelectedDistHeadDrive::Complete;
+                };
+                let from = self.from.to_erly();
+                let traced = token.is_some();
+                let Ok(term_budget) =
+                    node.selected_dist_send_term_budget(&peer, &from, &wire_target, traced)
+                else {
+                    retire_selected_dist_initial(message, token);
+                    return SelectedDistHeadDrive::Complete;
+                };
+                let token = match token {
+                    Some(token) => match selected_dist_token_envelope(token) {
+                        Ok(token) => Some(token),
+                        Err(token) => {
+                            self.stage = Some(SelectedDistSendStage::Initial {
+                                message,
+                                token: Some(token),
+                            });
+                            return SelectedDistHeadDrive::Pending(self);
+                        }
+                    },
+                    None => None,
+                };
+                let fixed_token_bytes = token
+                    .as_ref()
+                    .map(|token| token.prefix.len() + token.suffix.len())
+                    .unwrap_or(0);
+                let Some(message_budget) = term_budget.checked_sub(fixed_token_bytes) else {
+                    retire_selected_dist_envelope(message, token);
+                    return SelectedDistHeadDrive::Complete;
+                };
+                SelectedDistSendStage::EncodingMessage {
+                    peer,
+                    wire_target,
+                    term_budget,
+                    session: SelectedOwnedEtfEncodeSession::new_with_wire_limit(
+                        message,
+                        message_budget,
+                    ),
+                    token,
+                }
+            }
+            SelectedDistSendStage::EncodingMessage {
+                peer,
+                wire_target,
+                term_budget,
+                session,
+                token,
+            } => match session.resume(SELECTED_DIST_ETF_WORK_BUDGET) {
+                SelectedOwnedEtfEncodeProgress::Pending {
+                    session,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    SelectedDistSendStage::EncodingMessage {
+                        peer,
+                        wire_target,
+                        term_budget,
+                        session,
+                        token,
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::NeedCapacity {
+                    mut session,
+                    work_charged,
+                    required,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    let _ = session.reserve_work_capacity(required);
+                    SelectedDistSendStage::EncodingMessage {
+                        peer,
+                        wire_target,
+                        term_budget,
+                        session,
+                        token,
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::Ready {
+                    encoded,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    let message_wire_len = encoded.wire_len();
+                    let (source, chunks, saves) = encoded.into_parts();
+                    let message = SelectedEncodedOwnedSource {
+                        source,
+                        chunks,
+                        saves,
+                    };
+                    match token {
+                        Some(token) => {
+                            let fixed = token.prefix.len() + token.suffix.len();
+                            let Some(label_budget) = term_budget
+                                .checked_sub(fixed)
+                                .and_then(|remaining| remaining.checked_sub(message_wire_len))
+                            else {
+                                retire_selected_dist_encoded(message);
+                                retire_selected_owned(token.label);
+                                return SelectedDistHeadDrive::Complete;
+                            };
+                            SelectedDistSendStage::EncodingTokenLabel {
+                                peer,
+                                wire_target,
+                                message,
+                                prefix: token.prefix,
+                                suffix: token.suffix,
+                                session: SelectedOwnedEtfEncodeSession::new_with_wire_limit(
+                                    token.label,
+                                    label_budget,
+                                ),
+                            }
+                        }
+                        None => SelectedDistSendStage::Encoded {
+                            peer,
+                            wire_target,
+                            message,
+                            token: None,
+                        },
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::Failed {
+                    source,
+                    error,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        %error,
+                        "selected distribution payload rejected",
+                    );
+                    retire_selected_owned(source);
+                    if let Some(token) = token {
+                        retire_selected_owned(token.label);
+                    }
+                    return SelectedDistHeadDrive::Complete;
+                }
+            },
+            SelectedDistSendStage::EncodingTokenLabel {
+                peer,
+                wire_target,
+                message,
+                prefix,
+                suffix,
+                session,
+            } => match session.resume(SELECTED_DIST_ETF_WORK_BUDGET) {
+                SelectedOwnedEtfEncodeProgress::Pending {
+                    session,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    SelectedDistSendStage::EncodingTokenLabel {
+                        peer,
+                        wire_target,
+                        message,
+                        prefix,
+                        suffix,
+                        session,
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::NeedCapacity {
+                    mut session,
+                    work_charged,
+                    required,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    let _ = session.reserve_work_capacity(required);
+                    SelectedDistSendStage::EncodingTokenLabel {
+                        peer,
+                        wire_target,
+                        message,
+                        prefix,
+                        suffix,
+                        session,
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::Ready {
+                    encoded,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    let (source, chunks, saves) = encoded.into_parts();
+                    SelectedDistSendStage::Encoded {
+                        peer,
+                        wire_target,
+                        message,
+                        token: Some(SelectedEncodedSeqToken {
+                            label: SelectedEncodedOwnedSource {
+                                source,
+                                chunks,
+                                saves,
+                            },
+                            prefix,
+                            suffix,
+                        }),
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::Failed {
+                    source,
+                    error,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        %error,
+                        "selected distribution sequence token rejected",
+                    );
+                    retire_selected_dist_encoded(message);
+                    retire_selected_owned(source);
+                    return SelectedDistHeadDrive::Complete;
+                }
+            },
+            SelectedDistSendStage::Encoded {
+                peer,
+                wire_target,
+                message,
+                token,
+            } => {
+                let SelectedEncodedOwnedSource {
+                    source: message_source,
+                    chunks: message_chunks,
+                    saves: message_saves,
+                } = message;
+                let message = match PreencodedEtfTerm::try_from_chunks(message_chunks) {
+                    Ok(message) => message,
+                    Err(error) => {
+                        let (_, chunks) = error.into_parts();
+                        drop(chunks);
+                        retire_selected_owned(message_source);
+                        if let Some(token) = token {
+                            retire_selected_dist_encoded(token.label);
+                        }
+                        return SelectedDistHeadDrive::Complete;
+                    }
+                };
+                let (trace_token, token_label, token_saves) = match token {
+                    Some(token) => {
+                        let SelectedEncodedOwnedSource {
+                            source,
+                            chunks,
+                            saves,
+                        } = token.label;
+                        match PreencodedEtfTerm::try_from_wrapped_chunks(
+                            token.prefix,
+                            chunks,
+                            token.suffix,
+                        ) {
+                            Ok(token) => (Some(token), Some(source), saves),
+                            Err(error) => {
+                                let (_, prefix, chunks, suffix) = error.into_parts();
+                                drop((message, prefix, chunks, suffix));
+                                retire_selected_owned(message_source);
+                                retire_selected_owned(source);
+                                return SelectedDistHeadDrive::Complete;
+                            }
+                        }
+                    }
+                    None => (None, None, Vec::new()),
+                };
+                let send =
+                    PreparedDistSend::new(self.from.to_erly(), wire_target, trace_token, message);
+                SelectedDistSendStage::FrameSource {
+                    peer,
+                    send,
+                    retained: SelectedDistRetainedSources {
+                        message: message_source,
+                        token_label,
+                        message_saves: message_saves.into_iter(),
+                        token_saves: token_saves.into_iter(),
+                        retirement_incident: false,
+                    },
+                }
+            }
+            SelectedDistSendStage::FrameSource {
+                peer,
+                send,
+                retained,
+            } => match node.prepare_selected_dist_send(&peer, send) {
+                Ok(frame) => SelectedDistSendStage::Prepared {
+                    peer,
+                    frame,
+                    retained,
+                },
+                Err(crate::node::SelectedNodePreparedSendFailure::NoConnection {
+                    send, ..
+                }) => {
+                    drop(send);
+                    retained.retire();
+                    return SelectedDistHeadDrive::Complete;
+                }
+                Err(crate::node::SelectedNodePreparedSendFailure::Frame(error)) => {
+                    let (kind, send) = error.into_parts();
+                    if kind == PreparedDistSendFailureKind::Allocation {
+                        SelectedDistSendStage::FrameSource {
+                            peer,
+                            send,
+                            retained,
+                        }
+                    } else {
+                        drop(send);
+                        retained.retire();
+                        return SelectedDistHeadDrive::Complete;
+                    }
+                }
+            },
+            SelectedDistSendStage::Prepared {
+                peer,
+                frame,
+                mut retained,
+            } => {
+                let commit = node.commit_selected_dist_send(&peer, frame, &self.from, || {
+                    retained.publish_one_magic_reference()
+                });
+                match commit {
+                    Ok(()) => {
+                        retained.retire();
+                        return SelectedDistHeadDrive::Complete;
+                    }
+                    Err(crate::node::SelectedNodePreparedCommitFailure::NoConnection {
+                        frame,
+                        ..
+                    }) => {
+                        drop(frame);
+                        retained.retire();
+                        return SelectedDistHeadDrive::Complete;
+                    }
+                    Err(crate::node::SelectedNodePreparedCommitFailure::Peer(failure)) => {
+                        use dreamvm_distribution::SelectedPreparedSendCommitFailure as Failure;
+                        match failure {
+                            Failure::Routability { frame, .. } => {
+                                drop(frame);
+                                retained.retire();
+                                return SelectedDistHeadDrive::Complete;
+                            }
+                            Failure::BackpressureStorage { frame } => {
+                                SelectedDistSendStage::Prepared {
+                                    peer,
+                                    frame,
+                                    retained,
+                                }
+                            }
+                            Failure::Precommit(PreparedFrameCommitFailure::Admission(error)) => {
+                                let (kind, frame) = error.into_parts();
+                                if matches!(
+                                    kind,
+                                    PreparedFrameAdmissionFailureKind::QueueBusy { .. }
+                                ) {
+                                    SelectedDistSendStage::Prepared {
+                                        peer,
+                                        frame,
+                                        retained,
+                                    }
+                                } else {
+                                    drop(frame);
+                                    retained.retire();
+                                    return SelectedDistHeadDrive::Complete;
+                                }
+                            }
+                            Failure::Precommit(PreparedFrameCommitFailure::Publication {
+                                error: SelectedDistPublicationFailure::More,
+                                frame,
+                            }) => SelectedDistSendStage::Prepared {
+                                peer,
+                                frame,
+                                retained,
+                            },
+                            Failure::Precommit(PreparedFrameCommitFailure::Publication {
+                                error: SelectedDistPublicationFailure::Terminal { incident },
+                                frame,
+                            }) => {
+                                drop(frame);
+                                retained.retirement_incident |= incident;
+                                retained.retire();
+                                return SelectedDistHeadDrive::Complete;
+                            }
+                            Failure::Installed(error) => {
+                                tracing::trace!(
+                                    target: "dreamvm_distribution::dist_send",
+                                    %error,
+                                    "selected distribution frame installed before transport failure",
+                                );
+                                retained.retire();
+                                return SelectedDistHeadDrive::Complete;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        self.stage = Some(next);
+        SelectedDistHeadDrive::Pending(self)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDistHeadDrive {
+    Pending(SelectedDistSendHead),
+    Complete,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedDistPublicationFailure {
+    More,
+    Terminal { incident: bool },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistRetainedSources {
+    fn publish_one_magic_reference(&mut self) -> Result<(), SelectedDistPublicationFailure> {
+        let next = self
+            .message_saves
+            .next()
+            .or_else(|| self.token_saves.next());
+        let Some(save) = next else {
+            return Ok(());
+        };
+        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save.publish()));
+        match published {
+            Ok(Ok(())) => {
+                if self.message_saves.len() + self.token_saves.len() == 0 {
+                    Ok(())
+                } else {
+                    Err(SelectedDistPublicationFailure::More)
+                }
+            }
+            Ok(Err(_)) => Err(SelectedDistPublicationFailure::Terminal { incident: false }),
+            Err(_) => Err(SelectedDistPublicationFailure::Terminal { incident: true }),
+        }
+    }
+
+    fn retire(self) {
+        let message_incident = retire_selected_owned(self.message);
+        let token_incident = self.token_label.is_some_and(retire_selected_owned);
+        if self.retirement_incident || message_incident || token_incident {
+            tracing::error!(
+                target: "dreamvm_distribution::dist_send",
+                "contained selected distribution source retirement incident",
+            );
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_owned(source: OwnedTerm) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).is_err()
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_dist_encoded(source: SelectedEncodedOwnedSource) {
+    let SelectedEncodedOwnedSource {
+        source,
+        chunks,
+        saves,
+    } = source;
+    let incident = retire_selected_owned(source);
+    drop((chunks, saves));
+    if incident {
+        tracing::error!(
+            target: "dreamvm_distribution::dist_send",
+            "contained selected distribution encoded-source retirement incident",
+        );
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_dist_initial(message: OwnedTerm, token: Option<SelectedSeqTokenParts>) {
+    let message_incident = retire_selected_owned(message);
+    let token_incident = token
+        .map(|token| retire_selected_owned(token.label))
+        .unwrap_or(false);
+    if message_incident || token_incident {
+        tracing::error!(
+            target: "dreamvm_distribution::dist_send",
+            "contained selected distribution initial-source retirement incident",
+        );
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_dist_envelope(message: OwnedTerm, token: Option<SelectedSeqTokenEnvelope>) {
+    let message_incident = retire_selected_owned(message);
+    let token_incident = token
+        .map(|token| retire_selected_owned(token.label))
+        .unwrap_or(false);
+    if message_incident || token_incident {
+        tracing::error!(
+            target: "dreamvm_distribution::dist_send",
+            "contained selected distribution envelope retirement incident",
+        );
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_dist_wire_target(
+    target: &dreamvm_process::DistSendTarget,
+) -> Option<(NodeName, PreparedDistSendTarget)> {
+    match target {
+        dreamvm_process::DistSendTarget::Pid(pid) => Some((
+            NodeName::parse(pid.node_atom().as_str()).ok()?,
+            PreparedDistSendTarget::Pid(pid.to_erly()),
+        )),
+        dreamvm_process::DistSendTarget::AliasRef { alias, priority } => Some((
+            NodeName::parse(alias.node_atom().as_str()).ok()?,
+            PreparedDistSendTarget::Alias {
+                alias: alias.to_erly(),
+                priority: *priority,
+            },
+        )),
+        dreamvm_process::DistSendTarget::RegName { .. } => None,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_dist_i64_wire_len(value: i64) -> usize {
+    if (0..=255).contains(&value) {
+        return 2;
+    }
+    if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&value) {
+        return 5;
+    }
+    3 + selected_dist_i64_digits(value)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_dist_i64_digits(value: i64) -> usize {
+    let bytes = value.unsigned_abs().to_le_bytes();
+    bytes
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map(|index| index + 1)
+        .unwrap_or(1)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn write_selected_dist_i64(value: i64, out: &mut Vec<u8>) {
+    if let Ok(value) = u8::try_from(value) {
+        out.extend_from_slice(&[97, value]);
+        return;
+    }
+    if let Ok(value) = i32::try_from(value) {
+        out.push(98);
+        out.extend_from_slice(&value.to_be_bytes());
+        return;
+    }
+    let digits = selected_dist_i64_digits(value);
+    out.extend_from_slice(&[110, digits as u8, u8::from(value.is_negative())]);
+    out.extend_from_slice(&value.unsigned_abs().to_le_bytes()[..digits]);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_dist_atom_wire_len(atom: &erly_symbols::Atom) -> Option<usize> {
+    let bytes = atom.as_bytes();
+    u16::try_from(bytes.len()).ok()?;
+    Some(if bytes.len() <= u8::MAX as usize {
+        2 + bytes.len()
+    } else {
+        3 + bytes.len()
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn write_selected_dist_atom(atom: &erly_symbols::Atom, out: &mut Vec<u8>) -> Option<()> {
+    let bytes = atom.as_bytes();
+    if let Ok(len) = u8::try_from(bytes.len()) {
+        out.extend_from_slice(&[119, len]);
+    } else {
+        let len = u16::try_from(bytes.len()).ok()?;
+        out.push(118);
+        out.extend_from_slice(&len.to_be_bytes());
+    }
+    out.extend_from_slice(bytes);
+    Some(())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_dist_pid_wire_len(pid: &erly_symbols::Pid) -> Option<usize> {
+    selected_dist_atom_wire_len(pid.node())?.checked_add(13)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn write_selected_dist_pid(pid: &erly_symbols::Pid, out: &mut Vec<u8>) -> Option<()> {
+    out.push(88);
+    write_selected_dist_atom(pid.node(), out)?;
+    out.extend_from_slice(&pid.id().to_be_bytes());
+    out.extend_from_slice(&pid.serial().to_be_bytes());
+    out.extend_from_slice(&pid.creation().to_be_bytes());
+    Some(())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_dist_token_envelope(
+    token: SelectedSeqTokenParts,
+) -> Result<SelectedSeqTokenEnvelope, SelectedSeqTokenParts> {
+    let sender = token.sender.to_erly();
+    let Some(prefix_len) = 2usize.checked_add(selected_dist_i64_wire_len(token.flags)) else {
+        return Err(token);
+    };
+    let Some(suffix_len) = selected_dist_i64_wire_len(token.serial)
+        .checked_add(selected_dist_pid_wire_len(&sender).unwrap_or(usize::MAX))
+        .and_then(|len| len.checked_add(selected_dist_i64_wire_len(token.last_count)))
+    else {
+        return Err(token);
+    };
+    let mut prefix = Vec::new();
+    let mut suffix = Vec::new();
+    if prefix.try_reserve_exact(prefix_len).is_err()
+        || suffix.try_reserve_exact(suffix_len).is_err()
+    {
+        return Err(token);
+    }
+    prefix.extend_from_slice(&[104, 5]);
+    write_selected_dist_i64(token.flags, &mut prefix);
+    write_selected_dist_i64(token.serial, &mut suffix);
+    if write_selected_dist_pid(&sender, &mut suffix).is_none() {
+        return Err(token);
+    }
+    write_selected_dist_i64(token.last_count, &mut suffix);
+    debug_assert_eq!(prefix.len(), prefix_len);
+    debug_assert_eq!(suffix.len(), suffix_len);
+    Ok(SelectedSeqTokenEnvelope {
+        label: token.label,
+        prefix: prefix.into_boxed_slice(),
+        suffix: suffix.into_boxed_slice(),
+    })
 }
 
 /// One scheduler's outbound distribution sends, claimed off its distribution
@@ -473,31 +1137,48 @@ impl DreamNode {
             let _ = request.reply.send(reply);
         }
         self.advance_net_ticktime_change(&net_ticktime_state, &inbox);
-        // Ask for the connections this cycle's parked sends need BEFORE the
-        // dial drain runs, so a send to a cold node rides the link it just
-        // brought up instead of waiting a cycle for it.
-        request_autoconnect_for_pending_dist_sends(self, scheduler);
-        drain_beam_connect_requests(self, scheduler).await;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let admit_new_outbound = !self.selected_dist_send_pending();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let admit_new_outbound = true;
+        if admit_new_outbound {
+            // Ask for the connections this cycle's parked sends need before
+            // the dial drain runs, so a send to a cold node rides the link it
+            // just brought up instead of waiting a cycle for it.
+            request_autoconnect_for_pending_dist_sends(self, scheduler);
+            drain_beam_connect_requests(self, scheduler).await;
 
-        // A link must reach the wire before a same-batch send or RPC reply.
-        // A spawn reply must install its link/monitor state before a same-batch
-        // child exit is propagated.
-        flush_pending_dist_links(self, scheduler).await;
-        flush_pending_off_vm_remote_channel_monitors(self, scheduler).await;
-        flush_pending_dist_monitors(self, scheduler).await;
-        flush_pending_dist_sends(self, scheduler).await;
-        flush_pending_off_vm_remote_channel_demonitors(self, scheduler).await;
-        flush_pending_dist_demonitors(self, scheduler).await;
-        flush_pending_dist_exits(self, scheduler).await;
-        flush_pending_dist_spawn_requests(self, scheduler).await;
-        flush_pending_dist_spawn_req_replies(self, scheduler).await;
-        flush_pending_dist_spawn_links(self, scheduler).await;
-        flush_pending_dist_spawn_monitors(self, scheduler).await;
-        flush_pending_dist_name_monitor_binds(self, scheduler);
-        flush_pending_dist_relationship_noprocs(self, scheduler).await;
-        flush_pending_dist_link_exits(self, scheduler).await;
-        flush_pending_dist_unlinks(self, scheduler).await;
-        flush_pending_dist_noproc_replies(self, scheduler).await;
+            // A link must reach the wire before a same-batch send or RPC reply.
+            // A spawn reply must install its link/monitor state before a
+            // same-batch child exit is propagated.
+            flush_pending_dist_links(self, scheduler).await;
+            flush_pending_off_vm_remote_channel_monitors(self, scheduler).await;
+            flush_pending_dist_monitors(self, scheduler).await;
+            flush_pending_dist_sends(self, scheduler).await;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.selected_dist_send_pending() {
+            self.drive_selected_dist_send_once();
+        }
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let admit_later_outbound = !self.selected_dist_send_pending();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let admit_later_outbound = true;
+        if admit_later_outbound {
+            flush_pending_off_vm_remote_channel_demonitors(self, scheduler).await;
+            flush_pending_dist_demonitors(self, scheduler).await;
+            flush_pending_dist_exits(self, scheduler).await;
+            flush_pending_dist_spawn_requests(self, scheduler).await;
+            flush_pending_dist_spawn_req_replies(self, scheduler).await;
+            flush_pending_dist_spawn_links(self, scheduler).await;
+            flush_pending_dist_spawn_monitors(self, scheduler).await;
+            flush_pending_dist_name_monitor_binds(self, scheduler);
+            flush_pending_dist_relationship_noprocs(self, scheduler).await;
+            flush_pending_dist_link_exits(self, scheduler).await;
+            flush_pending_dist_unlinks(self, scheduler).await;
+            flush_pending_dist_noproc_replies(self, scheduler).await;
+        }
 
         self.drain_busy_dist_suspends(&inbox);
         self.backstop_flush_dist();
@@ -815,6 +1496,10 @@ async fn flush_pending_off_vm_remote_channel_demonitors(
 /// failures are dropped for the same reason (a `{Name, Node}` target
 /// whose atoms are not in the table cannot identify a real peer).
 async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    if node.selected_dist_send_pending() {
+        return;
+    }
     node.flush_dist_send_batch(PendingDistSendBatch::take_from(scheduler))
         .await;
 }
@@ -1043,222 +1728,62 @@ pub(crate) async fn flush_dist_sends(
 const SELECTED_DIST_ETF_WORK_BUDGET: usize = 64;
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct SelectedDistEtfEncodeFailure {
-    source: OwnedTerm,
-    error: dreamvm_distribution::DistError,
-}
+impl DreamNode {
+    #[must_use]
+    pub(crate) fn selected_dist_send_pending(&self) -> bool {
+        self.selected_dist_send_head.is_some()
+            || self
+                .selected_dist_send_ingress
+                .as_ref()
+                .is_some_and(|pending| !pending.as_slice().is_empty())
+    }
 
-/// Drive one sole-source ETF conversion in bounded slices.
-///
-/// Every unfinished slice yields before the same FIFO head resumes. Cursor
-/// growth occurs only between semantic slices and retains the unchanged
-/// current source task. A terminal rejection returns the exact owner.
-#[cfg(feature = "term-heap-kernel-migration")]
-async fn encode_selected_dist_source(
-    source: OwnedTerm,
-) -> Result<EtfTerm, SelectedDistEtfEncodeFailure> {
-    let mut session = SelectedOwnedEtfEncodeSession::new(source);
-    loop {
-        match session.resume(SELECTED_DIST_ETF_WORK_BUDGET) {
-            SelectedOwnedEtfEncodeProgress::Pending {
-                session: pending,
-                work_charged,
-            } => {
-                debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
-                session = pending;
-                tokio::task::yield_now().await;
+    /// Advance one bounded step of the sole selected distribution FIFO head.
+    pub(crate) fn drive_selected_dist_send_once(&mut self) {
+        if self.selected_dist_send_head.is_none() {
+            self.selected_dist_send_head = self
+                .selected_dist_send_ingress
+                .as_mut()
+                .and_then(Iterator::next)
+                .map(SelectedDistSendHead::new);
+            if self.selected_dist_send_head.is_none() {
+                self.selected_dist_send_ingress = None;
+                return;
             }
-            SelectedOwnedEtfEncodeProgress::NeedCapacity {
-                session: mut pending,
-                work_charged,
-                required,
-            } => {
-                debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
-                if pending.reserve_work_capacity(required).is_err() {
-                    return Err(SelectedDistEtfEncodeFailure {
-                        source: pending.into_source(),
-                        error: dreamvm_distribution::DistError::OwnedTermProjection {
-                            reason: "selected distribution ETF cursor capacity rejected",
-                        },
-                    });
-                }
-                session = pending;
-                tokio::task::yield_now().await;
-            }
-            SelectedOwnedEtfEncodeProgress::Ready { term, work_charged } => {
-                debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
-                return Ok(term);
-            }
-            SelectedOwnedEtfEncodeProgress::Failed {
-                source,
-                error,
-                work_charged,
-            } => {
-                debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
-                return Err(SelectedDistEtfEncodeFailure {
-                    source,
-                    error: error.into(),
-                });
-            }
+        }
+        let head = self
+            .selected_dist_send_head
+            .take()
+            .expect("selected distribution head was installed above");
+        if let SelectedDistHeadDrive::Pending(head) = head.drive(self) {
+            self.selected_dist_send_head = Some(head);
+        }
+        if self.selected_dist_send_head.is_none()
+            && self
+                .selected_dist_send_ingress
+                .as_ref()
+                .is_some_and(|pending| pending.as_slice().is_empty())
+        {
+            self.selected_dist_send_ingress = None;
         }
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
-fn selected_dist_scalar(value: i64) -> Result<EtfTerm, ()> {
-    if (0..=255).contains(&value) {
-        return Ok(EtfTerm::SmallInteger(value as u8));
-    }
-    if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&value) {
-        return Ok(EtfTerm::Integer(value as i32));
-    }
-    let bytes = value.unsigned_abs().to_le_bytes();
-    let mut digits = Vec::new();
-    digits.try_reserve_exact(bytes.len()).map_err(|_| ())?;
-    digits.extend_from_slice(&bytes);
-    while digits.last() == Some(&0) {
-        digits.pop();
-    }
-    Ok(EtfTerm::BigInt(EtfBigInt {
-        sign: if value.is_negative() {
-            EtfSign::Negative
-        } else {
-            EtfSign::Positive
-        },
-        digits,
-    }))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-enum SelectedDistTokenEncodeFailure {
-    Owned {
-        source: OwnedTerm,
-        reason: &'static str,
-    },
-    EncodedLabel {
-        label: EtfTerm,
-        reason: &'static str,
-    },
-}
-
-/// Encode one selected wire token without publishing a partial control tuple.
-#[cfg(feature = "term-heap-kernel-migration")]
-async fn encode_selected_dist_token(
-    owner: &DreamPid,
-    token: OwnedSeqTraceToken,
-) -> Result<EtfTerm, SelectedDistTokenEncodeFailure> {
-    let mut fields = Vec::new();
-    if fields.try_reserve_exact(5).is_err() {
-        let (label, _, _, _, _) = token.into_wire_parts(owner.clone());
-        return Err(SelectedDistTokenEncodeFailure::Owned {
-            source: label,
-            reason: "selected distribution token storage rejected",
-        });
-    }
-    let (label, flags, serial, sender, last_count) = token.into_wire_parts(owner.clone());
-    let label = match encode_selected_dist_source(label).await {
-        Ok(label) => label,
-        Err(failure) => {
-            tracing::trace!(
-                target: "dreamvm_distribution::dist_send",
-                error = %failure.error,
-                "selected distribution token label rejected",
-            );
-            return Err(SelectedDistTokenEncodeFailure::Owned {
-                source: failure.source,
-                reason: "selected distribution token label rejected",
-            });
-        }
-    };
-    let Ok(flags) = selected_dist_scalar(flags) else {
-        return Err(SelectedDistTokenEncodeFailure::EncodedLabel {
-            label,
-            reason: "selected distribution token flags storage rejected",
-        });
-    };
-    let Ok(serial) = selected_dist_scalar(serial) else {
-        return Err(SelectedDistTokenEncodeFailure::EncodedLabel {
-            label,
-            reason: "selected distribution token serial storage rejected",
-        });
-    };
-    let Ok(last_count) = selected_dist_scalar(last_count) else {
-        return Err(SelectedDistTokenEncodeFailure::EncodedLabel {
-            label,
-            reason: "selected distribution token count storage rejected",
-        });
-    };
-    fields.push(flags);
-    fields.push(label);
-    fields.push(serial);
-    fields.push(EtfTerm::Pid(sender.to_erly()));
-    fields.push(last_count);
-    Ok(EtfTerm::Tuple(fields))
-}
-
-/// Send one selected owned batch in scheduler publication order.
+/// Install one selected batch and advance only its current FIFO head.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) async fn flush_dist_sends(
     node: &mut DreamNode,
     pending: Vec<DetachedOwnedDistSend>,
     _atom_table: &dreamvm_atom_table::AtomTable,
 ) {
-    use dreamvm_process::DistSendTarget;
-    for send in pending {
-        let from = send.from;
-        let (message, trace_token) = send.payload.into_owned_parts();
-        let message = match encode_selected_dist_source(message).await {
-            Ok(message) => message,
-            Err(failure) => {
-                tracing::trace!(
-                    target: "dreamvm_distribution::dist_send",
-                    error = %failure.error,
-                    "selected distribution payload rejected",
-                );
-                drop((failure.source, trace_token));
-                continue;
-            }
-        };
-        let trace_token = match trace_token {
-            Some(token) => match encode_selected_dist_token(&from, token).await {
-                Ok(token) => Some(token),
-                Err(SelectedDistTokenEncodeFailure::Owned { source, reason }) => {
-                    tracing::trace!(
-                        target: "dreamvm_distribution::dist_send",
-                        reason,
-                        "selected distribution trace token rejected",
-                    );
-                    drop((message, source));
-                    continue;
-                }
-                Err(SelectedDistTokenEncodeFailure::EncodedLabel { label, reason }) => {
-                    tracing::trace!(
-                        target: "dreamvm_distribution::dist_send",
-                        reason,
-                        "selected distribution trace token rejected",
-                    );
-                    drop((message, label));
-                    continue;
-                }
-            },
-            None => None,
-        };
-        match send.target {
-            DistSendTarget::Pid(target) => {
-                let _ = node
-                    .send_preencoded_owned(&target, message, Some(&from), trace_token)
-                    .await;
-            }
-            DistSendTarget::AliasRef { alias, priority } => {
-                let _ = node
-                    .send_preencoded_alias_owned(alias, message, &from, priority, trace_token)
-                    .await;
-            }
-            DistSendTarget::RegName { .. } => {
-                unreachable!("the selected ReplyTarget cut does not admit registered names")
-            }
-        }
+    if pending.is_empty() {
+        return;
     }
+    assert!(
+        !node.selected_dist_send_pending(),
+        "a later selected distribution batch cannot pass the durable FIFO head"
+    );
+    node.selected_dist_send_ingress = Some(pending.into_iter());
 }
 
 #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]

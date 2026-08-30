@@ -10532,8 +10532,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// preflight and owned send roles, then preserves OTP's ordinary trace,
     /// sequential SEND, and payload publication order.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn settle_rust_host_selected_send(
-        &mut self,
+    fn settle_rust_host_selected_send_in(
+        context: &mut ResidentCallbackContext<'_, '_>,
+        vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
+        sender: &DreamPid,
         pending: crate::task::PendingResidentSend,
     ) -> RustHostResidentSendSettlement {
         use crate::task::{
@@ -10548,7 +10550,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 retirement_incident,
                 incident,
             };
-        let Some(vm) = self.vm_registries.as_deref() else {
+        let Some(vm) = vm_registries else {
             return fatal(Failure::ProgramGeneration, false, None);
         };
         let current_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
@@ -10590,13 +10592,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         retire_selected_send_values((payload_source, ordinary_sources, seq_source));
                     return fatal(Failure::Detach, incident.is_some(), incident);
                 }
-                let sender = self.process().pid.clone();
                 for (route, message) in routes.into_iter().zip(ordinary_sources) {
                     let (tracer, recipe) =
                         match dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
                             route,
                             message,
-                            &sender,
+                            sender,
                             trace_target.clone(),
                             operation,
                         ) {
@@ -10699,7 +10700,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ordinary[index] = state;
                 continue;
             };
-            let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+            let route = match context.state.prepare_resident_delivery_route(&tracer) {
                 Ok(Some(route)) => route,
                 Ok(None) => continue,
                 Err(()) => {
@@ -10734,7 +10735,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let Some(state) = seq_trace.take() {
             match state {
                 PendingResidentSeqTraceSend::Recipe { tracer, recipe } => {
-                    let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+                    let route = match context.state.prepare_resident_delivery_route(&tracer) {
                         Ok(Some(route)) => Some(route),
                         Ok(None) => None,
                         Err(()) => {
@@ -10821,7 +10822,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSendPayload::Dropped => {}
         }
 
-        let Some(vm) = self.vm_registries.as_deref() else {
+        let Some(vm) = vm_registries else {
             let incident = PendingResidentSend::Prepared {
                 completion,
                 provider_generation,
@@ -10852,10 +10853,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     unreachable!("every RustHost ordinary trace prepares before commit")
                 }
             };
-            if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
-                &mut self.context,
-                delivery,
-            ) {
+            if let Err(incident) =
+                dreamvm_process::commit_prepared_resident_signal_delivery(context, delivery)
+            {
                 if let Some(later) = retire_selected_send_values((ordinary, seq_trace, payload)) {
                     crate::host_attachment::retire_panic_contained(later);
                 }
@@ -10871,10 +10871,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             };
             if let Some(delivery) = delivery
-                && let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
-                    &mut self.context,
-                    delivery,
-                )
+                && let Err(incident) =
+                    dreamvm_process::commit_prepared_resident_signal_delivery(context, delivery)
             {
                 if let Some(later) = retire_selected_send_values(payload) {
                     crate::host_attachment::retire_panic_contained(later);
@@ -10884,10 +10882,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         match payload {
             PendingResidentSendPayload::Ready(delivery) => {
-                if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
-                    &mut self.context,
-                    delivery,
-                ) {
+                if let Err(incident) =
+                    dreamvm_process::commit_prepared_resident_signal_delivery(context, delivery)
+                {
                     return fatal(Failure::Publication, true, Some(incident));
                 }
             }
@@ -10906,10 +10903,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return fatal(Failure::Publication, true, Some(incident));
                 }
             }
-            PendingResidentSendPayload::Remote { admission, payload } => self
-                .context
-                .state
-                .commit_owned_dist_send(admission, payload),
+            PendingResidentSendPayload::Remote { admission, payload } => {
+                context.state.commit_owned_dist_send(admission, payload)
+            }
             PendingResidentSendPayload::Dropped => {}
             PendingResidentSendPayload::LocalMessage { .. }
             | PendingResidentSendPayload::AliasSignal { .. } => {
@@ -22900,7 +22896,45 @@ impl ProcessKernel {
                 }
             }
             PendingSelectedRustHostSendState::Prepared(pending) => {
-                PendingSelectedRustHostSendState::Prepared(pending)
+                let settlement = {
+                    let mut context = ResidentCallbackContext {
+                        state: &mut self.state,
+                        residents: ResidentAccess::Unleased(&mut self.residents),
+                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    };
+                    ActiveBeamKernelResidentScope::<'_>::settle_rust_host_selected_send_in(
+                        &mut context,
+                        self.vm_registries.as_deref(),
+                        &pid,
+                        pending,
+                    )
+                };
+                match settlement {
+                    RustHostResidentSendSettlement::Installed => {
+                        return RustHostSelectedSendDrive::Installed;
+                    }
+                    RustHostResidentSendSettlement::Retry(pending) => {
+                        return self.restore_rust_host_selected_send(
+                            pid,
+                            directory,
+                            key,
+                            PendingSelectedRustHostSend::from_state(
+                                PendingSelectedRustHostSendState::Prepared(pending),
+                            ),
+                        );
+                    }
+                    RustHostResidentSendSettlement::Fatal {
+                        failure,
+                        retirement_incident,
+                        incident,
+                    } => {
+                        return RustHostSelectedSendDrive::Fatal {
+                            failure,
+                            retirement_incident,
+                            incident,
+                        };
+                    }
+                }
             }
         };
         self.restore_rust_host_selected_send(

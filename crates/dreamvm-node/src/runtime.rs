@@ -623,6 +623,10 @@ impl SchedulerRuntimeService for DistributionRuntime {
 
 impl DistributionRuntime {
     async fn flush_worker_ops(&mut self, scheduler: &mut Scheduler, limit: usize) -> usize {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.node.selected_dist_send_pending() {
+            return 0;
+        }
         let mut drained = 0;
         for _ in 0..limit {
             let Ok(op) = self.worker_ops_rx.try_recv() else {
@@ -639,6 +643,8 @@ impl DistributionRuntime {
                 WorkerDistOp::Sends(batch) => {
                     let atom_table = scheduler.arc_atom_table();
                     crate::driver::flush_dist_sends(&mut self.node, batch, &atom_table).await;
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    return drained;
                 }
                 WorkerDistOp::Demonitors(batch) => {
                     crate::driver::flush_dist_demonitors(&mut self.node, batch).await;
@@ -695,6 +701,10 @@ impl DistributionRuntime {
         coordinator: &DistributionWorkerCoordinatorLease,
         limit: usize,
     ) -> usize {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.node.selected_dist_send_pending() {
+            return 0;
+        }
         let mut drained = 0;
         for _ in 0..limit {
             let Ok(op) = coordinator.try_recv() else {
@@ -711,6 +721,8 @@ impl DistributionRuntime {
                 WorkerDistOp::Sends(batch) => {
                     let atom_table = scheduler.arc_atom_table();
                     crate::driver::flush_dist_sends(&mut self.node, batch, &atom_table).await;
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    return drained;
                 }
                 WorkerDistOp::Demonitors(batch) => {
                     crate::driver::flush_dist_demonitors(&mut self.node, batch).await;
