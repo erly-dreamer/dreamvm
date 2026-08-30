@@ -134,6 +134,14 @@ recipes only under the exact destination inventory. The standalone
 `ProcessTable` polling and apply APIs are absent from this selected
 composition, so there is no second message-delivery authority.
 
+Selected exit producers apply the same boundary to `EXIT`, `EXIT2`, their
+payload forms, alternative-action exits, and monitor-down reasons. Canonical
+`normal` and `kill` reasons stay scalar. Every arbitrary reason and carried
+sequence-token label becomes an immutable semantic recipe before enqueue, so
+the retained event contains no `Term`, `OffHeapTerm`, or execution word and
+can remain at the exact FIFO head until a destination-owned transaction is
+ready.
+
 `dreamvm-distribution` records the wire-side halves of links and monitors so a
 node coordinator can send the correct reverse signal when a local process
 exits, and can synthesize `noconnection` outcomes when a peer disappears. Every

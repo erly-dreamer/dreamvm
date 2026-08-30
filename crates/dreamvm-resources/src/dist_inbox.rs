@@ -47,7 +47,7 @@ use dreamvm_term::{OffHeapTerm, Pid, Port, Ref, VmIdentityDomain};
 use erly_symbols::NodeName;
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use crate::cross_sched::OwnedMessageEnvelope;
+use crate::cross_sched::{OwnedMessageEnvelope, SelectedEtfExitEnvelope, SelectedEtfExitReason};
 
 /// Soft-cap depth at which the dist inbox flags backlog on the `soft_cap_hits`
 /// counter.
@@ -266,7 +266,11 @@ pub enum DistEvent {
         /// The remote sender pid.
         from: Pid,
         /// Detached exit reason; scheduler converts to `ExitReason`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: OffHeapTerm,
+        /// Compiled reason and typed token retained until destination import.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        envelope: SelectedEtfExitEnvelope,
         /// `true` if propagated over a link (OTP `EXIT2`); `false`
         /// for a direct `EXIT` (not via link).
         link_exit: bool,
@@ -274,6 +278,7 @@ pub enum DistEvent {
         ///
         /// `Some` when the wire opcode was `DOP_EXIT_TT` (op 13) or
         /// `DOP_EXIT2_TT` (op 18); `None` for plain `DOP_EXIT` / `DOP_EXIT2`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         trace_token: Option<OffHeapTerm>,
     },
     /// A remote node established a link to a local process.
@@ -340,7 +345,11 @@ pub enum DistEvent {
         /// the OTP `{Name, Node}` DOWN object.
         from: DistMonitorObject,
         /// Detached exit reason; scheduler converts to `ExitReason`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: OffHeapTerm,
+        /// Compiled reason retained until destination import.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        reason: SelectedEtfExitReason,
     },
     /// A message sent to a *registered name* on the local node from a remote
     /// peer (`DOP_REG_SEND` op 6 / `DOP_REG_SEND_TT` op 16).
@@ -483,7 +492,11 @@ pub enum DistEvent {
         /// The remote sender pid (the `from` of the exit).
         from: Pid,
         /// Detached exit reason; the scheduler converts to `ExitReason`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: OffHeapTerm,
+        /// Compiled reason and typed token retained until destination import.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        envelope: SelectedEtfExitEnvelope,
         /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
         ///
         /// `Some` when the op-37 control tuple carried the
@@ -492,6 +505,7 @@ pub enum DistEvent {
         /// `erts_proc_sig_send_dist_exit` for *every* target form, so a
         /// name-targeted exit installs it exactly like a pid-targeted one --
         /// see [`DistEvent::Exit::trace_token`].
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         trace_token: Option<OffHeapTerm>,
     },
 
@@ -518,7 +532,11 @@ pub enum DistEvent {
         /// The remote sender pid (the `from` of the exit).
         from: Pid,
         /// Detached exit reason; the scheduler converts to `ExitReason`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: OffHeapTerm,
+        /// Compiled reason and typed token retained until destination import.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        envelope: SelectedEtfExitEnvelope,
         /// EEP-76 wire priority flag (`ERTS_DOP_ALTACT_SIG_FLG_PRIO`), carried
         /// verbatim from the inbound `DOP_ALTACT_SIG_SEND` exit. The drain
         /// honours it only when the resolved alias is itself an active priority
@@ -532,6 +550,7 @@ pub enum DistEvent {
         /// `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` bit; the same single token OTP reads
         /// for every `DOP_ALTACT_SIG_SEND` target form and passes to
         /// `erts_proc_sig_send_dist_exit`. See [`DistEvent::Exit::trace_token`].
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         trace_token: Option<OffHeapTerm>,
     },
 

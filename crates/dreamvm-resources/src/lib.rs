@@ -168,7 +168,8 @@ pub use cross_sched::{
     InetAsyncResult, OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload,
     OwnedSeqTraceToken, ProcessLivenessAck, ProcessLivenessReplyFence, ProcessLivenessWait,
     ResidentIntrospectReplyAck, ResidentIntrospectReplyFence, ResidentIntrospectReplyWait,
-    ResidentIntrospectResult, SelectedEtfSeqTraceToken, SocketRegistryAction, SocketSelectEvent,
+    ResidentIntrospectResult, SelectedEtfExitEnvelope, SelectedEtfExitReason,
+    SelectedEtfSeqTraceToken, SocketRegistryAction, SocketSelectEvent,
 };
 #[doc(hidden)]
 pub use cross_sched::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch, PreparedSendCommit};

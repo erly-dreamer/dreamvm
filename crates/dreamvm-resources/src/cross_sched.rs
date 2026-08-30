@@ -129,6 +129,106 @@ pub struct SelectedEtfSeqTraceToken {
     sender: Option<Pid>,
 }
 
+/// Selected inbound distribution exit reason before destination materialization.
+///
+/// The two OTP sentinel reasons remain rootless. Every other reason retains one
+/// immutable compiled ETF recipe until the destination process supplies its
+/// complete root inventory. This carrier contains no term owner, execution
+/// word, or destination authority.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub enum SelectedEtfExitReason {
+    /// The canonical `normal` exit reason.
+    Normal,
+    /// The canonical `kill` exit reason.
+    Kill,
+    /// An arbitrary reason compiled from the distribution payload.
+    Abnormal(Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedEtfExitReason {
+    /// Retain one arbitrary compiled reason.
+    #[doc(hidden)]
+    pub fn abnormal(recipe: dreamvm_etf::SelectedEtfTermBuildRecipe) -> Self {
+        Self::Abnormal(Arc::new(recipe))
+    }
+
+    /// Consume the carrier without exposing any recipe-internal storage.
+    #[doc(hidden)]
+    pub fn into_recipe(self) -> Option<Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>> {
+        match self {
+            Self::Normal | Self::Kill => None,
+            Self::Abnormal(recipe) => Some(recipe),
+        }
+    }
+
+    /// Whether this carrier is the canonical `normal` sentinel.
+    #[must_use]
+    #[doc(hidden)]
+    pub const fn is_normal(&self) -> bool {
+        matches!(self, Self::Normal)
+    }
+
+    /// Whether this carrier is the canonical `kill` sentinel.
+    #[must_use]
+    #[doc(hidden)]
+    pub const fn is_kill(&self) -> bool {
+        matches!(self, Self::Kill)
+    }
+
+}
+
+/// Complete selected inbound exit payload retained at the distribution FIFO.
+///
+/// A `_TT` opcode carries one typed token whose label remains compiled beside
+/// the reason. A plain opcode carries no token. The scheduler consumes both in
+/// one destination-owned transaction before publishing the exit signal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub struct SelectedEtfExitEnvelope {
+    reason: SelectedEtfExitReason,
+    trace_token: Option<SelectedEtfSeqTraceToken>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedEtfExitEnvelope {
+    /// Seal one decoded exit reason and optional typed sequence token.
+    #[doc(hidden)]
+    pub fn new(
+        reason: SelectedEtfExitReason,
+        trace_token: Option<SelectedEtfSeqTraceToken>,
+    ) -> Self {
+        Self {
+            reason,
+            trace_token,
+        }
+    }
+
+    /// Consume the envelope into its purpose-qualified carriers.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (SelectedEtfExitReason, Option<SelectedEtfSeqTraceToken>) {
+        (self.reason, self.trace_token)
+    }
+
+    /// Borrow the reason for sentinel inspection without exposing its recipe.
+    #[must_use]
+    #[doc(hidden)]
+    pub const fn reason(&self) -> &SelectedEtfExitReason {
+        &self.reason
+    }
+
+    /// Whether the wire opcode carried a structurally valid sequence token.
+    #[must_use]
+    #[doc(hidden)]
+    pub const fn has_trace_token(&self) -> bool {
+        self.trace_token.is_some()
+    }
+
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedEtfSeqTraceToken {
     /// Seal one decoded distribution token without constructing a term owner.

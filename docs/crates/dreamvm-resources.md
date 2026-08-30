@@ -66,6 +66,13 @@ therefore remains the only authority that can materialize either graph, while
 the distribution coordinator can retain or restore the exact FIFO head without
 inventing a temporary heap owner.
 
+Inbound exits use the same ownership law. `normal` and `kill` remain rootless
+sentinels, while every other exit or monitor-down reason is an immutable
+compiled ETF recipe. A token-carrying exit retains the typed sequence metadata
+and compiled label beside that reason. The distribution FIFO can therefore
+retry the exact event without owning a process term or reconstructing token
+semantics.
+
 The source index is a scheduler-set construction invariant. A tracker has one
 cell per scheduler, and a resident owner records only into the cell matching
 its installed home. The multi-scheduler runtime creates the shared tracker. A
