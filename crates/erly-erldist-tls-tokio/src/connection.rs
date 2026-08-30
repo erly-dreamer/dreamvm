@@ -29,9 +29,9 @@ use tokio_rustls::TlsStream;
 use erly_erldist::{
     AsyncAdapter, AtomCacheStats, Connection, DFlags, DistError, DistEvent, DistMessage,
     EnqueueError, NodeDownReason, PeerInfo, PreparedDistFrame, PreparedDistSend,
-    PreparedDistSendFailure, PreparedDistSpawnRequest, PreparedDistSpawnRequestFailure,
-    PreparedFrameAdmissionFailure, PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
-    TrafficObserver,
+    PreparedDistSendFailure, PreparedDistSpawnReply, PreparedDistSpawnReplyFailure,
+    PreparedDistSpawnRequest, PreparedDistSpawnRequestFailure, PreparedFrameAdmissionFailure,
+    PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure, TrafficObserver,
 };
 use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats};
 use erly_symbols::NodeName;
@@ -834,6 +834,19 @@ where
             return Err(PreparedDistSpawnRequestFailure::connection_closed(request));
         };
         connection.prepare_preencoded_spawn_request(request)
+    }
+
+    /// Frame one spawn reply through this negotiated connection.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)] // Exact source return must not allocate on rejection.
+    pub fn prepare_preencoded_spawn_reply(
+        &self,
+        reply: PreparedDistSpawnReply,
+    ) -> Result<PreparedDistFrame, PreparedDistSpawnReplyFailure> {
+        let Some(connection) = self.state.connection.as_ref() else {
+            return Err(PreparedDistSpawnReplyFailure::connection_closed(reply));
+        };
+        connection.prepare_preencoded_spawn_reply(reply)
     }
 
     /// Admit one complete prepared frame as the durable FIFO write head.

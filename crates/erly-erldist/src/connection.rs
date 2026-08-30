@@ -417,6 +417,21 @@ impl Connection {
         )
     }
 
+    /// Frame one spawn reply before its connection relationship state is
+    /// published.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)] // Exact source return must not allocate on rejection.
+    pub fn prepare_preencoded_spawn_reply(
+        &self,
+        reply: crate::PreparedDistSpawnReply,
+    ) -> Result<PreparedDistFrame, crate::PreparedDistSpawnReplyFailure> {
+        crate::prepared::prepare_dist_spawn_reply(
+            self.negotiated_flags,
+            Arc::clone(&self.prepared_frame_owner),
+            reply,
+        )
+    }
+
     /// Compute the exact combined ETF token-plus-payload allowance for one
     /// prepared send under this negotiated connection.
     #[doc(hidden)]

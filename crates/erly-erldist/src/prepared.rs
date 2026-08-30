@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use erly_symbols::{Atom, Pid, Ref};
 
-use crate::{DFlag, DFlags};
+use crate::{DFlag, DFlags, SpawnReplyFlags, SpawnResult};
 
 const ETF_VERSION: u8 = 131;
 const TAG_DIST_HEADER: u8 = b'D';
@@ -316,6 +316,29 @@ pub struct PreparedDistSpawnRequest {
     arguments: PreencodedEtfTerm,
 }
 
+/// One source-conserving spawn reply whose control tuple is framed before any
+/// connection relationship state becomes visible.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PreparedDistSpawnReply {
+    request_id: Ref,
+    to: Pid,
+    flags: SpawnReplyFlags,
+    result: SpawnResult,
+}
+
+impl PreparedDistSpawnReply {
+    /// Construct one unframed reply without mutating connection state.
+    pub fn new(request_id: Ref, to: Pid, flags: SpawnReplyFlags, result: SpawnResult) -> Self {
+        Self {
+            request_id,
+            to,
+            flags,
+            result,
+        }
+    }
+}
+
 impl PreparedDistSpawnRequest {
     /// Construct a request without encoding or copying either variable term.
     #[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.
@@ -356,12 +379,49 @@ pub enum PreparedDistSpawnRequestFailureKind {
     Allocation,
 }
 
+/// Why a [`PreparedDistSpawnReply`] could not be framed.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreparedDistSpawnReplyFailureKind {
+    /// The runtime adapter no longer owns a live negotiated connection.
+    ConnectionClosed,
+    /// Distributed spawning was not negotiated on this connection.
+    FeatureNotNegotiated(DFlag),
+    /// The complete control frame exceeds the ETF or adapter width.
+    FrameTooLarge,
+    /// The bounded control-frame allocation could not be admitted.
+    Allocation,
+}
+
 /// A failed spawn-request preparation with the exact source returned.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct PreparedDistSpawnRequestFailure {
     kind: PreparedDistSpawnRequestFailureKind,
     request: PreparedDistSpawnRequest,
+}
+
+/// A failed spawn-reply preparation with the exact source returned.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PreparedDistSpawnReplyFailure {
+    kind: PreparedDistSpawnReplyFailureKind,
+    reply: PreparedDistSpawnReply,
+}
+
+impl PreparedDistSpawnReplyFailure {
+    /// Return an exact source when an adapter has no live connection.
+    pub fn connection_closed(reply: PreparedDistSpawnReply) -> Self {
+        Self {
+            kind: PreparedDistSpawnReplyFailureKind::ConnectionClosed,
+            reply,
+        }
+    }
+
+    /// Consume the failure into its reason and unchanged reply.
+    pub fn into_parts(self) -> (PreparedDistSpawnReplyFailureKind, PreparedDistSpawnReply) {
+        (self.kind, self.reply)
+    }
 }
 
 impl PreparedDistSpawnRequestFailure {
@@ -523,7 +583,7 @@ pub struct PreparedDistFrame {
     control_tail: Option<PreencodedEtfTerm>,
     trace_token: Option<PreencodedEtfTerm>,
     payload_version: bool,
-    message: PreencodedEtfTerm,
+    message: Option<PreencodedEtfTerm>,
     phase: PreparedFramePhase,
     chunk_index: usize,
     chunk_offset: usize,
@@ -537,7 +597,13 @@ impl fmt::Debug for PreparedDistFrame {
             .field("remaining", &self.remaining)
             .field("control_tail", &self.control_tail.is_some())
             .field("trace_token", &self.trace_token.is_some())
-            .field("message_chunks", &self.message.segment_count())
+            .field(
+                "message_chunks",
+                &self
+                    .message
+                    .as_ref()
+                    .map_or(0, PreencodedEtfTerm::segment_count),
+            )
             .finish()
     }
 }
@@ -572,9 +638,11 @@ impl PreparedDistFrame {
                 .expect("trace-token phase has token")
                 .segment(self.chunk_index)[self.chunk_offset..],
             PreparedFramePhase::PayloadVersion => &[ETF_VERSION],
-            PreparedFramePhase::Payload => {
-                &self.message.segment(self.chunk_index)[self.chunk_offset..]
-            }
+            PreparedFramePhase::Payload => &self
+                .message
+                .as_ref()
+                .expect("payload phase has message")
+                .segment(self.chunk_index)[self.chunk_offset..],
             PreparedFramePhase::Done => &[],
         }
     }
@@ -601,8 +669,10 @@ impl PreparedDistFrame {
                     PreparedFramePhase::TraceToken
                 } else if self.payload_version {
                     PreparedFramePhase::PayloadVersion
-                } else {
+                } else if self.message.is_some() {
                     PreparedFramePhase::Payload
+                } else {
+                    PreparedFramePhase::Done
                 };
             }
             PreparedFramePhase::ControlTail => {
@@ -618,8 +688,10 @@ impl PreparedDistFrame {
                         PreparedFramePhase::TraceToken
                     } else if self.payload_version {
                         PreparedFramePhase::PayloadVersion
-                    } else {
+                    } else if self.message.is_some() {
                         PreparedFramePhase::Payload
+                    } else {
+                        PreparedFramePhase::Done
                     };
                 }
             }
@@ -634,17 +706,29 @@ impl PreparedDistFrame {
                     self.chunk_index = 0;
                     self.phase = if self.payload_version {
                         PreparedFramePhase::PayloadVersion
-                    } else {
+                    } else if self.message.is_some() {
                         PreparedFramePhase::Payload
+                    } else {
+                        PreparedFramePhase::Done
                     };
                 }
             }
             PreparedFramePhase::PayloadVersion => {
-                self.phase = PreparedFramePhase::Payload;
+                self.phase = if self.message.is_some() {
+                    PreparedFramePhase::Payload
+                } else {
+                    PreparedFramePhase::Done
+                };
             }
             PreparedFramePhase::Payload => {
                 self.chunk_index += 1;
-                if self.chunk_index == self.message.segment_count() {
+                if self.chunk_index
+                    == self
+                        .message
+                        .as_ref()
+                        .expect("payload phase has message")
+                        .segment_count()
+                {
                     self.chunk_index = 0;
                     self.phase = PreparedFramePhase::Done;
                 }
@@ -670,7 +754,12 @@ impl PreparedDistFrame {
                 .segment(self.chunk_index)
                 .len(),
             PreparedFramePhase::PayloadVersion => 1,
-            PreparedFramePhase::Payload => self.message.segment(self.chunk_index).len(),
+            PreparedFramePhase::Payload => self
+                .message
+                .as_ref()
+                .expect("payload phase has message")
+                .segment(self.chunk_index)
+                .len(),
             PreparedFramePhase::Done => 0,
         }
     }
@@ -707,8 +796,10 @@ impl<'a> Iterator for PreparedDistFrameChunks<'a> {
                     PreparedFramePhase::TraceToken
                 } else if self.frame.payload_version {
                     PreparedFramePhase::PayloadVersion
-                } else {
+                } else if self.frame.message.is_some() {
                     PreparedFramePhase::Payload
+                } else {
+                    PreparedFramePhase::Done
                 };
                 Some(&self.frame.prefix[self.chunk_offset..])
             }
@@ -727,8 +818,10 @@ impl<'a> Iterator for PreparedDistFrameChunks<'a> {
                         PreparedFramePhase::TraceToken
                     } else if self.frame.payload_version {
                         PreparedFramePhase::PayloadVersion
-                    } else {
+                    } else if self.frame.message.is_some() {
                         PreparedFramePhase::Payload
+                    } else {
+                        PreparedFramePhase::Done
                     };
                 }
                 Some(chunk)
@@ -746,21 +839,32 @@ impl<'a> Iterator for PreparedDistFrameChunks<'a> {
                     self.chunk_index = 0;
                     self.phase = if self.frame.payload_version {
                         PreparedFramePhase::PayloadVersion
-                    } else {
+                    } else if self.frame.message.is_some() {
                         PreparedFramePhase::Payload
+                    } else {
+                        PreparedFramePhase::Done
                     };
                 }
                 Some(chunk)
             }
             PreparedFramePhase::PayloadVersion => {
-                self.phase = PreparedFramePhase::Payload;
+                self.phase = if self.frame.message.is_some() {
+                    PreparedFramePhase::Payload
+                } else {
+                    PreparedFramePhase::Done
+                };
                 Some(&[ETF_VERSION])
             }
             PreparedFramePhase::Payload => {
-                let chunk = &self.frame.message.segment(self.chunk_index)[self.chunk_offset..];
+                let message = self
+                    .frame
+                    .message
+                    .as_ref()
+                    .expect("payload iterator phase has message");
+                let chunk = &message.segment(self.chunk_index)[self.chunk_offset..];
                 self.chunk_index += 1;
                 self.chunk_offset = 0;
-                if self.chunk_index == self.frame.message.segment_count() {
+                if self.chunk_index == message.segment_count() {
                     self.phase = PreparedFramePhase::Done;
                 }
                 Some(chunk)
@@ -829,7 +933,7 @@ pub(crate) fn prepare_dist_send(
         control_tail: None,
         trace_token: send.trace_token,
         payload_version: !has_dist_header,
-        message: send.message,
+        message: Some(send.message),
         phase: PreparedFramePhase::Prefix,
         chunk_index: 0,
         chunk_offset: 0,
@@ -892,12 +996,91 @@ pub(crate) fn prepare_dist_spawn_request(
         control_tail: Some(request.options),
         trace_token: None,
         payload_version: !has_dist_header,
-        message: request.arguments,
+        message: Some(request.arguments),
         phase: PreparedFramePhase::Prefix,
         chunk_index: 0,
         chunk_offset: 0,
         remaining,
     })
+}
+
+#[allow(clippy::result_large_err)] // Exact source return must not allocate on rejection.
+pub(crate) fn prepare_dist_spawn_reply(
+    flags: DFlags,
+    owner: Arc<PreparedFrameOwner>,
+    reply: PreparedDistSpawnReply,
+) -> Result<PreparedDistFrame, PreparedDistSpawnReplyFailure> {
+    if !flags.contains(DFlag::Spawn) {
+        return Err(PreparedDistSpawnReplyFailure {
+            kind: PreparedDistSpawnReplyFailureKind::FeatureNotNegotiated(DFlag::Spawn),
+            reply,
+        });
+    }
+
+    let has_dist_header =
+        flags.contains(DFlag::DistHdrAtomCache) || flags.contains(DFlag::Fragments);
+    let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
+    let control_len = spawn_reply_control_len(&reply);
+    let Some(body_len) = dist_prefix_len
+        .checked_add(control_len)
+        .and_then(|len| u32::try_from(len).ok())
+    else {
+        return Err(PreparedDistSpawnReplyFailure {
+            kind: PreparedDistSpawnReplyFailureKind::FrameTooLarge,
+            reply,
+        });
+    };
+    let prefix_len = 4 + dist_prefix_len + control_len;
+    let mut prefix = Vec::new();
+    if prefix.try_reserve_exact(prefix_len).is_err() {
+        return Err(PreparedDistSpawnReplyFailure {
+            kind: PreparedDistSpawnReplyFailureKind::Allocation,
+            reply,
+        });
+    }
+    prefix.extend_from_slice(&body_len.to_be_bytes());
+    if has_dist_header {
+        prefix.extend_from_slice(&[ETF_VERSION, TAG_DIST_HEADER, 0]);
+    } else {
+        prefix.extend_from_slice(&[TAG_PASSTHROUGH, ETF_VERSION]);
+    }
+    write_spawn_reply_control(&reply, &mut prefix);
+    debug_assert_eq!(prefix.len(), prefix_len);
+
+    Ok(PreparedDistFrame {
+        owner,
+        prefix,
+        control_tail: None,
+        trace_token: None,
+        payload_version: false,
+        message: None,
+        phase: PreparedFramePhase::Prefix,
+        chunk_index: 0,
+        chunk_offset: 0,
+        remaining: 4 + body_len as usize,
+    })
+}
+
+fn spawn_reply_control_len(reply: &PreparedDistSpawnReply) -> usize {
+    2 + 2
+        + ref_encoded_len(&reply.request_id)
+        + pid_encoded_len(&reply.to)
+        + u64_encoded_len(reply.flags.to_raw())
+        + match &reply.result {
+            SpawnResult::Spawned(pid) => pid_encoded_len(pid),
+            SpawnResult::Error(atom) => atom_encoded_len(atom),
+        }
+}
+
+fn write_spawn_reply_control(reply: &PreparedDistSpawnReply, out: &mut Vec<u8>) {
+    out.extend_from_slice(&[TAG_SMALL_TUPLE_EXT, 5, TAG_SMALL_INTEGER_EXT, 31]);
+    write_ref(&reply.request_id, out);
+    write_pid(&reply.to, out);
+    write_u64(reply.flags.to_raw(), out);
+    match &reply.result {
+        SpawnResult::Spawned(pid) => write_pid(pid, out),
+        SpawnResult::Error(atom) => write_atom(atom, out),
+    }
 }
 
 fn spawn_control_prefix_len(request: &PreparedDistSpawnRequest) -> usize {
@@ -1076,6 +1259,17 @@ fn u32_encoded_len(value: u32) -> usize {
     }
 }
 
+fn u64_encoded_len(value: u64) -> usize {
+    if value <= u8::MAX as u64 {
+        2
+    } else if i32::try_from(value).is_ok() {
+        5
+    } else {
+        let digits = ((u64::BITS - value.leading_zeros()) as usize).div_ceil(8);
+        3 + digits
+    }
+}
+
 fn write_u32(value: u32, out: &mut Vec<u8>) {
     if let Ok(value) = u8::try_from(value) {
         out.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, value]);
@@ -1085,5 +1279,22 @@ fn write_u32(value: u32, out: &mut Vec<u8>) {
     } else {
         out.extend_from_slice(&[TAG_SMALL_BIG_EXT, 4, 0]);
         out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn write_u64(value: u64, out: &mut Vec<u8>) {
+    if let Ok(value) = u8::try_from(value) {
+        out.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, value]);
+    } else if let Ok(value) = i32::try_from(value) {
+        out.push(TAG_INTEGER_EXT);
+        out.extend_from_slice(&value.to_be_bytes());
+    } else {
+        let bytes = value.to_le_bytes();
+        let digits = bytes
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .map_or(1, |index| index + 1);
+        out.extend_from_slice(&[TAG_SMALL_BIG_EXT, digits as u8, 0]);
+        out.extend_from_slice(&bytes[..digits]);
     }
 }

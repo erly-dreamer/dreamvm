@@ -6,8 +6,9 @@
 
 use erly_erldist::{
     Connection, DFlag, DFlags, DistEvent, DistMessage, PreencodedEtfTerm, PreparedDistSend,
-    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedDistSpawnRequest,
-    PreparedDistSpawnRequestFailureKind, SpawnOption,
+    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedDistSpawnReply,
+    PreparedDistSpawnReplyFailureKind, PreparedDistSpawnRequest,
+    PreparedDistSpawnRequestFailureKind, SpawnOption, SpawnReplyFlags, SpawnResult,
 };
 use erly_etf::{Term, encode_term};
 use erly_symbols::{Atom, Pid, Ref};
@@ -467,4 +468,65 @@ fn prepared_spawn_budget_is_exact_for_segmented_control_and_payload() {
         ))
         .expect("exact-budget spawn request frames");
     assert_eq!(frame.remaining_len(), 4096);
+}
+
+#[test]
+fn prepared_spawn_reply_is_a_control_only_round_trip() {
+    let node = Atom::known("sender@host");
+    let to = pid(&node, 7);
+    let child = pid(&node, 9);
+    let request_id = Ref::new(node, 1, &[41, 42]).expect("request ref");
+    let flags = DFlags::default().set(DFlag::Spawn);
+    let sender = Connection::establish(flags, 1, 1);
+    let frame = sender
+        .prepare_preencoded_spawn_reply(PreparedDistSpawnReply::new(
+            request_id.clone(),
+            to.clone(),
+            SpawnReplyFlags::from_raw(3),
+            SpawnResult::Spawned(child.clone()),
+        ))
+        .expect("prepared spawn reply frames");
+    assert_eq!(frame.chunks().count(), 1, "reply is one control segment");
+
+    let mut receiver = Connection::establish(flags, 1, 1);
+    let events = receiver.feed_bytes(&frame_bytes(&frame));
+    assert_eq!(events.len(), 1);
+    let DistEvent::Message(decoded) = &events[0] else {
+        panic!("expected prepared spawn reply, got {:?}", events[0]);
+    };
+    assert_eq!(
+        decoded.as_ref(),
+        &DistMessage::SpawnReply {
+            request_id,
+            to,
+            flags: SpawnReplyFlags::from_raw(3),
+            result: SpawnResult::Spawned(child),
+            trace_token: None,
+        }
+    );
+}
+
+#[test]
+fn prepared_spawn_reply_rejection_returns_the_exact_source() {
+    let node = Atom::known("sender@host");
+    let to = pid(&node, 7);
+    let request_id = Ref::new(node, 1, &[41]).expect("request ref");
+    let disabled_flags = DFlags::default().clear(DFlag::Spawn);
+    let disabled = Connection::establish(disabled_flags, 1, 1);
+    let failure = disabled
+        .prepare_preencoded_spawn_reply(PreparedDistSpawnReply::new(
+            request_id,
+            to,
+            SpawnReplyFlags::from_raw(0),
+            SpawnResult::Error(Atom::known("system_limit")),
+        ))
+        .expect_err("spawn capability is required");
+    let (kind, reply) = failure.into_parts();
+    assert_eq!(
+        kind,
+        PreparedDistSpawnReplyFailureKind::FeatureNotNegotiated(DFlag::Spawn)
+    );
+
+    let enabled = Connection::establish(disabled_flags.set(DFlag::Spawn), 1, 1);
+    assert!(enabled.prepare_preencoded_spawn_reply(reply).is_ok());
 }
