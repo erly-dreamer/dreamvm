@@ -154,6 +154,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DistConnection<S> {
     pub fn pending_write_bytes(&self) -> usize;
 
     #[doc(hidden)]
+    pub fn has_pending_prepared_write(&self) -> bool;
+
+    #[doc(hidden)]
     pub fn prepare_preencoded_send(
         &self,
         send: PreparedDistSend,

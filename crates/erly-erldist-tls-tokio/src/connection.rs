@@ -728,6 +728,16 @@ where
         self.state.write_buf_len()
     }
 
+    /// Whether an admitted segmented frame still owns the adapter FIFO head.
+    ///
+    /// A caller serializing multiple operation families must keep its outer
+    /// cutoff installed until this becomes false. Ordinary encoded output can
+    /// then queue behind any bytes already handed to rustls.
+    #[doc(hidden)]
+    pub fn has_pending_prepared_write(&self) -> bool {
+        self.state.prepared_write.is_some()
+    }
+
     /// The net tick time currently in force for this connection.
     pub fn net_ticktime(&self) -> Duration {
         self.state.net_ticktime
