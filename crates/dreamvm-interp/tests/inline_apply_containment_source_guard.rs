@@ -57,7 +57,6 @@ fn inline_apply_containment_is_exhaustive_and_holder_aware() {
         "process.contain_inline_yielding_state();",
         "process.contain_inline_park_hints();",
         "contain_inline_owned_drop(future);",
-        "contain_inline_owned_drop(spec);",
         "contain_inline_owned_drop(execution);",
         "contain_inline_owned_drop(cont);",
         "contain_inline_owned_drop(terminal);",
@@ -68,6 +67,12 @@ fn inline_apply_containment_is_exhaustive_and_holder_aware() {
             "inline containment must retire each owned package: {contained_owner}",
         );
     }
+    let rejected_await = function_body(
+        production,
+        "fn reject_legacy_mailbox_await(",
+        "\n    /// `AwaitMailbox` tail-called with an EMPTY call stack",
+    );
+    assert!(rejected_await.contains("contain_inline_owned_drop(spec);"));
     assert!(containment.contains("ctx.finish_inline_lexical_semantic_instruction();"));
     assert!(containment.contains("panic!(\"inline dispatch reached a postcommit"));
     assert!(containment.contains("panic!(\"inline dispatch reached a post-resident"));
