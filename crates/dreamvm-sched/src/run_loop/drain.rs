@@ -66,6 +66,34 @@ enum SelectedNodeUpPlanPreparation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn settle_selected_nodedown_monitor_exit(
+    outcome: crate::process_kernel::SelectedInboundMonitorExitPublication,
+) -> bool {
+    match outcome {
+        crate::process_kernel::SelectedInboundMonitorExitPublication::Retry => false,
+        crate::process_kernel::SelectedInboundMonitorExitPublication::Settled {
+            retirement_incident,
+            incident,
+        }
+        | crate::process_kernel::SelectedInboundMonitorExitPublication::Fatal {
+            retirement_incident,
+            incident,
+        } => {
+            if let Some(incident) = incident {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            if retirement_incident {
+                tracing::error!(
+                    target: "dreamvm_sched::distribution",
+                    "selected node-down monitor retirement contained a panic"
+                );
+            }
+            true
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn prepare_selected_nodeup_message_plan(
     node: &NodeName,
     connection_id: Option<u64>,
@@ -132,6 +160,104 @@ fn prepare_selected_nodeup_host_plan(node: &NodeName) -> SelectedNodeUpPlanPrepa
         let tag = builder.atom(Atom::known(dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL))?;
         let node = builder.atom(node)?;
         let message = builder.tuple(&[tag, node])?;
+        builder.select_result(message)
+    });
+    match plan {
+        Ok(plan) => SelectedNodeUpPlanPreparation::Ready(plan),
+        Err(RegionSetTermBuildRejection::Allocation) => SelectedNodeUpPlanPreparation::Retry,
+        Err(_) => SelectedNodeUpPlanPreparation::Fatal,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_selected_nodedown_message_plan(
+    node: &NodeName,
+    cause: dreamvm_resources::DistInboxNodeDownCause,
+    is_hidden: bool,
+    opts: dreamvm_process::MonitorNodesOpts,
+) -> SelectedNodeUpPlanPreparation {
+    let node = node.as_atom().clone();
+    let plan = PreparedTermBuildPlan::build(0, move |builder, _roots| {
+        let nodedown = builder.atom(Atom::known("nodedown"))?;
+        let node = builder.atom(node)?;
+        let message = if opts.is_bare() {
+            builder.tuple(&[nodedown, node])?
+        } else {
+            let connection_id = opts.conn_id.then(|| builder.atom(Atom::known("undefined")));
+            let node_type = opts
+                .node_type
+                .include_key()
+                .then(|| builder.atom(Atom::known(if is_hidden { "hidden" } else { "visible" })));
+            let reason = opts
+                .reason
+                .then(|| builder.atom(Atom::known(cause.nodedown_reason_atom())));
+            let info = if opts.info_map {
+                match (connection_id, node_type, reason) {
+                    (None, None, None) => builder.ordered_atom_map(&[])?,
+                    (connection_id, node_type, reason) => {
+                        let mut pairs = Vec::new();
+                        pairs
+                            .try_reserve_exact(
+                                usize::from(connection_id.is_some())
+                                    + usize::from(node_type.is_some())
+                                    + usize::from(reason.is_some()),
+                            )
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        if let Some(connection_id) = connection_id {
+                            pairs.push((Atom::known("connection_id"), connection_id?));
+                        }
+                        if let Some(node_type) = node_type {
+                            pairs.push((Atom::known("node_type"), node_type?));
+                        }
+                        if let Some(reason) = reason {
+                            pairs.push((Atom::known("nodedown_reason"), reason?));
+                        }
+                        builder.ordered_atom_map(&pairs)?
+                    }
+                }
+            } else {
+                let mut info = builder.nil()?;
+                if let Some(node_type) = node_type {
+                    let key = builder.atom(Atom::known("node_type"))?;
+                    let pair = builder.tuple(&[key, node_type?])?;
+                    info = builder.cons(pair, info)?;
+                }
+                if let Some(reason) = reason {
+                    let key = builder.atom(Atom::known("nodedown_reason"))?;
+                    let pair = builder.tuple(&[key, reason?])?;
+                    info = builder.cons(pair, info)?;
+                }
+                if let Some(connection_id) = connection_id {
+                    let key = builder.atom(Atom::known("connection_id"))?;
+                    let pair = builder.tuple(&[key, connection_id?])?;
+                    info = builder.cons(pair, info)?;
+                }
+                info
+            };
+            builder.tuple(&[nodedown, node, info])?
+        };
+        builder.select_result(message)
+    });
+    match plan {
+        Ok(plan) => SelectedNodeUpPlanPreparation::Ready(plan),
+        Err(RegionSetTermBuildRejection::Allocation) => SelectedNodeUpPlanPreparation::Retry,
+        Err(_) => SelectedNodeUpPlanPreparation::Fatal,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_selected_nodedown_host_plan(
+    node: &NodeName,
+    cause: dreamvm_resources::DistInboxNodeDownCause,
+) -> SelectedNodeUpPlanPreparation {
+    let node = node.as_atom().clone();
+    let plan = PreparedTermBuildPlan::build(0, move |builder, _roots| {
+        let tag = builder.atom(Atom::known(
+            dreamvm_node_substrate::NODEDOWN_FORWARD_SENTINEL,
+        ))?;
+        let node = builder.atom(node)?;
+        let reason = builder.atom(Atom::known(cause.nodedown_reason_atom()))?;
+        let message = builder.tuple(&[tag, node, reason])?;
         builder.select_result(message)
     });
     match plan {
@@ -7556,6 +7682,8 @@ impl Scheduler {
                 let node = node.clone();
                 self.apply_selected_nodeup_event(event, node, *connection_id, *is_hidden, false)
             }
+            DistEvent::NodeDown { .. } => self.apply_selected_nodedown_event(event, true),
+            DistEvent::NodeDownShard { .. } => self.apply_selected_nodedown_event(event, false),
             DistEvent::Send { to, message } => {
                 if self.forward_dist_event_to_owner(&event, to) {
                     return Ok(());
@@ -8099,6 +8227,221 @@ impl Scheduler {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_selected_nodedown_fanout(
+        &self,
+        node: NodeName,
+        cause: dreamvm_resources::DistInboxNodeDownCause,
+        is_hidden: bool,
+        notify_node_observers: bool,
+        primary: bool,
+        connection_links: &[(DreamPid, DreamPid)],
+    ) -> Result<crate::io::PendingSelectedNodeDownFanout, ()> {
+        let mut retained_connection_links = Vec::new();
+        retained_connection_links
+            .try_reserve_exact(connection_links.len())
+            .map_err(|_| ())?;
+        retained_connection_links.extend_from_slice(connection_links);
+        let connection_links = Arc::<[(DreamPid, DreamPid)]>::from(retained_connection_links);
+        let mut backstop_count = Some(0usize);
+        let mut subscriber_count = Some(0usize);
+        let mut node_monitor_count = Some(0usize);
+        self.kernel.visit_residents(|process| {
+            if let Some(rare) = process.rare_opt() {
+                for remote in rare.links.iter().filter(|remote| {
+                    remote.node_atom().as_str() == node.as_str()
+                        && !connection_links
+                            .iter()
+                            .any(|(local, candidate)| local == &process.pid && candidate == *remote)
+                }) {
+                    let _ = remote;
+                    backstop_count = backstop_count.and_then(|count| count.checked_add(1));
+                }
+                if notify_node_observers {
+                    for watched in rare
+                        .node_monitors
+                        .iter()
+                        .filter(|watched| watched.as_str() == node.as_str())
+                    {
+                        let _ = watched;
+                        node_monitor_count =
+                            node_monitor_count.and_then(|count| count.checked_add(1));
+                    }
+                }
+            }
+            if notify_node_observers {
+                for opts in process
+                    .flags
+                    .monitor_nodes
+                    .iter()
+                    .filter(|opts| opts.node_type.admits(is_hidden))
+                {
+                    let _ = opts;
+                    subscriber_count = subscriber_count.and_then(|count| count.checked_add(1));
+                }
+            }
+        });
+        let backstop_count = backstop_count.ok_or(())?;
+        let subscriber_count = subscriber_count.ok_or(())?;
+        let node_monitor_count = node_monitor_count.ok_or(())?;
+        let mut backstop_links = Vec::new();
+        let mut subscribers = Vec::new();
+        let mut node_monitors = Vec::new();
+        backstop_links
+            .try_reserve_exact(backstop_count)
+            .map_err(|_| ())?;
+        subscribers
+            .try_reserve_exact(subscriber_count)
+            .map_err(|_| ())?;
+        node_monitors
+            .try_reserve_exact(node_monitor_count)
+            .map_err(|_| ())?;
+        self.kernel.visit_residents(|process| {
+            if let Some(rare) = process.rare_opt() {
+                for remote in rare.links.iter().filter(|remote| {
+                    remote.node_atom().as_str() == node.as_str()
+                        && !connection_links
+                            .iter()
+                            .any(|(local, candidate)| local == &process.pid && candidate == *remote)
+                }) {
+                    backstop_links.push((process.pid.clone(), remote.clone()));
+                }
+                if notify_node_observers {
+                    for _ in rare
+                        .node_monitors
+                        .iter()
+                        .filter(|watched| watched.as_str() == node.as_str())
+                    {
+                        node_monitors.push(crate::io::SelectedNodeMonitorDown {
+                            pid: process.pid.clone(),
+                        });
+                    }
+                }
+            }
+            if notify_node_observers {
+                for opts in process
+                    .flags
+                    .monitor_nodes
+                    .iter()
+                    .copied()
+                    .filter(|opts| opts.node_type.admits(is_hidden))
+                {
+                    subscribers.push(crate::io::SelectedNodeUpSubscriber {
+                        pid: process.pid.clone(),
+                        opts,
+                    });
+                }
+            }
+        });
+        debug_assert_eq!(backstop_links.len(), backstop_count);
+        debug_assert_eq!(subscribers.len(), subscriber_count);
+        debug_assert_eq!(node_monitors.len(), node_monitor_count);
+
+        let state = self.kernel.state();
+        let pending_spawn_monitor_count = state
+            .pending_dist_spawn_monitors
+            .iter()
+            .filter(|entry| entry.peer_node == node)
+            .count();
+        let mut pending_spawn_monitors = Vec::new();
+        pending_spawn_monitors
+            .try_reserve_exact(pending_spawn_monitor_count)
+            .map_err(|_| ())?;
+        pending_spawn_monitors.extend(
+            state
+                .pending_dist_spawn_monitors
+                .iter()
+                .filter(|entry| entry.peer_node == node)
+                .cloned(),
+        );
+        let pending_monitor_count = state
+            .pending_dist_monitors
+            .iter()
+            .filter(|entry| entry.target.node_atom().as_str() == node.as_str())
+            .count();
+        let mut pending_monitors = Vec::new();
+        pending_monitors
+            .try_reserve_exact(pending_monitor_count)
+            .map_err(|_| ())?;
+        pending_monitors.extend(
+            state
+                .pending_dist_monitors
+                .iter()
+                .filter(|entry| entry.target.node_atom().as_str() == node.as_str())
+                .cloned(),
+        );
+        let pending_channel_monitor_count = state
+            .pending_off_vm_remote_channel_monitors
+            .iter()
+            .filter(|entry| entry.target.node_atom().as_str() == node.as_str())
+            .count();
+        let mut pending_channel_monitors = Vec::new();
+        pending_channel_monitors
+            .try_reserve_exact(pending_channel_monitor_count)
+            .map_err(|_| ())?;
+        pending_channel_monitors.extend(
+            state
+                .pending_off_vm_remote_channel_monitors
+                .iter()
+                .filter(|entry| entry.target.node_atom().as_str() == node.as_str())
+                .map(|entry| entry.ref_.clone()),
+        );
+        let inbound_name_monitors = state
+            .snapshot_selected_inbound_name_monitors_for_peer(&node)
+            .map_err(|()| ())?;
+
+        let route_end = if primary && self.kernel.state().scheduler_home() == Some(0) {
+            self.io
+                .dist_inbox_routes
+                .as_ref()
+                .map_or(0, |routes| routes.len())
+        } else {
+            0
+        };
+        let next_route = usize::from(route_end != 0);
+        let net_kernel = if primary && notify_node_observers {
+            self.env
+                .atom_table
+                .by_name("net_kernel")
+                .and_then(|name| self.kernel.services.whereis_name(&name))
+                .and_then(|registered| match registered {
+                    RegName::Pid(pid) => Some(pid),
+                    RegName::Port(_) => None,
+                })
+        } else {
+            None
+        };
+        Ok(crate::io::PendingSelectedNodeDownFanout {
+            node,
+            cause,
+            is_hidden,
+            notify_node_observers,
+            primary,
+            connection_links,
+            next_connection_link: 0,
+            next_connection_monitor: 0,
+            backstop_links,
+            next_backstop_link: 0,
+            pending_spawn_monitors,
+            next_pending_spawn_monitor: 0,
+            pending_monitors,
+            next_pending_monitor: 0,
+            pending_channel_monitors,
+            next_pending_channel_monitor: 0,
+            inbound_name_monitors,
+            next_inbound_name_monitor: 0,
+            next_route,
+            route_end,
+            subscribers,
+            next_subscriber: 0,
+            node_monitors,
+            next_node_monitor: 0,
+            net_kernel,
+            owner_cleanup_committed: false,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn apply_selected_nodeup_event(
         &mut self,
         event: DistEvent,
@@ -8229,6 +8572,444 @@ impl Scheduler {
                     return Err(event);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_selected_nodedown_event(
+        &mut self,
+        event: DistEvent,
+        primary: bool,
+    ) -> Result<(), DistEvent> {
+        let (node, cause, is_hidden, notify_node_observers) = match &event {
+            DistEvent::NodeDown {
+                node,
+                cause,
+                is_hidden,
+                notify_node_observers,
+                ..
+            }
+            | DistEvent::NodeDownShard {
+                node,
+                cause,
+                is_hidden,
+                notify_node_observers,
+                ..
+            } => (node.clone(), *cause, *is_hidden, *notify_node_observers),
+            _ => unreachable!("selected node-down service requires its retained FIFO head"),
+        };
+        let connection_links: &[(DreamPid, DreamPid)] = match &event {
+            DistEvent::NodeDown { link_pairs, .. } => link_pairs,
+            DistEvent::NodeDownShard {
+                connection_links, ..
+            } => connection_links,
+            _ => unreachable!("selected node-down service requires its retained FIFO head"),
+        };
+        let mut pending = match self.io.pending_selected_nodedown.take() {
+            Some(pending) => {
+                assert_eq!(pending.node, node, "node-down retry changed its exact node");
+                assert_eq!(
+                    pending.cause, cause,
+                    "node-down retry changed its exact disconnect cause"
+                );
+                assert_eq!(
+                    pending.is_hidden, is_hidden,
+                    "node-down retry changed its visibility"
+                );
+                assert_eq!(
+                    pending.notify_node_observers, notify_node_observers,
+                    "node-down retry changed its observer disposition"
+                );
+                assert_eq!(
+                    pending.primary, primary,
+                    "node-down retry changed its scheduler role"
+                );
+                pending
+            }
+            None => match self.prepare_selected_nodedown_fanout(
+                node,
+                cause,
+                is_hidden,
+                notify_node_observers,
+                primary,
+                connection_links,
+            ) {
+                Ok(pending) => pending,
+                Err(()) => return Err(event),
+            },
+        };
+
+        if !pending.owner_cleanup_committed {
+            self.kernel
+                .state()
+                .drop_dist_spawn_cleanup_for_node(&pending.node);
+            pending.owner_cleanup_committed = true;
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
+        }
+
+        if primary {
+            let connection_link = match &event {
+                DistEvent::NodeDown { link_pairs, .. } => {
+                    link_pairs.get(pending.next_connection_link).cloned()
+                }
+                _ => None,
+            };
+            if let Some((local, remote)) = connection_link {
+                let relationship = DistEvent::Exit {
+                    to: local,
+                    from: remote,
+                    envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
+                        dreamvm_resources::SelectedEtfExitReason::Noconnection,
+                        None,
+                    ),
+                    link_exit: true,
+                };
+                if self.apply_selected_dist_event(relationship).is_err() {
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+                pending.next_connection_link += 1;
+                self.io.pending_selected_nodedown = Some(pending);
+                return Err(event);
+            }
+
+            let connection_monitor = match &event {
+                DistEvent::NodeDown { local_monitors, .. } => {
+                    local_monitors.get(pending.next_connection_monitor).cloned()
+                }
+                _ => None,
+            };
+            if let Some((recipient, ref_, object)) = connection_monitor {
+                let outcome = match recipient {
+                    DistMonitorRecipient::Process(target) => {
+                        let relationship = DistEvent::MonitorPExit {
+                            recipient: DistMonitorRecipient::Process(target),
+                            ref_,
+                            from: object,
+                            reason: dreamvm_resources::SelectedEtfExitReason::Noconnection,
+                        };
+                        self.apply_selected_dist_event(relationship).is_ok()
+                    }
+                    DistMonitorRecipient::ChannelAlias => settle_selected_nodedown_monitor_exit(
+                        self.kernel.publish_selected_dist_channel_monitor_exit(
+                            &ref_,
+                            dreamvm_resources::SelectedEtfExitReason::Noconnection,
+                        ),
+                    ),
+                };
+                if !outcome {
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+                pending.next_connection_monitor += 1;
+                self.io.pending_selected_nodedown = Some(pending);
+                return Err(event);
+            }
+        }
+
+        if let Some((local, remote)) = pending
+            .backstop_links
+            .get(pending.next_backstop_link)
+            .cloned()
+        {
+            let relationship = DistEvent::Exit {
+                to: local,
+                from: remote,
+                envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
+                    dreamvm_resources::SelectedEtfExitReason::Noconnection,
+                    None,
+                ),
+                link_exit: true,
+            };
+            if self.apply_selected_dist_event(relationship).is_err() {
+                self.io.pending_selected_nodedown = Some(pending);
+                return Err(event);
+            }
+            pending.next_backstop_link += 1;
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
+        }
+
+        if let Some(stale) = pending
+            .pending_spawn_monitors
+            .get(pending.next_pending_spawn_monitor)
+            .cloned()
+        {
+            let relationship = DistEvent::MonitorPExit {
+                recipient: DistMonitorRecipient::Process(stale.watcher.clone()),
+                ref_: stale.ref_.clone(),
+                from: DistMonitorObject::Pid(stale.child.clone()),
+                reason: dreamvm_resources::SelectedEtfExitReason::Noconnection,
+            };
+            if self.apply_selected_dist_event(relationship).is_err() {
+                self.io.pending_selected_nodedown = Some(pending);
+                return Err(event);
+            }
+            if !self
+                .kernel
+                .state_mut()
+                .commit_selected_nodedown_spawn_monitor(&stale)
+            {
+                tracing::error!(
+                    target: "dreamvm_sched::distribution",
+                    "selected node-down spawn-monitor source changed before commit"
+                );
+            }
+            pending.next_pending_spawn_monitor += 1;
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
+        }
+
+        if let Some(stale) = pending
+            .pending_monitors
+            .get(pending.next_pending_monitor)
+            .cloned()
+        {
+            if !settle_selected_nodedown_monitor_exit(
+                self.kernel.publish_selected_nodedown_pending_monitor(
+                    &stale,
+                    dreamvm_resources::SelectedEtfExitReason::Noconnection,
+                ),
+            ) {
+                self.io.pending_selected_nodedown = Some(pending);
+                return Err(event);
+            }
+            if !self
+                .kernel
+                .state_mut()
+                .commit_selected_nodedown_pending_monitor(&stale)
+            {
+                tracing::error!(
+                    target: "dreamvm_sched::distribution",
+                    "selected node-down pending-monitor source changed before commit"
+                );
+            }
+            pending.next_pending_monitor += 1;
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
+        }
+
+        if let Some(ref_) = pending
+            .pending_channel_monitors
+            .get(pending.next_pending_channel_monitor)
+            .cloned()
+        {
+            if !settle_selected_nodedown_monitor_exit(
+                self.kernel.publish_selected_dist_channel_monitor_exit(
+                    &ref_,
+                    dreamvm_resources::SelectedEtfExitReason::Noconnection,
+                ),
+            ) {
+                self.io.pending_selected_nodedown = Some(pending);
+                return Err(event);
+            }
+            pending.next_pending_channel_monitor += 1;
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
+        }
+
+        if let Some((ref_, _target)) = pending
+            .inbound_name_monitors
+            .get(pending.next_inbound_name_monitor)
+            .cloned()
+        {
+            match self
+                .kernel
+                .publish_selected_dist_name_demonitor(&pending.node, &ref_)
+            {
+                crate::process_kernel::SelectedInboundRelationshipPublication::Retry => {
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+                crate::process_kernel::SelectedInboundRelationshipPublication::Settled {
+                    incident,
+                } => {
+                    if let Some(incident) = incident {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+            }
+            pending.next_inbound_name_monitor += 1;
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
+        }
+
+        if pending.next_route < pending.route_end {
+            let route = pending.next_route;
+            let routes = self
+                .io
+                .dist_inbox_routes
+                .as_ref()
+                .expect("a retained node-down sibling cursor keeps its route set");
+            let (destination, notify) = routes
+                .get(route)
+                .expect("a retained node-down sibling cursor remains in range");
+            destination.push(DistEvent::NodeDownShard {
+                node: pending.node.clone(),
+                cause: pending.cause,
+                is_hidden: pending.is_hidden,
+                notify_node_observers: pending.notify_node_observers,
+                connection_links: Arc::clone(&pending.connection_links),
+            });
+            notify.notify_one();
+            pending.next_route += 1;
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
+        }
+
+        if let Some(subscriber) = pending.subscribers.get(pending.next_subscriber).cloned() {
+            let plan = match prepare_selected_nodedown_message_plan(
+                &pending.node,
+                pending.cause,
+                pending.is_hidden,
+                subscriber.opts,
+            ) {
+                SelectedNodeUpPlanPreparation::Ready(plan) => plan,
+                SelectedNodeUpPlanPreparation::Retry => {
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+                SelectedNodeUpPlanPreparation::Fatal => {
+                    tracing::error!(
+                        target: "dreamvm_sched::distribution",
+                        "selected node-down subscriber plan rejected its bounded scalar shape"
+                    );
+                    pending.next_subscriber += 1;
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+            };
+            match self
+                .kernel
+                .publish_selected_message_build_plan(&subscriber.pid, plan, true)
+            {
+                Ok(outcome) => {
+                    if outcome.is_some_and(|outcome| outcome.retirement_incident) {
+                        tracing::error!(
+                            target: "dreamvm_sched::distribution",
+                            "selected node-down publication contained a retirement panic"
+                        );
+                    }
+                    pending.next_subscriber += 1;
+                }
+                Err(_) => {
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+            }
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
+        }
+
+        if let Some(monitor) = pending
+            .node_monitors
+            .get(pending.next_node_monitor)
+            .cloned()
+        {
+            let plan = match prepare_selected_nodedown_message_plan(
+                &pending.node,
+                pending.cause,
+                pending.is_hidden,
+                dreamvm_process::MonitorNodesOpts::BARE,
+            ) {
+                SelectedNodeUpPlanPreparation::Ready(plan) => plan,
+                SelectedNodeUpPlanPreparation::Retry => {
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+                SelectedNodeUpPlanPreparation::Fatal => {
+                    tracing::error!(
+                        target: "dreamvm_sched::distribution",
+                        "selected monitor_node plan rejected its bounded scalar shape"
+                    );
+                    pending.next_node_monitor += 1;
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+            };
+            match self
+                .kernel
+                .publish_selected_message_build_plan(&monitor.pid, plan, true)
+            {
+                Ok(outcome) => {
+                    if outcome.is_some_and(|outcome| outcome.retirement_incident) {
+                        tracing::error!(
+                            target: "dreamvm_sched::distribution",
+                            "selected monitor_node publication contained a retirement panic"
+                        );
+                    }
+                    self.kernel
+                        .commit_selected_node_monitor_down(&monitor.pid, pending.node.as_atom());
+                    pending.next_node_monitor += 1;
+                }
+                Err(_) => {
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+            }
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
+        }
+
+        if let Some(net_kernel) = pending.net_kernel.as_ref() {
+            let plan = match prepare_selected_nodedown_host_plan(&pending.node, pending.cause) {
+                SelectedNodeUpPlanPreparation::Ready(plan) => plan,
+                SelectedNodeUpPlanPreparation::Retry => {
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+                SelectedNodeUpPlanPreparation::Fatal => {
+                    tracing::error!(
+                        target: "dreamvm_sched::distribution",
+                        "selected net_kernel node-down plan rejected its bounded scalar shape"
+                    );
+                    pending.net_kernel = None;
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+            };
+            match self
+                .kernel
+                .publish_selected_message_build_plan(net_kernel, plan, true)
+            {
+                Ok(outcome) => {
+                    if outcome.is_some_and(|outcome| outcome.retirement_incident) {
+                        tracing::error!(
+                            target: "dreamvm_sched::distribution",
+                            "selected net_kernel node-down publication contained a retirement panic"
+                        );
+                    }
+                    pending.net_kernel = None;
+                }
+                Err(_) => {
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+            }
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
+        }
+
+        let mut spawn_cleanup_pending = self
+            .kernel
+            .state()
+            .pending_dist_spawn_requests
+            .iter()
+            .any(|request| request.target_node == pending.node);
+        if !spawn_cleanup_pending {
+            self.kernel.visit_residents(|process| {
+                spawn_cleanup_pending |= process.rare_opt().is_some_and(|rare| {
+                    rare.dist_spawn_reply_state
+                        .iter()
+                        .any(|(_, state)| state.peer_node == pending.node)
+                });
+            });
+        }
+        if spawn_cleanup_pending {
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
         }
         Ok(())
     }

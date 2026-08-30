@@ -1879,6 +1879,20 @@ destination's complete root inventory. Connection identifiers retain their
 full unsigned range, visibility filters and subscription order match OTP, and
 the host sentinel is published only after subscriber delivery completes.
 
+Selected node-down uses a separate durable cursor because one connection loss
+can complete many independently owned relationships. Before the first effect,
+each scheduler snapshots connection and process link backstops, committed and
+not-yet-admitted process or channel monitors, registered-name monitor binds,
+`monitor_nodes` subscribers, one-shot `monitor_node` watches, sibling routes,
+and the optional `net_kernel` destination. The rootless `noconnection` reason
+enters the same exact exit and DOWN terminals as an inbound distribution
+opcode. One scheduler pass settles one relationship or observer destination,
+then advances its cursor, so capacity retry cannot repeat an earlier signal or
+message. Name-monitor backstops compare canonical atom identities rather than
+rebuilding a wire string. A remaining selected distributed-spawn request or
+reply state keeps the original node-down event at the FIFO head for its
+separate canonical cleanup continuation.
+
 An inbound distribution link advances through the same one-front discipline.
 The scheduler reserves its `noproc` response before preparing the target's
 stable signal route. Signal commit wins when the target is still live;

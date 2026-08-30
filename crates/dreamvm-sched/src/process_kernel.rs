@@ -20914,6 +20914,12 @@ impl ProcessKernel {
                 false,
             ));
         }
+        if reason.is_noconnection() {
+            return Ok((
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("noconnection")),
+                false,
+            ));
+        }
         let recipe = reason
             .into_recipe()
             .expect("one non-sentinel monitor reason retains its ETF recipe");
@@ -20946,6 +20952,7 @@ impl ProcessKernel {
             Err(()) => return SelectedInboundExitPublication::Retry,
         };
         let (reason, trace) = envelope.into_parts();
+        let rootless_noconnection = reason.is_noconnection();
         let reason_kind = if reason.is_normal() {
             dreamvm_process::SelectedInboundDistExitReasonKind::Normal
         } else if reason.is_kill() {
@@ -20962,6 +20969,11 @@ impl ProcessKernel {
         }
 
         let mut retirement_incident = false;
+        if rootless_noconnection {
+            roots.push(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                "noconnection",
+            )));
+        }
         if let Some(reason) = reason.into_recipe() {
             match self.build_selected_inbound_exit_role(reason.as_ref()) {
                 Ok((reason, incident)) => {
@@ -21140,6 +21152,71 @@ impl ProcessKernel {
                 };
             }
         };
+        self.publish_selected_dist_monitor_exit_object(target, ref_, object, reason)
+    }
+
+    /// Complete one monitor that was still waiting for distribution
+    /// admission when its peer went down.
+    ///
+    /// The pending target and the resident origin are both canonical identity
+    /// values. Qualifying them here avoids rebuilding the legacy wire-name
+    /// string during a retrying node-down fanout.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_nodedown_pending_monitor(
+        &mut self,
+        pending: &dreamvm_process::PendingDistMonitor,
+        reason: dreamvm_resources::SelectedEtfExitReason,
+    ) -> SelectedInboundMonitorExitPublication {
+        let origin = self
+            .with_resident(&pending.watcher, |process| {
+                process
+                    .rare_opt()
+                    .and_then(|rare| rare.monitors_out.get(&pending.ref_).cloned())
+            })
+            .flatten();
+        let Some(origin) = origin else {
+            return SelectedInboundMonitorExitPublication::Settled {
+                retirement_incident: false,
+                incident: None,
+            };
+        };
+        let object = match (origin, &pending.target) {
+            (
+                dreamvm_process::OutgoingMonitorTarget::Pid(stored),
+                dreamvm_process::DistMonitorTarget::Pid(expected),
+            ) if &stored == expected => dreamvm_process::signal_queue::MonitorObject::Pid(stored),
+            (
+                dreamvm_process::OutgoingMonitorTarget::Name { name, node, .. },
+                dreamvm_process::DistMonitorTarget::Name {
+                    name: expected_name,
+                    node: expected_node,
+                },
+            ) if name.atom() == expected_name && node.atom() == expected_node => {
+                dreamvm_process::signal_queue::MonitorObject::Name { name, node }
+            }
+            _ => {
+                return SelectedInboundMonitorExitPublication::Settled {
+                    retirement_incident: false,
+                    incident: None,
+                };
+            }
+        };
+        self.publish_selected_dist_monitor_exit_object(
+            &pending.watcher,
+            &pending.ref_,
+            object,
+            reason,
+        )
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn publish_selected_dist_monitor_exit_object(
+        &mut self,
+        target: &DreamPid,
+        ref_: &DreamRef,
+        object: dreamvm_process::signal_queue::MonitorObject,
+        reason: dreamvm_resources::SelectedEtfExitReason,
+    ) -> SelectedInboundMonitorExitPublication {
         let route = match self.state.prepare_resident_delivery_route(target) {
             Ok(Some(route)) => route,
             Ok(None) => {
@@ -21250,6 +21327,28 @@ impl ProcessKernel {
                 incident: None,
             },
         }
+    }
+
+    /// Retire one exact `monitor_node` watch after its selected nodedown
+    /// message commits.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn commit_selected_node_monitor_down(
+        &mut self,
+        target: &DreamPid,
+        node: &erly_symbols::Atom,
+    ) -> bool {
+        self.with_resident_mut(target, |process| {
+            let Some(at) = process.rare_opt().and_then(|rare| {
+                rare.node_monitors
+                    .iter()
+                    .position(|watched| watched == node)
+            }) else {
+                return false;
+            };
+            process.rare_mut().node_monitors.remove(at);
+            true
+        })
+        .unwrap_or(false)
     }
 
     /// Publish one inbound distribution link or its exact `noproc` response.

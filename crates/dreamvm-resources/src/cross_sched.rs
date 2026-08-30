@@ -131,7 +131,7 @@ pub struct SelectedEtfSeqTraceToken {
 
 /// Selected inbound distribution exit reason before destination materialization.
 ///
-/// The two OTP sentinel reasons remain rootless. Every other reason retains one
+/// The OTP sentinel reasons remain rootless. Every other reason retains one
 /// immutable compiled ETF recipe until the destination process supplies its
 /// complete root inventory. This carrier contains no term owner, execution
 /// word, or destination authority.
@@ -143,6 +143,8 @@ pub enum SelectedEtfExitReason {
     Normal,
     /// The canonical `kill` exit reason.
     Kill,
+    /// The canonical distribution node-loss reason.
+    Noconnection,
     /// An arbitrary reason compiled from the distribution payload.
     Abnormal(Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>),
 }
@@ -159,7 +161,7 @@ impl SelectedEtfExitReason {
     #[doc(hidden)]
     pub fn into_recipe(self) -> Option<Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>> {
         match self {
-            Self::Normal | Self::Kill => None,
+            Self::Normal | Self::Kill | Self::Noconnection => None,
             Self::Abnormal(recipe) => Some(recipe),
         }
     }
@@ -178,6 +180,12 @@ impl SelectedEtfExitReason {
         matches!(self, Self::Kill)
     }
 
+    /// Whether this carrier is the rootless distribution node-loss reason.
+    #[must_use]
+    #[doc(hidden)]
+    pub const fn is_noconnection(&self) -> bool {
+        matches!(self, Self::Noconnection)
+    }
 }
 
 /// Complete selected inbound exit payload retained at the distribution FIFO.

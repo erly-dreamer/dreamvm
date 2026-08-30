@@ -63,6 +63,49 @@ pub(crate) struct PendingSelectedNodeUpFanout {
     pub(crate) net_kernel: Option<DreamPid>,
 }
 
+/// One exact `monitor_node` delivery retained by selected node-down.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+pub(crate) struct SelectedNodeMonitorDown {
+    pub(crate) pid: DreamPid,
+}
+
+/// Durable non-spawn transaction for one selected node-down FIFO head.
+///
+/// The connection snapshot remains in the `DistEvent` itself. This holder
+/// retains scheduler-local relationship backstops and observer subscriptions
+/// before the first effect, then advances one exact destination per pass.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub(crate) struct PendingSelectedNodeDownFanout {
+    pub(crate) node: erly_symbols::NodeName,
+    pub(crate) cause: dreamvm_resources::DistInboxNodeDownCause,
+    pub(crate) is_hidden: bool,
+    pub(crate) notify_node_observers: bool,
+    pub(crate) primary: bool,
+    pub(crate) connection_links: std::sync::Arc<[(DreamPid, DreamPid)]>,
+    pub(crate) next_connection_link: usize,
+    pub(crate) next_connection_monitor: usize,
+    pub(crate) backstop_links: Vec<(DreamPid, DreamPid)>,
+    pub(crate) next_backstop_link: usize,
+    pub(crate) pending_spawn_monitors: Vec<dreamvm_process::PendingDistSpawnMonitor>,
+    pub(crate) next_pending_spawn_monitor: usize,
+    pub(crate) pending_monitors: Vec<dreamvm_process::PendingDistMonitor>,
+    pub(crate) next_pending_monitor: usize,
+    pub(crate) pending_channel_monitors: Vec<dreamvm_term::Ref>,
+    pub(crate) next_pending_channel_monitor: usize,
+    pub(crate) inbound_name_monitors: Vec<(dreamvm_term::Ref, DreamPid)>,
+    pub(crate) next_inbound_name_monitor: usize,
+    pub(crate) next_route: usize,
+    pub(crate) route_end: usize,
+    pub(crate) subscribers: Vec<SelectedNodeUpSubscriber>,
+    pub(crate) next_subscriber: usize,
+    pub(crate) node_monitors: Vec<SelectedNodeMonitorDown>,
+    pub(crate) next_node_monitor: usize,
+    pub(crate) net_kernel: Option<DreamPid>,
+    pub(crate) owner_cleanup_committed: bool,
+}
+
 /// BEAM-engine I/O state owned by one scheduler.
 ///
 /// Holds the per-scheduler I/O-facing state: the port table, the dist inbox
@@ -102,6 +145,10 @@ pub struct SchedulerIo {
     /// Exact selected node-up front retained across bounded fan-out passes.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_selected_nodeup: Option<PendingSelectedNodeUpFanout>,
+
+    /// Exact selected node-down front retained across bounded cleanup passes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_selected_nodedown: Option<PendingSelectedNodeDownFanout>,
 
     /// Wake signal for the daemon's idle select.
     ///
@@ -453,6 +500,8 @@ impl SchedulerIo {
             dist_inbox_routes: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_selected_nodeup: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_nodedown: None,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             sched_inbox_tx,
             sched_inbox_rx,
