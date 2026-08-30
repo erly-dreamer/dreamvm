@@ -44,7 +44,11 @@ fn prepared_pid_send_keeps_chunks_and_does_not_advance_atom_cache() {
         Term::Atom(Atom::known("hello")),
         Term::SmallInteger(42),
     ]);
-    let token = Term::Tuple(vec![Term::SmallInteger(3), Term::SmallInteger(4)]);
+    let token = Term::Tuple(vec![
+        Term::SmallInteger(3),
+        Term::Atom(Atom::known("label")),
+        Term::SmallInteger(4),
+    ]);
 
     let flags = DFlags::default();
     let sender = Connection::establish(flags, 1, 1);
@@ -127,7 +131,11 @@ fn prepared_priority_alias_uses_altact_and_keeps_trace_token() {
     let from = pid(&node, 7);
     let alias = Ref::new(node, 1, &[11, 12, 0, 0, 0]).expect("alias ref");
     let message = Term::Binary(vec![0xa5; 17]);
-    let token = Term::Tuple(vec![Term::SmallInteger(3), Term::SmallInteger(4)]);
+    let token = Term::Tuple(vec![
+        Term::SmallInteger(3),
+        Term::Atom(Atom::known("label")),
+        Term::SmallInteger(4),
+    ]);
     let flags = DFlags::default().set(DFlag::AltactSig);
     let sender = Connection::establish(flags, 1, 1);
     let frame = sender
@@ -137,7 +145,14 @@ fn prepared_priority_alias_uses_altact_and_keeps_trace_token() {
                 alias: alias.clone(),
                 priority: true,
             },
-            Some(preencoded(&token, Some(2))),
+            Some(
+                PreencodedEtfTerm::try_from_wrapped_chunks(
+                    vec![104, 3, 97, 3].into_boxed_slice(),
+                    vec![vec![119, 5, b'l', b'a', b'b', b'e', b'l'].into_boxed_slice()],
+                    vec![97, 4].into_boxed_slice(),
+                )
+                .expect("wrapped sequence token"),
+            ),
             preencoded(&message, Some(7)),
         ))
         .expect("prepared priority alias send frames");

@@ -32,14 +32,16 @@ const TAG_SMALL_ATOM_UTF8_EXT: u8 = 119;
 /// the distribution frame, but cannot violate memory safety.
 #[doc(hidden)]
 pub struct PreencodedEtfTerm {
+    prefix: Option<Box<[u8]>>,
     chunks: Vec<Box<[u8]>>,
+    suffix: Option<Box<[u8]>>,
     len: u32,
 }
 
 impl fmt::Debug for PreencodedEtfTerm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PreencodedEtfTerm")
-            .field("chunk_count", &self.chunks.len())
+            .field("chunk_count", &self.segment_count())
             .field("len", &self.len)
             .finish()
     }
@@ -92,11 +94,106 @@ impl PreencodedEtfTerm {
                 chunks,
             });
         };
-        Ok(Self { chunks, len })
+        Ok(Self {
+            prefix: None,
+            chunks,
+            suffix: None,
+            len,
+        })
+    }
+
+    /// Retain constant tuple/control segments around an existing chunk batch.
+    ///
+    /// No middle chunk is copied, flattened, or moved into a second vector.
+    pub fn try_from_wrapped_chunks(
+        prefix: Box<[u8]>,
+        chunks: Vec<Box<[u8]>>,
+        suffix: Box<[u8]>,
+    ) -> Result<Self, WrappedPreencodedEtfTermRejection> {
+        if prefix.is_empty()
+            || suffix.is_empty()
+            || chunks.is_empty()
+            || chunks.iter().any(|chunk| chunk.is_empty())
+        {
+            return Err(WrappedPreencodedEtfTermRejection {
+                kind: PreencodedEtfTermRejectionKind::Empty,
+                prefix,
+                chunks,
+                suffix,
+            });
+        }
+        let Some(len) = chunks
+            .iter()
+            .try_fold(prefix.len(), |sum, chunk| sum.checked_add(chunk.len()))
+            .and_then(|len| len.checked_add(suffix.len()))
+            .and_then(|len| u32::try_from(len).ok())
+        else {
+            return Err(WrappedPreencodedEtfTermRejection {
+                kind: PreencodedEtfTermRejectionKind::LengthOverflow,
+                prefix,
+                chunks,
+                suffix,
+            });
+        };
+        Ok(Self {
+            prefix: Some(prefix),
+            chunks,
+            suffix: Some(suffix),
+            len,
+        })
     }
 
     fn len(&self) -> usize {
         self.len as usize
+    }
+
+    fn segment_count(&self) -> usize {
+        usize::from(self.prefix.is_some()) + self.chunks.len() + usize::from(self.suffix.is_some())
+    }
+
+    fn segment(&self, index: usize) -> &[u8] {
+        let mut index = index;
+        if let Some(prefix) = self.prefix.as_deref() {
+            if index == 0 {
+                return prefix;
+            }
+            index -= 1;
+        }
+        if index < self.chunks.len() {
+            return &self.chunks[index];
+        }
+        index -= self.chunks.len();
+        if index == 0
+            && let Some(suffix) = self.suffix.as_deref()
+        {
+            return suffix;
+        }
+        &[]
+    }
+}
+
+/// A rejected prefix/middle/suffix term with every source returned.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WrappedPreencodedEtfTermRejection {
+    kind: PreencodedEtfTermRejectionKind,
+    prefix: Box<[u8]>,
+    chunks: Vec<Box<[u8]>>,
+    suffix: Box<[u8]>,
+}
+
+impl WrappedPreencodedEtfTermRejection {
+    /// Consume the rejection into its reason and exact unchanged storage.
+    #[allow(clippy::type_complexity)] // Exact storage return avoids a second allocation.
+    pub fn into_parts(
+        self,
+    ) -> (
+        PreencodedEtfTermRejectionKind,
+        Box<[u8]>,
+        Vec<Box<[u8]>>,
+        Box<[u8]>,
+    ) {
+        (self.kind, self.prefix, self.chunks, self.suffix)
     }
 }
 
@@ -275,7 +372,7 @@ impl fmt::Debug for PreparedDistFrame {
             .field("phase", &self.phase)
             .field("remaining", &self.remaining)
             .field("trace_token", &self.trace_token.is_some())
-            .field("message_chunks", &self.message.chunks.len())
+            .field("message_chunks", &self.message.segment_count())
             .finish()
     }
 }
@@ -299,16 +396,14 @@ impl PreparedDistFrame {
     pub fn front_chunk(&self) -> &[u8] {
         match self.phase {
             PreparedFramePhase::Prefix => &self.prefix[self.chunk_offset..],
-            PreparedFramePhase::TraceToken => {
-                &self
-                    .trace_token
-                    .as_ref()
-                    .expect("trace-token phase has token")
-                    .chunks[self.chunk_index][self.chunk_offset..]
-            }
+            PreparedFramePhase::TraceToken => &self
+                .trace_token
+                .as_ref()
+                .expect("trace-token phase has token")
+                .segment(self.chunk_index)[self.chunk_offset..],
             PreparedFramePhase::PayloadVersion => &[ETF_VERSION],
             PreparedFramePhase::Payload => {
-                &self.message.chunks[self.chunk_index][self.chunk_offset..]
+                &self.message.segment(self.chunk_index)[self.chunk_offset..]
             }
             PreparedFramePhase::Done => &[],
         }
@@ -344,8 +439,7 @@ impl PreparedDistFrame {
                     .trace_token
                     .as_ref()
                     .expect("trace-token phase has token")
-                    .chunks
-                    .len();
+                    .segment_count();
                 if self.chunk_index == token_len {
                     self.chunk_index = 0;
                     self.phase = if self.payload_version {
@@ -360,7 +454,7 @@ impl PreparedDistFrame {
             }
             PreparedFramePhase::Payload => {
                 self.chunk_index += 1;
-                if self.chunk_index == self.message.chunks.len() {
+                if self.chunk_index == self.message.segment_count() {
                     self.chunk_index = 0;
                     self.phase = PreparedFramePhase::Done;
                 }
@@ -377,10 +471,10 @@ impl PreparedDistFrame {
                 .trace_token
                 .as_ref()
                 .expect("trace-token phase has token")
-                .chunks[self.chunk_index]
+                .segment(self.chunk_index)
                 .len(),
             PreparedFramePhase::PayloadVersion => 1,
-            PreparedFramePhase::Payload => self.message.chunks[self.chunk_index].len(),
+            PreparedFramePhase::Payload => self.message.segment(self.chunk_index).len(),
             PreparedFramePhase::Done => 0,
         }
     }
@@ -426,10 +520,10 @@ impl<'a> Iterator for PreparedDistFrameChunks<'a> {
                     .trace_token
                     .as_ref()
                     .expect("trace-token iterator phase has token");
-                let chunk = &token.chunks[self.chunk_index][self.chunk_offset..];
+                let chunk = &token.segment(self.chunk_index)[self.chunk_offset..];
                 self.chunk_index += 1;
                 self.chunk_offset = 0;
-                if self.chunk_index == token.chunks.len() {
+                if self.chunk_index == token.segment_count() {
                     self.chunk_index = 0;
                     self.phase = if self.frame.payload_version {
                         PreparedFramePhase::PayloadVersion
@@ -444,10 +538,10 @@ impl<'a> Iterator for PreparedDistFrameChunks<'a> {
                 Some(&[ETF_VERSION])
             }
             PreparedFramePhase::Payload => {
-                let chunk = &self.frame.message.chunks[self.chunk_index][self.chunk_offset..];
+                let chunk = &self.frame.message.segment(self.chunk_index)[self.chunk_offset..];
                 self.chunk_index += 1;
                 self.chunk_offset = 0;
-                if self.chunk_index == self.frame.message.chunks.len() {
+                if self.chunk_index == self.frame.message.segment_count() {
                     self.phase = PreparedFramePhase::Done;
                 }
                 Some(chunk)

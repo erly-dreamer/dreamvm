@@ -152,4 +152,5 @@ pub use prepared::{
     PreparedDistFrame, PreparedDistFrameChunks, PreparedDistSend, PreparedDistSendFailure,
     PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedFrameAdmissionFailure,
     PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
+    WrappedPreencodedEtfTermRejection,
 };
