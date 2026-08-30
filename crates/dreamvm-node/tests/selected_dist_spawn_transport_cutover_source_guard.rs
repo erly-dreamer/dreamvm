@@ -1,0 +1,84 @@
+//! Source contract for the selected prepared distribution-spawn transport.
+
+fn between<'source>(source: &'source str, start: &str, end: &str) -> &'source str {
+    let start = source.find(start).expect("guard start marker");
+    let tail = &source[start..];
+    let end = tail.find(end).expect("guard end marker");
+    &tail[..end]
+}
+
+fn preceding_attributes<'source>(source: &'source str, item: &str) -> &'source str {
+    let item = source.find(item).expect("guard item marker");
+    let prefix = &source[..item];
+    let start = prefix.rfind("\n\n").map_or(0, |offset| offset + 2);
+    &source[start..item]
+}
+
+#[test]
+fn selected_node_excludes_raw_term_spawn_transport() {
+    let node = include_str!("../src/node.rs");
+    for method in [
+        "pub async fn send_spawn_request(",
+        "pub async fn send_spawn_reply(",
+    ] {
+        let attributes = preceding_attributes(node, method);
+        assert!(attributes.contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"));
+    }
+
+    let legacy_fixture = include_str!("daemon_spawn_reply_monitor.rs");
+    assert!(legacy_fixture.starts_with("#![cfg(not(feature = \"term-heap-kernel-migration\"))]"));
+}
+
+#[test]
+fn selected_driver_installs_canonical_request_and_reply_heads() {
+    let driver = include_str!("../src/driver.rs");
+    let selected_request = between(
+        driver,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\npub(crate) async fn flush_dist_spawn_requests(",
+        "/// Deliver `{Tag, Ref, error, noconnection}`",
+    );
+    assert!(selected_request.contains("install_selected_dist_spawn_requests(node, pending)"));
+    assert!(!selected_request.contains(".send_spawn_request("));
+
+    let selected_reply = between(
+        driver,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\npub(crate) async fn flush_dist_spawn_replies(",
+        "/// Reconcile successful distributed-spawn link replies",
+    );
+    assert!(selected_reply.contains("install_selected_dist_spawn_replies(node, pending)"));
+    assert!(!selected_reply.contains(".send_spawn_reply("));
+
+    let request_head = between(
+        driver,
+        "impl SelectedDistSpawnHead {",
+        "impl SelectedDistSpawnReplyHead {",
+    );
+    assert!(request_head.contains("node.prepare_selected_dist_spawn_request"));
+    assert!(request_head.contains("node.commit_selected_dist_send"));
+
+    let reply_head = between(
+        driver,
+        "impl SelectedDistSpawnReplyHead {",
+        "fn publish_selected_spawn_reply_lost(",
+    );
+    assert!(reply_head.contains("node.prepare_selected_dist_spawn_reply"));
+    assert!(reply_head.contains("node.commit_selected_dist_spawn_reply"));
+}
+
+#[test]
+fn default_driver_retains_raw_spawn_transport() {
+    let driver = include_str!("../src/driver.rs");
+    let default_request = between(
+        driver,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\npub(crate) async fn flush_dist_spawn_requests(",
+        "/// Retain selected distributed-spawn requests",
+    );
+    assert!(default_request.contains(".send_spawn_request("));
+
+    let default_reply = between(
+        driver,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\npub(crate) async fn flush_dist_spawn_replies(",
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\npub(crate) async fn flush_dist_spawn_replies(",
+    );
+    assert!(default_reply.contains(".send_spawn_reply("));
+}

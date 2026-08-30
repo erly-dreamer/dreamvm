@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Daemon-path SPAWN_REQUEST monitor-option wiring (v0.6 distribution follow-up).
 //!
 //! # What this proves

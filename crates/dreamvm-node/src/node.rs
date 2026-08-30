@@ -3330,6 +3330,7 @@ impl DreamNode {
     /// # OTP citation
     ///
     /// OTP distribution spawn-reply send path.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_reply(
         &mut self,
@@ -3406,6 +3407,7 @@ impl DreamNode {
     /// # OTP citation
     ///
     /// `erts_dsig_send_spawn_request`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_request(
         &mut self,

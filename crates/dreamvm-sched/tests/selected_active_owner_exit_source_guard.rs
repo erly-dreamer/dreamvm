@@ -132,13 +132,13 @@ fn selected_active_exit_arms_wait_instead_of_cleaning_early() {
         selected
             .matches("PendingActiveBeamCompletion::new(")
             .count(),
-        5
+        9
     );
     assert_eq!(
         selected
             .matches("ActiveSelectedExitReason::from_owned(")
             .count(),
-        4
+        5
     );
     assert_eq!(
         selected.matches("ActiveSelectedExitReason::Normal").count(),
