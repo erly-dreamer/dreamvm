@@ -30,7 +30,21 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistServer;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ProcessTable, SeqTraceToken, Signal, SignalDispatch, SpawnOpts};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::{
+    DistEvent as DreamDistEvent, DistInbox, OwnedMessageEnvelope, OwnedMessagePayload,
+    SelectedEtfSeqTraceToken, SelectedInboundDistSpawnOptions, SelectedInboundDistSpawnRequest,
+    StagedToken,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{NodeIdentityReservation, VmIdentityDomain};
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_erldist::{
+    AltactTarget, PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget,
+    PreparedDistSpawnReply, SpawnReplyFlags, SpawnResult,
+};
 use erly_erldist_tokio::{
     AsyncAdapter, ConnectOptions, DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity,
     HandshakeRole, connect_at,
@@ -51,6 +65,7 @@ const COOKIE: &str = "loopbackcookie";
 // EPMD registration runs against the in-process daemon (no external `epmd`).
 
 /// Full loopback: DREAM accepts an inbound handshake, then routes a SEND.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[tokio::test]
 async fn dream_accepts_inbound_handshake_and_routes_send() {
     let daemon = EpmdGuard::start();
@@ -154,6 +169,7 @@ async fn dream_accepts_inbound_handshake_and_routes_send() {
 ///
 /// Flag bit 0 (`0x01`) = `SEQ_TRACE_SEND`, bit 1 (`0x02`) = `SEQ_TRACE_RECEIVE`,
 /// bit 2 (`0x04`) = `SEQ_TRACE_PRINT` (`erl_process.h:1811-1813`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[tokio::test]
 async fn dop_send_sender_tt_token_installed_on_receiver() {
     let daemon = EpmdGuard::start();
@@ -295,6 +311,7 @@ async fn dop_send_sender_tt_token_installed_on_receiver() {
 ///
 /// Token 5-tuple: `{Flags, Label, Serial, Sender, LastCnt}` per
 /// `erl_process.h:1443-1447`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[tokio::test]
 async fn dop_reg_send_tt_token_installed_on_receiver() {
     let daemon = EpmdGuard::start();
@@ -433,6 +450,7 @@ async fn dop_reg_send_tt_token_installed_on_receiver() {
 /// The initiator collects the reply message, verifying the spawned pid.
 ///
 /// Validates task #115: erts_internal:dist_spawn_request/4 wire-level path.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[tokio::test]
 async fn spawn_request_round_trip() {
     let daemon = EpmdGuard::start();
@@ -621,6 +639,7 @@ async fn dream_rejects_bad_cookie_peer() {
 /// Note: `DOP_MONITOR_P_EXIT` (op 21) has no `_TT` variant in OTP -- there is
 /// no `DOP_MONITOR_P_EXIT_TT`.  OTP `dist.h` lists no op 21+N for that path and
 /// `dist.c` never sets a token on `erts_proc_sig_send_monitor_down`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[tokio::test]
 async fn dop_exit_tt_token_installed_on_receiver() {
     let daemon = EpmdGuard::start();
@@ -826,6 +845,7 @@ async fn dop_exit_tt_token_installed_on_receiver() {
 /// selects the `_TT` opcode when `have_seqtrace(SEQ_TRACE_TOKEN(sender))`; the
 /// token 5-tuple layout is `{Flags, Label, Serial, Sender, LastCnt}` per
 /// `erl_process.h:1443-1447`, with the timestamp-type bits at `erl_process.h:1811-1823`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[tokio::test]
 async fn dream_emits_seq_trace_token_on_remote_send() {
     let daemon = EpmdGuard::start();
@@ -998,6 +1018,7 @@ async fn dream_emits_seq_trace_token_on_remote_send() {
 /// place of `DOP_ALIAS_SEND` (op 33), or `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` plus a
 /// fifth control-tuple element on `DOP_ALTACT_SIG_SEND` (op 37). Both peers here
 /// negotiate `DFLAG_ALTACT_SIG`, so the emitted form is op 37.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[tokio::test]
 async fn dream_emits_seq_trace_token_on_remote_alias_send() {
     let daemon = EpmdGuard::start();
@@ -1146,4 +1167,546 @@ async fn dream_emits_seq_trace_token_on_remote_alias_send() {
     );
 
     let _ = peer_conn.close().await;
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_inbox(
+    node: &str,
+    creation: u32,
+) -> (
+    dreamvm_resources::DistInboxSender,
+    dreamvm_resources::DistInboxReceiver,
+) {
+    let domain = VmIdentityDomain::new();
+    let owner = domain
+        .begin_distribution_incarnation()
+        .expect("fresh selected loopback domain");
+    let mut reservation =
+        NodeIdentityReservation::exact(NodeName::parse(node).expect("valid node name"), creation)
+            .expect("selected loopback identity is unique");
+    domain
+        .activate_distribution(&owner, &mut reservation)
+        .expect("activate selected loopback identity");
+    DistInbox::new_in_domain(domain)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_token(sender: ErlPid, label: u8, curr: u8, prev: u8) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        EtfTerm::SmallInteger(0x03),
+        EtfTerm::SmallInteger(label),
+        EtfTerm::SmallInteger(curr),
+        EtfTerm::Pid(sender),
+        EtfTerm::SmallInteger(prev),
+    ])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn assert_selected_token(token: SelectedEtfSeqTraceToken, expected: (i64, i64)) {
+    let (label, prev, curr, send, recv, print, timestamp, monotonic, strict, sender) =
+        token.into_parts();
+    drop(
+        label
+            .prepare_plan()
+            .expect("selected token label remains buildable"),
+    );
+    assert_eq!((prev, curr), expected);
+    assert_eq!((send, recv, print), (true, true, false));
+    assert_eq!((timestamp, monotonic, strict), (false, false, false));
+    assert!(sender.is_some(), "wire token retains its sender pid");
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn assert_selected_message(message: OwnedMessageEnvelope, expected_token: Option<(i64, i64)>) {
+    let (payload, token, priority) = message.into_parts();
+    assert!(!priority, "ordinary loopback sends are not priority sends");
+    let OwnedMessagePayload::Etf(payload) = payload else {
+        panic!("selected wire payload must remain a compiled ETF recipe")
+    };
+    drop(
+        payload
+            .prepare_plan()
+            .expect("selected wire payload remains buildable"),
+    );
+    match (token, expected_token) {
+        (StagedToken::Reset, None) => {}
+        (StagedToken::InstallEtf(token), Some(expected)) => {
+            assert_selected_token(token, expected);
+        }
+        (other, expected) => {
+            panic!("unexpected selected token state {other:?} for {expected:?}")
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn preencoded(term: &EtfTerm) -> PreencodedEtfTerm {
+    let mut body = Vec::new();
+    erly_etf::encode_term(term, &mut body);
+    PreencodedEtfTerm::try_from_chunks(vec![body.into_boxed_slice()])
+        .expect("one canonical ETF term body")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn flush_selected_frame(peer: &mut dreamvm_distribution::PeerConnection) {
+    for _ in 0..16 {
+        if !peer.has_pending_selected_prepared_write() {
+            return;
+        }
+        peer.backstop_flush()
+            .expect("selected loopback backstop flushes one frame segment");
+    }
+    assert!(
+        !peer.has_pending_selected_prepared_write(),
+        "selected loopback prepared frame must drain"
+    );
+}
+
+/// The selected acceptor keeps inbound wire payloads as recipes until the
+/// scheduler owns their destination. A spawn reply traverses the same real
+/// socket through the prepared reply head.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[tokio::test]
+async fn selected_acceptor_routes_typed_fifo_and_replies_to_spawn() {
+    let daemon = EpmdGuard::start();
+    let atom_table = Arc::new(AtomTable::default());
+    let local_node = "dream_selected_in@localhost";
+    let remote_node = "peer_selected_in@localhost";
+    let mut server = DistServer::with_epmd(
+        local_node,
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        daemon.addr(),
+    )
+    .expect("valid selected acceptor node name");
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("bind selected acceptor");
+    let creation = listener.creation();
+    let addr: SocketAddr = format!("127.0.0.1:{}", listener.epmd_registered_port())
+        .parse()
+        .unwrap();
+    let (inbox, receiver) = selected_inbox(local_node, creation);
+    let target = inbox
+        .identity_domain()
+        .mint_pid(7, 0)
+        .expect("mint local selected destination");
+    let child = inbox
+        .identity_domain()
+        .mint_pid(8, 0)
+        .expect("mint selected spawn child");
+    atom_table
+        .intern("selected_loopback_name")
+        .expect("selected registered name fits the atom table");
+
+    let initiator = tokio::spawn(async move {
+        let id = initiator_identity(remote_node);
+        let peer = NodeName::parse(local_node).unwrap();
+        connect_at(addr, &id, &peer, COOKIE, &ConnectOptions::default())
+            .await
+            .expect("selected initiator handshake")
+    });
+    let (_peer_node, mut dream_peer) = server
+        .accept_peer(&mut listener)
+        .await
+        .expect("selected acceptor handshake");
+    let mut peer = initiator.await.expect("initiator task must not panic");
+
+    let remote_atom = erly_symbols::Atom::from_utf8(remote_node.as_bytes()).expect("remote atom");
+    let remote_sender = ErlPid::new(remote_atom.clone(), 1, 0, 1);
+    let token = selected_trace_token(remote_sender.clone(), 42, 7, 6);
+    let request_ref = ErlRef::new(remote_atom, 1, &[1, 0, 0]).expect("valid request ref");
+
+    peer.send(DistMessage::Send {
+        to: target.to_erly(),
+        message: EtfTerm::Integer(4242),
+        trace_token: None,
+    })
+    .await
+    .expect("plain SEND flushes");
+    peer.send(DistMessage::SendSender {
+        from: remote_sender.clone(),
+        to: target.to_erly(),
+        message: EtfTerm::SmallInteger(99),
+        trace_token: Some(token.clone()),
+    })
+    .await
+    .expect("SEND_SENDER_TT flushes");
+    peer.send(DistMessage::RegSend {
+        from: remote_sender.clone(),
+        to_name: erly_symbols::Atom::from_utf8(b"selected_loopback_name").expect("name atom"),
+        message: EtfTerm::SmallInteger(77),
+        trace_token: Some(token.clone()),
+    })
+    .await
+    .expect("REG_SEND_TT flushes");
+    peer.send(DistMessage::Exit {
+        from: remote_sender.clone(),
+        to: target.to_erly(),
+        reason: EtfTerm::Tuple(vec![
+            EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"shutdown").expect("reason atom")),
+            EtfTerm::SmallInteger(9),
+        ]),
+        trace_token: Some(token),
+    })
+    .await
+    .expect("EXIT_TT flushes");
+    peer.send(DistMessage::SpawnRequest {
+        request_id: request_ref.clone(),
+        from: remote_sender.clone(),
+        group_leader: remote_sender.clone(),
+        module: erly_symbols::Atom::from_utf8(b"erlang").expect("module atom"),
+        function: erly_symbols::Atom::from_utf8(b"node").expect("function atom"),
+        arity: 0,
+        arg_list: EtfTerm::Nil,
+        options: Vec::new().into(),
+        trace_token: None,
+    })
+    .await
+    .expect("SPAWN_REQUEST flushes");
+
+    let mut routed = 0;
+    for _ in 0..50 {
+        let events = dream_peer
+            .poll_events(Duration::from_millis(20))
+            .await
+            .expect("poll selected inbound socket");
+        let outcome = dream_peer
+            .route_events_to_inbox(events, &inbox, &atom_table)
+            .await
+            .expect("route selected inbound events");
+        assert!(outcome.closed.is_none(), "selected peer remains connected");
+        routed += outcome.routed;
+        if routed == 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(routed, 5, "every selected frame reaches the typed FIFO");
+
+    let DreamDistEvent::Send { to, message } = receiver.take_front().expect("plain SEND head")
+    else {
+        panic!("first selected head must be SEND")
+    };
+    assert_eq!(to.to_erly(), target.to_erly());
+    assert_selected_message(message, None);
+
+    let DreamDistEvent::Send { to, message } = receiver.take_front().expect("traced SEND head")
+    else {
+        panic!("second selected head must be SEND_SENDER_TT")
+    };
+    assert_eq!(to.to_erly(), target.to_erly());
+    assert_selected_message(message, Some((6, 7)));
+
+    let DreamDistEvent::RegSend { to_name, message } =
+        receiver.take_front().expect("registered SEND head")
+    else {
+        panic!("third selected head must be REG_SEND_TT")
+    };
+    assert_eq!(to_name, "selected_loopback_name");
+    assert_selected_message(message, Some((6, 7)));
+
+    let DreamDistEvent::Exit {
+        to,
+        envelope,
+        link_exit,
+        ..
+    } = receiver.take_front().expect("EXIT_TT head")
+    else {
+        panic!("fourth selected head must be EXIT_TT")
+    };
+    assert_eq!(to.to_erly(), target.to_erly());
+    assert!(link_exit);
+    assert!(envelope.has_trace_token());
+    let (reason, trace_token) = envelope.into_parts();
+    drop(
+        reason
+            .into_recipe()
+            .expect("non-sentinel exit reason remains a recipe")
+            .prepare_plan()
+            .expect("selected exit reason remains buildable"),
+    );
+    assert_selected_token(trace_token.expect("EXIT_TT carries a token"), (6, 7));
+
+    let DreamDistEvent::SpawnRequest {
+        peer_node,
+        request_id,
+        from,
+        request,
+        ..
+    } = receiver.take_front().expect("SPAWN_REQUEST head")
+    else {
+        panic!("fifth selected head must be SPAWN_REQUEST")
+    };
+    assert_eq!(peer_node, NodeName::parse(remote_node).unwrap());
+    assert_eq!(request_id.to_erly(), request_ref);
+    assert_eq!(from.to_erly(), remote_sender);
+    let SelectedInboundDistSpawnRequest::Build {
+        module,
+        function,
+        arity,
+        arguments,
+        options,
+    } = request
+    else {
+        panic!("valid selected spawn request must retain a build recipe")
+    };
+    assert_eq!(module.as_str(), "erlang");
+    assert_eq!(function.as_str(), "node");
+    assert_eq!(arity, 0);
+    assert_eq!(options, SelectedInboundDistSpawnOptions::default());
+    drop(
+        arguments
+            .prepare_plan()
+            .expect("spawn arguments remain buildable"),
+    );
+    assert!(
+        receiver.take_front().is_none(),
+        "selected FIFO is exhausted"
+    );
+
+    let reply = PreparedDistSpawnReply::new(
+        request_ref.clone(),
+        remote_sender.clone(),
+        SpawnReplyFlags::from_raw(0),
+        SpawnResult::Spawned(child.to_erly()),
+    );
+    let frame = dream_peer
+        .prepare_selected_preencoded_spawn_reply(reply)
+        .expect("prepare selected SPAWN_REPLY");
+    dream_peer
+        .commit_selected_prepared_spawn_reply(
+            frame,
+            Some(&child),
+            &remote_sender,
+            &request_ref,
+            false,
+            false,
+            || Ok::<_, core::convert::Infallible>(()),
+        )
+        .expect("commit selected SPAWN_REPLY");
+    flush_selected_frame(&mut dream_peer);
+
+    let mut spawned = None;
+    for _ in 0..50 {
+        let events = peer
+            .poll_with_timeout(Duration::from_millis(20))
+            .await
+            .expect("poll selected SPAWN_REPLY");
+        for event in events {
+            if let DistEvent::Message(message) = event
+                && let DistMessage::SpawnReply {
+                    request_id: observed,
+                    result,
+                    ..
+                } = *message
+                && observed == request_ref
+            {
+                spawned = Some(result);
+            }
+        }
+        if spawned.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        spawned,
+        Some(SpawnResult::Spawned(child.to_erly())),
+        "prepared SPAWN_REPLY crosses the real loopback socket"
+    );
+    let _ = peer.close().await;
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn assert_wire_token(token: EtfTerm, expected_sender: &ErlPid) {
+    let EtfTerm::Tuple(ref fields) = token else {
+        panic!("wire sequence token must be a tuple")
+    };
+    assert_eq!(fields.len(), 5, "wire sequence token has five fields");
+    let integer = |term: &EtfTerm| match term {
+        EtfTerm::SmallInteger(value) => i64::from(*value),
+        EtfTerm::Integer(value) => i64::from(*value),
+        other => panic!("wire sequence token field must be an integer: {other:?}"),
+    };
+    assert_eq!(integer(&fields[0]), 0x03);
+    assert_eq!(integer(&fields[1]), 77);
+    assert_eq!(integer(&fields[2]), 5);
+    assert_eq!(&fields[3], &EtfTerm::Pid(expected_sender.clone()));
+    assert_eq!(integer(&fields[4]), 4);
+}
+
+/// Selected outbound pid and alias sends use prepared frames on the same real
+/// acceptor socket. Both wire forms retain the complete sequence token.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[tokio::test]
+async fn selected_acceptor_emits_prepared_pid_and_alias_trace_sends() {
+    let daemon = EpmdGuard::start();
+    let atom_table = Arc::new(AtomTable::default());
+    let local_node = "dream_selected_out@localhost";
+    let remote_node = "peer_selected_out@localhost";
+    let mut server = DistServer::with_epmd(
+        local_node,
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        daemon.addr(),
+    )
+    .expect("valid selected outbound node name");
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("bind selected outbound acceptor");
+    let addr: SocketAddr = format!("127.0.0.1:{}", listener.epmd_registered_port())
+        .parse()
+        .unwrap();
+
+    let initiator = tokio::spawn(async move {
+        let base = initiator_identity(remote_node);
+        let identity = HandshakeIdentity::new(
+            NodeName::parse(remote_node).unwrap(),
+            base.creation(),
+            HandshakeRole::Initiator,
+            DFlags::from_bits(base.dflags.bits() | DFlag::Alias.bits() | DFlag::AltactSig.bits()),
+        );
+        let peer = NodeName::parse(local_node).unwrap();
+        connect_at(addr, &identity, &peer, COOKIE, &ConnectOptions::default())
+            .await
+            .expect("selected outbound initiator handshake")
+    });
+    let (_peer_node, mut dream_peer) = server
+        .accept_peer(&mut listener)
+        .await
+        .expect("selected outbound acceptor handshake");
+    let mut peer = initiator.await.expect("initiator task must not panic");
+
+    let local_atom = erly_symbols::Atom::from_utf8(local_node.as_bytes()).expect("local atom");
+    let remote_atom = erly_symbols::Atom::from_utf8(remote_node.as_bytes()).expect("remote atom");
+    let from = ErlPid::new(local_atom, 3, 0, listener.creation());
+    let target = ErlPid::new(remote_atom.clone(), 7, 0, 1);
+    let alias = ErlRef::new(remote_atom, 1, &[42, 7, 3]).expect("valid remote alias");
+    let token = selected_trace_token(from.clone(), 77, 5, 4);
+
+    let pid_frame = dream_peer
+        .prepare_selected_preencoded_send(PreparedDistSend::new(
+            from.clone(),
+            PreparedDistSendTarget::Pid(target.clone()),
+            Some(preencoded(&token)),
+            preencoded(&EtfTerm::Integer(1234)),
+        ))
+        .expect("prepare selected pid send");
+    dream_peer
+        .commit_selected_prepared_send(pid_frame, None, || Ok::<_, core::convert::Infallible>(()))
+        .expect("commit selected pid send");
+    flush_selected_frame(&mut dream_peer);
+
+    let mut observed_pid = false;
+    for _ in 0..50 {
+        let events = peer
+            .poll_with_timeout(Duration::from_millis(20))
+            .await
+            .expect("poll selected pid send");
+        for event in events {
+            let DistEvent::Message(message) = event else {
+                continue;
+            };
+            match *message {
+                DistMessage::SendSender {
+                    from: observed_from,
+                    to,
+                    message,
+                    trace_token: Some(trace_token),
+                } => {
+                    assert_eq!(observed_from, from);
+                    assert_eq!(to, target);
+                    assert_eq!(message, EtfTerm::Integer(1234));
+                    assert_wire_token(trace_token, &from);
+                    observed_pid = true;
+                }
+                DistMessage::Send {
+                    to,
+                    message,
+                    trace_token: Some(trace_token),
+                } => {
+                    assert_eq!(to, target);
+                    assert_eq!(message, EtfTerm::Integer(1234));
+                    assert_wire_token(trace_token, &from);
+                    observed_pid = true;
+                }
+                _ => {}
+            }
+        }
+        if observed_pid {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(observed_pid, "prepared pid send crosses the real socket");
+
+    let alias_frame = dream_peer
+        .prepare_selected_preencoded_send(PreparedDistSend::new(
+            from.clone(),
+            PreparedDistSendTarget::Alias {
+                alias: alias.clone(),
+                priority: false,
+            },
+            Some(preencoded(&token)),
+            preencoded(&EtfTerm::Integer(5678)),
+        ))
+        .expect("prepare selected alias send");
+    dream_peer
+        .commit_selected_prepared_send(alias_frame, None, || Ok::<_, core::convert::Infallible>(()))
+        .expect("commit selected alias send");
+    flush_selected_frame(&mut dream_peer);
+
+    let mut observed_alias = false;
+    for _ in 0..50 {
+        let events = peer
+            .poll_with_timeout(Duration::from_millis(20))
+            .await
+            .expect("poll selected alias send");
+        for event in events {
+            let DistEvent::Message(message) = event else {
+                continue;
+            };
+            match *message {
+                DistMessage::AltactSigSend {
+                    to: AltactTarget::Alias(observed),
+                    is_exit: false,
+                    prio: false,
+                    payload,
+                    trace_token: Some(trace_token),
+                    ..
+                } => {
+                    assert_eq!(observed, alias);
+                    assert_eq!(payload, EtfTerm::Integer(5678));
+                    assert_wire_token(trace_token, &from);
+                    observed_alias = true;
+                }
+                DistMessage::AliasSend {
+                    alias: observed,
+                    message,
+                    trace_token: Some(trace_token),
+                    ..
+                } => {
+                    assert_eq!(observed, alias);
+                    assert_eq!(message, EtfTerm::Integer(5678));
+                    assert_wire_token(trace_token, &from);
+                    observed_alias = true;
+                }
+                _ => {}
+            }
+        }
+        if observed_alias {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        observed_alias,
+        "prepared alias send crosses the real socket"
+    );
+    let _ = peer.close().await;
 }
