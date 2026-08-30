@@ -44,9 +44,16 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistClient;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{NodeIdentityReservation, VmIdentityDomain};
 use dreamvm_test_toolchain::free_port;
 use erly_erldist::DFlag;
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_erldist::{PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget};
 use erly_erldist_tokio::{DistEvent, DistMessage};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Pid as ErlPid;
@@ -191,6 +198,7 @@ const ECHO_EVAL: &str = "register(echo, spawn(fun Loop() -> \
 
 /// DREAM dials a real C-BEAM node, completes the handshake, and round-trips a
 /// message through a registered `echo` process.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[tokio::test]
 async fn dream_connects_to_real_cbeam_and_round_trips() {
     let Some(otp_root) = reference_otp_root() else {
@@ -428,9 +436,113 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
     drop(peer);
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn preencoded(term: &EtfTerm) -> PreencodedEtfTerm {
+    let mut body = Vec::new();
+    erly_etf::encode_term(term, &mut body);
+    PreencodedEtfTerm::try_from_chunks(vec![body.into_boxed_slice()])
+        .expect("one canonical ETF term body")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn flush_selected_frame(peer: &mut dreamvm_distribution::PeerConnection) {
+    for _ in 0..16 {
+        if !peer.has_pending_selected_prepared_write() {
+            return;
+        }
+        peer.backstop_flush()
+            .expect("selected C-BEAM frame flushes one bounded segment");
+    }
+    assert!(
+        !peer.has_pending_selected_prepared_write(),
+        "selected C-BEAM prepared frame must drain"
+    );
+}
+
+/// The selected transport reaches the same real registered C-BEAM process
+/// through the prepared RegName FIFO, without rebuilding a raw DREAM term.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[tokio::test]
+async fn dream_connects_to_real_cbeam_and_round_trips() {
+    let Some(otp_root) = reference_otp_root() else {
+        eprintln!("cbeam_peer: reference OTP `erl` or `epmd` is unavailable; skipping");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let peer_node = "dream_cbeam_peer@127.0.0.1";
+    let _epmd = EpmdProc::start(&otp_root, epmd_port)
+        .expect("the reference OTP epmd must start when the toolchain is present");
+    let _peer = ErlNode::start(
+        &otp_root,
+        epmd_port,
+        peer_node,
+        ECHO_EVAL,
+        "DREAM_PEER_READY",
+        Duration::from_secs(20),
+    )
+    .expect("the reference OTP echo node must reach its readiness marker");
+
+    let atom_table = Arc::new(AtomTable::default());
+    let local_node = "dream_cbeam_local@127.0.0.1";
+    let client = DistClient::with_epmd(
+        local_node,
+        COOKIE,
+        atom_table,
+        SocketAddr::from(([127, 0, 0, 1], epmd_port)),
+    )
+    .expect("local node name parses");
+    let mut peer = client
+        .connect_peer(&erly_symbols::NodeName::parse(peer_node).unwrap())
+        .await
+        .unwrap_or_else(|error| {
+            panic!("DREAM handshake to the real C-BEAM node must complete: {error}")
+        });
+
+    assert!(peer.negotiated_flags.contains(DFlag::DistHdrAtomCache));
+    assert!(peer.negotiated_flags.contains(DFlag::Fragments));
+    let reply_pid = ErlPid::new(
+        erly_symbols::Atom::from_utf8(local_node.as_bytes()).expect("node atom"),
+        1,
+        0,
+        1,
+    );
+
+    for message in [
+        EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"dream_ping").expect("message atom")),
+        EtfTerm::Binary(vec![0xAB; 256 * 1024]),
+    ] {
+        let payload = EtfTerm::Tuple(vec![EtfTerm::Pid(reply_pid.clone()), message.clone()]);
+        let frame = peer
+            .prepare_selected_preencoded_send(PreparedDistSend::new(
+                reply_pid.clone(),
+                PreparedDistSendTarget::RegName(
+                    erly_symbols::Atom::from_utf8(b"echo").expect("registered name atom"),
+                ),
+                None,
+                preencoded(&payload),
+            ))
+            .expect("prepare selected registered send");
+        peer.commit_selected_prepared_send(frame, None, || Ok::<_, core::convert::Infallible>(()))
+            .expect("commit selected registered send");
+        flush_selected_frame(&mut peer);
+
+        let reply = poll_reply(&mut peer)
+            .await
+            .expect("the real C-BEAM echo process must reply");
+        let EtfTerm::Tuple(ref fields) = reply else {
+            panic!("echo reply must be a tuple")
+        };
+        assert!(matches!(&fields[0], EtfTerm::Atom(atom) if atom.as_str() == "echo"));
+        assert_eq!(fields[1], message);
+        assert!(matches!(&fields[2], EtfTerm::Atom(atom) if atom.as_str() == peer_node));
+    }
+}
+
 /// Send `{ReplyPid, Msg}` to the `echo` process and wait for the reply
 /// `{echo, Msg, node()}` addressed back to `reply_pid`. Returns the decoded
 /// reply ETF term, or `None` if no reply arrived within the poll budget.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn echo_round_trip(
     peer: &mut dreamvm_distribution::PeerConnection,
     from: &dreamvm_term::Pid,
@@ -473,6 +585,7 @@ async fn poll_reply(peer: &mut dreamvm_distribution::PeerConnection) -> Option<E
 }
 
 /// Assert an echo reply is `{echo, <expected_atom>, <peer_node>}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn assert_echo_reply(reply: &EtfTerm, expected_atom: &str, peer_node: &str) {
     let EtfTerm::Tuple(fields) = reply else {
         panic!("echo reply must be a 3-tuple; got {reply:?}");
@@ -516,6 +629,7 @@ fn assert_echo_reply(reply: &EtfTerm, expected_atom: &str, peer_node: &str) {
 /// Initiator handshake: `lib/kernel/src/dist_util.erl` (`handshake_we_started/1`).
 /// `{Name, Node} ! Msg` over dist: `erts/emulator/beam/dist.c`
 /// `erts_dsig_send_msg`'s `is_atom(remote)` arm (`DOP_REG_SEND`, op 6).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[tokio::test]
 async fn real_cbeam_initiates_to_dream_acceptor() {
     use dreamvm_process::{ProcessTable, SpawnOpts};
@@ -643,4 +757,102 @@ async fn real_cbeam_initiates_to_dream_acceptor() {
     }
 
     drop(listener);
+}
+
+/// A real C-BEAM initiator reaches the selected acceptor's typed RegName FIFO.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[tokio::test]
+async fn real_cbeam_initiates_to_dream_acceptor() {
+    let Some(otp_root) = reference_otp_root() else {
+        eprintln!("cbeam_peer (acceptor): reference OTP `erl` or `epmd` is unavailable; skipping");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = EpmdProc::start(&otp_root, epmd_port)
+        .expect("the reference OTP epmd must start when the toolchain is present");
+    let atom_table = Arc::new(AtomTable::default());
+    let target_name = "dream_acc_target";
+    atom_table
+        .intern(target_name)
+        .expect("intern selected registered target");
+
+    let dream_node = "dream_acceptor@127.0.0.1";
+    let mut server = dreamvm_distribution::DistServer::with_epmd(
+        dream_node,
+        COOKIE,
+        Arc::clone(&atom_table),
+        true,
+        SocketAddr::from(([127, 0, 0, 1], epmd_port)),
+    )
+    .expect("valid DREAM node name");
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("DREAM bind + EPMD registration must succeed against the real epmd");
+
+    let domain = VmIdentityDomain::new();
+    let owner = domain
+        .begin_distribution_incarnation()
+        .expect("fresh selected C-BEAM domain");
+    let mut reservation = NodeIdentityReservation::exact(
+        erly_symbols::NodeName::parse(dream_node).unwrap(),
+        listener.creation(),
+    )
+    .expect("selected C-BEAM identity is unique");
+    domain
+        .activate_distribution(&owner, &mut reservation)
+        .expect("activate selected C-BEAM identity");
+    let (inbox, receiver) = DistInbox::new_in_domain(domain);
+
+    let sender_eval = format!(
+        "spawn(fun Loop() -> \
+           {{{target}, '{dream}'}} ! {{ping, node()}}, \
+           timer:sleep(200), Loop() end), \
+         io:format(\"SENDER_UP~n\", []).",
+        target = target_name,
+        dream = dream_node,
+    );
+    let _erl = ErlNode::start(
+        &otp_root,
+        epmd_port,
+        "dream_acc_initiator@127.0.0.1",
+        &sender_eval,
+        "SENDER_UP",
+        Duration::from_secs(20),
+    )
+    .expect("the pinned C-BEAM initiator must reach its readiness marker");
+
+    let (_peer_node, mut peer) = server
+        .accept_peer_with_timeout(&mut listener, Duration::from_secs(10))
+        .await
+        .expect("DREAM acceptor must not error")
+        .expect("DREAM must complete the acceptor handshake with C-BEAM");
+
+    let mut routed = 0usize;
+    for _ in 0..100 {
+        let events = peer
+            .poll_events(Duration::from_millis(50))
+            .await
+            .expect("poll selected C-BEAM acceptor");
+        let outcome = peer
+            .route_events_to_inbox(events, &inbox, &atom_table)
+            .await
+            .expect("route selected C-BEAM event");
+        assert!(outcome.closed.is_none(), "C-BEAM peer remains connected");
+        routed += outcome.routed;
+        if routed > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(routed > 0, "C-BEAM REG_SEND must reach the selected FIFO");
+    let DreamDistEvent::RegSend { to_name, message } = receiver
+        .take_front()
+        .expect("selected C-BEAM registered-send head")
+    else {
+        panic!("selected C-BEAM head must be RegSend")
+    };
+    assert_eq!(to_name, target_name);
+    drop(message);
 }

@@ -37,7 +37,6 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistServer;
-use dreamvm_process::{ProcessTable, SpawnOpts};
 use erly_epmd_tokio::PortResponse;
 use erly_erldist_tokio::{ConnectOptions, connect};
 use erly_symbols::NodeName;
@@ -119,9 +118,6 @@ async fn peer_discovers_via_epmd_then_connects() {
     let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
-    let _target_pid = proc_table.spawn(SpawnOpts::default());
-
     // Use a literal IPv4 host so the initiator's hostname resolution of the
     // `@host` part matches the acceptor's `127.0.0.1` bind. With `@localhost`
     // the initiator resolves to `::1` (IPv6) while the acceptor binds IPv4 ->

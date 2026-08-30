@@ -24,6 +24,8 @@
 //! `dream_seq_trace_send_reset_diff` differential and the 2-node
 //! `dream_seq_trace_dist_send_reset_diff`).
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;

@@ -62,10 +62,17 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::{DistClient, DistError, DistServer, DistTlsConfig};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_term::{
-    ExternalNodeLease, NodeIdentityReservation, Pid as DreamPid, Term, VmIdentityDomain,
-};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
+use dreamvm_term::{ExternalNodeLease, NodeIdentityReservation, Pid as DreamPid, VmIdentityDomain};
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_erldist::{PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget};
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_etf::Term as EtfTerm;
 use erly_symbols::{NodeName, Pid as ErlPid};
 
 mod common;
@@ -223,6 +230,7 @@ async fn plaintext_live_ticktime_setter_mutates_both_established_peers() {
 /// initiator also runs a blocking EPMD `port_please` lookup. A current-thread
 /// runtime can starve one side; the multi-thread flavor matches how the real
 /// DREAM scheduler runs distribution.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_mutual_auth_roundtrip() {
     const FINAL_CREATION: u32 = 0x0BAD_CAFE;
@@ -341,6 +349,143 @@ async fn tls_mutual_auth_roundtrip() {
         "routed SEND lands in the mailbox"
     );
 
+    let _ = peer.close().await;
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn preencoded(term: &EtfTerm) -> PreencodedEtfTerm {
+    let mut body = Vec::new();
+    erly_etf::encode_term(term, &mut body);
+    PreencodedEtfTerm::try_from_chunks(vec![body.into_boxed_slice()])
+        .expect("one canonical ETF term body")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn flush_selected_frame(peer: &mut dreamvm_distribution::PeerConnection) {
+    for _ in 0..16 {
+        if !peer.has_pending_selected_prepared_write() {
+            return;
+        }
+        peer.backstop_flush()
+            .expect("selected TLS backstop flushes one bounded segment");
+    }
+    assert!(
+        !peer.has_pending_selected_prepared_write(),
+        "selected TLS frame must drain"
+    );
+}
+
+/// The selected TLS route retains the inbound message as an ETF recipe in the
+/// typed FIFO while exercising the same authenticated real socket.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_mutual_auth_roundtrip() {
+    const FINAL_CREATION: u32 = 0x0BAD_CAFE;
+    let (_daemon, epmd_addr) = start_epmd();
+    let certs = TlsCertFiles::generate("roundtrip");
+    let tls = DistTlsConfig::mutual_auth(&certs.cert_pem, &certs.key_pem, &certs.ca_pem);
+    let atom_table = Arc::new(AtomTable::default());
+    let local_node = "dream_tls_acc@127.0.0.1";
+
+    let mut server = DistServer::with_epmd(
+        local_node,
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        epmd_addr,
+    )
+    .expect("valid acceptor node name")
+    .with_tls(tls.clone());
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("TLS bind + EPMD registration must succeed");
+    listener.set_creation(FINAL_CREATION);
+
+    let domain = VmIdentityDomain::new();
+    let owner = domain
+        .begin_distribution_incarnation()
+        .expect("fresh selected TLS domain");
+    let mut reservation =
+        NodeIdentityReservation::exact(NodeName::parse(local_node).unwrap(), FINAL_CREATION)
+            .expect("selected TLS identity is unique");
+    domain
+        .activate_distribution(&owner, &mut reservation)
+        .expect("activate selected TLS identity");
+    let (inbox, receiver) = DistInbox::new_in_domain(domain);
+    let target_pid = inbox
+        .identity_domain()
+        .mint_pid(7, 0)
+        .expect("mint selected TLS destination");
+
+    let client = DistClient::with_epmd(
+        "dream_tls_init@127.0.0.1",
+        COOKIE,
+        Arc::clone(&atom_table),
+        epmd_addr,
+    )
+    .expect("valid initiator node name")
+    .with_tls(tls);
+    let dialer = tokio::spawn(async move {
+        client
+            .connect_peer(&NodeName::parse(local_node).unwrap())
+            .await
+            .expect("TLS initiator handshake must complete")
+    });
+    let (_peer_node, mut accepted) = server
+        .accept_peer(&mut listener)
+        .await
+        .expect("TLS acceptor handshake must complete");
+    let mut peer = dialer.await.expect("dialer task must not panic");
+
+    assert_eq!(peer.peer_creation, FINAL_CREATION);
+    assert!(peer.is_tls());
+    peer.set_net_ticktime(Duration::from_secs(20))
+        .expect("live TLS cadence change reaches the transport");
+    assert_eq!(peer.tick_interval(), Duration::from_secs(5));
+
+    let from = ErlPid::new("dream_tls_init@127.0.0.1".parse().unwrap(), 1, 0, 1);
+    let frame = peer
+        .prepare_selected_preencoded_send(PreparedDistSend::new(
+            from,
+            PreparedDistSendTarget::Pid(target_pid.to_erly()),
+            None,
+            preencoded(&EtfTerm::Integer(4242)),
+        ))
+        .expect("prepare selected TLS send");
+    peer.commit_selected_prepared_send(frame, None, || Ok::<_, core::convert::Infallible>(()))
+        .expect("commit selected TLS send");
+    flush_selected_frame(&mut peer);
+
+    let mut routed = 0usize;
+    for _ in 0..50 {
+        let events = accepted
+            .poll_events(Duration::from_millis(20))
+            .await
+            .expect("poll selected TLS acceptor");
+        let outcome = accepted
+            .route_events_to_inbox(events, &inbox, &atom_table)
+            .await
+            .expect("route selected TLS event");
+        assert!(
+            outcome.closed.is_none(),
+            "selected TLS peer remains connected"
+        );
+        routed += outcome.routed;
+        if routed > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(routed, 1, "the inbound TLS SEND must route exactly once");
+    let DreamDistEvent::Send { to, message } = receiver
+        .take_front()
+        .expect("selected TLS SEND reaches the FIFO")
+    else {
+        panic!("selected TLS head must be SEND")
+    };
+    assert_eq!(to.to_erly(), target_pid.to_erly());
+    drop(message);
     let _ = peer.close().await;
 }
 
@@ -521,6 +666,7 @@ async fn tls_acceptor_rejects_ca_valid_cert_for_wrong_claimed_node() {
 /// the never-reading peer deadlocks -> the send-latency guard trips.
 ///
 /// Real mutual-TLS handshake (rcgen certs), private in-process epmd.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_busy_dist_port_parks_then_resumes() {
     let (_daemon, epmd_addr) = start_epmd();
@@ -665,6 +811,112 @@ async fn tls_busy_dist_port_parks_then_resumes() {
         peer.pending_write_bytes()
     );
 
+    let _ = peer.close().await;
+}
+
+/// A selected prepared TLS frame preserves the sender identity across the busy
+/// watermark and records exactly one park and one resume while the peer drains.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_busy_dist_port_parks_then_resumes() {
+    let (_daemon, epmd_addr) = start_epmd();
+    let certs = TlsCertFiles::generate("busydist");
+    let tls = DistTlsConfig::mutual_auth(&certs.cert_pem, &certs.key_pem, &certs.ca_pem);
+    let atom_table = Arc::new(AtomTable::default());
+
+    let mut server = DistServer::with_epmd(
+        "dream_tls_busy_acc@127.0.0.1",
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        epmd_addr,
+    )
+    .expect("valid acceptor node name")
+    .with_tls(tls.clone());
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("TLS bind + EPMD registration must succeed");
+    let client = DistClient::with_epmd(
+        "dream_tls_busy_init@127.0.0.1",
+        COOKIE,
+        atom_table,
+        epmd_addr,
+    )
+    .expect("valid initiator node name")
+    .with_tls(tls);
+    let dialer = tokio::spawn(async move {
+        client
+            .connect_peer(&NodeName::parse("dream_tls_busy_acc@127.0.0.1").unwrap())
+            .await
+            .expect("TLS initiator handshake must complete")
+    });
+    let (_peer_node, mut accepted) = server
+        .accept_peer(&mut listener)
+        .await
+        .expect("TLS acceptor handshake must complete");
+    let mut peer = dialer.await.expect("dialer task must not panic");
+    assert!(peer.is_tls());
+
+    let sender = DreamPid::external(ErlPid::new(
+        "dream_tls_busy_init@127.0.0.1".parse().unwrap(),
+        22,
+        0,
+        0,
+    ));
+    let target = ErlPid::new("dream_tls_busy_acc@127.0.0.1".parse().unwrap(), 200, 0, 0);
+    let frame = peer
+        .prepare_selected_preencoded_send(PreparedDistSend::new(
+            sender.to_erly(),
+            PreparedDistSendTarget::Pid(target),
+            None,
+            preencoded(&EtfTerm::Binary(vec![0xC3; 4 * 1024 * 1024])),
+        ))
+        .expect("prepare oversized selected TLS send");
+
+    let send_start = Instant::now();
+    peer.commit_selected_prepared_send(frame, Some(&sender), || {
+        Ok::<_, core::convert::Infallible>(())
+    })
+    .expect("oversized selected TLS send must install without blocking");
+    assert!(
+        send_start.elapsed() < Duration::from_secs(5),
+        "the selected TLS admission must not block on a non-reading peer"
+    );
+    let parks = peer.take_busy_dist_parks();
+    assert_eq!(parks.len(), 1, "selected TLS admission records one park");
+    assert_eq!(parks[0].0, sender);
+    assert!(peer.pending_write_bytes() > 0);
+
+    let poll_result = tokio::time::timeout(
+        Duration::from_secs(2),
+        peer.poll_events(Duration::from_millis(50)),
+    )
+    .await;
+    assert!(
+        poll_result.is_ok(),
+        "polling the selected saturated TLS sender must remain bounded"
+    );
+
+    let mut resumed = false;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(100),
+            accepted.poll_events(Duration::from_millis(50)),
+        )
+        .await;
+        peer.backstop_flush()
+            .expect("selected TLS backstop advances the retained frame");
+        if !peer.take_busy_dist_resumes().is_empty() {
+            resumed = true;
+            break;
+        }
+    }
+    assert!(
+        resumed,
+        "draining the selected TLS peer below the low watermark must resume the sender"
+    );
     let _ = peer.close().await;
 }
 

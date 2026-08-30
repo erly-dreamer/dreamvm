@@ -33,19 +33,27 @@
 //! - the peer's `{DOP_UNLINK_ID_ACK, Id, Local, Remote}` clears the initiator's
 //!   link (`erl_proc_sig_queue.c:6752`).
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::sync::Arc;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_atom_table::AtomTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::signal_queue::Signal;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ProcessTable, SpawnOpts};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::DistInbox;
 use dreamvm_term::Pid as DreamPid;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_distribution::{apply_events_to_table, collect_dist_events};
 
 use erly_erldist::{Connection, DFlag, DFlags, DistEvent as ErlyDistEvent, DistMessage};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, NodeName, Pid as ErlPid};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use erly_symbols::NodeName;
+use erly_symbols::{Atom, Pid as ErlPid};
 
 /// Encode `msg` over the shared erly codec and decode it back through a peer
 /// connection, returning the decoded `DistMessage`. This is the exact codec
@@ -87,6 +95,7 @@ fn remote_pid(node: &str, num: u32) -> ErlPid {
 /// `link/1` to a remote pid: DOP_LINK on the wire, and the receiver records a
 /// `Signal::Link` for its local target (its link half).
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn link_emits_dop_link_and_receiver_records_link() {
     // Local linker on the sending node; the receiver spawns the target.
     let local = remote_pid("dream1@host", 7);
@@ -141,6 +150,7 @@ fn link_emits_dop_link_and_receiver_records_link() {
 /// `exit/2` to a remote pid: DOP_EXIT2 on the wire (NOT link-propagated), and
 /// the receiver delivers an exit signal to its local target.
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn exit_2_emits_dop_exit2_and_receiver_delivers_exit() {
     let from = remote_pid("dream1@host", 9);
 
@@ -220,6 +230,7 @@ fn exit_2_emits_dop_exit2_and_receiver_delivers_exit() {
 /// `unlink/1` to a remote pid: DOP_UNLINK_ID on the wire, and the receiver
 /// queues a `Signal::Unlink` and replies with a `DOP_UNLINK_ID_ACK`.
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn unlink_emits_dop_unlink_id_and_receiver_acks() {
     let local = remote_pid("dream1@host", 11);
 
@@ -291,6 +302,7 @@ fn unlink_emits_dop_unlink_id_and_receiver_acks() {
 /// `Signal::UnlinkAck`, which clears the local link half (drained by the interp
 /// signal loop, replay-safe on the id).
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn unlink_id_ack_routes_to_initiator_unlink_ack() {
     let remote = remote_pid("dream2@host", 13);
 
@@ -368,6 +380,7 @@ fn unlink_id_ack_routes_to_initiator_unlink_ack() {
 /// `erts_proc_sig_send_dist_link_exit` is the inbound counterpart; earlier
 /// revisions of this comment named both as the emitter.
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn local_death_emits_reverse_dop_exit_and_receiver_link_exits() {
     use dreamvm_distribution::DistLinkTable;
 

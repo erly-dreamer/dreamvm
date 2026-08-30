@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_distribution::{DistError, apply_events_to_table, collect_dist_events};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_distribution::apply_events_to_table;
+use dreamvm_distribution::{DistError, collect_dist_events};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{PendingDistRelationshipNoproc, ProcessTable};
 use dreamvm_resources::{DistEvent, DistInbox};
 use dreamvm_term::VmIdentityDomain;
@@ -174,6 +177,7 @@ fn otp_external_only_roles_reject_exact_current_identities() {
 }
 
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn stale_local_link_target_queues_noproc_without_addressing_a_resident_pid() {
     let domain = VmIdentityDomain::new();
     let atoms = Arc::new(AtomTable::default());
