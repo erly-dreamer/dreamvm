@@ -205,6 +205,8 @@ impl WrappedPreencodedEtfTermRejection {
 pub enum PreparedDistSendTarget {
     /// A remote process identifier.
     Pid(Pid),
+    /// A registered process name on the selected peer connection.
+    RegName(Atom),
     /// A remote process alias.
     Alias {
         /// Remote process alias.
@@ -955,6 +957,9 @@ fn control_prefix_len_parts(
             tuple_and_op + pid_encoded_len(from) + pid_encoded_len(to)
         }
         PreparedDistSendTarget::Pid(to) => tuple_and_op + 2 + pid_encoded_len(to),
+        PreparedDistSendTarget::RegName(name) => {
+            tuple_and_op + pid_encoded_len(from) + 2 + atom_encoded_len(name)
+        }
         PreparedDistSendTarget::Alias { alias, .. } if flags.contains(DFlag::AltactSig) => {
             tuple_and_op + 2 + pid_encoded_len(from) + ref_encoded_len(alias)
         }
@@ -968,10 +973,12 @@ fn write_control_prefix(flags: DFlags, send: &PreparedDistSend, out: &mut Vec<u8
     let traced = send.trace_token.is_some();
     let alias_uses_altact = matches!(send.target, PreparedDistSendTarget::Alias { .. })
         && flags.contains(DFlag::AltactSig);
-    let arity = match (alias_uses_altact, traced) {
-        (true, true) => 5,
-        (true, false) | (false, true) => 4,
-        (false, false) => 3,
+    let arity = match (&send.target, alias_uses_altact, traced) {
+        (PreparedDistSendTarget::RegName(_), _, true) => 5,
+        (PreparedDistSendTarget::RegName(_), _, false) => 4,
+        (_, true, true) => 5,
+        (_, true, false) | (_, false, true) => 4,
+        (_, false, false) => 3,
     };
     out.extend_from_slice(&[TAG_SMALL_TUPLE_EXT, arity, TAG_SMALL_INTEGER_EXT]);
     match &send.target {
@@ -984,6 +991,12 @@ fn write_control_prefix(flags: DFlags, send: &PreparedDistSend, out: &mut Vec<u8
             out.push(if traced { 12 } else { 2 });
             out.extend_from_slice(&[TAG_SMALL_ATOM_UTF8_EXT, 0]);
             write_pid(to, out);
+        }
+        PreparedDistSendTarget::RegName(name) => {
+            out.push(if traced { 16 } else { 6 });
+            write_pid(&send.from, out);
+            out.extend_from_slice(&[TAG_SMALL_ATOM_UTF8_EXT, 0]);
+            write_atom(name, out);
         }
         PreparedDistSendTarget::Alias { alias, priority } if flags.contains(DFlag::AltactSig) => {
             out.push(37);

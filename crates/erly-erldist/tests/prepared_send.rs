@@ -127,6 +127,53 @@ fn prepared_alias_send_round_trips_through_empty_distribution_header() {
 }
 
 #[test]
+fn prepared_registered_send_round_trips_both_trace_shapes() {
+    let node = Atom::known("sender@host");
+    let from = pid(&node, 7);
+    let name = Atom::known("registered_server");
+    let message = Term::Tuple(vec![
+        Term::Atom(Atom::known("hello")),
+        Term::SmallInteger(42),
+    ]);
+    let token = Term::Tuple(vec![
+        Term::SmallInteger(3),
+        Term::Atom(Atom::known("label")),
+        Term::SmallInteger(4),
+    ]);
+    let flags = DFlags::default();
+
+    for trace_token in [None, Some(token.clone())] {
+        let sender = Connection::establish(flags, 1, 1);
+        let frame = sender
+            .prepare_preencoded_send(PreparedDistSend::new(
+                from.clone(),
+                PreparedDistSendTarget::RegName(name.clone()),
+                trace_token.as_ref().map(|token| preencoded(token, Some(2))),
+                preencoded(&message, Some(3)),
+            ))
+            .expect("prepared registered send frames");
+        let bytes = frame_bytes(&frame);
+        assert_eq!(&bytes[4..7], &[131, b'D', 0]);
+
+        let mut receiver = Connection::establish(flags, 1, 1);
+        let events = receiver.feed_bytes(&bytes);
+        assert_eq!(events.len(), 1);
+        let DistEvent::Message(decoded) = &events[0] else {
+            panic!("expected prepared registered message, got {:?}", events[0]);
+        };
+        assert_eq!(
+            decoded.as_ref(),
+            &DistMessage::RegSend {
+                from: from.clone(),
+                to_name: name.clone(),
+                message: message.clone(),
+                trace_token,
+            }
+        );
+    }
+}
+
+#[test]
 fn prepared_priority_alias_uses_altact_and_keeps_trace_token() {
     let node = Atom::known("sender@host");
     let from = pid(&node, 7);
@@ -257,6 +304,27 @@ fn prepared_budget_is_exact_for_negotiated_frame_shape() {
     let frame = sender
         .prepare_preencoded_send(PreparedDistSend::new(from, target, Some(token), message))
         .expect("exact-budget send frames");
+    assert_eq!(frame.remaining_len(), 4096);
+}
+
+#[test]
+fn prepared_registered_budget_is_exact_for_negotiated_frame_shape() {
+    let node = Atom::known("sender@host");
+    let from = pid(&node, 7);
+    let target = PreparedDistSendTarget::RegName(Atom::known("registered_server"));
+    let sender = Connection::establish(DFlags::default(), 1, 1);
+    let budget = sender
+        .prepared_send_term_budget(&from, &target, true, 4096)
+        .expect("negotiated registered send has a budget");
+    let token_len = 17;
+    let token = PreencodedEtfTerm::try_from_chunks(vec![vec![97; token_len].into_boxed_slice()])
+        .expect("non-empty token body");
+    let message =
+        PreencodedEtfTerm::try_from_chunks(vec![vec![97; budget - token_len].into_boxed_slice()])
+            .expect("non-empty message body");
+    let frame = sender
+        .prepare_preencoded_send(PreparedDistSend::new(from, target, Some(token), message))
+        .expect("exact-budget registered send frames");
     assert_eq!(frame.remaining_len(), 4096);
 }
 

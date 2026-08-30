@@ -1619,7 +1619,6 @@ mod tests {
     fn prepared_frame(state: &TlsDistState) -> erly_erldist::PreparedDistFrame {
         let node = Atom::known("initiator@127.0.0.1");
         let from = Pid::new(node.clone(), 7, 0, 1);
-        let to = Pid::new(node, 9, 0, 1);
         let mut body = Vec::new();
         encode_term(&Term::Atom(Atom::known("payload")), &mut body);
         let message = PreencodedEtfTerm::try_from_chunks(vec![body.into_boxed_slice()])
@@ -1630,7 +1629,7 @@ mod tests {
             .expect("live connection")
             .prepare_preencoded_send(PreparedDistSend::new(
                 from,
-                PreparedDistSendTarget::Pid(to),
+                PreparedDistSendTarget::RegName(Atom::known("registered_server")),
                 None,
                 message,
             ))

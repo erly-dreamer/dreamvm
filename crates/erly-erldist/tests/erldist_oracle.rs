@@ -37,8 +37,9 @@
 
 use erly_erldist::{
     DFlag, DFlags, DistEvent, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
-    SpawnOption,
+    PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget, SpawnOption,
 };
+use erly_etf::{decode_term, encode_term};
 use erly_symbols::NodeName;
 
 const ORACLE_TOML: &str = include_str!("fixtures/erldist_oracle.toml");
@@ -696,10 +697,80 @@ fn check_encode_entry(entry: &Entry) {
     let (_, residual) = split_handshake_frames(&from_peer, 2);
 
     let mut messages_checked = 0usize;
+    let mut prepared_registered_checked = 0usize;
     for raw in split_dist_frames(residual) {
         let events = conn.feed_bytes(&raw);
         for e in &events {
             if let DistEvent::Message(m) = e {
+                if let erly_erldist::DistMessage::RegSend {
+                    from,
+                    to_name,
+                    message,
+                    trace_token,
+                } = m.as_ref()
+                {
+                    let encode = |term| {
+                        let mut bytes = Vec::new();
+                        encode_term(term, &mut bytes);
+                        PreencodedEtfTerm::try_from_chunks(vec![bytes.into_boxed_slice()])
+                            .expect("a decoded OTP term re-encodes to one non-empty body")
+                    };
+                    let prepared = conn
+                        .prepare_preencoded_send(PreparedDistSend::new(
+                            from.clone(),
+                            PreparedDistSendTarget::RegName(to_name.clone()),
+                            trace_token.as_ref().map(encode),
+                            encode(message),
+                        ))
+                        .unwrap_or_else(|failure| {
+                            panic!(
+                                "[{}] preparing decoded OTP REG_SEND failed: {:?}",
+                                entry.description,
+                                failure.into_parts().0
+                            )
+                        });
+                    let prepared_bytes: Vec<_> = prepared
+                        .chunks()
+                        .flat_map(|chunk| chunk.iter().copied())
+                        .collect();
+                    assert_eq!(
+                        &raw[4..6],
+                        &[b'p', 131],
+                        "[{}] OTP registered send did not use the expected pass-through envelope",
+                        entry.description
+                    );
+                    assert_eq!(
+                        &prepared_bytes[4..7],
+                        &[131, b'D', 0],
+                        "[{}] prepared registered send did not use an empty distribution header",
+                        entry.description
+                    );
+                    let (_, otp_payload) = decode_term(&raw[6..])
+                        .expect("OTP pass-through frame has one control term");
+                    let otp_control_len = raw[6..].len() - otp_payload.len();
+                    let (_, prepared_payload) = decode_term(&prepared_bytes[7..])
+                        .expect("prepared frame has one control term");
+                    let prepared_control_len = prepared_bytes[7..].len() - prepared_payload.len();
+                    assert_eq!(
+                        hex_encode(&prepared_bytes[7..7 + prepared_control_len]),
+                        hex_encode(&raw[6..6 + otp_control_len]),
+                        "[{}] prepared REG_SEND control diverges from OTP's wire frame",
+                        entry.description
+                    );
+                    assert_eq!(
+                        otp_payload.first(),
+                        Some(&131),
+                        "[{}] OTP pass-through payload lacks an ETF version marker",
+                        entry.description
+                    );
+                    assert_eq!(
+                        hex_encode(prepared_payload),
+                        hex_encode(&otp_payload[1..]),
+                        "[{}] prepared REG_SEND payload diverges from OTP's wire frame",
+                        entry.description
+                    );
+                    prepared_registered_checked += 1;
+                }
                 let reencoded = conn.send((**m).clone()).unwrap_or_else(|err| {
                     panic!(
                         "[{}] re-encoding decoded message failed: {err:?}; msg: {m:?}",
@@ -721,6 +792,11 @@ fn check_encode_entry(entry: &Entry) {
     assert!(
         messages_checked > 0,
         "[{}] expected at least one re-encodable message",
+        entry.description
+    );
+    assert!(
+        prepared_registered_checked > 0,
+        "[{}] expected OTP's startup registered send",
         entry.description
     );
 }

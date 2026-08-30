@@ -63,7 +63,8 @@ public surface and the OTP-source-cited subset each item maps to.
   paths.
 - Prepared framing for runtimes that already own bounded ETF output.
   `PreencodedEtfTerm` retains version-free chunks. `PreparedDistSend`
-  restricts ordinary delivery to process and alias targets, while
+  restricts ordinary delivery to process, registered-name, and alias targets,
+  while
   `PreparedDistSpawnRequest` retains the variable options and arguments of
   op 29 without placing either in the scalar control allocation.
   `Connection::prepare_preencoded_send` and
