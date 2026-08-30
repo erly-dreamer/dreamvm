@@ -796,6 +796,17 @@ pub enum DistEvent {
         dist_port: Port,
     },
 
+    /// Scheduler-internal sibling shard of [`Self::ResumeDistSenders`].
+    ///
+    /// Only the selected primary creates this event. It prevents a sibling
+    /// from recursively fanning the same down-crossing back across the set
+    /// while preserving one durable FIFO front per scheduler.
+    ResumeDistSendersShard {
+        /// The peer's distribution controller port whose local parked senders
+        /// resume on this scheduler.
+        dist_port: Port,
+    },
+
     /// A remote node went down.
     ///
     /// `link_pairs` lists local-remote pid pairs where a link existed,
@@ -856,6 +867,7 @@ impl DistEvent {
             | Self::RegSend { .. }
             | Self::NodeUp { .. }
             | Self::NodeUpShard { .. }
+            | Self::ResumeDistSendersShard { .. }
             | Self::MonitorPName { .. }
             | Self::RegExit { .. }
             | Self::AliasExit { .. }

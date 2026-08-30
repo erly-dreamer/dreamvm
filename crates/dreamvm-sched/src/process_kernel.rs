@@ -32613,6 +32613,41 @@ impl ProcessKernel {
         self.with_resident_owner(|owner| owner.resume_dist_port(dist_port));
     }
 
+    /// Allocation-complete selected busy-dist park settlement.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn settle_selected_dist_port_suspend(
+        &mut self,
+        sender: &DreamPid,
+        dist_port: &dreamvm_term::Port,
+    ) -> Result<(), ()> {
+        self.with_resident_owner(|owner| {
+            owner.settle_selected_dist_port_suspend(sender, dist_port)
+        })
+    }
+
+    /// Snapshot this scheduler's exact busy-dist resume cohort.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn try_snapshot_selected_dist_port_parked(
+        &mut self,
+        dist_port: &dreamvm_term::Port,
+    ) -> Result<Vec<DreamPid>, ()> {
+        self.with_resident_owner(|owner| {
+            owner.try_snapshot_selected_dist_port_parked(dist_port)
+        })
+    }
+
+    /// Settle one sender retained by the selected busy-dist resume cursor.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn settle_selected_dist_port_resume_sender(
+        &mut self,
+        sender: &DreamPid,
+        dist_port: &dreamvm_term::Port,
+    ) -> Result<(), ()> {
+        self.with_resident_owner(|owner| {
+            owner.settle_selected_dist_port_resume_sender(sender, dist_port)
+        })
+    }
+
     /// Cancel one caller's in-flight fiber `gen` call before its reply lands.
     #[cfg(feature = "beam")]
     pub(crate) fn cancel_pending_dist_gen_call(

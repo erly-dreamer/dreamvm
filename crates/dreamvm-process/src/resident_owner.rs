@@ -870,6 +870,121 @@ pub trait ResidentOwner {
         self.deliver_immediate_pid_down_reason(observer, monitor_ref, target, "noproc");
     }
 
+    /// Park one selected sender only after both halves of the port-keyed
+    /// relationship have allocation-complete storage.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_selected_dist_port_suspend(
+        &mut self,
+        sender: &Pid,
+        dist_port: &DreamPort,
+    ) -> Result<(), ()> {
+        let prepared = self
+            .with_resident_mut(sender, |process| {
+                if process.flags.async_dist {
+                    return Ok(false);
+                }
+                let busy_ports = &mut process.rare_mut().dist_busy_ports;
+                if busy_ports.contains(dist_port) {
+                    return Ok(false);
+                }
+                busy_ports.try_reserve(1).map_err(|_| ())?;
+                Ok(true)
+            })
+            .transpose()?;
+        if prepared != Some(true) {
+            return Ok(());
+        }
+        self.state_mut()
+            .try_reserve_selected_dist_port_park(dist_port)?;
+        let inserted = self
+            .with_resident_mut(sender, |process| {
+                let inserted = process.rare_mut().dist_busy_ports.insert(dist_port.clone());
+                if inserted
+                    && matches!(
+                        process.status,
+                        ProcessStatus::Created | ProcessStatus::Runnable | ProcessStatus::Running
+                    )
+                {
+                    process.status = ProcessStatus::Suspended;
+                }
+                inserted
+            })
+            .unwrap_or(false);
+        if inserted {
+            self.state_mut()
+                .commit_selected_dist_port_park(sender.clone(), dist_port);
+        }
+        Ok(())
+    }
+
+    /// Retain the exact scheduler-local sender cohort before a selected
+    /// resume-all cursor performs its first effect.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_snapshot_selected_dist_port_parked(
+        &self,
+        dist_port: &DreamPort,
+    ) -> Result<Vec<Pid>, ()> {
+        self.state()
+            .try_snapshot_selected_dist_port_parked(dist_port)
+    }
+
+    /// Remove one selected busy-dist hold after preparing the possible wake.
+    ///
+    /// The caller advances its durable cursor only after this returns `Ok`.
+    /// Allocation failure therefore leaves both forward and reverse holds
+    /// intact and the original distribution event at the FIFO head.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_selected_dist_port_resume_sender(
+        &mut self,
+        sender: &Pid,
+        dist_port: &DreamPort,
+    ) -> Result<(), ()> {
+        let needs_wake = self
+            .with_resident(sender, |process| {
+                process.status == ProcessStatus::Suspended
+                    && process.rare_opt().is_some_and(|rare| {
+                        rare.dist_busy_ports.contains(dist_port)
+                            && rare.suspenders.is_empty()
+                            && !rare.dist_busy_ports.iter().any(|held| held != dist_port)
+                    })
+            })
+            .unwrap_or(false);
+        let wake = if needs_wake {
+            let mut wake = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
+            wake.push_prepared(sender.clone());
+            Some(wake)
+        } else {
+            None
+        };
+        let resumed = self
+            .with_resident_mut(sender, |process| {
+                let removed = process
+                    .rare_opt_mut()
+                    .is_some_and(|rare| rare.dist_busy_ports.remove(dist_port));
+                if removed
+                    && !process.has_suspend_hold()
+                    && process.status == ProcessStatus::Suspended
+                {
+                    process.status = ProcessStatus::Runnable;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        self.state_mut()
+            .commit_selected_dist_port_resume(sender, dist_port);
+        match (resumed, wake) {
+            (true, Some(wake)) => self.commit_prepared_local_wakeup(wake),
+            (false, Some(wake)) => drop(wake),
+            (true, None) => {
+                debug_assert!(false, "a selected busy-dist resume prebuilds its wake")
+            }
+            (false, None) => {}
+        }
+        Ok(())
+    }
+
     /// Park one sender on a busy distribution port (`busy_dist_port`).
     ///
     /// Written once for both owners. Idempotent per `(port, sender)`: a sender

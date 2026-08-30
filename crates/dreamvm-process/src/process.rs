@@ -4115,6 +4115,13 @@ impl<V> PortRegistryMap<V> {
         }
     }
 
+    pub(crate) fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.entries.try_reserve(additional)
+    }
+
     pub fn insert(&mut self, port: DreamPort, value: V) -> Option<V> {
         let key = PortRegistryKey::for_domain(&port, &self.domain)
             .expect("a foreign internal port cannot enter another VM's authority map");
@@ -4126,6 +4133,11 @@ impl<V> PortRegistryMap<V> {
     pub fn get_mut(&mut self, port: &DreamPort) -> Option<&mut V> {
         let key = PortRegistryKey::for_domain(port, &self.domain)?;
         self.entries.get_mut(&key).map(|(_, value)| value)
+    }
+
+    pub fn get(&self, port: &DreamPort) -> Option<&V> {
+        let key = PortRegistryKey::for_domain(port, &self.domain)?;
+        self.entries.get(&key).map(|(_, value)| value)
     }
 
     pub fn remove(&mut self, port: &DreamPort) -> Option<V> {
@@ -4158,8 +4170,19 @@ impl PortRegistrySet {
         Self(PortRegistryMap::new(domain))
     }
 
+    pub(crate) fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.0.try_reserve(additional)
+    }
+
     pub fn insert(&mut self, port: DreamPort) -> bool {
         self.0.insert(port, ()).is_none()
+    }
+
+    pub fn contains(&self, port: &DreamPort) -> bool {
+        self.0.get(port).is_some()
     }
 
     pub fn remove(&mut self, port: &DreamPort) -> bool {

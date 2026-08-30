@@ -10371,6 +10371,67 @@ impl ProcessState {
         self.dist_port_suspends.insert(dist_port.clone(), parked);
     }
 
+    /// Reserve the reverse-index seat for one selected busy-dist park.
+    ///
+    /// Installing an empty set for a previously unseen port is storage-only
+    /// preparation: no sender is observably parked until
+    /// [`Self::commit_selected_dist_port_park`] inserts its exact pid. The
+    /// event therefore remains retryable if either reservation fails.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn try_reserve_selected_dist_port_park(
+        &mut self,
+        dist_port: &DreamPort,
+    ) -> Result<(), ()> {
+        if let Some(parked) = self.dist_port_suspends.get_mut(dist_port) {
+            return parked.try_reserve(1).map_err(|_| ());
+        }
+        self.dist_port_suspends.try_reserve(1).map_err(|_| ())?;
+        let mut parked = PidRegistrySet::new(self.identity_domain.clone());
+        parked.try_reserve(1).map_err(|_| ())?;
+        self.dist_port_suspends.insert(dist_port.clone(), parked);
+        Ok(())
+    }
+
+    /// Commit one sender to a pre-reserved busy-dist reverse index.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_selected_dist_port_park(&mut self, sender: Pid, dist_port: &DreamPort) {
+        self.dist_port_suspends
+            .get_mut(dist_port)
+            .expect("a selected busy-dist park retains its prepared port seat")
+            .insert(sender);
+    }
+
+    /// Snapshot one scheduler shard's parked senders before resume effects.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn try_snapshot_selected_dist_port_parked(
+        &self,
+        dist_port: &DreamPort,
+    ) -> Result<Vec<Pid>, ()> {
+        let Some(parked) = self.dist_port_suspends.get(dist_port) else {
+            return Ok(Vec::new());
+        };
+        let mut snapshot = Vec::new();
+        snapshot.try_reserve_exact(parked.len()).map_err(|_| ())?;
+        snapshot.extend(parked.iter().cloned());
+        Ok(snapshot)
+    }
+
+    /// Retire one sender from a busy-dist reverse index after its forward hold
+    /// has been removed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_selected_dist_port_resume(&mut self, sender: &Pid, dist_port: &DreamPort) {
+        let empty = self
+            .dist_port_suspends
+            .get_mut(dist_port)
+            .is_some_and(|parked| {
+                parked.remove(sender);
+                parked.is_empty()
+            });
+        if empty {
+            self.dist_port_suspends.remove(dist_port);
+        }
+    }
+
     /// Consume every sender parked on one distribution port.
     ///
     /// The whole set at once, because a down-crossing resumes all of them and
@@ -19918,6 +19979,60 @@ mod selected_tests {
             Arc::new(PendingWorkDefaultsStore::new()),
             crate::ProcessLimit::new(64).expect("the fixture process limit is valid"),
         )
+    }
+
+    #[test]
+    fn selected_busy_dist_reverse_index_prepares_then_retires_exact_senders() {
+        let mut state = process_state();
+        let domain = state.identity_domain().clone();
+        let port = domain
+            .mint_port(77)
+            .expect("the selected busy-dist port is local");
+        let first = domain
+            .mint_pid(7, 0)
+            .expect("the first selected sender is local");
+        let second = domain
+            .mint_pid(8, 0)
+            .expect("the second selected sender is local");
+
+        state
+            .try_reserve_selected_dist_port_park(&port)
+            .expect("the first reverse-index seat is prepared");
+        assert!(
+            state
+                .try_snapshot_selected_dist_port_parked(&port)
+                .expect("an empty prepared set is observable without allocation")
+                .is_empty(),
+            "storage preparation alone cannot publish a parked sender"
+        );
+        state.commit_selected_dist_port_park(first.clone(), &port);
+        state
+            .try_reserve_selected_dist_port_park(&port)
+            .expect("the existing port set reserves another sender");
+        state.commit_selected_dist_port_park(second.clone(), &port);
+
+        let parked = state
+            .try_snapshot_selected_dist_port_parked(&port)
+            .expect("the exact sender cohort is retained before resume");
+        assert_eq!(parked.len(), 2);
+        assert!(parked.contains(&first));
+        assert!(parked.contains(&second));
+
+        state.commit_selected_dist_port_resume(&first, &port);
+        assert_eq!(
+            state
+                .try_snapshot_selected_dist_port_parked(&port)
+                .expect("one sender remains")
+                .as_slice(),
+            std::slice::from_ref(&second)
+        );
+        state.commit_selected_dist_port_resume(&second, &port);
+        assert!(
+            state
+                .try_snapshot_selected_dist_port_parked(&port)
+                .expect("the retired port is an empty cohort")
+                .is_empty()
+        );
     }
 
     fn selected_spawn_request(

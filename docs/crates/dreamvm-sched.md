@@ -1956,6 +1956,17 @@ before mailbox publication. Plan or destination capacity restores the event;
 an unarmed monitor or vanished destination settles it without leaving a retry
 owner behind.
 
+The behavioral busy-distribution-port controls use a paired selected
+transaction. A suspend first routes the untouched event to the sender's exact
+scheduler owner, then reserves both the process's forward port set and the
+scheduler's reverse port-to-sender set before changing run-lane membership. A
+resume snapshots every local sender and sibling inbox before its first effect.
+Its durable cursor advances one sibling shard or one sender per scheduler pass,
+and prepares a possible wake before removing that sender's hold. Capacity retry
+therefore leaves the original event at the FIFO head without replaying an
+earlier resume. An explicit process suspend or another busy port continues to
+hold the sender after the drained port is removed.
+
 Inbound pid and registered-name monitors share that one-front transaction.
 The scheduler reserves the exact `noproc` outcome before preparing the target's
 monitor signal. Name routing performs one authoritative lookup, then retains an

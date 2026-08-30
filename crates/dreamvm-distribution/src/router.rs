@@ -2835,6 +2835,7 @@ pub fn apply_events_to_table(
             DistEvent::BusyDistPort { .. }
             | DistEvent::SuspendDistSender { .. }
             | DistEvent::ResumeDistSenders { .. }
+            | DistEvent::ResumeDistSendersShard { .. }
             | DistEvent::NodeUpShard { .. }
             | DistEvent::NodeDownShard { .. } => {}
         }

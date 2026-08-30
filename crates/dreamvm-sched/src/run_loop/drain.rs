@@ -7888,7 +7888,8 @@ impl Scheduler {
                     self.kernel.suspend_on_dist_port(&sus_pid, &dist_port);
                 }
 
-                DistEvent::ResumeDistSenders { dist_port } => {
+                DistEvent::ResumeDistSenders { dist_port }
+                | DistEvent::ResumeDistSendersShard { dist_port } => {
                     // busy_dist_port down-crossing: the peer's outbound queue
                     // drained below `+zdbbl / 2`, so EVERY sender parked on this
                     // port resumes at once (the port-keyed resume-all). Each
@@ -8515,8 +8516,108 @@ impl Scheduler {
                     Err(_) => Err(event),
                 }
             }
+            DistEvent::SuspendDistSender { sus_pid, dist_port } => {
+                if self.local_pid_key(sus_pid).is_none() || !self.is_local_port(dist_port) {
+                    return Ok(());
+                }
+                if self.forward_dist_event_to_owner(&event, sus_pid) {
+                    return Ok(());
+                }
+                self.kernel
+                    .settle_selected_dist_port_suspend(sus_pid, dist_port)
+                    .map_err(|_| event)
+            }
+            DistEvent::ResumeDistSenders { dist_port } => {
+                let dist_port = dist_port.clone();
+                self.apply_selected_dist_port_resume(event, dist_port, true)
+            }
+            DistEvent::ResumeDistSendersShard { dist_port } => {
+                let dist_port = dist_port.clone();
+                self.apply_selected_dist_port_resume(event, dist_port, false)
+            }
             _ => Err(event),
         }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_selected_dist_port_resume(
+        &mut self,
+        event: DistEvent,
+        dist_port: dreamvm_term::Port,
+        primary: bool,
+    ) -> Result<(), DistEvent> {
+        if !self.is_local_port(&dist_port) {
+            return Ok(());
+        }
+        let mut pending = match self.io.pending_selected_dist_port_resume.take() {
+            Some(pending) => {
+                assert_eq!(
+                    pending.dist_port, dist_port,
+                    "busy-dist resume retry changed its exact port"
+                );
+                pending
+            }
+            None => {
+                let senders = match self
+                    .kernel
+                    .try_snapshot_selected_dist_port_parked(&dist_port)
+                {
+                    Ok(senders) => senders,
+                    Err(()) => return Err(event),
+                };
+                let route_end = if primary && self.kernel.state().scheduler_home() == Some(0) {
+                    self.io
+                        .dist_inbox_routes
+                        .as_ref()
+                        .map_or(0, |routes| routes.len())
+                } else {
+                    0
+                };
+                crate::io::PendingSelectedDistPortResume {
+                    dist_port,
+                    next_route: usize::from(route_end != 0),
+                    route_end,
+                    senders,
+                    next_sender: 0,
+                }
+            }
+        };
+
+        if pending.next_route < pending.route_end {
+            let route = pending.next_route;
+            let routes = self
+                .io
+                .dist_inbox_routes
+                .as_ref()
+                .expect("a retained busy-dist resume cursor keeps its route set");
+            let (destination, notify) = routes
+                .get(route)
+                .expect("a retained busy-dist resume route remains in range");
+            destination.push(DistEvent::ResumeDistSendersShard {
+                dist_port: pending.dist_port.clone(),
+            });
+            notify.notify_one();
+            pending.next_route += 1;
+            self.io.pending_selected_dist_port_resume = Some(pending);
+            return Err(event);
+        }
+
+        if let Some(sender) = pending.senders.get(pending.next_sender).cloned() {
+            if self
+                .kernel
+                .settle_selected_dist_port_resume_sender(&sender, &pending.dist_port)
+                .is_err()
+            {
+                self.io.pending_selected_dist_port_resume = Some(pending);
+                return Err(event);
+            }
+            pending.next_sender += 1;
+            if pending.next_sender < pending.senders.len() {
+                self.io.pending_selected_dist_port_resume = Some(pending);
+                return Err(event);
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

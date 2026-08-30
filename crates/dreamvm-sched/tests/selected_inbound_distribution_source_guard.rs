@@ -188,6 +188,127 @@ fn inbound_busy_dist_port_retains_the_fifo_front_until_monitor_publication() {
 }
 
 #[test]
+fn busy_dist_suspend_and_resume_use_one_prepared_durable_cursor() {
+    let owner = include_str!("../../dreamvm-process/src/resident_owner.rs");
+    let suspend = rust_item(owner, "fn settle_selected_dist_port_suspend(");
+    for required in [
+        "busy_ports.contains(dist_port)",
+        "busy_ports.try_reserve(1)",
+        "try_reserve_selected_dist_port_park(dist_port)",
+        "commit_selected_dist_port_park(sender.clone(), dist_port)",
+        "process.status = ProcessStatus::Suspended",
+    ] {
+        assert!(
+            suspend.contains(required),
+            "missing prepared suspend law: {required}"
+        );
+    }
+    let forward_reserve = suspend
+        .find("busy_ports.try_reserve(1)")
+        .expect("forward set is reserved");
+    let reverse_reserve = suspend
+        .find("try_reserve_selected_dist_port_park(dist_port)")
+        .expect("reverse set is reserved");
+    let status = suspend
+        .find("process.status = ProcessStatus::Suspended")
+        .expect("the sender changes membership");
+    let reverse_commit = suspend
+        .find("commit_selected_dist_port_park(sender.clone(), dist_port)")
+        .expect("the reverse identity commits");
+    assert!(forward_reserve < reverse_reserve);
+    assert!(reverse_reserve < status && status < reverse_commit);
+
+    let resume = rust_item(owner, "fn settle_selected_dist_port_resume_sender(");
+    for required in [
+        "PreparedOwnedBatch::try_with_capacity(1)",
+        "dist_busy_ports.remove(dist_port)",
+        "!process.has_suspend_hold()",
+        "commit_selected_dist_port_resume(sender, dist_port)",
+        "commit_prepared_local_wakeup(wake)",
+    ] {
+        assert!(
+            resume.contains(required),
+            "missing prepared resume law: {required}"
+        );
+    }
+    let wake = resume
+        .find("PreparedOwnedBatch::try_with_capacity(1)")
+        .expect("the possible wake is prepared");
+    let hold = resume
+        .find("dist_busy_ports.remove(dist_port)")
+        .expect("the exact hold is removed");
+    assert!(wake < hold, "wake capacity must precede hold removal");
+
+    let io = include_str!("../src/io.rs");
+    let cursor = rust_item(io, "pub(crate) struct PendingSelectedDistPortResume");
+    for field in [
+        "dist_port:",
+        "next_route:",
+        "route_end:",
+        "senders:",
+        "next_sender:",
+    ] {
+        assert!(cursor.contains(field), "missing resume cursor field: {field}");
+    }
+
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let selected = rust_item(drain, "fn apply_selected_dist_event(");
+    for required in [
+        "DistEvent::SuspendDistSender",
+        "forward_dist_event_to_owner(&event, sus_pid)",
+        "settle_selected_dist_port_suspend",
+        "DistEvent::ResumeDistSenders",
+        "DistEvent::ResumeDistSendersShard",
+        "apply_selected_dist_port_resume",
+    ] {
+        assert!(
+            selected.contains(required),
+            "missing selected busy-dist route: {required}"
+        );
+    }
+
+    let drive = rust_item(drain, "fn apply_selected_dist_port_resume(");
+    for required in [
+        "try_snapshot_selected_dist_port_parked",
+        "DistEvent::ResumeDistSendersShard",
+        "pending.next_route += 1",
+        "pending.next_sender += 1",
+        "settle_selected_dist_port_resume_sender",
+        "pending_selected_dist_port_resume = Some(pending)",
+        "return Err(event)",
+    ] {
+        assert!(drive.contains(required), "missing cursor law: {required}");
+    }
+    let route_effect = drive
+        .find("destination.push(DistEvent::ResumeDistSendersShard")
+        .expect("one sibling shard is published");
+    let route_advance = drive
+        .find("pending.next_route += 1")
+        .expect("the sibling cursor advances");
+    let sender_effect = drive
+        .find("settle_selected_dist_port_resume_sender")
+        .expect("one sender settles");
+    let sender_advance = drive
+        .find("pending.next_sender += 1")
+        .expect("the sender cursor advances");
+    assert!(route_effect < route_advance);
+    assert!(sender_effect < sender_advance);
+
+    let producer = include_str!("../../dreamvm-node/tests/daemon_busy_dist_live_suspend.rs");
+    for required in [
+        "EPMD daemon",
+        "DistEvent::SuspendDistSender",
+        "node.drain_busy_dist_resumes(&tx2)",
+        "DistEvent::ResumeDistSenders",
+    ] {
+        assert!(
+            producer.contains(required),
+            "missing live busy-dist differential: {required}"
+        );
+    }
+}
+
+#[test]
 fn inbound_pid_exit_reserves_builds_and_publishes_one_signal() {
     let process = include_str!("../../dreamvm-process/src/inbox.rs");
     let recipe = rust_item(process, "pub fn selected_inbound_dist_exit(");

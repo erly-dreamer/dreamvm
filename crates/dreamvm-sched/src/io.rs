@@ -63,6 +63,22 @@ pub(crate) struct PendingSelectedNodeUpFanout {
     pub(crate) net_kernel: Option<DreamPid>,
 }
 
+/// Durable cursor for one selected busy-dist down-crossing.
+///
+/// The primary retains every sibling route and this scheduler's exact parked
+/// sender snapshot before publishing the first effect. One pass advances one
+/// route or one sender so a failed wake reservation cannot replay an earlier
+/// resume.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub(crate) struct PendingSelectedDistPortResume {
+    pub(crate) dist_port: dreamvm_term::Port,
+    pub(crate) next_route: usize,
+    pub(crate) route_end: usize,
+    pub(crate) senders: Vec<DreamPid>,
+    pub(crate) next_sender: usize,
+}
+
 /// One exact `monitor_node` delivery retained by selected node-down.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone)]
@@ -185,6 +201,10 @@ pub struct SchedulerIo {
     /// Exact selected node-up front retained across bounded fan-out passes.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_selected_nodeup: Option<PendingSelectedNodeUpFanout>,
+
+    /// Exact selected busy-dist down-crossing retained across fan-out passes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_selected_dist_port_resume: Option<PendingSelectedDistPortResume>,
 
     /// Exact selected node-down front retained across bounded cleanup passes.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -548,6 +568,8 @@ impl SchedulerIo {
             dist_inbox_routes: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_selected_nodeup: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_dist_port_resume: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_selected_nodedown: None,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
