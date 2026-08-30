@@ -46972,14 +46972,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// X[0] = target Pid, X[1] = message.
     /// Returns the message in X[0] per BEAM semantics.
     /// Opcode helper for [`Instruction::Send`].
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn op_send(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        #[cfg(feature = "term-heap-kernel-migration")]
         if let Some(port) = self.try_selected_port_send_opcode() {
             return port;
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        return self.selected_process_send_opcode();
+        self.selected_process_send_opcode()
+    }
+
+    /// Default-runtime `send` opcode backed by the legacy raw-term mailbox
+    /// authority.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn op_send(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
         // Move target and message out of the register file without cloning.
         // The `send` instruction clobbers x_regs[0] (returns the message)
         // and leaves x_regs[1] undefined per BEAM semantics, so moving is

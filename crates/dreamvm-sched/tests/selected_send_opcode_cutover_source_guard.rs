@@ -1,0 +1,184 @@
+//! Source laws for the selected `send` opcode cutover.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn read(path: impl AsRef<Path>) -> String {
+    fs::read_to_string(path.as_ref())
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.as_ref().display()))
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("dreamvm-sched remains below <workspace>/crates")
+        .to_path_buf()
+}
+
+fn rust_item<'source>(source: &'source str, marker: &str) -> &'source str {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing Rust item: {marker}"));
+    let body_start = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .unwrap_or_else(|| panic!("missing Rust item body: {marker}"));
+    let mut depth = 0usize;
+    for (offset, byte) in source[body_start..].bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .unwrap_or_else(|| panic!("unbalanced Rust item: {marker}"));
+                if depth == 0 {
+                    return &source[start..=body_start + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated Rust item: {marker}")
+}
+
+fn cfg_item<'source>(source: &'source str, cfg: &str, marker: &str) -> &'source str {
+    let cfg_start = source
+        .find(cfg)
+        .unwrap_or_else(|| panic!("missing cfg: {cfg}"));
+    rust_item(&source[cfg_start..], marker)
+}
+
+fn position(source: &str, marker: &str) -> usize {
+    source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing selected send step: {marker}"))
+}
+
+#[test]
+fn selected_send_opcode_has_no_legacy_raw_term_tail() {
+    let interp = read(workspace_root().join("crates/dreamvm-interp/src/lib.rs"));
+    let selected = cfg_item(
+        &interp,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn op_send(",
+        "fn op_send(",
+    );
+    let legacy = cfg_item(
+        &interp,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn op_send(",
+        "fn op_send(",
+    );
+
+    assert!(
+        position(selected, "try_selected_port_send_opcode()")
+            < position(selected, "selected_process_send_opcode()")
+    );
+    assert!(legacy.contains("std::mem::replace(&mut self.process.x_regs[0]"));
+    assert!(legacy.contains(".deliver_send("));
+    assert!(legacy.contains("InterpError::Exception"));
+
+    for forbidden in [
+        "Term::",
+        "ReprView",
+        ".view()",
+        ".deliver_send(",
+        ".seq_trace_token(",
+        "emit_seq_trace_send(",
+        "InterpError::Exception",
+        "Vec<Term>",
+        "std::mem::replace(&mut self.process.x_regs",
+    ] {
+        assert!(
+            !selected.contains(forbidden),
+            "selected send opcode retains legacy authority: {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn selected_send_call_graph_is_recursively_resident() {
+    let interp = read(workspace_root().join("crates/dreamvm-interp/src/lib.rs"));
+    for marker in [
+        "fn try_selected_port_send_opcode(",
+        "fn selected_process_send_opcode(",
+        "fn decode_selected_pid(",
+        "fn selected_resident_pid(",
+        "fn with_selected_resident_term<",
+    ] {
+        let item = rust_item(&interp, marker);
+        for forbidden in [
+            "Term::",
+            "ReprView",
+            ".view()",
+            ".deliver_send(",
+            ".seq_trace_token(",
+            "emit_seq_trace_send(",
+            "InterpError::Exception",
+            "Vec<Term>",
+            "OffHeapTerm",
+        ] {
+            assert!(
+                !item.contains(forbidden),
+                "selected send call graph item {marker} retains {forbidden}"
+            );
+        }
+    }
+
+    assert_eq!(
+        interp
+            .matches("self.selected_process_send_opcode()")
+            .count(),
+        1
+    );
+    assert_eq!(
+        interp
+            .matches("self.try_selected_port_send_opcode()")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn common_send_terminal_prepares_every_phase_before_publication() {
+    let kernel = read(workspace_root().join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let settle = rust_item(&kernel, "pub(crate) fn settle_running_selected_send(");
+    let ordinary = position(settle, "route.prepare_send_trace(recipe)");
+    let sequential = position(settle, "route.prepare_seq_trace_send(recipe)");
+    let payload = position(settle, "route.prepare_user_message_recover(message)");
+    let finish = position(settle, "self.finish_prepared_selected_send(");
+    assert!(ordinary < sequential && sequential < payload && payload < finish);
+    assert!(settle.contains("RunningResidentSendSettlement::Retry"));
+    assert!(settle.contains("PendingResidentSend::Prepared"));
+    assert!(settle.contains("validate_selected_send_provider"));
+}
+
+#[test]
+fn real_send_differentials_cover_local_alias_remote_trace_and_seq_trace() {
+    let root = workspace_root();
+    let trace = read(root.join("crates/dreamvm-sched/tests/trace_hooks.rs"));
+    assert!(trace.contains("fn send_trace_event_emitted()"));
+    assert!(trace.contains("trace_events:send_msg/2"));
+
+    let oracle = read(root.join("crates/dreamvm-sched/tests/trace_oracle.rs"));
+    let expected = read(root.join("crates/dreamvm-sched/tests/oracles/trace_oracle.toml"));
+    assert!(oracle.contains("fn dream_matches_committed_trace_oracle()"));
+    assert!(oracle.contains("\"seq_trace_send_recv\" => run_seq_trace(\"run\")"));
+    assert!(expected.contains("otp_version = \"29.0.5\""));
+    assert!(expected.contains("name = \"seq_trace_send_recv\""));
+    assert!(expected.contains("name = \"seq_trace_term_label\""));
+
+    let seq = read(root.join("crates/dreamvm-sched/tests/cross_sched_seq_trace_reset.rs"));
+    assert!(seq.contains("fn tokenless_cross_sched_send_resets_the_sibling_receiver()"));
+    assert!(seq.contains("fn active_token_cross_sched_send_installs_on_the_sibling_receiver()"));
+
+    let alias = read(root.join("crates/dreamvm-sched/tests/cross_sched_alias_send.rs"));
+    assert!(alias.contains("fn alias_send_from_sibling_reaches_owner_mailbox()"));
+
+    let remote = read(root.join("crates/dreamvm-sched/tests/dist_send_gc_rootset.rs"));
+    assert!(remote.contains("fn parked_remote_send_survives_slot_boundary_gc()"));
+
+    let remote_seq =
+        read(root.join("crates/dreamvm-cli/tests/dream_seq_trace_dist_send_reset_diff.rs"));
+    assert!(remote_seq.contains("fn tokenless_inbound_dist_send_resets_receiver_matching_otp()"));
+    assert!(remote_seq.contains("requires mise-pinned OTP 29.0.5"));
+}
