@@ -480,6 +480,8 @@ pub enum FiberDeliver {
     },
     /// The eval deadline elapsed and its runner was cancelled.
     EvalTimedOut,
+    /// The eval transaction could not admit or start its BEAM runner.
+    EvalUnavailable,
     /// A `self_pid` query resolved to this pid (`Resume::SelfPid`).
     SelfPid(Pid),
     /// A `call`'s server was not a monitorable local process
@@ -500,6 +502,7 @@ impl FiberDeliver {
             | Self::EffectNoProcess
             | Self::EffectRemoteUnsupported
             | Self::EvalTimedOut
+            | Self::EvalUnavailable
             | Self::CallNoProc
             | Self::CallUnroutable => {}
             Self::Demonitored(active) => {

@@ -10624,6 +10624,7 @@ impl Scheduler {
                     stacktrace,
                 },
                 FiberDeliver::EvalTimedOut => Resume::EvalTimedOut,
+                FiberDeliver::EvalUnavailable => Resume::EvalUnavailable,
                 FiberDeliver::SelfPid(pid) => Resume::SelfPid(pid),
                 FiberDeliver::CallNoProc => Resume::CallFailed(Term::atom(
                     erly_symbols::Atom::from_utf8(b"noproc").expect("static ascii atom"),
@@ -13679,6 +13680,41 @@ mod selected_apply_route_fail_close_tests {
                         ..
                     }))
                 ));
+            })
+            .expect("the selected fiber remains resident");
+    }
+
+    #[test]
+    fn selected_fiber_eval_unavailable_reaches_the_public_resume_once() {
+        let mut scheduler = scheduler();
+        let fiber = scheduler.test_admit_resident(SpawnOpts::default());
+        let wake = scheduler
+            .vm_identity_domain()
+            .mint_ref([42, 0, 0])
+            .expect("the selected VM mints one wake reference");
+        scheduler
+            .test_with_resident_mut_preserving_membership(&fiber, |process| {
+                process.set_fiber_park(FiberPark::EvalPending {
+                    runner: None,
+                    deadline_ms: u64::MAX,
+                });
+                process.set_fiber_wake_timer(wake);
+            })
+            .expect("the selected fiber remains resident");
+
+        scheduler.fail_selected_fiber_eval(fiber.clone());
+
+        assert!(matches!(
+            scheduler.resolve_fiber_wake(&fiber),
+            Some(Resume::EvalUnavailable)
+        ));
+        assert!(matches!(
+            scheduler.resolve_fiber_wake(&fiber),
+            Some(Resume::Start)
+        ));
+        scheduler
+            .test_with_resident(&fiber, |process| {
+                assert!(process.fiber_wake_timer().is_none());
             })
             .expect("the selected fiber remains resident");
     }

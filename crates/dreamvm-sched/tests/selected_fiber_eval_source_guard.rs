@@ -330,4 +330,16 @@ fn selected_eval_route_is_owned_deadline_gated_and_once_only() {
             "raised route lost step: {required}"
         );
     }
+
+    let process = read(root.join("crates/dreamvm-process/src/process.rs"));
+    let delivery = rust_item(&process, "pub enum FiberDeliver {");
+    assert!(delivery.contains("EvalUnavailable"));
+    let wake = rust_item(&drain, "fn resolve_fiber_wake(&mut self, pid: &DreamPid)");
+    assert!(wake.contains("FiberDeliver::EvalUnavailable => Resume::EvalUnavailable"));
+    let unavailable = rust_item(
+        &drain,
+        "fn selected_fiber_eval_unavailable_reaches_the_public_resume_once()",
+    );
+    assert!(unavailable.contains("scheduler.fail_selected_fiber_eval(fiber.clone())"));
+    assert!(unavailable.contains("Some(Resume::EvalUnavailable)"));
 }
