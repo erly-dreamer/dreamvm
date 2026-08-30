@@ -77,7 +77,9 @@ use std::sync::{Arc, Mutex};
 #[cfg(loom)]
 use loom::sync::{Arc, Mutex};
 
-use dreamvm_term::{OffHeapTerm, Pid, ReprView, ResourceRef, Term, VmIdentityDomain};
+use dreamvm_term::{OffHeapTerm, Pid, Term, VmIdentityDomain};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{PreparedTermBuildPlan, RegionSetTermBuildRejection, ReprView, ResourceRef};
 
 use crate::http_delivery::{HttpParsed, http_parsed_to_term};
 
@@ -1331,6 +1333,63 @@ pub fn waker() -> SocketDeliveryWaker {
 #[cfg(not(loom))]
 pub fn drain() -> Vec<PendingDelivery> {
     current_or_fallback().drain()
+}
+
+/// Prepare one selected socket close or error notification.
+///
+/// The terminal variant remains host-owned while this rootless recipe records
+/// canonical atom and resource values. The destination resolves and publishes
+/// the complete tuple under its own mailbox transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn prepare_selected_socket_terminal_plan(
+    message: &SocketMessage,
+    socket: &ResourceRef,
+    kind: SocketKind,
+) -> Result<Option<PreparedTermBuildPlan>, RegionSetTermBuildRejection> {
+    let (tag, reason) = match message {
+        SocketMessage::Closed => (
+            match kind {
+                SocketKind::Tcp => "tcp_closed",
+                SocketKind::Ssl => "ssl_closed",
+                SocketKind::Udp => "udp_closed",
+                SocketKind::Sctp => "sctp_closed",
+            },
+            None,
+        ),
+        SocketMessage::Error(reason) => (
+            match kind {
+                SocketKind::Tcp => "tcp_error",
+                SocketKind::Ssl => "ssl_error",
+                SocketKind::Udp => "udp_error",
+                SocketKind::Sctp => "sctp_error",
+            },
+            Some(reason.as_str()),
+        ),
+        _ => return Ok(None),
+    };
+    let tag = erly_symbols::Atom::from_utf8(tag.as_bytes())
+        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+    let reason = reason
+        .map(|reason| erly_symbols::Atom::from_utf8(reason.as_bytes()))
+        .transpose()
+        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+    let socket = socket.clone();
+    PreparedTermBuildPlan::build(0, move |builder, roots| {
+        if !roots.is_empty() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let tag = builder.atom(tag)?;
+        let socket = builder.resource(socket)?;
+        let message = if let Some(reason) = reason {
+            let reason = builder.atom(reason)?;
+            builder.tuple(&[tag, socket, reason])?
+        } else {
+            builder.tuple(&[tag, socket])?
+        };
+        builder.select_result(message)
+    })
+    .map(Some)
 }
 
 /// Build the BEAM mailbox term for a delivery's data/close/error message.

@@ -115,6 +115,32 @@ fn write_probe() -> TempFile {
 }
 
 #[test]
+fn active_framing_error_fifo_matches_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = write_probe();
+    let (otp, dream) = run_both(&otp_root, &script);
+    let active = |output: &str| {
+        output
+            .lines()
+            .find(|line| line.starts_with("active="))
+            .expect("packet-size probe must report the active terminal sequence")
+            .to_owned()
+    };
+    let otp_active = active(&otp);
+    let dream_active = active(&dream);
+    assert_eq!(
+        otp_active, "active={tcp_error,socket,emsgsize}/{tcp_closed,socket}",
+        "pinned OTP active terminal sequence changed",
+    );
+    assert_eq!(
+        dream_active, otp_active,
+        "DREAM active socket terminals diverged from OTP",
+    );
+}
+
+#[test]
 fn framed_tcp_packet_size_matches_otp() {
     let Some(otp_root) = otp_root() else {
         return;

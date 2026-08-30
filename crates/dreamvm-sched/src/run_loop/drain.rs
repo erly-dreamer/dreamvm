@@ -10093,6 +10093,23 @@ impl Scheduler {
                 }
                 continue;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if matches!(
+                &delivery.message,
+                socket_delivery::SocketMessage::Closed | socket_delivery::SocketMessage::Error(_)
+            ) {
+                let plan = socket_delivery::prepare_selected_socket_terminal_plan(
+                    &delivery.message,
+                    &delivery.socket,
+                    delivery.kind,
+                )
+                .expect("selected socket terminal plan is allocation-complete")
+                .expect("closed and error are selected socket terminal variants");
+                self.kernel
+                    .publish_selected_message_build_plan(&owner, plan, true)
+                    .expect("selected socket terminal publishes under its destination owner");
+                continue;
+            }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             if let socket_delivery::SocketMessage::FramedHttp {
                 parsed,
