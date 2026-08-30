@@ -6076,6 +6076,16 @@ enum SelectedInboundExitRoleBuildFailure {
     Fatal,
 }
 
+/// Receiver-qualified target class for one selected inbound exit.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SelectedInboundExitTargetKind {
+    /// A pid target or a registered name already resolved to one pid.
+    Process,
+    /// A process alias resolved together with its receiver-side EEP-76 gate.
+    Alias { priority: bool },
+}
+
 /// Result of one selected inbound pid-targeted `EXIT` or `EXIT2` publication.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum SelectedInboundExitPublication {
@@ -20785,6 +20795,7 @@ impl ProcessKernel {
         from: &DreamPid,
         envelope: dreamvm_resources::SelectedEtfExitEnvelope,
         link_exit: bool,
+        target_kind: SelectedInboundExitTargetKind,
     ) -> SelectedInboundExitPublication {
         let route = match self.state.prepare_resident_delivery_route(target) {
             Ok(Some(route)) => route,
@@ -20890,23 +20901,36 @@ impl ProcessKernel {
             None
         };
 
-        let recipe =
-            match dreamvm_process::ResidentSignalPublicationRecipe::selected_inbound_dist_exit(
-                from.clone(),
-                reason_kind,
-                roots,
-                trace,
-                link_exit,
-            ) {
-                Ok(recipe) => recipe,
-                Err(rejection) => {
-                    let incident = retire_selected_send_values((route, rejection.into_draft()));
-                    return SelectedInboundExitPublication::Fatal {
-                        retirement_incident,
-                        incident,
-                    };
-                }
-            };
+        let recipe = match match target_kind {
+            SelectedInboundExitTargetKind::Process => {
+                dreamvm_process::ResidentSignalPublicationRecipe::selected_inbound_dist_exit(
+                    from.clone(),
+                    reason_kind,
+                    roots,
+                    trace,
+                    link_exit,
+                )
+            }
+            SelectedInboundExitTargetKind::Alias { priority } => {
+                debug_assert!(!link_exit, "an ALTACT alias exit is direct");
+                dreamvm_process::ResidentSignalPublicationRecipe::selected_inbound_dist_alias_exit(
+                    from.clone(),
+                    reason_kind,
+                    roots,
+                    trace,
+                    priority,
+                )
+            }
+        } {
+            Ok(recipe) => recipe,
+            Err(rejection) => {
+                let incident = retire_selected_send_values((route, rejection.into_draft()));
+                return SelectedInboundExitPublication::Fatal {
+                    retirement_incident,
+                    incident,
+                };
+            }
+        };
         let delivery = match route.prepare_signal_recipe_recover(recipe) {
             Ok(delivery) => delivery,
             Err((route, recipe)) => {

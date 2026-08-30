@@ -1869,16 +1869,21 @@ commit publishes either the ordered monitor signal plus binding or the queued
 wire response. Demonitor prepares the original target's signal route before it
 retires the binding, and a repeated or unknown ref settles without an effect.
 
-Pid-targeted inbound `EXIT` and `EXIT2` use the same durable front. The
-scheduler reserves the target's stable signal route and exact owned-role
-storage before it materializes an abnormal reason or sequence label from the
-compiled ETF recipes. The resulting purpose recipe publishes the reason,
-token metadata, and label as one allocation-complete signal. Receiver-side
-signal handling therefore applies the exact active-link gate before linked
-exit effects, preserves the direct `kill` and linked `kill` distinction, and
-installs a carried sequence token only when a trapping receiver converts the
-exit into its mailbox. A capacity rejection restores the unchanged event;
-post-owner-swap failure is contained and never replays the FIFO head.
+Pid, registered-name, and process-alias inbound `EXIT` and `EXIT2` use the same
+durable front. A name is resolved through the current registration authority.
+An alias snapshots its process owner and receiver-side EEP-76 qualification
+under one registry read; absent and off-VM channel aliases settle without
+materializing the reason. The scheduler then reserves the target's stable
+signal route and exact owned-role storage before it materializes an abnormal
+reason or sequence label from the compiled ETF recipes. The resulting purpose
+recipe publishes the reason, token metadata, and label as one
+allocation-complete signal. Receiver-side signal handling therefore applies
+the exact active-link gate before linked exit effects, preserves the direct
+`kill` and linked `kill` distinction, gates alias priority on both wire and
+receiver authority, and installs a carried sequence token only when a trapping
+receiver converts the exit into its mailbox. A capacity rejection restores the
+unchanged event; post-owner-swap failure is contained and never replays the
+FIFO head.
 
 ## Garbage collection and limits
 

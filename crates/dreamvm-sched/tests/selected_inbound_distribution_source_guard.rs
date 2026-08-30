@@ -48,6 +48,8 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
         "publish_selected_channel_alias_envelope",
         "DistEvent::Exit",
         "publish_selected_dist_exit",
+        "DistEvent::RegExit",
+        "DistEvent::AliasExit",
         "DistEvent::Link",
         "publish_selected_dist_link",
         "DistEvent::MonitorP",
@@ -186,6 +188,31 @@ fn inbound_altact_exit_target_authority_is_one_snapshot() {
     assert!(recipe.contains("*recipe_priority = priority"));
     assert!(!recipe.contains("OffHeapTerm"));
     assert!(!recipe.contains("ExecutionWord"));
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let publish = rust_item(kernel, "pub(crate) fn publish_selected_dist_exit(");
+    assert!(publish.contains("SelectedInboundExitTargetKind::Process"));
+    assert!(publish.contains("SelectedInboundExitTargetKind::Alias { priority }"));
+    assert!(publish.contains("selected_inbound_dist_alias_exit"));
+    assert!(!publish.contains("OffHeapTerm"));
+    assert!(!publish.contains("Term::"));
+
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let selected = rust_item(drain, "fn apply_selected_dist_event(");
+    for required in [
+        "DistEvent::RegExit",
+        "atom_table.by_name(name)",
+        "services.whereis_name(&name)",
+        "DistEvent::AliasExit",
+        "resolve_selected_inbound_alias_exit(alias, *priority)",
+        "SelectedInboundExitTargetKind::Alias { priority }",
+        "SelectedInboundExitPublication::Retry => Err(event)",
+    ] {
+        assert!(
+            selected.contains(required),
+            "missing live ALTACT exit join: {required}"
+        );
+    }
 
     let differential =
         include_str!("../../dreamvm-acceptance/tests/cross_node_exit_named_alias_diff.rs");
