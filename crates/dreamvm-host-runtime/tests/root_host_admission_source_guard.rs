@@ -194,6 +194,59 @@ fn selected_code_host_mailbox_moves_one_owned_source_to_the_reply_terminal() {
 }
 
 #[test]
+fn selected_io_host_mailbox_moves_one_owned_source_to_the_io_reply_terminal() {
+    let root = workspace_root();
+    let io = read(root.join("crates/dreamvm-host-runtime/src/io_host.rs"));
+    let host = rust_item(
+        &io,
+        "impl dreamvm_rust_process::RustProcess for SupervisedIoHost",
+    );
+    assert!(
+        host.contains(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn handle_message("
+        )
+    );
+    assert!(host.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn handle_message_owned("
+    ));
+
+    let selected_callback = rust_item(host, "fn handle_message_owned(");
+    assert!(selected_callback.contains("let _ = self.inbound_tx.send(self.pending.track(msg));"));
+    for forbidden in ["OffHeapTerm", "detach(", "DreamTerm", "dream_to_etf"] {
+        assert!(
+            !selected_callback.contains(forbidden),
+            "selected IO host callback retained raw authority: {forbidden}"
+        );
+    }
+
+    let drive = rust_item(&io, "async fn drive(");
+    assert!(drive.contains("PendingMessage<OwnedTerm>"));
+    assert!(drive.contains("while let Some(dream_term) = inbound_rx.recv().await"));
+    assert!(drive.contains("let dream_term = dream_term.into_inner();"));
+    assert!(drive.contains("let Ok(etf_term) = owned_to_etf(dream_term)"));
+    let conversion = drive
+        .find("owned_to_etf(dream_term)")
+        .expect("owned conversion");
+    let terminal = drive
+        .find("host.handle_event(&mut tx, SubstrateEvent::Message(etf_term))")
+        .expect("IO host terminal");
+    assert!(conversion < terminal);
+
+    let drop = rust_item(&io, "impl Drop for SupervisedIoHost");
+    assert!(drop.contains("Dropping `inbound_tx` is the signal"));
+
+    let host_source = read(root.join("crates/dreamvm-rust-process/src/host.rs"));
+    let selected_drive = rust_item(&host_source, "fn drive_selected_with_residents(");
+    assert_eq!(
+        selected_drive
+            .matches("impl_ref.handle_message_owned(message)")
+            .count(),
+        2,
+        "retained and freshly removed messages must use the owned callback"
+    );
+}
+
+#[test]
 fn gen_server_uses_service_surfaces_around_typed_admission() {
     let source = read(workspace_root().join("crates/dreamvm-host-runtime/src/gen_server_host.rs"));
     let prepare = rust_item(&source, "fn prepare_gen_server");
