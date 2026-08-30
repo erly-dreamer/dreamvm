@@ -1623,6 +1623,14 @@ enum TermBuildNode {
         field_names: Box<[usize]>,
         fields: Box<[usize]>,
     },
+    NativeRecordUpdate {
+        source: usize,
+        module: usize,
+        name: usize,
+        is_exported: bool,
+        field_count: usize,
+        updates: Box<[(usize, usize)]>,
+    },
     FlatMap {
         pair_count: usize,
         children: Box<[usize]>,
@@ -2778,6 +2786,51 @@ pub enum RegionSetResidentListCell {
     Improper,
 }
 
+/// Borrowed metadata and field layout for one exact resident native record.
+///
+/// The view never exposes execution words or descriptor storage. It is lent
+/// only through [`RegionSetTermRef::with_native_record`], so neither metadata
+/// addresses nor the source owner can escape the lexical read.
+#[doc(hidden)]
+pub struct RegionSetNativeRecordRef<'owner> {
+    descriptor: &'owner ResidentNativeRecordDescriptor,
+}
+
+impl RegionSetNativeRecordRef<'_> {
+    /// Canonical defining module identity.
+    #[must_use]
+    pub fn module(&self) -> &Atom {
+        self.descriptor.module.atom()
+    }
+
+    /// Canonical record name identity.
+    #[must_use]
+    pub fn name(&self) -> &Atom {
+        self.descriptor.name.atom()
+    }
+
+    /// Whether the source record is exported from its defining module.
+    #[must_use]
+    pub fn is_exported(&self) -> bool {
+        self.descriptor.is_exported
+    }
+
+    /// Exact number of value fields in the source instance.
+    #[must_use]
+    pub fn field_count(&self) -> usize {
+        self.descriptor.children.len()
+    }
+
+    /// Resolve one canonical field identity to its zero-based value index.
+    #[must_use]
+    pub fn field_index(&self, field: &Atom) -> Option<usize> {
+        self.descriptor
+            .field_names
+            .iter()
+            .position(|name| name.atom() == field)
+    }
+}
+
 /// One lexical, owner-joined read-only view of an execution word.
 ///
 /// The view carries no construction, mutation, collection, raw-word, child
@@ -3006,6 +3059,41 @@ impl RegionSetTermRef<'_> {
             .map_err(map_live_semantic_rejection)?;
         super::super::persistent_map_store::lexical_term_class(&source)
             .map_err(map_live_semantic_rejection)
+    }
+
+    /// Lend one exact resident native-record layout without exposing words.
+    ///
+    /// This projection performs no allocation. The higher-ranked callback
+    /// keeps the descriptor and every borrowed atom inside the current owner
+    /// read, while callers may retain cheap canonical [`Atom`] clones and
+    /// scalar field indices as transaction input.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when an external resident descriptor is
+    /// malformed for this exact owner.
+    pub fn with_native_record<R>(
+        &self,
+        read: impl for<'record> FnOnce(RegionSetNativeRecordRef<'record>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        Ok(match self.external_descriptor()? {
+            Some(ResidentDescriptorView::NativeRecord(descriptor)) => {
+                Some(read(RegionSetNativeRecordRef { descriptor }))
+            }
+            Some(
+                ResidentDescriptorView::BigInt(_)
+                | ResidentDescriptorView::Float(_)
+                | ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::MagicRef(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Resource(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_),
+            )
+            | None => None,
+        })
     }
 
     /// Test one tuple's exact arity and leading canonical atom.
@@ -4379,6 +4467,7 @@ impl TermBuildSemanticSource<'_> {
                 | TermBuildNode::Tuple { .. }
                 | TermBuildNode::TupleUpdate { .. }
                 | TermBuildNode::NativeRecord { .. }
+                | TermBuildNode::NativeRecordUpdate { .. }
                 | TermBuildNode::FlatMap { .. },
             ) => Ok(SemanticValue::Object(node)),
             None => Err(PersistentMapRejection::InvalidFragmentProjection),
@@ -4439,6 +4528,18 @@ impl ExactMapKeySemanticSource for TermBuildSemanticSource<'_> {
                 name: self.atom_name(*name)?,
                 is_exported: *is_exported,
                 field_count: fields.len(),
+            }),
+            Some(TermBuildNode::NativeRecordUpdate {
+                module,
+                name,
+                is_exported,
+                field_count,
+                ..
+            }) => Ok(SemanticObjectHeader::NativeRecord {
+                module: self.atom_name(*module)?,
+                name: self.atom_name(*name)?,
+                is_exported: *is_exported,
+                field_count: *field_count,
             }),
             Some(TermBuildNode::FlatMap {
                 pair_count,
@@ -4669,6 +4770,20 @@ fn canonical_map_semantic_source_work(
                         }
                         for field in fields.iter().copied() {
                             push(field, 0)?;
+                        }
+                    }
+                    TermBuildNode::NativeRecordUpdate {
+                        source,
+                        module,
+                        name,
+                        updates,
+                        ..
+                    } => {
+                        push(*source, 0)?;
+                        push(*module, 0)?;
+                        push(*name, 0)?;
+                        for (_, value) in updates.iter().copied() {
+                            push(value, 0)?;
                         }
                     }
                     TermBuildNode::FlatMap { children, .. } => {
@@ -5384,6 +5499,76 @@ impl<'build> TermBuilder<'build> {
         self.push_value(TermBuildValue::Node(node))
     }
 
+    /// Stage a fresh native record as a shallow copy of an existing instance.
+    ///
+    /// Field indices come from one lexical read of the source descriptor.
+    /// Every update source is resolved before the copied descriptor publishes;
+    /// duplicate indices retain the final supplied value, matching OTP's
+    /// ordered native-record update loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when a value belongs to another builder, a
+    /// field index exceeds the validated source extent, or exact plan storage
+    /// cannot be allocated.
+    #[doc(hidden)]
+    pub fn native_record_update(
+        &mut self,
+        source: BuiltTerm<'build>,
+        module: Atom,
+        name: Atom,
+        is_exported: bool,
+        field_count: usize,
+        updates: &[(usize, BuiltTerm<'build>)],
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let source = self.validate_value(source)?;
+        if !matches!(
+            self.values.get(source),
+            Some(TermBuildValue::ExistingRoot(_))
+        ) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let module = self.atom(module)?;
+        let module = self.validate_value(module)?;
+        let name = self.atom(name)?;
+        let name = self.validate_value(name)?;
+        let mut staged = Vec::new();
+        staged
+            .try_reserve_exact(updates.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_capacity(&staged, updates.len()) {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        for (field, value) in updates.iter().copied() {
+            if field >= field_count {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let value = self.validate_value(value)?;
+            if !matches!(
+                self.values.get(value),
+                Some(TermBuildValue::ExistingRoot(_))
+            ) {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            staged.push((field, value));
+        }
+        let updates = finish_exact_box(staged, updates.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::NativeRecordUpdate {
+            source,
+            module,
+            name,
+            is_exported,
+            field_count,
+            updates,
+        });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
     /// Stage one canonical singleton map whose key and value were minted by
     /// this builder.
     ///
@@ -5767,6 +5952,20 @@ impl<'build> TermBuilder<'build> {
                         visit(value)?;
                     }
                 }
+                TermBuildNode::NativeRecordUpdate {
+                    source,
+                    module,
+                    name,
+                    updates,
+                    ..
+                } => {
+                    visit(*source)?;
+                    visit(*module)?;
+                    visit(*name)?;
+                    for (_, value) in updates.iter().copied() {
+                        visit(value)?;
+                    }
+                }
                 TermBuildNode::FlatMap { children, .. } => {
                     for child in children.iter().copied() {
                         visit(child)?;
@@ -5870,7 +6069,7 @@ impl<'build> TermBuilder<'build> {
                         .checked_add(1)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
-                TermBuildNode::NativeRecord { .. } => {
+                TermBuildNode::NativeRecord { .. } | TermBuildNode::NativeRecordUpdate { .. } => {
                     placements.push(TermBuildNodePlacement::Cold {
                         ordinal: cold_descriptors,
                     });
@@ -5945,7 +6144,9 @@ impl<'build> TermBuilder<'build> {
                 TermBuildNode::BigInt { .. } => continue,
                 TermBuildNode::Float { .. } => continue,
                 TermBuildNode::FlatMap { .. } => continue,
-                TermBuildNode::NativeRecord { .. } => continue,
+                TermBuildNode::NativeRecord { .. } | TermBuildNode::NativeRecordUpdate { .. } => {
+                    continue;
+                }
                 TermBuildNode::Binary { payload, .. } => {
                     let payload = payload
                         .as_ref()
@@ -6422,6 +6623,21 @@ impl PreparedTermBuildPlan {
                 TermBuildNode::TupleUpdate { source, fields } => Ok(TermBuildNode::TupleUpdate {
                     source: *source,
                     fields: exact_copy_box(fields)?,
+                }),
+                TermBuildNode::NativeRecordUpdate {
+                    source,
+                    module,
+                    name,
+                    is_exported,
+                    field_count,
+                    updates,
+                } => Ok(TermBuildNode::NativeRecordUpdate {
+                    source: *source,
+                    module: *module,
+                    name: *name,
+                    is_exported: *is_exported,
+                    field_count: *field_count,
+                    updates: exact_copy_box(updates)?,
                 }),
                 TermBuildNode::NativeRecord {
                     module,
@@ -13759,7 +13975,7 @@ impl RegionSetOwner {
                 TermBuildNode::FlatMap { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
                 }
-                TermBuildNode::NativeRecord { .. } => {
+                TermBuildNode::NativeRecord { .. } | TermBuildNode::NativeRecordUpdate { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentNativeRecord);
                 }
                 TermBuildNode::Binary { payload, .. } => {
@@ -13847,6 +14063,7 @@ impl RegionSetOwner {
                 | TermBuildNode::Fun { .. }
                 | TermBuildNode::FlatMap { .. }
                 | TermBuildNode::NativeRecord { .. }
+                | TermBuildNode::NativeRecordUpdate { .. }
                 | TermBuildNode::Ref { .. }
                 | TermBuildNode::Port { .. }
                 | TermBuildNode::Resource { .. }
@@ -13878,6 +14095,7 @@ impl RegionSetOwner {
                 | TermBuildNode::TupleUpdate { .. }
                 | TermBuildNode::FlatMap { .. }
                 | TermBuildNode::NativeRecord { .. }
+                | TermBuildNode::NativeRecordUpdate { .. }
                 | TermBuildNode::BigInt { .. }
                 | TermBuildNode::Float { .. }
                 | TermBuildNode::Binary { .. } => None,
@@ -14030,6 +14248,37 @@ impl RegionSetOwner {
                         *old_index,
                         *old_uniq,
                         *kind,
+                        source.descriptor.young_len,
+                        source.descriptor.cold_len,
+                        ordinal,
+                        &faults,
+                        &mut work,
+                    )?;
+                }
+                TermBuildNode::NativeRecordUpdate {
+                    source: record_source,
+                    module,
+                    name,
+                    is_exported,
+                    field_count,
+                    updates,
+                } => {
+                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    initialize_term_build_native_record_update(
+                        &mut draft,
+                        &source,
+                        &destination,
+                        &plan,
+                        existing_roots,
+                        &[],
+                        *record_source,
+                        *module,
+                        *name,
+                        *is_exported,
+                        *field_count,
+                        updates,
                         source.descriptor.young_len,
                         source.descriptor.cold_len,
                         ordinal,
@@ -14914,7 +15163,8 @@ impl RegionSetOwner {
                         TermBuildNode::FlatMap { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
                         }
-                        TermBuildNode::NativeRecord { .. } => {
+                        TermBuildNode::NativeRecord { .. }
+                        | TermBuildNode::NativeRecordUpdate { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentNativeRecord);
                         }
                         TermBuildNode::Binary { payload, .. } => {
@@ -19221,6 +19471,7 @@ fn validate_term_build_identities(
             | TermBuildNode::TupleUpdate { .. }
             | TermBuildNode::FlatMap { .. }
             | TermBuildNode::NativeRecord { .. }
+            | TermBuildNode::NativeRecordUpdate { .. }
             | TermBuildNode::BigInt { .. }
             | TermBuildNode::Float { .. }
             | TermBuildNode::Binary { .. } => continue,
@@ -19506,6 +19757,166 @@ fn initialize_term_build_native_record(
             is_exported,
             names,
             children,
+        )
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+    );
+    let destination_plan = write_resident_descriptor_record(draft, destination_index, record)
+        .map_err(map_term_build_build_rejection)?;
+    initialize_relocated_descriptor_slot(
+        draft,
+        destination_index,
+        DescriptorSlotGeneration::INITIAL,
+        destination_plan,
+        faults,
+    )
+    .map_err(map_term_build_relocation_rejection)
+}
+
+fn initialized_draft_native_record(
+    draft: &B5Draft,
+    word: ExecutionWord,
+) -> Result<&ResidentNativeRecordDescriptor, RegionSetTermBuildRejection> {
+    let DecodedExecutionWord::External(reference) = word
+        .decode()
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+    else {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    };
+    if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    }
+    let index = usize::try_from(reference.owner_slot())
+        .ok()
+        .and_then(|slot| slot.checked_sub(1))
+        .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    if index >= draft.descriptor_records_initialized {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    }
+    let record = draft
+        .plan
+        .records
+        .get(index)
+        .copied()
+        .filter(|record| record.kind == DescriptorRecordKind::ResidentNativeRecord)
+        .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    validate_record_extent(record.offset, record.kind.layout(), draft.layout.size())
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    // SAFETY: the exact draft ledger proves this complete concrete record was
+    // initialized before appended build nodes. The immutable borrow remains
+    // within the unpublished draft transaction.
+    let descriptor = unsafe {
+        &*draft
+            .base()
+            .as_ptr()
+            .add(record.offset)
+            .cast::<ResidentNativeRecordDescriptor>()
+    };
+    descriptor
+        .validate()
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    Ok(descriptor)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one shallow native-record update keeps source, metadata, destination, and relocation evidence explicit"
+)]
+fn initialize_term_build_native_record_update(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    destination: &DirectLayout,
+    plan: &PreparedTermBuild,
+    existing_roots: &[ExecutionWord],
+    imported_module_literals: &[ExecutionWord],
+    record_source: usize,
+    module: usize,
+    name: usize,
+    is_exported: bool,
+    field_count: usize,
+    updates: &[(usize, usize)],
+    first_direct_index: usize,
+    first_descriptor_index: usize,
+    descriptor_ordinal: usize,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let destination_index = first_descriptor_index
+        .checked_add(descriptor_ordinal)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let one_based_slot = destination_index
+        .checked_add(1)
+        .and_then(|slot| u32::try_from(slot).ok())
+        .and_then(NonZeroU32::new)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let source_word = resolve_term_build_value(
+        plan,
+        existing_roots,
+        imported_module_literals,
+        record_source,
+        source,
+        draft.base(),
+        destination,
+        first_direct_index,
+        first_descriptor_index,
+        RelocationWordLocation::DescriptorChild {
+            one_based_slot,
+            index: 0,
+        },
+        work,
+    )?;
+    let source_record = initialized_draft_native_record(draft, source_word)?;
+    if source_record.module != resolve_term_build_atom(plan, module)?
+        || source_record.name != resolve_term_build_atom(plan, name)?
+        || source_record.is_exported != is_exported
+        || source_record.children.len() != field_count
+        || source_record.field_names.len() != field_count
+    {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    }
+    let mut field_names = Vec::new();
+    let mut children = Vec::new();
+    field_names
+        .try_reserve_exact(field_count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    children
+        .try_reserve_exact(field_count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    if !has_exact_capacity(&field_names, field_count) || !has_exact_capacity(&children, field_count)
+    {
+        return Err(RegionSetTermBuildRejection::Allocation);
+    }
+    field_names.extend(source_record.field_names.iter().cloned());
+    children.extend(source_record.children.slots.iter().copied());
+    for (field, value) in updates.iter().copied() {
+        let child = children
+            .get_mut(field)
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        *child = resolve_term_build_value(
+            plan,
+            existing_roots,
+            imported_module_literals,
+            value,
+            source,
+            draft.base(),
+            destination,
+            first_direct_index,
+            first_descriptor_index,
+            RelocationWordLocation::DescriptorChild {
+                one_based_slot,
+                index: field,
+            },
+            work,
+        )?;
+    }
+    let record = ResidentDescriptorInput::NativeRecord(
+        ResidentNativeRecordDescriptor::new(
+            resolve_term_build_atom(plan, module)?,
+            resolve_term_build_atom(plan, name)?,
+            is_exported,
+            finish_exact_box(field_names, field_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+            finish_exact_box(children, field_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
         )
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
     );
@@ -19933,6 +20344,7 @@ fn initialize_term_build_nodes(
             | TermBuildNode::Fun { .. }
             | TermBuildNode::FlatMap { .. }
             | TermBuildNode::NativeRecord { .. }
+            | TermBuildNode::NativeRecordUpdate { .. }
             | TermBuildNode::Ref { .. }
             | TermBuildNode::Port { .. }
             | TermBuildNode::Resource { .. }
@@ -19964,6 +20376,7 @@ fn initialize_term_build_nodes(
             | TermBuildNode::TupleUpdate { .. }
             | TermBuildNode::FlatMap { .. }
             | TermBuildNode::NativeRecord { .. }
+            | TermBuildNode::NativeRecordUpdate { .. }
             | TermBuildNode::BigInt { .. }
             | TermBuildNode::Float { .. }
             | TermBuildNode::Binary { .. } => None,
@@ -20340,6 +20753,37 @@ fn initialize_term_build_nodes(
                     *is_exported,
                     field_names,
                     fields,
+                    first_direct_index,
+                    first_descriptor_index,
+                    ordinal,
+                    faults,
+                    work,
+                )?;
+            }
+            TermBuildNode::NativeRecordUpdate {
+                source: record_source,
+                module,
+                name,
+                is_exported,
+                field_count,
+                updates,
+            } => {
+                let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                initialize_term_build_native_record_update(
+                    draft,
+                    source,
+                    destination,
+                    plan,
+                    existing_roots,
+                    imported_module_literals,
+                    *record_source,
+                    *module,
+                    *name,
+                    *is_exported,
+                    *field_count,
+                    updates,
                     first_direct_index,
                     first_descriptor_index,
                     ordinal,
@@ -31476,6 +31920,125 @@ mod tests {
         assert_eq!(
             record.children.slots.as_ref(),
             [ExecutionWord::small(29).unwrap()]
+        );
+        owner.close();
+    }
+
+    #[test]
+    fn native_record_update_copies_metadata_and_applies_final_field_value() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let create = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let module = builder.atom(Atom::known("record_update_module"))?;
+            let name = builder.atom(Atom::known("record_update_name"))?;
+            let left = builder.atom(Atom::known("left"))?;
+            let right = builder.atom(Atom::known("right"))?;
+            let first = builder.small(1)?;
+            let second = builder.small(2)?;
+            let record =
+                builder.native_record(module, name, true, &[(left, first), (right, second)])?;
+            builder.select_result(record)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let created = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                create,
+            )
+            .unwrap();
+        let source = created.exported_root;
+        let roots = Box::new([
+            source,
+            ExecutionWord::small(17).unwrap(),
+            ExecutionWord::small(29).unwrap(),
+        ]);
+        let update = PreparedTermBuildPlan::build(3, |builder, roots| {
+            let source = builder.existing(roots.get(0).unwrap())?;
+            let first = builder.existing(roots.get(1).unwrap())?;
+            let final_value = builder.existing(roots.get(2).unwrap())?;
+            let record = builder.native_record_update(
+                source,
+                Atom::known("record_update_module"),
+                Atom::known("record_update_name"),
+                true,
+                2,
+                &[(0, first), (0, final_value)],
+            )?;
+            builder.select_result(record)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(3, Box::new([0, 1, 2])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                roots,
+                RegionSetFragmentInstallVHeapBase::default(),
+                update,
+            )
+            .unwrap();
+        owner
+            .with_owner_term_ref(commit.exported_root, |record| {
+                record
+                    .with_native_record(|record| {
+                        assert_eq!(record.module().as_str(), "record_update_module");
+                        assert_eq!(record.name().as_str(), "record_update_name");
+                        assert!(record.is_exported());
+                        assert_eq!(record.field_count(), 2);
+                        assert_eq!(record.field_index(&Atom::known("left")), Some(0));
+                        assert_eq!(record.field_index(&Atom::known("right")), Some(1));
+                    })
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        let DecodedExecutionWord::External(reference) = commit.exported_root.decode().unwrap()
+        else {
+            panic!("a native-record update publishes one cold descriptor");
+        };
+        let descriptor = owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::NativeRecord(record) =
+            owner.project_descriptor(descriptor).unwrap()
+        else {
+            panic!("the updated descriptor retains native-record kind");
+        };
+        assert_eq!(
+            record.children.slots.as_ref(),
+            [
+                ExecutionWord::small(29).unwrap(),
+                ExecutionWord::small(2).unwrap()
+            ]
+        );
+        let rewritten = commit.rewritten_existing_roots.unwrap();
+        let DecodedExecutionWord::External(reference) = rewritten[0].decode().unwrap() else {
+            panic!("the source remains a native-record descriptor");
+        };
+        let descriptor = owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::NativeRecord(record) =
+            owner.project_descriptor(descriptor).unwrap()
+        else {
+            panic!("the source retains native-record kind");
+        };
+        assert_eq!(
+            record.children.slots.as_ref(),
+            [
+                ExecutionWord::small(1).unwrap(),
+                ExecutionWord::small(2).unwrap()
+            ]
         );
         owner.close();
     }

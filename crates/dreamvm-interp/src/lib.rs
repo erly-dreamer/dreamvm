@@ -7318,6 +7318,14 @@ enum PutRecordBuildRecipe {
         fields: Box<[(Atom, usize)]>,
         local_root_count: usize,
     },
+    RecordUpdate {
+        module: Atom,
+        name: Atom,
+        is_exported: bool,
+        field_count: usize,
+        updates: Box<[(usize, usize)]>,
+        local_root_count: usize,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -7375,6 +7383,44 @@ impl PutRecordBuildRecipe {
                     built_fields.push((field, value));
                 }
                 let record = builder.native_record(module, name, *is_exported, &built_fields)?;
+                builder.select_result(record)
+            }),
+            Self::RecordUpdate {
+                module,
+                name,
+                is_exported,
+                field_count,
+                updates,
+                local_root_count,
+            } => PreparedTermBuildPlan::build(*local_root_count, |builder, roots| {
+                let source = builder.existing(
+                    roots
+                        .first()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let mut built_updates = Vec::new();
+                built_updates
+                    .try_reserve_exact(updates.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                if built_updates.capacity() != updates.len() {
+                    return Err(RegionSetTermBuildRejection::Allocation);
+                }
+                for (field, ordinal) in updates.iter().copied() {
+                    let value = builder.existing(
+                        roots
+                            .get(ordinal)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    built_updates.push((field, value));
+                }
+                let record = builder.native_record_update(
+                    source,
+                    module.clone(),
+                    name.clone(),
+                    *is_exported,
+                    *field_count,
+                    &built_updates,
+                )?;
                 builder.select_result(record)
             }),
         };
@@ -7451,7 +7497,9 @@ impl PutRecordMaterializationRequest {
 struct ResidentPutRecordCohort {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
+    continuation_ip: usize,
     destination: Register,
+    prepared_destination: ResidentOperandDestination,
     execution_owner: ExecutionModuleDispatchBorrow,
     definition_owner: Option<ExecutionModuleDispatchBorrow>,
     existing_input_count: usize,
@@ -17281,15 +17329,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         exact_activated.extend(activated);
         let activated = exact_activated;
-        match destination {
-            Register::X(index) if usize::from(index) >= X_REG_COUNT => {
-                return Err(PutRecordMaterializationFailure::DestinationReservation.into());
-            }
-            Register::Y(index) if usize::from(index) >= self.y_top => {
-                return Err(PutRecordMaterializationFailure::DestinationReservation.into());
-            }
-            Register::X(_) | Register::Y(_) => {}
-        }
+        let prepared_destination = self
+            .reserve_operand_destination(destination)
+            .map_err(|_| PutRecordMaterializationFailure::DestinationReservation)?;
+        let continuation_ip = self
+            .ip
+            .checked_add(1)
+            .ok_or(PutRecordMaterializationFailure::DestinationReservation)?;
         let existing_input_count = existing_inputs.len();
         let value_count = existing_input_count
             .checked_add(1)
@@ -17313,7 +17359,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.resident_put_record = Some(ResidentPutRecordCohort {
             generation,
             resume_ip: self.ip,
+            continuation_ip,
             destination,
+            prepared_destination,
             execution_owner: execution_owner.shared(),
             definition_owner: definition_owner.as_ref().map(|owner| owner.shared()),
             existing_input_count,
@@ -17361,6 +17409,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || holder.existing_input_count != request.existing_input_count
             || holder.kind != request.kind
             || holder.values.len() != holder.existing_input_count + 1
+            || !self.prepared_operand_destination_matches(
+                holder.destination,
+                holder.prepared_destination,
+            )
             || holder.ready
         {
             return Err(PutRecordMaterializationFailure::StaleRequest);
@@ -17369,13 +17421,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn take_ready_put_record(
+    fn finish_ready_put_record(
         &mut self,
         destination: Register,
         owner: &ExecutionModuleDispatchBorrow,
-    ) -> Result<Option<ProcessWord>, PutRecordMaterializationFailure> {
+    ) -> Result<bool, PutRecordMaterializationFailure> {
         let Some(holder) = self.resident_put_record.as_ref() else {
-            return Ok(None);
+            return Ok(false);
         };
         if holder.resume_ip != self.ip
             || holder.destination != destination
@@ -17389,7 +17441,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_put_record
             .take()
             .expect("a ready put_record holder remains installed");
-        Ok(holder.values.last().copied())
+        let value = holder
+            .values
+            .last()
+            .copied()
+            .ok_or(PutRecordMaterializationFailure::StaleRequest)?;
+        *self.prepared_operand_destination_slot(holder.prepared_destination) = value;
+        self.ip = holder.continuation_ip;
+        Ok(true)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -44301,31 +44360,271 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         #[cfg(feature = "term-heap-kernel-migration")]
-        if matches!(src, Operand::Literal(value) if matches!(value.as_ref(), ModuleValue::Nil)) {
-            if let Some(value) = self
+        {
+            if self
                 .process
-                .take_ready_put_record(*dst, module)
+                .finish_ready_put_record(*dst, module)
                 .map_err(InterpError::from)?
             {
-                store_register(*dst, value, self.process)?;
-                self.process.ip += 1;
                 return Ok(DispatchStep::Continue);
             }
-            return self.put_record_create_resident(id, *dst, updates, module);
+            if matches!(src, Operand::Literal(value) if matches!(value.as_ref(), ModuleValue::Nil))
+            {
+                return self.put_record_create_resident(id, *dst, updates, module);
+            }
+            return self.put_record_update_resident(src, *dst, updates, module);
         }
 
-        let src_term = eval_operand(src, self.process, self.cur_module.as_ref())?;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let result = if src_term.is_nil() {
-            self.put_record_create(id, updates, module)?
-        } else {
-            self.put_record_update(src_term, updates)?
+        {
+            let src_term = eval_operand(src, self.process, self.cur_module.as_ref())?;
+            let result = if src_term.is_nil() {
+                self.put_record_create(id, updates, module)?
+            } else {
+                self.put_record_update(src_term, updates)?
+            };
+            store_register(*dst, result, self.process)?;
+            self.process.ip += 1;
+            Ok(DispatchStep::Continue)
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn put_record_update_resident(
+        &mut self,
+        source: &Operand,
+        destination: Register,
+        updates: &[(Operand, Operand)],
+        execution_owner: &ExecutionModuleDispatchBorrow,
+    ) -> Result<DispatchStep, InterpError> {
+        enum Observation {
+            NotRecord,
+            Missing {
+                module: Atom,
+                name: Atom,
+                field: Atom,
+            },
+            Ready {
+                module: Atom,
+                name: Atom,
+                is_exported: bool,
+                field_count: usize,
+            },
+        }
+
+        let source_word = match source {
+            Operand::Register(Register::X(index)) => {
+                let index_usize = usize::from(*index);
+                if let Some(word) = self.process.x_regs.get(index_usize) {
+                    *word
+                } else if index_usize < X_REG_COUNT {
+                    self.process.nil_word
+                } else {
+                    return Err(InterpError::RegisterOutOfBounds {
+                        reg: Register::X(*index),
+                    });
+                }
+            }
+            Operand::Register(Register::Y(index)) => {
+                let index_usize = usize::from(*index);
+                if index_usize >= self.process.y_top {
+                    return Err(InterpError::RegisterOutOfBounds {
+                        reg: Register::Y(*index),
+                    });
+                }
+                self.process.y_stack[self.process.y_top - 1 - index_usize]
+            }
+            Operand::Literal(_) => {
+                return Err(PutRecordMaterializationFailure::InvalidRecordId.into());
+            }
         };
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let result = self.put_record_update(src_term, updates)?;
-        store_register(*dst, result, self.process)?;
-        self.process.ip += 1;
-        Ok(DispatchStep::Continue)
+
+        let mut fields = Vec::new();
+        let mut sources = Vec::new();
+        fields
+            .try_reserve_exact(updates.len())
+            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        sources
+            .try_reserve_exact(updates.len())
+            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        if fields.capacity() != updates.len() || sources.capacity() != updates.len() {
+            return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+        }
+        for (field, value) in updates {
+            let Operand::Literal(field) = field else {
+                return Err(PutRecordMaterializationFailure::InvalidRecordId.into());
+            };
+            let ModuleValue::Atom(field) = field.as_ref() else {
+                return Err(PutRecordMaterializationFailure::InvalidRecordId.into());
+            };
+            fields.push(execution_owner.atom(*field).atom().clone());
+            let source = match value {
+                Operand::Register(Register::X(index)) => {
+                    let index_usize = usize::from(*index);
+                    let word = if let Some(word) = self.process.x_regs.get(index_usize) {
+                        *word
+                    } else if index_usize < X_REG_COUNT {
+                        self.process.nil_word
+                    } else {
+                        return Err(InterpError::RegisterOutOfBounds {
+                            reg: Register::X(*index),
+                        });
+                    };
+                    ResidentRecordFieldSource::Existing(word)
+                }
+                Operand::Register(Register::Y(index)) => {
+                    let index_usize = usize::from(*index);
+                    if index_usize >= self.process.y_top {
+                        return Err(InterpError::RegisterOutOfBounds {
+                            reg: Register::Y(*index),
+                        });
+                    }
+                    ResidentRecordFieldSource::Existing(
+                        self.process.y_stack[self.process.y_top - 1 - index_usize],
+                    )
+                }
+                Operand::Literal(value) => ResidentRecordFieldSource::Activated {
+                    owner: ResidentActivatedOperandOwner::Execution,
+                    value: **value,
+                },
+            };
+            sources.push(source);
+        }
+
+        let existing_update_count = sources
+            .iter()
+            .filter(|source| matches!(source, ResidentRecordFieldSource::Existing(_)))
+            .count();
+        let existing_count = existing_update_count
+            .checked_add(1)
+            .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+        let activated_count = sources.len() - existing_update_count;
+        let mut existing = Vec::new();
+        let mut activated = Vec::new();
+        let mut recipe_updates = Vec::new();
+        existing
+            .try_reserve_exact(existing_count)
+            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        activated
+            .try_reserve_exact(activated_count)
+            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        recipe_updates
+            .try_reserve_exact(updates.len())
+            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        if existing.capacity() != existing_count
+            || activated.capacity() != activated_count
+            || recipe_updates.capacity() != updates.len()
+        {
+            return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+        }
+        existing.push(source_word);
+        let mut existing_ordinal = 1usize;
+        let mut activated_ordinal = 0usize;
+        for source in &sources {
+            let ordinal = match source {
+                ResidentRecordFieldSource::Existing(word) => {
+                    existing.push(*word);
+                    let ordinal = existing_ordinal;
+                    existing_ordinal += 1;
+                    ordinal
+                }
+                ResidentRecordFieldSource::Activated { owner, value } => {
+                    activated.push(ResidentActivatedOperandCoordinate {
+                        owner: *owner,
+                        value: *value,
+                    });
+                    let ordinal = existing_count + activated_ordinal;
+                    activated_ordinal += 1;
+                    ordinal
+                }
+            };
+            recipe_updates.push((usize::MAX, ordinal));
+        }
+
+        let terms = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|context| context.term_context)
+            .ok_or(InterpError::MissingLexicalTermLender)?;
+        let observation = with_lexical_operand(
+            source,
+            self.process,
+            self.cur_module.activated_module(),
+            terms,
+            |term| match term {
+                LexicalOperandRef::Resident(term) => term
+                    .with_native_record(|record| {
+                        for (position, field) in fields.iter().enumerate() {
+                            let Some(index) = record.field_index(field) else {
+                                return Observation::Missing {
+                                    module: record.module().clone(),
+                                    name: record.name().clone(),
+                                    field: field.clone(),
+                                };
+                            };
+                            recipe_updates[position].0 = index;
+                        }
+                        Observation::Ready {
+                            module: record.module().clone(),
+                            name: record.name().clone(),
+                            is_exported: record.is_exported(),
+                            field_count: record.field_count(),
+                        }
+                    })
+                    .map(|record| record.unwrap_or(Observation::NotRecord))
+                    .map_err(|_| InterpError::MalformedLexicalOperand),
+                LexicalOperandRef::Activated(_) => Ok(Observation::NotRecord),
+            },
+        )?;
+
+        match observation {
+            Observation::NotRecord => {
+                existing.truncate(1);
+                self.process.request_put_record_materialization(
+                    destination,
+                    execution_owner.shared(),
+                    None,
+                    PutRecordMaterializationKind::Exception,
+                    existing,
+                    Vec::new(),
+                    PutRecordBuildRecipe::BadRecord,
+                )
+            }
+            Observation::Missing {
+                module,
+                name,
+                field,
+            } => self.request_resident_record_field_exception(
+                "badfield",
+                &module,
+                &name,
+                &field,
+                destination,
+                execution_owner.shared(),
+                None,
+            ),
+            Observation::Ready {
+                module,
+                name,
+                is_exported,
+                field_count,
+            } => self.process.request_put_record_materialization(
+                destination,
+                execution_owner.shared(),
+                None,
+                PutRecordMaterializationKind::Record,
+                existing,
+                activated,
+                PutRecordBuildRecipe::RecordUpdate {
+                    module,
+                    name,
+                    is_exported,
+                    field_count,
+                    updates: recipe_updates.into_boxed_slice(),
+                    local_root_count: sources.len() + 1,
+                },
+            ),
+        }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -44710,6 +45009,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// the self-describing source instance and applies the field updates. A
     /// non-record source is `badrecord`; an update naming an absent field is
     /// `badfield`. See [`Dispatcher::op_put_record`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn put_record_update(
         &mut self,
         src_term: Term,
