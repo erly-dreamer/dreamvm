@@ -363,6 +363,8 @@ static JIT_RECURSION_CALLOUT_EXT_BEAM: &[u8] =
     include_bytes!("../fixtures/jit_recursion_callout_ext.beam");
 static JIT_RECURSION_CALLOUT_LEAF_BEAM: &[u8] =
     include_bytes!("../fixtures/jit_recursion_callout_leaf.beam");
+static CALL_EXT_APPEND_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/call_ext_append_probe.beam");
 static CALLEXT_BIF_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/callext_bif_loop.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
@@ -2131,6 +2133,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "jit_shared_callout_literals" => JIT_SHARED_CALLOUT_LITERALS_BEAM,
         "jit_recursion_callout_ext" => JIT_RECURSION_CALLOUT_EXT_BEAM,
         "jit_recursion_callout_leaf" => JIT_RECURSION_CALLOUT_LEAF_BEAM,
+        "call_ext_append_probe" => CALL_EXT_APPEND_PROBE_BEAM,
         "callext_bif_loop" => CALLEXT_BIF_LOOP_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // Multi-scheduler fairness fixtures.
@@ -2698,6 +2701,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bs_u64_fastpath",
         "c12_sup_gen_server_driver",
         "cacerts_vm_isolation_probe",
+        "call_ext_append_probe",
         "cfg_reload_cb",
         "cfg_reload_cb_v2",
         "cfg_reload_driver",

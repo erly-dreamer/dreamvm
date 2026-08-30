@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-30T17:27:31Z"
-git_commit       = "33310ef9382150526af09564e298b1631cdf97f0"
+generated_at     = "2026-08-30T19:14:58Z"
+git_commit       = "b402efe2c696dfc6f6304c234f643f92f6aeb12a"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -37,6 +37,7 @@ bs_test_tail2_fixture = "8a69891fbd16d351685607d37dd1318900d63826bc0dee19f3b6bad
 bs_u64_fastpath = "8fe0d2c2e151a9736a2b4d4a94b5a46d704351bd80a42865486b490131179060"
 c12_sup_gen_server_driver = "1a06f4d7029268717df80c3e52be1bc76191dcfe349d307aaaa57286553cedc8"
 cacerts_vm_isolation_probe = "3365fc204a3f86edac495f144d8d8196f701272143cb29dfc53325fac6eed887"
+call_ext_append_probe = "fa102d839c3c99fa5ae6753a39e5a24abcfabc25332635fd185e540015f0e255"
 callext_bif_loop = "9ea501ffd0f0ef98d4c1332f25fcdceae3388322e8c4469c72a7dca76d7dd715"
 cfg_reload_cb = "1e702703f12277c61cedeba9cb760878b11cfb05ebece32c8065206afe97df6a"
 cfg_reload_cb_v2 = "6e1c5a1ad44c7daefcee1e0413e52d3ac6a2c70ccb00ae615791a49ec517e11a"

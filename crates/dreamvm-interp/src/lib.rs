@@ -29946,10 +29946,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(())
     }
 
-    /// `call_ext` local-state variant for the hottest statically-known BIF
-    /// shape. Everything except an untraced `erlang:++/2` site falls back to
-    /// the canonical handler so debugger, trace, `save_calls`, dynamic BIF,
+    /// Selected `call_ext` always uses the canonical resident dispatch path.
+    ///
+    /// The default runtime retains a direct `erlang:++/2` shortcut below, but
+    /// selected arguments are lexical words whose roots must cross the live
+    /// resident stateless-BIF request and settlement boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[inline(always)]
+    fn op_call_ext_local<const JIT: bool>(
+        &mut self,
+        arity: &u32,
+        dest: &ExtFunc,
+        module: &ExecutionModuleDispatchBorrow,
+        ip: &mut usize,
+        fcalls: &mut i32,
+    ) -> Result<(), DispatchStop> {
+        self.with_canonical_dispatch(ip, fcalls, |s| s.op_call_ext::<JIT>(arity, dest, module))
+    }
+
+    /// Default `call_ext` local-state variant for the hottest statically-known
+    /// BIF shape. Everything except an untraced `erlang:++/2` site falls back
+    /// to the canonical handler so debugger, trace, `save_calls`, dynamic BIF,
     /// process-BIF, user-module, and autoload behavior stays in one place.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[inline(always)]
     fn op_call_ext_local<const JIT: bool>(
         &mut self,
@@ -42889,6 +42908,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn dispatch_static_append_call(
