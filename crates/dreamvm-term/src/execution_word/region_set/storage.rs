@@ -2351,6 +2351,7 @@ pub struct PreparedLexicalSemanticWorkspace {
         (
             PreparedLexicalSemanticObjectLocus,
             PreparedLexicalSemanticObjectLocus,
+            PreparedLexicalSemanticEquality,
         ),
         PreparedLexicalSemanticPairVisit,
     >,
@@ -2488,24 +2489,51 @@ enum PreparedLexicalSemanticValueLocus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreparedLexicalSemanticPairTask {
-    Values(
-        PreparedLexicalSemanticValueLocus,
-        PreparedLexicalSemanticValueLocus,
-    ),
+    Values {
+        left: PreparedLexicalSemanticValueLocus,
+        right: PreparedLexicalSemanticValueLocus,
+        equality: PreparedLexicalSemanticEquality,
+    },
     Finish(
         PreparedLexicalSemanticObjectLocus,
         PreparedLexicalSemanticObjectLocus,
+        PreparedLexicalSemanticEquality,
     ),
     Expand {
         left: PreparedLexicalSemanticObjectLocus,
         right: PreparedLexicalSemanticObjectLocus,
         next_child: usize,
+        exact_prefix: usize,
+        equality: PreparedLexicalSemanticEquality,
     },
     Install {
         left: PreparedLexicalSemanticObjectLocus,
         right: PreparedLexicalSemanticObjectLocus,
         arity: usize,
+        exact_prefix: usize,
+        equality: PreparedLexicalSemanticEquality,
     },
+}
+
+/// Equality relation carried by every pair task.
+///
+/// Map keys occupy the first `pair_count` semantic children and always use
+/// exact equality, even while the map values use BEAM equivalent equality.
+/// Keeping the relation in the task and visit key also makes shared subgraphs
+/// safe when one object is reached through both a key and a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PreparedLexicalSemanticEquality {
+    Exact,
+    Equivalent,
+}
+
+impl PreparedLexicalSemanticEquality {
+    const fn relation(self) -> SemanticEquality {
+        match self {
+            Self::Exact => SemanticEquality::Exact,
+            Self::Equivalent => SemanticEquality::Equivalent,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2540,6 +2568,7 @@ enum PreparedLexicalSemanticScalarCursor {
         left: PreparedLexicalSemanticValueLocus,
         right: PreparedLexicalSemanticValueLocus,
         offset: u64,
+        equality: PreparedLexicalSemanticEquality,
     },
     Hash {
         value: PreparedLexicalSemanticValueLocus,
@@ -2551,6 +2580,7 @@ enum PreparedLexicalSemanticScalarCursor {
         right: PreparedLexicalSemanticObjectLocus,
         field: usize,
         offset: u64,
+        equality: PreparedLexicalSemanticEquality,
     },
     HeaderHash {
         object: PreparedLexicalSemanticObjectLocus,
@@ -17696,12 +17726,13 @@ fn resume_exact_header_pair(
     }
 }
 
-fn resume_exact_scalar_pair(
+fn resume_lexical_scalar_pair(
     left_source: &PreparedLexicalSemanticSource<'_>,
     right_source: &PreparedLexicalSemanticSource<'_>,
     left_locus: PreparedLexicalSemanticValueLocus,
     right_locus: PreparedLexicalSemanticValueLocus,
     offset: u64,
+    equality: PreparedLexicalSemanticEquality,
 ) -> Result<PreparedLexicalScalarPairStep, PersistentMapRejection> {
     let (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) = (
         left_source.value(left_locus)?,
@@ -17777,7 +17808,7 @@ fn resume_exact_scalar_pair(
         (left, right) => Ok(PreparedLexicalScalarPairStep::Done(scalar_equal_with(
             &left,
             &right,
-            SemanticEquality::Exact,
+            equality.relation(),
         ))),
     }
 }
@@ -17805,8 +17836,10 @@ fn install_no_growth_lexical_pair_object(
     left: PreparedLexicalSemanticObjectLocus,
     right: PreparedLexicalSemanticObjectLocus,
     arity: usize,
+    exact_prefix: usize,
+    equality: PreparedLexicalSemanticEquality,
 ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
-    match workspace.pair_seen.get(&(left, right)).copied() {
+    match workspace.pair_seen.get(&(left, right, equality)).copied() {
         Some(PreparedLexicalSemanticPairVisit::Active) => {
             return Err(PreparedLexicalSemanticWorkspaceRejection::CyclicSemanticSource);
         }
@@ -17826,13 +17859,16 @@ fn install_no_growth_lexical_pair_object(
             {
                 return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
             }
-            workspace
-                .pair_seen
-                .insert((left, right), PreparedLexicalSemanticPairVisit::Active);
+            workspace.pair_seen.insert(
+                (left, right, equality),
+                PreparedLexicalSemanticPairVisit::Active,
+            );
             workspace.pair_tasks.pop();
             workspace
                 .pair_tasks
-                .push(PreparedLexicalSemanticPairTask::Finish(left, right));
+                .push(PreparedLexicalSemanticPairTask::Finish(
+                    left, right, equality,
+                ));
             if arity != 0 {
                 workspace
                     .pair_tasks
@@ -17840,6 +17876,8 @@ fn install_no_growth_lexical_pair_object(
                         left,
                         right,
                         next_child: arity,
+                        exact_prefix,
+                        equality,
                     });
             }
         }
@@ -17917,10 +17955,18 @@ impl RegionSetOwner {
         if work_budget == 0 {
             return Err(PreparedLexicalSemanticWorkspaceRejection::EmptyWorkBudget);
         }
-        if purpose != PreparedLexicalSemanticPurpose::ExactEquality {
-            workspace.clear();
-            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
-        }
+        let equality = match purpose {
+            PreparedLexicalSemanticPurpose::ExactEquality => PreparedLexicalSemanticEquality::Exact,
+            PreparedLexicalSemanticPurpose::EquivalentEquality => {
+                PreparedLexicalSemanticEquality::Equivalent
+            }
+            PreparedLexicalSemanticPurpose::TotalOrder
+            | PreparedLexicalSemanticPurpose::ArithmeticOrder
+            | PreparedLexicalSemanticPurpose::ExactHash => {
+                workspace.clear();
+                return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+            }
+        };
         if let Some((required_tasks, required_seen)) = workspace.pending_pair_capacity {
             return Ok(PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
                 work_charged: 0,
@@ -17956,10 +18002,11 @@ impl RegionSetOwner {
             });
             workspace
                 .pair_tasks
-                .push(PreparedLexicalSemanticPairTask::Values(
-                    PreparedLexicalSemanticValueLocus::Root,
-                    PreparedLexicalSemanticValueLocus::Root,
-                ));
+                .push(PreparedLexicalSemanticPairTask::Values {
+                    left: PreparedLexicalSemanticValueLocus::Root,
+                    right: PreparedLexicalSemanticValueLocus::Root,
+                    equality,
+                });
         }
         let left_source = self
             .lexical_semantic_source(left)
@@ -17975,11 +18022,18 @@ impl RegionSetOwner {
                     left,
                     right,
                     offset,
+                    equality,
                 }) => {
                     *failure_work_charged = work_charged + 1;
-                    let step =
-                        resume_exact_scalar_pair(&left_source, &right_source, left, right, offset)
-                            .map_err(map_lexical_semantic_rejection)?;
+                    let step = resume_lexical_scalar_pair(
+                        &left_source,
+                        &right_source,
+                        left,
+                        right,
+                        offset,
+                        equality,
+                    )
+                    .map_err(map_lexical_semantic_rejection)?;
                     work_charged += 1;
                     *failure_work_charged = work_charged;
                     match step {
@@ -17989,6 +18043,7 @@ impl RegionSetOwner {
                                     left,
                                     right,
                                     offset: next_offset,
+                                    equality,
                                 });
                             continue;
                         }
@@ -18010,6 +18065,7 @@ impl RegionSetOwner {
                     right,
                     field,
                     offset,
+                    equality,
                 }) => {
                     *failure_work_charged = work_charged + 1;
                     let step = resume_exact_header_pair(
@@ -18031,6 +18087,7 @@ impl RegionSetOwner {
                                     right,
                                     field,
                                     offset: next_offset,
+                                    equality,
                                 });
                             continue;
                         }
@@ -18058,7 +18115,16 @@ impl RegionSetOwner {
                                 .pair_tasks
                                 .last_mut()
                                 .expect("the header cursor retains its current pair task") =
-                                PreparedLexicalSemanticPairTask::Install { left, right, arity };
+                                PreparedLexicalSemanticPairTask::Install {
+                                    left,
+                                    right,
+                                    arity,
+                                    exact_prefix: match left_header {
+                                        SemanticObjectHeader::Map { pair_count, .. } => pair_count,
+                                        _ => 0,
+                                    },
+                                    equality,
+                                };
                             continue;
                         }
                     }
@@ -18080,16 +18146,23 @@ impl RegionSetOwner {
                     };
                     *failure_work_charged = work_charged + 1;
                     match task {
-                        PreparedLexicalSemanticPairTask::Finish(left, right) => {
+                        PreparedLexicalSemanticPairTask::Finish(left, right, equality) => {
                             workspace.pair_tasks.pop();
-                            workspace
-                                .pair_seen
-                                .insert((left, right), PreparedLexicalSemanticPairVisit::Done);
+                            workspace.pair_seen.insert(
+                                (left, right, equality),
+                                PreparedLexicalSemanticPairVisit::Done,
+                            );
                             work_charged += 1;
                             *failure_work_charged = work_charged;
                         }
-                        PreparedLexicalSemanticPairTask::Install { left, right, arity } => {
-                            if workspace.pair_seen.get(&(left, right)).is_none() {
+                        PreparedLexicalSemanticPairTask::Install {
+                            left,
+                            right,
+                            arity,
+                            exact_prefix,
+                            equality,
+                        } => {
+                            if workspace.pair_seen.get(&(left, right, equality)).is_none() {
                                 let required_tasks = workspace
                                     .pair_tasks
                                     .len()
@@ -18113,9 +18186,14 @@ impl RegionSetOwner {
                                     );
                                 }
                             }
-                            if let Err(rejection) =
-                                install_no_growth_lexical_pair_object(workspace, left, right, arity)
-                            {
+                            if let Err(rejection) = install_no_growth_lexical_pair_object(
+                                workspace,
+                                left,
+                                right,
+                                arity,
+                                exact_prefix,
+                                equality,
+                            ) {
                                 workspace.clear();
                                 return Err(rejection);
                             }
@@ -18126,6 +18204,8 @@ impl RegionSetOwner {
                             left,
                             right,
                             next_child,
+                            exact_prefix,
+                            equality,
                         } => {
                             if next_child == 0 {
                                 workspace.pair_tasks.pop();
@@ -18154,24 +18234,36 @@ impl RegionSetOwner {
                                         left,
                                         right,
                                         next_child: index,
+                                        exact_prefix,
+                                        equality,
                                     };
-                                workspace
-                                    .pair_tasks
-                                    .push(PreparedLexicalSemanticPairTask::Values(
-                                        PreparedLexicalSemanticValueLocus::Child {
+                                let child_equality = if index < exact_prefix {
+                                    PreparedLexicalSemanticEquality::Exact
+                                } else {
+                                    equality
+                                };
+                                workspace.pair_tasks.push(
+                                    PreparedLexicalSemanticPairTask::Values {
+                                        left: PreparedLexicalSemanticValueLocus::Child {
                                             object: left,
                                             index,
                                         },
-                                        PreparedLexicalSemanticValueLocus::Child {
+                                        right: PreparedLexicalSemanticValueLocus::Child {
                                             object: right,
                                             index,
                                         },
-                                    ));
+                                        equality: child_equality,
+                                    },
+                                );
                             }
                             work_charged += 1;
                             *failure_work_charged = work_charged;
                         }
-                        PreparedLexicalSemanticPairTask::Values(left_locus, right_locus) => {
+                        PreparedLexicalSemanticPairTask::Values {
+                            left: left_locus,
+                            right: right_locus,
+                            equality,
+                        } => {
                             match (
                                 left_source
                                     .value(left_locus)
@@ -18198,13 +18290,14 @@ impl RegionSetOwner {
                                                 left: left_locus,
                                                 right: right_locus,
                                                 offset: 0,
+                                                equality,
                                             });
                                         continue;
                                     }
                                     workspace.pair_tasks.pop();
                                     work_charged += 1;
                                     *failure_work_charged = work_charged;
-                                    if !scalar_equal_with(&left, &right, SemanticEquality::Exact) {
+                                    if !scalar_equal_with(&left, &right, equality.relation()) {
                                         workspace.clear();
                                         return Ok(
                                             PreparedLexicalSemanticWorkspaceProgress::Ready {
@@ -18223,6 +18316,7 @@ impl RegionSetOwner {
                                             right,
                                             field: 0,
                                             offset: 0,
+                                            equality,
                                         });
                                     continue;
                                 }
@@ -48432,11 +48526,12 @@ mod tests {
         ));
     }
 
-    fn resume_activated_exact(
+    fn resume_activated_equality(
         owner: &RegionSetOwner,
         workspace: &mut PreparedLexicalSemanticWorkspace,
         resident: ExecutionWord,
         cohort: &crate::ActivatedModuleLiteralCohort,
+        purpose: PreparedLexicalSemanticPurpose,
         work_budget: usize,
     ) -> Result<PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceFailure>
     {
@@ -48450,7 +48545,7 @@ mod tests {
                 owner.start_or_resume_lexical_semantic_pair(
                     workspace,
                     &capability,
-                    PreparedLexicalSemanticPurpose::ExactEquality,
+                    purpose,
                     PreparedLexicalSemanticOperandRef::Resident(resident),
                     PreparedLexicalSemanticOperandRef::Activated(&activated),
                     work_budget,
@@ -48490,7 +48585,16 @@ mod tests {
         let mut charged = 0usize;
         let mut capacity_yields = 0usize;
         loop {
-            match resume_activated_exact(&owner, &mut workspace, resident, &cohort, 1).unwrap() {
+            match resume_activated_equality(
+                &owner,
+                &mut workspace,
+                resident,
+                &cohort,
+                PreparedLexicalSemanticPurpose::ExactEquality,
+                1,
+            )
+            .unwrap()
+            {
                 PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged } => {
                     assert_eq!(work_charged, 1);
                     charged += work_charged;
@@ -48550,8 +48654,15 @@ mod tests {
             .unwrap();
         workspace.try_reserve_pair_capacity(1, 0).unwrap();
         assert_eq!(
-            resume_activated_exact(&pair_owner, &mut workspace, pair_word, &unlike_cohort, 1,)
-                .unwrap(),
+            resume_activated_equality(
+                &pair_owner,
+                &mut workspace,
+                pair_word,
+                &unlike_cohort,
+                PreparedLexicalSemanticPurpose::ExactEquality,
+                1,
+            )
+            .unwrap(),
             PreparedLexicalSemanticWorkspaceProgress::Ready {
                 work_charged: 1,
                 result: PreparedLexicalSemanticResult::Equality(false),
@@ -48560,12 +48671,27 @@ mod tests {
 
         workspace.try_reserve_pair_capacity(1, 0).unwrap();
         assert!(matches!(
-            resume_activated_exact(&owner, &mut workspace, resident, &cohort, 1,).unwrap(),
+            resume_activated_equality(
+                &owner,
+                &mut workspace,
+                resident,
+                &cohort,
+                PreparedLexicalSemanticPurpose::ExactEquality,
+                1,
+            )
+            .unwrap(),
             PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged: 1 }
         ));
         owner.advance_scope_epoch_for_test(&domain.lease).unwrap();
         assert_eq!(
-            resume_activated_exact(&owner, &mut workspace, resident, &cohort, 1,),
+            resume_activated_equality(
+                &owner,
+                &mut workspace,
+                resident,
+                &cohort,
+                PreparedLexicalSemanticPurpose::ExactEquality,
+                1,
+            ),
             Err(PreparedLexicalSemanticWorkspaceFailure {
                 rejection: PreparedLexicalSemanticWorkspaceRejection::PublicationChanged,
                 work_charged: 0,
@@ -48574,5 +48700,102 @@ mod tests {
         assert!(!workspace.is_active());
         owner.close();
         pair_owner.close();
+    }
+
+    #[test]
+    fn operand_local_equivalent_equality_coerces_values_but_not_map_keys() {
+        fn activate(
+            domain: &Domain,
+            literal: &EtfTerm,
+            generation: u64,
+        ) -> crate::ActivatedModuleLiteralCohort {
+            domain
+                .lease
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(literal)],
+                    crate::ModuleLiteralActivationIdentity::new(
+                        NonZeroU64::new(1).unwrap(),
+                        NonZeroU64::new(generation).unwrap(),
+                    ),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap()
+        }
+
+        fn finish(
+            owner: &RegionSetOwner,
+            resident: ExecutionWord,
+            cohort: &crate::ActivatedModuleLiteralCohort,
+        ) -> bool {
+            let mut workspace = PreparedLexicalSemanticWorkspace::new();
+            workspace.try_reserve_pair_capacity(16, 8).unwrap();
+            loop {
+                match resume_activated_equality(
+                    owner,
+                    &mut workspace,
+                    resident,
+                    cohort,
+                    PreparedLexicalSemanticPurpose::EquivalentEquality,
+                    2,
+                )
+                .unwrap()
+                {
+                    PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {}
+                    PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => {
+                        workspace.try_reserve_pending_pair_capacity().unwrap();
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::Ready {
+                        result: PreparedLexicalSemanticResult::Equality(equal),
+                        ..
+                    } => return equal,
+                    PreparedLexicalSemanticWorkspaceProgress::Ready { result, .. } => {
+                        panic!("equivalent equality returned {result:?}")
+                    }
+                }
+            }
+        }
+
+        let domain = Domain::new();
+        let float = EtfTerm::Float(erly_etf::EtfFloat::try_from(1.0).unwrap());
+        let float_cohort = activate(&domain, &float, 1);
+        let empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        assert!(finish(
+            &empty,
+            ExecutionWord::small(1).unwrap(),
+            &float_cohort,
+        ));
+        empty.close();
+
+        let resident = ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap();
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
+                    ResidentFlatMapDescriptor::new(
+                        1,
+                        FlatMapPhysicalOrder::CanonicalAtBuild,
+                        vec![
+                            ExecutionWord::small(1).unwrap(),
+                            ExecutionWord::small(1).unwrap(),
+                        ]
+                        .into_boxed_slice(),
+                    )
+                    .unwrap(),
+                ))]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let equal_value = EtfTerm::Map(vec![(EtfTerm::SmallInteger(1), float.clone())]);
+        let unlike_key = EtfTerm::Map(vec![(float, EtfTerm::SmallInteger(1))]);
+        let equal_value = activate(&domain, &equal_value, 2);
+        let unlike_key = activate(&domain, &unlike_key, 3);
+        assert!(finish(&owner, resident, &equal_value));
+        assert!(!finish(&owner, resident, &unlike_key));
+        owner.close();
     }
 }

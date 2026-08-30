@@ -28363,11 +28363,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         b: &Operand,
         module: &DreamModule,
         ip: &mut usize,
-        fcalls: &mut i32,
+        _fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
         #[cfg(feature = "term-heap-kernel-migration")]
         let passed = self
-            .selected_exact_equality(a, b, *ip, fcalls)
+            .selected_equality(
+                a,
+                b,
+                *ip,
+                _fcalls,
+                PreparedLexicalSemanticPurpose::ExactEquality,
+            )
             .map_err(DispatchStop::Error)?;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let passed = match (
@@ -28405,11 +28411,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         b: &Operand,
         module: &DreamModule,
         ip: &mut usize,
-        fcalls: &mut i32,
+        _fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
         #[cfg(feature = "term-heap-kernel-migration")]
         let passed = !self
-            .selected_exact_equality(a, b, *ip, fcalls)
+            .selected_equality(
+                a,
+                b,
+                *ip,
+                _fcalls,
+                PreparedLexicalSemanticPurpose::ExactEquality,
+            )
             .map_err(DispatchStop::Error)?;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let passed = match (
@@ -28440,12 +28452,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn selected_exact_equality(
+    fn selected_equality(
         &mut self,
         left: &Operand,
         right: &Operand,
         ip: usize,
         fcalls: &mut i32,
+        purpose: PreparedLexicalSemanticPurpose,
     ) -> Result<bool, InterpError> {
         const SEMANTIC_SLICE_WORK: usize = 64;
 
@@ -28467,7 +28480,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
         context
             .workspace
-            .begin_instruction_barrier(ip, PreparedLexicalSemanticPurpose::ExactEquality)
+            .begin_instruction_barrier(ip, purpose)
             .map_err(InterpError::LexicalSemanticFailure)?;
 
         match context.workspace.try_reserve_pair_capacity(1, 0) {
@@ -28531,7 +28544,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             terms,
             context.workspace,
             &capability,
-            PreparedLexicalSemanticPurpose::ExactEquality,
+            purpose,
             &left,
             &right,
             work_budget,
@@ -49288,7 +49301,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// is_eq {fail, a, b} -- branch to fail if a /= b (structural ==).
-    /// OTP opcode 41. Uses Term::cmp_equiv_eq (numeric coercion).
+    /// OTP opcode 41. Selected execution uses the bounded lexical semantic
+    /// workspace and BEAM numeric coercion while retaining exact map keys.
     /// Opcode helper for [`Instruction::IsEq`].
     fn op_is_eq(
         &mut self,
@@ -49298,7 +49312,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let ip = self.process.ip;
+            let mut fcalls = self.process.fcalls;
+            let result = self.selected_equality(
+                a,
+                b,
+                ip,
+                &mut fcalls,
+                PreparedLexicalSemanticPurpose::EquivalentEquality,
+            );
+            self.process.fcalls = fcalls;
+            let passed = result?;
+            return if passed {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            } else {
+                self.record_guard_fail(fail)
+            };
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::guards::is_eq(self.process, &self.cur_module, *fail, a, b)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Ok(DispatchStep::Continue)
     }
 
@@ -49313,7 +49349,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let ip = self.process.ip;
+            let mut fcalls = self.process.fcalls;
+            let result = self.selected_equality(
+                a,
+                b,
+                ip,
+                &mut fcalls,
+                PreparedLexicalSemanticPurpose::EquivalentEquality,
+            );
+            self.process.fcalls = fcalls;
+            let passed = !result?;
+            return if passed {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            } else {
+                self.record_guard_fail(fail)
+            };
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::guards::is_ne(self.process, &self.cur_module, *fail, a, b)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Ok(DispatchStep::Continue)
     }
 
