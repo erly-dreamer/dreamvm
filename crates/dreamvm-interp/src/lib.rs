@@ -49219,13 +49219,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        static UNDEFINED: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-        let undefined = UNDEFINED
-            .get_or_init(|| {
-                erly_symbols::Atom::from_utf8(b"undefined").expect("undefined is a valid atom")
-            })
-            .clone();
-        store_register(*dst, Term::atom(undefined), self.process)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            static UNDEFINED: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+            let undefined = UNDEFINED
+                .get_or_init(|| {
+                    erly_symbols::Atom::from_utf8(b"undefined").expect("undefined is a valid atom")
+                })
+                .clone();
+            store_register(*dst, Term::atom(undefined), self.process)?;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let ctx = self
+                .proc_ctx
+                .as_deref()
+                .expect("selected receive-marker reserve retains process context");
+            let terms = ctx
+                .term_context
+                .expect("selected receive-marker reserve retains term context");
+            let undefined = ctx
+                .atom_table
+                .existing("undefined")
+                .expect("the VM atom table retains the undefined atom");
+            let undefined = terms
+                .atom_word(&undefined)
+                .expect("the exact process term context retains admitted atoms");
+            self.process.write_process_word(*dst, undefined)?;
+        }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
