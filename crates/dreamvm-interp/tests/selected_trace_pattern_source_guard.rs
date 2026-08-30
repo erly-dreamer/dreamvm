@@ -159,6 +159,10 @@ fn selected_call_preflight_is_generation_exact_and_precedes_the_body() {
         "downcast_arc::<SelectedTraceMatchProgram>()",
         "SelectedTraceMatchEvaluationWorkspace::new(program)",
         "ResidentCallTraceRecipe::new(",
+        "SelectedExceptionFromTraceMark::new(",
+        "holder.armed_return_trace",
+        "outcome.return_trace != outcome.exception_trace",
+        "outcome.exception_trace && !supports_exception_trace",
     ] {
         assert!(
             preflight.contains(required),
@@ -223,8 +227,64 @@ fn selected_call_preflight_is_generation_exact_and_precedes_the_body() {
         .find("selected_call_trace_preflight_mfa")
         .expect("an exported target reaches the shared holder");
     assert!(export_at < holder_at);
+    assert!(named.contains("selected_call_trace_preflight_mfa(module, function, arity, false)"));
     assert!(!named.contains("current_vm"));
     assert!(!named.contains("trace_vm()"));
+}
+
+#[test]
+fn exception_trace_is_armed_before_every_selected_bytecode_entry() {
+    let interp = read("crates/dreamvm-interp/src/lib.rs");
+    let holder = declaration_body(&interp, "struct SelectedCallTraceEvaluationHolder");
+    assert!(holder.contains("supports_exception_trace: bool"));
+    assert!(holder.contains("armed_return_trace: Option<Box<ReturnTraceMark>>"));
+
+    for (declaration, install) in [
+        (
+            "fn op_call<const JIT: bool>(",
+            "return_trace: return_trace_mark",
+        ),
+        (
+            "fn op_call_only<const JIT: bool>(",
+            "push_tail_trace_return_frame(mark)",
+        ),
+        (
+            "fn dispatch_synthetic_user_mfa(",
+            "push_tail_trace_return_frame(return_trace)",
+        ),
+        ("fn enter_pending_bytecode_apply_fun(", "return_trace,"),
+        (
+            "fn dispatch_call_fun_term(",
+            "return_trace: return_trace_mark",
+        ),
+    ] {
+        let body = declaration_body(&interp, declaration);
+        let preflight = body
+            .rfind("selected_call_trace_preflight")
+            .expect("selected bytecode entry freezes its exception mark");
+        let mark_install = body[preflight..]
+            .find(install)
+            .map(|offset| preflight + offset)
+            .unwrap_or_else(|| {
+                panic!("selected bytecode entry installs the frozen mark: {declaration}")
+            });
+        let body_entry = body
+            .rfind("self.process.ip =")
+            .expect("selected bytecode entry enters its body");
+        assert!(
+            preflight < mark_install && mark_install < body_entry,
+            "{declaration}"
+        );
+    }
+
+    let preflight = declaration_body(&interp, "fn selected_call_trace_preflight_mfa");
+    let unsupported = preflight
+        .find("outcome.exception_trace && !supports_exception_trace")
+        .expect("unsupported named routes reject exception actions");
+    let publication = preflight
+        .find("ResidentCallTraceRecipe::new(")
+        .expect("accepted bytecode routes publish their call event");
+    assert!(unsupported < publication);
 }
 
 #[test]

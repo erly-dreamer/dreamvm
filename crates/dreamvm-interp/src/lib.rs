@@ -5139,9 +5139,11 @@ struct SelectedCallTraceEvaluationHolder {
     function: Atom,
     arity: u32,
     routes: Vec<dreamvm_trace::registry::SelectedCallTraceRoute>,
+    supports_exception_trace: bool,
     next_route: usize,
     workspace: Option<SelectedTraceMatchEvaluationWorkspace>,
     pending_emission: Option<SelectedCallTracePendingEmission>,
+    armed_return_trace: Option<Box<ReturnTraceMark>>,
 }
 
 /// Root-free same-IP holder for one selected process send.
@@ -26504,7 +26506,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let entry_ip = *entry_ip;
         let owner = self.cur_module.owner().dispatch_borrow();
-        self.selected_call_trace_preflight(&owner, entry_ip)?;
+        let return_trace = self.selected_call_trace_preflight(&owner, entry_ip)?;
         let pending = self
             .process
             .pending_apply_fun
@@ -26520,7 +26522,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return_module: None,
             caller_y_top: 0,
             caller_stack_words: 0,
-            return_trace: None,
+            return_trace,
         });
         self.process.ip = entry_ip;
         Ok(())
@@ -27085,11 +27087,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
 
         #[cfg(feature = "term-heap-kernel-migration")]
-        self.selected_call_trace_preflight(&target_borrow, entry_ip)?;
+        let return_trace = self.selected_call_trace_preflight(&target_borrow, entry_ip)?;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let return_trace = self.call_entry_trace(&target_borrow, entry_ip, is_tail);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let return_trace = None;
         if is_tail {
             self.enter_tail_module(target_owner);
             self.push_tail_trace_return_frame(return_trace);
@@ -30069,13 +30069,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         callee_module: &ExecutionModuleDispatchBorrow,
         target_ip: usize,
-    ) -> Result<(), InterpError> {
+    ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
         let function = callee_module
             .function_at_ip(target_ip)
             .ok_or(InterpError::InvalidLabel(Label(target_ip as u32)))?;
         let module = callee_module.atom(callee_module.name).atom().clone();
         let name = callee_module.atom(function.name).atom().clone();
-        self.selected_call_trace_preflight_mfa(module, name, function.arity)
+        self.selected_call_trace_preflight_mfa(module, name, function.arity, true)
     }
 
     /// Finish the selected call breakpoint for one exact MFA before its entry
@@ -30091,20 +30091,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: erly_symbols::Atom,
         name: erly_symbols::Atom,
         arity: u32,
-    ) -> Result<(), InterpError> {
+        supports_exception_trace: bool,
+    ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
         if let Some(holder) = self.process.selected_call_trace.as_ref() {
             if holder.resume_ip != self.process.ip
                 || holder.module != module
                 || holder.function != name
                 || holder.arity != arity
                 || holder.tracee != self.process.pid
+                || holder.supports_exception_trace != supports_exception_trace
             {
                 self.process.selected_call_trace = None;
                 return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
             }
         } else {
             if self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
-                return Ok(());
+                return Ok(None);
             }
             let Some(ctx) = self.proc_ctx.as_deref() else {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
@@ -30129,7 +30131,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .filter(|route| route.local)
             .collect();
             if routes.is_empty() {
-                return Ok(());
+                return Ok(None);
             }
             if routes.len() != 1 || routes[0].flags & dreamvm_trace::flags::TRACE_ARITY_ONLY == 0 {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
@@ -30158,9 +30160,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 function: name,
                 arity,
                 routes,
+                supports_exception_trace,
                 next_route: 0,
                 workspace: None,
                 pending_emission: None,
+                armed_return_trace: None,
             });
         }
 
@@ -30180,8 +30184,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
             }
             if holder.next_route == holder.routes.len() {
-                self.process.selected_call_trace = None;
-                return Ok(());
+                let holder = self
+                    .process
+                    .selected_call_trace
+                    .take()
+                    .expect("a completed selected call preflight retains its holder");
+                return Ok(holder.armed_return_trace);
             }
             let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries) else {
                 self.process.selected_call_trace = None;
@@ -30198,8 +30206,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
 
             let route = holder.routes[holder.next_route].clone();
-            let emit = match route.pattern {
-                dreamvm_trace::registry::SelectedCallTracePattern::Enable => true,
+            let (emit, arm_exception_trace) = match route.pattern {
+                dreamvm_trace::registry::SelectedCallTracePattern::Enable => (true, false),
                 dreamvm_trace::registry::SelectedCallTracePattern::Program(program) => {
                     if self
                         .process
@@ -30304,17 +30312,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             self.process
                                 .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                             if outcome.result_slot.is_some()
-                                || outcome.return_trace
-                                || outcome.exception_trace
+                                || outcome.return_trace != outcome.exception_trace
                                 || outcome.silent.is_some()
                                 || !outcome.flag_actions.is_empty()
+                                || (outcome.exception_trace && !supports_exception_trace)
                             {
                                 self.process.selected_call_trace = None;
                                 return Err(
                                     SelectedCallTraceEmissionFailure::ProgramGeneration.into()
                                 );
                             }
-                            outcome.emit
+                            (outcome.emit, outcome.exception_trace)
                         }
                         Err(failure) => {
                             self.process.charge_reductions(
@@ -30340,11 +30348,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let timestamp = dreamvm_trace::message::snapshot_timestamp(
                 dreamvm_trace::flags::ts_type(route.flags),
             );
+            if arm_exception_trace
+                && self
+                    .process
+                    .selected_call_trace
+                    .as_ref()
+                    .is_some_and(|holder| holder.armed_return_trace.is_some())
+            {
+                self.process.selected_call_trace = None;
+                return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
+            }
             let holder = self
                 .process
                 .selected_call_trace
                 .as_mut()
                 .expect("an emitting call route retains its holder");
+            if arm_exception_trace {
+                holder.armed_return_trace = Some(Box::new(ReturnTraceMark {
+                    exception_from: Some(
+                        dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark::new(
+                            holder.provider_generation,
+                            route.tracer.clone(),
+                            holder.module.clone(),
+                            holder.function.clone(),
+                            holder.arity,
+                            timestamp,
+                        ),
+                    ),
+                    return_from: true,
+                    return_to: false,
+                }));
+            }
             holder.pending_emission = Some(SelectedCallTracePendingEmission {
                 tracer: route.tracer,
                 recipe: dreamvm_process::ResidentCallTraceRecipe::new(
@@ -30381,7 +30415,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Ok(());
         }
-        self.selected_call_trace_preflight_mfa(module, function, arity)
+        let mark = self.selected_call_trace_preflight_mfa(module, function, arity, false)?;
+        debug_assert!(mark.is_none());
+        Ok(())
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -31035,10 +31071,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let target_ip = resolve_label(&self.cur_module, *label)?;
 
         #[cfg(feature = "term-heap-kernel-migration")]
-        {
+        let return_trace_mark = {
             let callee_module = self.cur_module.owner().dispatch_borrow();
-            self.selected_call_trace_preflight(&callee_module, target_ip)?;
-        }
+            self.selected_call_trace_preflight(&callee_module, target_ip)?
+        };
 
         // S7: if the local callee is a JIT-compiled leaf, run it as a black-box
         // `args -> result` and skip the body entirely. A non-tail `call`'s
@@ -31062,6 +31098,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .owner()
                 .activated_arc_if_unleased()
                 .is_some()
+            && {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    return_trace_mark.is_none()
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    true
+                }
+            }
             && !self.cur_module.jit_skip_get(target_ip)
         {
             let outcome = self.try_jit_local_leaf(target_ip, *arity);
@@ -31142,8 +31188,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // (if any) to hang on the frame we push below.
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let return_trace_mark = self.local_call_trace(target_ip, false);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let return_trace_mark = None;
 
         // C16: a local `call` always targets a label IN `cur_module` (the
         // `resolve_label(&self.cur_module, ..)` above), so at push time the
@@ -31222,10 +31266,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let target_ip = resolve_label(&self.cur_module, *label)?;
 
         #[cfg(feature = "term-heap-kernel-migration")]
-        {
+        let mark = {
             let callee_module = self.cur_module.owner().dispatch_borrow();
-            self.selected_call_trace_preflight(&callee_module, target_ip)?;
-        }
+            self.selected_call_trace_preflight(&callee_module, target_ip)?
+        };
 
         // S7: tail call to a JIT-compiled leaf. A tail call pushes NO frame, so
         // the leaf's result IS this function's result: run the leaf as
@@ -31242,6 +31286,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .owner()
                 .activated_arc_if_unleased()
                 .is_some()
+            && {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    mark.is_none()
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    true
+                }
+            }
             && !self.cur_module.jit_skip_get(target_ip)
         {
             let outcome = self.try_jit_local_leaf(target_ip, *arity);
@@ -31309,8 +31363,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let mark = self.local_call_trace(target_ip, true);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let mark = None;
         self.push_tail_trace_return_frame(mark);
         self.process.ip = target_ip;
         let _ = arity;
@@ -47081,7 +47133,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let target_borrow = target_owner.dispatch_borrow();
             let entry_ip = resolve_label(&target_borrow, Label(closure.fun_label))?;
             #[cfg(feature = "term-heap-kernel-migration")]
-            self.selected_call_trace_preflight(&target_borrow, entry_ip)?;
+            let return_trace_mark = self.selected_call_trace_preflight(&target_borrow, entry_ip)?;
             // Bind captured env into X[arity..arity+num_free] only after every
             // autoload / badfun early return is behind us. Autoload re-runs the
             // same CallFun instruction with the original X registers; writing env
@@ -47110,8 +47162,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             let return_trace_mark =
                 self.call_entry_trace(&target_borrow, entry_ip, dealloc.is_some());
-            #[cfg(feature = "term-heap-kernel-migration")]
-            let return_trace_mark = None;
             match dealloc {
                 Some(d) => {
                     // Tail call: deallocate Y-slots and dispatch without pushing
