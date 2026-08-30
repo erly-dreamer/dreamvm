@@ -293,6 +293,7 @@ pub(crate) enum PendingResidentSend {
     NativeUnprepared {
         target: PendingResidentSendTarget,
         source: PendingNativeResidentSendSource,
+        completion: PendingNativeFiberSendContinuation,
     },
     NativePreparing {
         destination: PendingResidentSendDestination,
@@ -302,6 +303,7 @@ pub(crate) enum PendingResidentSend {
         routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
         source: PendingNativeResidentSendSource,
+        completion: PendingNativeFiberSendContinuation,
     },
     SourcesPrepared {
         preflight: PendingResidentSendPreflight,
@@ -323,6 +325,7 @@ impl PendingResidentSend {
         Self::NativeUnprepared {
             target: PendingResidentSendTarget::Pid(target),
             source: PendingNativeResidentSendSource::Encode(recipe),
+            completion: PendingNativeFiberSendContinuation::EffectDone,
         }
     }
 
@@ -489,17 +492,33 @@ pub(crate) enum PendingNativeResidentSendSource {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PendingResidentSendCompletion {
     Beam(SelectedSendRequest),
-    NativeFiber,
+    NativeFiber(PendingNativeFiberSendContinuation),
     RustHost,
+}
+
+/// Move-only continuation selected before one native-fiber send starts.
+///
+/// The completion travels with the exact send source through destination,
+/// source-build, trace, and payload retries. Only the committed payload
+/// terminal may consume it.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingNativeFiberSendContinuation {
+    EffectDone,
 }
 
 /// Body-order continuation selected after one send terminal commits.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PendingResidentSendOutcome {
     BeamContinue,
-    NativeFiberWait,
+    NativeFiber(PendingNativeFiberSendSuccess),
     RustHostComplete,
+}
+
+/// Postcommit native-fiber outcome installed exactly once by the scheduler.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PendingNativeFiberSendSuccess {
+    EffectDone,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]

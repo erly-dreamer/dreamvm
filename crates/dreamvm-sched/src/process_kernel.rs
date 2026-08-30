@@ -10097,7 +10097,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     payload,
                 }
             }
-            PendingResidentSend::NativeUnprepared { target, source } => {
+            PendingResidentSend::NativeUnprepared {
+                target,
+                source,
+                completion,
+            } => {
                 let sender = self.process().pid.clone();
                 let (flags, tracer) = (
                     self.process().flags.effective_trace_flags(),
@@ -10122,7 +10126,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let mut ordinary = Vec::new();
                 if ordinary.try_reserve_exact(routes.len()).is_err() {
                     return RunningResidentSendSettlement::Retry(
-                        PendingResidentSend::NativeUnprepared { target, source },
+                        PendingResidentSend::NativeUnprepared {
+                            target,
+                            source,
+                            completion,
+                        },
                     );
                 }
                 let PreparedSelectedSendDestination {
@@ -10133,7 +10141,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(prepared) => prepared,
                     Err(target) => {
                         return RunningResidentSendSettlement::Retry(
-                            PendingResidentSend::NativeUnprepared { target, source },
+                            PendingResidentSend::NativeUnprepared {
+                                target,
+                                source,
+                                completion,
+                            },
                         );
                     }
                 };
@@ -10145,6 +10157,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     routes,
                     ordinary,
                     source,
+                    completion,
                 }
             }
             preparing @ PendingResidentSend::NativePreparing { .. } => preparing,
@@ -10241,6 +10254,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 routes,
                 mut ordinary,
                 source,
+                completion,
             } => {
                 if provider_generation != current_provider_generation {
                     return RunningResidentSendSettlement::Fatal(Failure::ProgramGeneration);
@@ -10267,6 +10281,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 routes,
                                 ordinary,
                                 source,
+                                completion,
                             },
                         );
                     }
@@ -10309,6 +10324,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         routes,
                                         ordinary,
                                         source: retry,
+                                        completion,
                                     },
                                 )
                             }
@@ -10373,7 +10389,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 let payload = destination.bind_payload(payload_message);
                 PendingResidentSend::Prepared {
-                    completion: crate::task::PendingResidentSendCompletion::NativeFiber,
+                    completion: crate::task::PendingResidentSendCompletion::NativeFiber(completion),
                     provider_generation,
                     ordinary,
                     seq_trace,
@@ -11060,9 +11076,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => RunningResidentSendSettlement::Fatal(failure),
                 }
             }
-            crate::task::PendingResidentSendCompletion::NativeFiber => {
+            crate::task::PendingResidentSendCompletion::NativeFiber(completion) => {
+                let outcome = match completion {
+                    crate::task::PendingNativeFiberSendContinuation::EffectDone => {
+                        crate::task::PendingNativeFiberSendSuccess::EffectDone
+                    }
+                };
                 RunningResidentSendSettlement::Installed(
-                    crate::task::PendingResidentSendOutcome::NativeFiberWait,
+                    crate::task::PendingResidentSendOutcome::NativeFiber(outcome),
                 )
             }
             crate::task::PendingResidentSendCompletion::RustHost => {
@@ -11085,7 +11106,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .abort_selected_send(request)
                 .err()
                 .unwrap_or(failure),
-            crate::task::PendingResidentSendCompletion::NativeFiber => failure,
+            crate::task::PendingResidentSendCompletion::NativeFiber(_) => failure,
             crate::task::PendingResidentSendCompletion::RustHost => failure,
         }
     }

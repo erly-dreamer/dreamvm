@@ -122,7 +122,7 @@ impl Drop for ProcessCapacityReleaseWakeGuard {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum PendingResidentMaterializationAttempt {
     Installed,
-    NativeFiberWait,
+    NativeFiber(crate::task::PendingNativeFiberSendSuccess),
     ExceptionFrom(crate::task::CompletedResidentExceptionFromSequence),
     Retry(PendingResidentMaterialization),
     Fatal(InterpError),
@@ -3353,8 +3353,8 @@ impl Scheduler {
                                     crate::task::PendingResidentSendOutcome::BeamContinue,
                                 ) => PendingResidentMaterializationAttempt::Installed,
                                 crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                    crate::task::PendingResidentSendOutcome::NativeFiberWait,
-                                ) => PendingResidentMaterializationAttempt::NativeFiberWait,
+                                    crate::task::PendingResidentSendOutcome::NativeFiber(outcome),
+                                ) => PendingResidentMaterializationAttempt::NativeFiber(outcome),
                                 crate::process_kernel::RunningResidentSendSettlement::Installed(
                                     crate::task::PendingResidentSendOutcome::RustHostComplete,
                                 ) => unreachable!(
@@ -3444,12 +3444,16 @@ impl Scheduler {
                     }
                     match attempt {
                         PendingResidentMaterializationAttempt::Installed => continue,
-                        PendingResidentMaterializationAttempt::NativeFiberWait => {
-                            active_kernel.process_mut().set_fiber_park(
-                                dreamvm_process::FiberPark::Deliver(
-                                    dreamvm_process::FiberDeliver::EffectDone,
-                                ),
-                            );
+                        PendingResidentMaterializationAttempt::NativeFiber(outcome) => {
+                            match outcome {
+                                crate::task::PendingNativeFiberSendSuccess::EffectDone => {
+                                    active_kernel.process_mut().set_fiber_park(
+                                        dreamvm_process::FiberPark::Deliver(
+                                            dreamvm_process::FiberDeliver::EffectDone,
+                                        ),
+                                    );
+                                }
+                            }
                             active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
                             active_kernel.with_resident_ops(&mut heap_scope, |residents| {
                                 residents.publish_pending_trap(&erl_pid);
@@ -4282,7 +4286,7 @@ impl Scheduler {
                                 crate::task::PendingResidentSendOutcome::BeamContinue,
                             ) => continue,
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                crate::task::PendingResidentSendOutcome::NativeFiberWait,
+                                crate::task::PendingResidentSendOutcome::NativeFiber(_),
                             ) => unreachable!("a BEAM send request cannot settle a native fiber"),
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::RustHostComplete,
