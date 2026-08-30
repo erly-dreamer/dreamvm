@@ -16970,7 +16970,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         let bif = match request.target() {
                             dreamvm_interp::ResidentBifTarget::Stateless(bif) => bif,
-                            dreamvm_interp::ResidentBifTarget::InitGetArgument => {
+                            dreamvm_interp::ResidentBifTarget::InitGetArgument
+                            | dreamvm_interp::ResidentBifTarget::ReleaseInstallMismatch => {
                                 return Err(ResidentStatelessBifFailure::Dispatch);
                             }
                         };

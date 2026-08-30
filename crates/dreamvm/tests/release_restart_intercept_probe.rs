@@ -52,6 +52,7 @@
 //! probe proves them in isolation without the OTP toolchain.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -61,6 +62,7 @@ use dreamvm_ir::DreamModule;
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -251,6 +253,47 @@ fn install_release_unknown_vsn_falls_through_to_undef() {
     );
 
     let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The same committed BEAM reaches OTP's real `release_handler` for an
+/// unknown release. With no release handler server running, the exact public
+/// result is the `gen_server:call/3` `noproc` exit below. DREAM deliberately
+/// leaves this case to the real bytecode too; the companion DREAM test omits
+/// that bytecode and therefore observes `undef` as its fallthrough witness.
+#[test]
+fn pinned_otp_unknown_release_reaches_the_real_handler() {
+    let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
+    otp.require_pinned_version()
+        .expect("release restart oracle must use the workspace OTP pin");
+    otp.require_canonical_beam()
+        .expect("release restart oracle must use canonical C BEAM");
+    let fixture = dreamvm_test_fixtures::fixture_path("release_restart_intercept_test");
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,release_restart_intercept_test}} = code:load_abs(\"{}\"), \
+         Result = try release_restart_intercept_test:install_release_unknown_vsn() of \
+             Value -> {{unexpected_return,Value}} \
+         catch \
+             exit:{{noproc,{{gen_server,call,[release_handler,\
+                 {{install_release,\"999\",restart,[]}},infinity]}}}} -> ok; \
+             Class:Reason -> {{unexpected_exception,Class,Reason}} \
+         end, io:format(\"~0p~n\", [Result]), halt().",
+        fixture_stem.display()
+    );
+    let output = Command::new(otp.executable("erl").expect("pinned erl must exist"))
+        .args(["-noshell", "-boot", "no_dot_erlang", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP release-handler fallthrough oracle");
+    assert!(
+        output.status.success(),
+        "pinned OTP release-handler oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("OTP oracle stdout is UTF-8"),
+        "ok\n"
+    );
 }
 
 // ---------------------------------------------------------------------------

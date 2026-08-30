@@ -5316,6 +5316,8 @@ pub enum ResidentBifTarget {
     Stateless(BifRef),
     /// DREAM's resident `init:get_argument/1` compatibility intercept.
     InitGetArgument,
+    /// DREAM's resident `release_handler:install_release/1,2` mismatch result.
+    ReleaseInstallMismatch,
 }
 
 /// Failure to preserve one selected stateless-BIF transaction.
@@ -14385,6 +14387,48 @@ fn with_selected_resident_term<R>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn decode_selected_term_string(
+    context: &dreamvm_process::ProcessTermContext<'_>,
+    word: ExecutionWord,
+) -> Result<String, ()> {
+    with_selected_resident_term(context, word, |value| {
+        if let Some(atom) = value.as_atom().map_err(|_| ())? {
+            return Ok(atom.as_str().to_owned());
+        }
+        if let Some(bytes) = value.as_binary_bytes().map_err(|_| ())? {
+            return String::from_utf8(bytes).map_err(|_| ());
+        }
+
+        let mut decoded = String::new();
+        let mut rejected = false;
+        let visit = value
+            .visit_list(usize::MAX, |item| match item {
+                RegionSetListItem::Element(character) => {
+                    let Some(codepoint) = character
+                        .as_small()
+                        .and_then(|value| u32::try_from(value).ok())
+                        .and_then(char::from_u32)
+                    else {
+                        rejected = true;
+                        return false;
+                    };
+                    decoded.push(codepoint);
+                    true
+                }
+                RegionSetListItem::ImproperTail(_) => {
+                    rejected = true;
+                    false
+                }
+            })
+            .map_err(|_| ())?;
+        if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
+            return Err(());
+        }
+        Ok(decoded)
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_resident_pid(value: &RegionSetTermRef<'_>) -> Result<Pid, ()> {
     value.with_pid(Clone::clone).map_err(|_| ())?.ok_or(())
 }
@@ -17716,6 +17760,47 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_release_install_mismatch_replay_ready(
+        &self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> bool {
+        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
+            holder.resume_ip == self.ip
+                && holder.target == ResidentBifTarget::ReleaseInstallMismatch
+                && holder.site == site
+                && holder.destination == Register::X(0)
+                && holder.fail == Label::NO_FAIL
+                && holder.tail == tail
+                && holder.owner.same_dispatch_owner(owner)
+                && holder.arguments.is_empty()
+                && holder.terminal.is_some()
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_release_install_mismatch(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+    ) -> Result<(), InterpError> {
+        self.reserve_resident_stateless_bif(
+            ResidentBifTarget::ReleaseInstallMismatch,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[allow(clippy::too_many_arguments)]
     fn prepare_direct_process_bif_call(
         &mut self,
@@ -18871,13 +18956,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
 
-        if holder.target == ResidentBifTarget::InitGetArgument {
-            let plan = holder
-                .init_get_argument
-                .clone()
-                .ok_or(ResidentStatelessBifFailure::Dispatch)?
-                .prepare_plan()
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        if matches!(
+            holder.target,
+            ResidentBifTarget::InitGetArgument | ResidentBifTarget::ReleaseInstallMismatch
+        ) {
+            let plan = match holder.target {
+                ResidentBifTarget::InitGetArgument => holder
+                    .init_get_argument
+                    .clone()
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                    .prepare_plan()
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                ResidentBifTarget::ReleaseInstallMismatch => {
+                    PreparedTermBuildPlan::build(0, |builder, roots| {
+                        if !roots.is_empty() {
+                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                        }
+                        let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                        let reason = builder.atom(
+                            erly_symbols::Atom::from_utf8(b"no_erts_upgrade_path")
+                                .expect("the release mismatch reason is a valid atom"),
+                        )?;
+                        let result = builder.tuple(&[error, reason])?;
+                        builder.select_result(result)
+                    })
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                }
+                ResidentBifTarget::Stateless(_) => {
+                    unreachable!("only resident compatibility targets enter this branch")
+                }
+            };
             return Ok(ResidentStatelessBifInvocation::Synchronous {
                 terminal: ResidentStatelessBifStagedTerminal::ReturnBuild {
                     arguments: Box::new([]),
@@ -18896,7 +19004,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let term_scope = TermScope::from_backend(&brand, &term_backend);
         let args = BifArgs::from_scope(term_scope);
         let ResidentBifTarget::Stateless(bif) = holder.target else {
-            unreachable!("the init intercept returned before stateless BIF dispatch")
+            unreachable!("resident compatibility intercepts return before stateless BIF dispatch")
         };
         let raw_cost = table
             .reduction_cost(bif, args)
@@ -35878,6 +35986,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// not a known release -- those are real OTP error shapes
     /// (`{error, {no_such_release, Vsn}}` etc.) the unmodified bytecode
     /// already produces faithfully.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_intercept_release_handler_install(
         &mut self,
         module_name: &str,
@@ -35924,6 +36033,120 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
         let vsn = term_to_string(&self.process.x_regs[0])?;
+        let ctx = self.proc_ctx.as_deref()?;
+        let path_arc = ctx.code_path.clone();
+        let root = {
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+            resolve_dream_root(path_guard.as_deref())
+        };
+        let (service, caller) = self.proc_ctx.as_ref().and_then(|ctx| {
+            let caller = ctx.resident_ops.current_pid()?.clone();
+            Some((ctx.code_service.as_ref()?.clone(), caller))
+        })?;
+        self.process.pending_release_install_check = true;
+        let future = service.submit(
+            caller,
+            CodeServiceOperation::ReleaseInstallCheck {
+                root: std::path::PathBuf::from(root),
+                vsn,
+            },
+        );
+        Some(Err(InterpError::Trapped {
+            resume_ip: self.process.ip,
+            future: DebugFuture(future),
+        }))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_intercept_release_handler_install(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "release_handler"
+            || func_name != "install_release"
+            || !(arity == 1 || arity == 2)
+        {
+            return None;
+        }
+
+        let site = if is_tail {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::CallExt
+        };
+        let owner = self.cur_module.owner().dispatch_borrow();
+        if self
+            .process
+            .selected_release_install_mismatch_replay_ready(site, is_tail, &owner)
+        {
+            trace_call_ext_intercept(is_tail, module_name, func_name, arity);
+            return Some(
+                self.process
+                    .prepare_selected_release_install_mismatch(site, is_tail, owner)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+
+        if self.process.pending_release_install_check {
+            self.process.pending_release_install_check = false;
+            let completion = self.process.x_regs[0];
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            let tuple_is_complete = with_selected_resident_term(terms, completion, |value| {
+                value
+                    .tuple_arity()
+                    .map(|arity| arity == Some(3))
+                    .map_err(|_| ())
+            })
+            .ok()?;
+            if tuple_is_complete {
+                let mut marker = self.process.nil_word;
+                let mut decision = self.process.nil_word;
+                let mut original = self.process.nil_word;
+                if terms
+                    .project_tuple_element_into(completion, 0, &mut marker)
+                    .ok()?
+                    && terms
+                        .project_tuple_element_into(completion, 1, &mut decision)
+                        .ok()?
+                    && terms
+                        .project_tuple_element_into(completion, 2, &mut original)
+                        .ok()?
+                {
+                    let marker_matches = with_selected_resident_term(terms, marker, |value| {
+                        value
+                            .atom_name_is(RELEASE_INSTALL_CHECK_MARKER)
+                            .map_err(|_| ())
+                    })
+                    .ok()?;
+                    let mismatch = with_selected_resident_term(terms, decision, |value| {
+                        let decision = value.as_atom().map_err(|_| ())?.ok_or(())?;
+                        Ok(decision.as_str() == RELEASE_INSTALL_MISMATCH)
+                    })
+                    .ok()?;
+                    if marker_matches {
+                        if !mismatch {
+                            self.process
+                                .write_process_word(Register::X(0), original)
+                                .ok()?;
+                            return None;
+                        }
+                        return Some(
+                            self.process
+                                .prepare_selected_release_install_mismatch(site, is_tail, owner)
+                                .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                        );
+                    }
+                }
+            }
+        }
+
+        let vsn = {
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            decode_selected_term_string(terms, self.process.x_regs[0]).ok()?
+        };
         let ctx = self.proc_ctx.as_deref()?;
         let path_arc = ctx.code_path.clone();
         let root = {
