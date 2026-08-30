@@ -5183,8 +5183,15 @@ impl Scheduler {
         let Some(route) = self.io.apply_result_routes.remove(&key) else {
             return;
         };
-        drop(result);
-        self.fail_selected_apply_result_route(route);
+        match route {
+            crate::io::ApplyResultRoute::FiberEval { fiber } => {
+                self.deliver_selected_fiber_eval_return(fiber, result);
+            }
+            route => {
+                drop(result);
+                self.fail_selected_apply_result_route(route);
+            }
+        }
     }
 
     /// Deliver a transient applier's outcome to its route sink.
@@ -5276,6 +5283,107 @@ impl Scheduler {
         self.kernel.clear_fiber_wake(&fiber);
         self.kernel
             .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
+    }
+
+    /// Cross the selected Eval postlease gate into one private child admission.
+    ///
+    /// This runs only after the source fiber's running owner, heap scope, and
+    /// complete root inventory have ended. A retry restores the exact canonical
+    /// argument owners to the same fiber Task and keeps every callback behind
+    /// its EvalPending park. A published child receives its route before any
+    /// later scheduler slot can execute it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn start_selected_fiber_eval(
+        &mut self,
+        fiber: DreamPid,
+        request: crate::task::PreparedResidentFiberEval,
+    ) {
+        let pending = self.kernel.with_resident(&fiber, |process| {
+            matches!(process.fiber_park(), Some(FiberPark::EvalPending { .. }))
+        }) == Some(true);
+        if !pending {
+            drop(request);
+            return;
+        }
+        if dreamvm_timer::now_ms() >= request.deadline_ms {
+            drop(request);
+            let pending = self.kernel.with_resident_mut(&fiber, |process| {
+                if !matches!(process.fiber_park(), Some(FiberPark::EvalPending { .. })) {
+                    return false;
+                }
+                process.set_fiber_park(FiberPark::Deliver(FiberDeliver::EvalTimedOut));
+                true
+            }) == Some(true);
+            if pending {
+                self.kernel.clear_fiber_wake(&fiber);
+                self.kernel
+                    .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
+            }
+            return;
+        }
+        if self.io.apply_result_routes.try_reserve(1).is_err() {
+            self.restore_selected_fiber_eval_request(fiber, request);
+            return;
+        }
+
+        match self.spawn_selected_fiber_eval_runner(request) {
+            super::SelectedFiberEvalAdmission::Ready(runner) => {
+                let route = crate::io::ApplyResultRoute::FiberEval {
+                    fiber: fiber.clone(),
+                };
+                let key = self
+                    .apply_result_route_key(&runner)
+                    .expect("a selected Eval runner belongs to this VM");
+                self.register_apply_runner_for_route(&route, &runner);
+                self.io.apply_result_routes.insert(key, route);
+            }
+            super::SelectedFiberEvalAdmission::Retry(request) => {
+                self.restore_selected_fiber_eval_request(fiber, request);
+            }
+            super::SelectedFiberEvalAdmission::Unavailable => {
+                self.fail_selected_fiber_eval(fiber);
+            }
+            super::SelectedFiberEvalAdmission::Fatal => {
+                self.terminate_process_immediately(&fiber, ExitReason::SystemLimit);
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_selected_fiber_eval_request(
+        &mut self,
+        fiber: DreamPid,
+        request: crate::task::PreparedResidentFiberEval,
+    ) {
+        let crate::task::PreparedResidentFiberEval {
+            module,
+            function,
+            deadline_ms,
+            arguments,
+        } = request;
+        let pending = crate::task::PendingResidentFiberEval::from_parts(
+            module,
+            function,
+            deadline_ms,
+            Vec::new(),
+            None,
+            arguments,
+        );
+        let installed = self.kernel.with_beam_task_mut(&fiber, |task| {
+            assert!(
+                task.pending_resident_materialization
+                    .replace(crate::task::PendingResidentMaterialization::FiberEval(pending))
+                    .is_none(),
+                "one selected Eval retains one postlease retry"
+            );
+        });
+        if installed.is_none() {
+            return;
+        }
+        self.kernel.with_resident_mut(&fiber, |process| {
+            process.status = ProcessStatus::Runnable;
+        });
+        self.kernel.queue_wakeup(fiber);
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -5424,9 +5532,73 @@ impl Scheduler {
         let Some(route) = self.io.apply_result_routes.remove(&key) else {
             return false;
         };
-        drop((class, reason, stacktrace, caught_reason));
-        self.fail_selected_apply_result_route(route);
+        match route {
+            crate::io::ApplyResultRoute::FiberEval { fiber } => {
+                drop(caught_reason);
+                self.deliver_selected_fiber_eval_raise(fiber, class, reason, stacktrace);
+            }
+            route => {
+                drop((class, reason, stacktrace, caught_reason));
+                self.fail_selected_apply_result_route(route);
+            }
+        }
         true
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn deliver_selected_fiber_eval_return(&mut self, fiber: DreamPid, result: OwnedTerm) {
+        let now = dreamvm_timer::now_ms();
+        let delivered = self.kernel.with_resident_mut(&fiber, |process| {
+            let Some(FiberPark::EvalPending { deadline_ms, .. }) = process.fiber_park() else {
+                return false;
+            };
+            let outcome = if now >= *deadline_ms {
+                drop(result);
+                FiberDeliver::EvalTimedOut
+            } else {
+                FiberDeliver::EvalReturn(result)
+            };
+            process.set_fiber_park(FiberPark::Deliver(outcome));
+            true
+        }) == Some(true);
+        if delivered {
+            self.kernel.clear_fiber_wake(&fiber);
+            self.kernel
+                .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn deliver_selected_fiber_eval_raise(
+        &mut self,
+        fiber: DreamPid,
+        class: ExceptionClass,
+        reason: OwnedTerm,
+        stacktrace: OwnedTerm,
+    ) {
+        let now = dreamvm_timer::now_ms();
+        let delivered = self.kernel.with_resident_mut(&fiber, |process| {
+            let Some(FiberPark::EvalPending { deadline_ms, .. }) = process.fiber_park() else {
+                return false;
+            };
+            let outcome = if now >= *deadline_ms {
+                drop((reason, stacktrace));
+                FiberDeliver::EvalTimedOut
+            } else {
+                FiberDeliver::EvalRaised {
+                    class,
+                    reason,
+                    stacktrace,
+                }
+            };
+            process.set_fiber_park(FiberPark::Deliver(outcome));
+            true
+        }) == Some(true);
+        if delivered {
+            self.kernel.clear_fiber_wake(&fiber);
+            self.kernel
+                .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
+        }
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -8897,15 +9069,24 @@ impl Scheduler {
                 FiberDeliver::TimerArmed(timer_ref) => Resume::TimerArmed(timer_ref),
                 FiberDeliver::TimerAccess(remaining) => Resume::TimerAccess(remaining),
                 FiberDeliver::NodeSnapshot(nodes) => Resume::NodeSnapshot(nodes),
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 FiberDeliver::EvalReturn(term) => Resume::EvalReturn(term.into_term()),
+                #[cfg(feature = "term-heap-kernel-migration")]
+                FiberDeliver::EvalReturn(term) => Resume::EvalReturn(term),
                 FiberDeliver::EvalRaised {
                     class,
                     reason,
                     stacktrace,
                 } => Resume::EvalRaised {
                     class,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     reason: reason.into_term(),
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    reason,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     stacktrace: stacktrace.into_term(),
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    stacktrace,
                 },
                 FiberDeliver::EvalTimedOut => Resume::EvalTimedOut,
                 FiberDeliver::SelfPid(pid) => Resume::SelfPid(pid),
@@ -9165,6 +9346,57 @@ impl Scheduler {
                 args,
                 deadline_ms,
             } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let deadline_ms = now.saturating_add(deadline_ms);
+                    let pending = match crate::task::PendingResidentFiberEval::new(
+                        module,
+                        function,
+                        deadline_ms,
+                        args,
+                    ) {
+                        Ok(pending) => pending,
+                        Err(args) => {
+                            drop(args);
+                            self.kernel.with_resident_mut(pid, |process| {
+                                process.set_fiber_park(FiberPark::Deliver(
+                                    FiberDeliver::EvalUnavailable,
+                                ));
+                            });
+                            return true;
+                        }
+                    };
+                    let installed = self.kernel.with_beam_task_mut(pid, |task| {
+                        assert!(
+                            task.pending_resident_materialization.is_none(),
+                            "one parked fiber retains at most one Eval transaction"
+                        );
+                        task.pending_resident_materialization = Some(
+                            crate::task::PendingResidentMaterialization::FiberEval(pending),
+                        );
+                    });
+                    if installed.is_none() {
+                        self.kernel.with_resident_mut(pid, |process| {
+                            process.set_fiber_park(FiberPark::Deliver(
+                                FiberDeliver::EvalUnavailable,
+                            ));
+                        });
+                        return true;
+                    }
+                    let _ = self.kernel.arm_fiber_wake(pid, deadline_ms);
+                    self.schedule_timer_wake(deadline_ms.saturating_sub(now));
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.set_fiber_park(FiberPark::EvalPending {
+                            runner: None,
+                            deadline_ms,
+                        });
+                        process.status = ProcessStatus::Runnable;
+                    });
+                    self.kernel.queue_wakeup(dream_pid);
+                    return false;
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
                 let deadline_ms = now.saturating_add(deadline_ms);
                 let _ = self.kernel.arm_fiber_wake(pid, deadline_ms);
                 self.schedule_timer_wake(deadline_ms.saturating_sub(now));
@@ -9197,6 +9429,7 @@ impl Scheduler {
                             });
                         }
                     });
+                }
                 }
             }
             Desire::Send { dest, msg } => {
@@ -11510,7 +11743,6 @@ mod selected_apply_route_fail_close_tests {
                     OwnedTerm::portable_nil(),
                     OwnedTerm::portable_nil(),
                     OwnedTerm::portable_nil(),
-                    Box::new([]),
                 ));
             } else {
                 scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
@@ -11526,13 +11758,12 @@ mod selected_apply_route_fail_close_tests {
                 OwnedTerm::portable_nil(),
                 OwnedTerm::portable_nil(),
                 OwnedTerm::portable_nil(),
-                Box::new([]),
             ));
         }
     }
 
     #[test]
-    fn selected_fiber_eval_clears_wake_and_publishes_unavailable_once() {
+    fn selected_fiber_eval_clears_wake_and_delivers_owned_return_once() {
         let mut scheduler = scheduler();
         let fiber = scheduler.test_admit_resident(SpawnOpts::default());
         let transient = scheduler.test_admit_resident(SpawnOpts::default());
@@ -11564,9 +11795,57 @@ mod selected_apply_route_fail_close_tests {
             .test_with_resident(&fiber, |process| {
                 assert!(matches!(
                     process.fiber_park(),
-                    Some(FiberPark::Deliver(FiberDeliver::EvalUnavailable))
+                    Some(FiberPark::Deliver(FiberDeliver::EvalReturn(_)))
                 ));
                 assert!(process.fiber_wake_timer().is_none());
+            })
+            .expect("the selected fiber remains resident");
+    }
+
+    #[test]
+    fn selected_fiber_eval_delivers_owned_exception_once() {
+        let mut scheduler = scheduler();
+        let fiber = scheduler.test_admit_resident(SpawnOpts::default());
+        let transient = scheduler.test_admit_resident(SpawnOpts::default());
+        scheduler
+            .test_with_resident_mut_preserving_membership(&fiber, |process| {
+                process.set_fiber_park(FiberPark::EvalPending {
+                    runner: Some(transient.clone()),
+                    deadline_ms: u64::MAX,
+                });
+            })
+            .expect("the selected fiber remains resident");
+        register_route(
+            &mut scheduler,
+            &transient,
+            crate::io::ApplyResultRoute::FiberEval {
+                fiber: fiber.clone(),
+            },
+        );
+
+        assert!(scheduler.route_transient_apply_exception(
+            &transient,
+            ExceptionClass::Error,
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("byebye")),
+            OwnedTerm::portable_nil(),
+            OwnedTerm::portable_nil(),
+        ));
+        assert!(!scheduler.route_transient_apply_exception(
+            &transient,
+            ExceptionClass::Error,
+            OwnedTerm::portable_nil(),
+            OwnedTerm::portable_nil(),
+            OwnedTerm::portable_nil(),
+        ));
+        scheduler
+            .test_with_resident(&fiber, |process| {
+                assert!(matches!(
+                    process.fiber_park(),
+                    Some(FiberPark::Deliver(FiberDeliver::EvalRaised {
+                        class: ExceptionClass::Error,
+                        ..
+                    }))
+                ));
             })
             .expect("the selected fiber remains resident");
     }

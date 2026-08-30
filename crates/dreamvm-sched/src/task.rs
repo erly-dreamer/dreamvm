@@ -47,12 +47,124 @@ pub(crate) enum PendingResidentMaterialization {
     StatelessBif(ResidentStatelessBifRequest),
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(SelectedCallTraceEmissionRequest),
+    FiberEval(PendingResidentFiberEval),
     FiberTimerArm(PendingResidentFiberTimerArm),
     FiberGenCall(PendingResidentFiberGenCall),
     FiberMultiCall(PendingResidentFiberMultiCall),
     Send(PendingResidentSend),
     ReceiveRemoval(PendingResidentReceiveRemoval),
     ExceptionFrom(PendingResidentExceptionFromSequence),
+}
+
+/// One bounded selected native-fiber Eval argument transaction.
+///
+/// Recipes remain destination-neutral until the running fiber's complete root
+/// inventory admits one process-heap build. Completed arguments are canonical
+/// owners in caller order. The scheduler moves them into a private child only
+/// after the fiber RunLease and every owner borrow have ended.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentFiberEval {
+    module: Option<erly_symbols::Atom>,
+    function: Option<erly_symbols::Atom>,
+    deadline_ms: u64,
+    remaining: Option<Vec<dreamvm_nif::SelectedEncodeRecipe>>,
+    current: Option<PendingNativeResidentSendSource>,
+    arguments: Option<Vec<dreamvm_term::OwnedTerm>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentFiberEval {
+    pub(crate) fn new(
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        deadline_ms: u64,
+        mut recipes: Vec<dreamvm_nif::SelectedEncodeRecipe>,
+    ) -> Result<Self, Vec<dreamvm_nif::SelectedEncodeRecipe>> {
+        let argument_count = recipes.len();
+        let mut arguments = Vec::new();
+        if arguments.try_reserve_exact(argument_count).is_err()
+            || arguments.capacity() != argument_count
+        {
+            return Err(recipes);
+        }
+        recipes.reverse();
+        Ok(Self {
+            module: Some(module),
+            function: Some(function),
+            deadline_ms,
+            remaining: Some(recipes),
+            current: None,
+            arguments: Some(arguments),
+        })
+    }
+
+    pub(crate) fn from_parts(
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        deadline_ms: u64,
+        remaining: Vec<dreamvm_nif::SelectedEncodeRecipe>,
+        current: Option<PendingNativeResidentSendSource>,
+        arguments: Vec<dreamvm_term::OwnedTerm>,
+    ) -> Self {
+        Self {
+            module: Some(module),
+            function: Some(function),
+            deadline_ms,
+            remaining: Some(remaining),
+            current,
+            arguments: Some(arguments),
+        }
+    }
+
+    pub(crate) fn into_parts(
+        mut self,
+    ) -> (
+        erly_symbols::Atom,
+        erly_symbols::Atom,
+        u64,
+        Vec<dreamvm_nif::SelectedEncodeRecipe>,
+        Option<PendingNativeResidentSendSource>,
+        Vec<dreamvm_term::OwnedTerm>,
+    ) {
+        (
+            self.module
+                .take()
+                .expect("a pending Eval retains its exact module"),
+            self.function
+                .take()
+                .expect("a pending Eval retains its exact function"),
+            self.deadline_ms,
+            self.remaining
+                .take()
+                .expect("a pending Eval retains its remaining recipes"),
+            self.current.take(),
+            self.arguments
+                .take()
+                .expect("a pending Eval retains its built arguments"),
+        )
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingResidentFiberEval {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.remaining.take());
+            drop(self.current.take());
+            drop(self.arguments.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+/// Rootless postlease handoff for one fully encoded Eval request.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PreparedResidentFiberEval {
+    pub(crate) module: erly_symbols::Atom,
+    pub(crate) function: erly_symbols::Atom,
+    pub(crate) deadline_ms: u64,
+    pub(crate) arguments: Vec<dreamvm_term::OwnedTerm>,
 }
 
 /// One bounded selected fiber timer arm transaction.

@@ -216,3 +216,118 @@ fn real_otp_fixture_pins_return_raise_timeout_and_owner_exit() {
         assert!(oracle.contains(test), "missing real Eval oracle: {test}");
     }
 }
+
+#[test]
+fn selected_eval_build_is_bounded_and_crosses_only_owned_postlease_state() {
+    let root = workspace_root();
+    let task = read(root.join("crates/dreamvm-sched/src/task.rs"));
+    let pending = rust_item(&task, "pub(crate) struct PendingResidentFiberEval");
+    for required in [
+        "remaining: Option<Vec<dreamvm_nif::SelectedEncodeRecipe>>",
+        "current: Option<PendingNativeResidentSendSource>",
+        "arguments: Option<Vec<dreamvm_term::OwnedTerm>>",
+    ] {
+        assert!(
+            pending.contains(required),
+            "Eval holder lost source: {required}"
+        );
+    }
+    for forbidden in [
+        "ExecutionWord",
+        "ProcessTermScope",
+        "Rootset",
+        "OffHeapTerm",
+    ] {
+        assert!(
+            !pending.contains(forbidden),
+            "Eval holder gained resident authority: {forbidden}"
+        );
+    }
+
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let prepare = rust_item(
+        &kernel,
+        "pub(crate) fn prepare_running_selected_fiber_eval(",
+    );
+    assert_eq!(
+        prepare.matches("build_running_native_send_source(").count(),
+        1
+    );
+    assert!(prepare.contains("remaining.pop()"));
+    assert!(prepare.contains("PreparedResidentFiberEval"));
+
+    let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+    let postlease = source_between(
+        &run_loop,
+        "let active_completion = driven",
+        "self.drain_spawn_intents();",
+    );
+    assert!(postlease.contains("PostBeamSlotEffect::FiberEvalStart"));
+    assert!(postlease.contains("self.start_selected_fiber_eval(fiber, request)"));
+}
+
+#[test]
+fn selected_eval_child_import_uses_fresh_zero_root_authority() {
+    let root = workspace_root();
+    let process = read(root.join("crates/dreamvm-process/src/table.rs"));
+    let authority = rust_item(&process, "pub struct SelectedFiberEvalFreshRootAuthority");
+    assert!(!authority.contains("ExecutionWord"));
+    let terminal = rust_item(&process, "pub fn with_selected_fiber_eval_term_scope");
+    for required in [
+        "process.status != ProcessStatus::Created",
+        "process.execution_root_counts().total() != 0",
+        "SelectedFiberEvalFreshRootAuthority",
+    ] {
+        assert!(
+            terminal.contains(required),
+            "fresh child lost law: {required}"
+        );
+    }
+
+    let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+    let spawn = rust_item(&run_loop, "fn spawn_selected_fiber_eval_runner(");
+    for required in [
+        "with_selected_fiber_eval_term_scope",
+        "with_selected_fiber_eval_argument_slots",
+        "prepare_guarded_owned_term_import_batch_install",
+        "reserved.publish(&mut self.kernel)",
+    ] {
+        assert!(
+            spawn.contains(required),
+            "child admission lost step: {required}"
+        );
+    }
+    assert!(
+        spawn.find("install_import_batch()").unwrap()
+            < spawn.find("reserved.publish(&mut self.kernel)").unwrap()
+    );
+}
+
+#[test]
+fn selected_eval_route_is_owned_deadline_gated_and_once_only() {
+    let root = workspace_root();
+    let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+    let result = rust_item(
+        &drain,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    pub(super) fn route_transient_apply_result(",
+    );
+    assert!(result.contains("self.io.apply_result_routes.remove(&key)"));
+    assert!(result.contains("deliver_selected_fiber_eval_return(fiber, result)"));
+    let returned = rust_item(&drain, "fn deliver_selected_fiber_eval_return(");
+    assert!(returned.contains("now >= *deadline_ms"));
+    assert!(returned.contains("FiberDeliver::EvalReturn(result)"));
+    assert!(returned.find("set_fiber_park").unwrap() < returned.find("clear_fiber_wake").unwrap());
+
+    let raised = rust_item(&drain, "fn deliver_selected_fiber_eval_raise(");
+    for required in [
+        "FiberDeliver::EvalRaised",
+        "reason",
+        "stacktrace",
+        "now >= *deadline_ms",
+    ] {
+        assert!(
+            raised.contains(required),
+            "raised route lost step: {required}"
+        );
+    }
+}

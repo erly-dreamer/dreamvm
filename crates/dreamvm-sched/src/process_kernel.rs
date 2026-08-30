@@ -256,6 +256,17 @@ enum RunningNativeEncodeBuild {
     Fatal,
 }
 
+/// One bounded selected fiber Eval argument-build pass.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningResidentFiberEvalSettlement {
+    /// Every argument is a canonical owner and may cross the postlease gate.
+    Ready(crate::task::PreparedResidentFiberEval),
+    /// No child or route became visible and the exact sources must retry.
+    Retry(crate::task::PendingResidentFiberEval),
+    /// Source construction failed and every formed owner was contained.
+    Fatal,
+}
+
 /// One bounded selected fiber timer-arm pass.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RunningResidentFiberTimerSettlement {
@@ -10166,6 +10177,89 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         match attempt {
             Ok(attempt) => attempt,
             Err(_) => RunningNativeEncodeBuild::retry(&mut owned, &mut plan),
+        }
+    }
+
+    /// Build at most one selected native-fiber Eval argument.
+    ///
+    /// The live fiber remains the sole process-heap owner for recipe builds.
+    /// A completed pass exports canonical owners only. The private Eval child
+    /// is admitted later, after this running scope and its RunLease have ended.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_running_selected_fiber_eval(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        pending: crate::task::PendingResidentFiberEval,
+    ) -> RunningResidentFiberEvalSettlement {
+        use crate::task::{
+            PendingNativeResidentSendSource, PendingResidentFiberEval, PreparedResidentFiberEval,
+        };
+
+        let (module, function, deadline_ms, mut remaining, current, mut arguments) =
+            pending.into_parts();
+        let current =
+            current.or_else(|| remaining.pop().map(PendingNativeResidentSendSource::Encode));
+        let Some(current) = current else {
+            return RunningResidentFiberEvalSettlement::Ready(PreparedResidentFiberEval {
+                module,
+                function,
+                deadline_ms,
+                arguments,
+            });
+        };
+
+        match self.build_running_native_send_source(task, heap_scope, current) {
+            RunningNativeEncodeBuild::Ready {
+                source,
+                retirement_incident: false,
+            } => {
+                debug_assert!(arguments.len() < arguments.capacity());
+                arguments.push(source);
+                if remaining.is_empty() {
+                    RunningResidentFiberEvalSettlement::Ready(PreparedResidentFiberEval {
+                        module,
+                        function,
+                        deadline_ms,
+                        arguments,
+                    })
+                } else {
+                    RunningResidentFiberEvalSettlement::Retry(PendingResidentFiberEval::from_parts(
+                        module,
+                        function,
+                        deadline_ms,
+                        remaining,
+                        None,
+                        arguments,
+                    ))
+                }
+            }
+            RunningNativeEncodeBuild::Ready {
+                source,
+                retirement_incident: true,
+            } => {
+                if let Some(incident) = retire_selected_send_values((remaining, source, arguments))
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                RunningResidentFiberEvalSettlement::Fatal
+            }
+            RunningNativeEncodeBuild::Retry(current) => {
+                RunningResidentFiberEvalSettlement::Retry(PendingResidentFiberEval::from_parts(
+                    module,
+                    function,
+                    deadline_ms,
+                    remaining,
+                    Some(current),
+                    arguments,
+                ))
+            }
+            RunningNativeEncodeBuild::Fatal => {
+                if let Some(incident) = retire_selected_send_values((remaining, arguments)) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                RunningResidentFiberEvalSettlement::Fatal
+            }
         }
     }
 

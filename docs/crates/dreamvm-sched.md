@@ -1639,6 +1639,18 @@ uses the ordinary trap slot and parks through explicit desires such as sleep,
 receive-any, and receive-by-ref. Fiber traps are event-driven rather than
 polled every slot. Mailbox arrival or timer expiry republishes the candidate.
 
+Selected Fiber Eval keeps each argument as a destination-owned encode recipe
+until the running fiber's complete root inventory admits one bounded build.
+Only one argument advances per service pass. Once every argument is a canonical
+owner, a scheduler-private postlease effect waits for the source RunLease,
+process heap, and root borrows to end. It then resolves the exact activated
+module generation, reserves a private child, imports all argument owners into
+the child's X prefix under its proven-empty process inventory, and publishes
+the child only after the import commits. The result route is one-shot and
+returns owned value, reason, and stacktrace roles without a resident-word or
+legacy term bridge. Deadline expiry wins before child publication or result
+delivery, removes the route, and kills a published runner without replay.
+
 `FiberFuture` has one audited `unsafe impl Send`, justified by the invariant
 that every poll and drop occurs on its final scheduler thread. Runtime assembly
 may move the complete unclaimed `Scheduler` before its first run, but the first

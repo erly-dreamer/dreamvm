@@ -768,6 +768,14 @@ fiber and Rust-host holders consume the same rootless identity terminal and
 park at a rooted front. Holder activation nominates admitted producer work
 instead of posting a retry loop.
 
+A still-private selected Fiber Eval child has a narrower construction proof.
+`SelectedFiberEvalFreshRootAuthority` is minted only while the reserved process
+is `Created` and its complete process root census is empty. Its HRTB terminal
+keeps the process heap scope and empty-root proof inside the guarded batch
+import that fills the unpublished X prefix. No execution word, heap borrow, or
+generic root accessor crosses back to the scheduler. After publication, the
+ordinary process and Task inventories own the imported arguments.
+
 An introspection request is also an exact stable-ingress cutoff. The owner
 commits the ordered prefix through that request and drops the guarded drain, so
 its untouched suffix returns to the producer front and cannot change mailbox,

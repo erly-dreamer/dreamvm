@@ -10111,6 +10111,30 @@ impl RuntimePidPublication {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct RuntimeAdmissionMismatch;
 
+/// Proof that one still-private Fiber Eval child has no process-owned roots.
+///
+/// The token is minted only while the reserved process remains `Created` and
+/// its complete process root census is empty. It admits that exact empty
+/// inventory during the one argument-import transaction and exposes no word
+/// or heap authority of its own.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedFiberEvalFreshRootAuthority {
+    _private: (),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedFiberEvalFreshRootAuthority {
+    /// Admit the proven-empty process inventory for one guarded import.
+    #[doc(hidden)]
+    pub fn admit<'scan>(
+        &self,
+        _admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'scan>,
+    ) -> dreamvm_gc::Rootset<'scan> {
+        dreamvm_gc::Rootset::with_capacity(0)
+    }
+}
+
 /// A fresh parentless process whose fallible publication work is complete.
 ///
 /// This move-only token is the process-table half of direct BEAM admission. It
@@ -10158,6 +10182,30 @@ impl ReservedProcess {
         run: impl for<'scope> FnOnce(dreamvm_gc::ProcessTermScope<'scope>) -> R,
     ) -> R {
         self.process.heap.with_term_scope(run)
+    }
+
+    /// Run the selected Fiber Eval child import under an exact empty inventory.
+    ///
+    /// This purpose terminal refuses any process whose resident status or root
+    /// census changed before argument installation. The higher-ranked callback
+    /// keeps the heap scope and empty-root proof inside private admission.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_selected_fiber_eval_term_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(
+            dreamvm_gc::ProcessTermScope<'scope>,
+            SelectedFiberEvalFreshRootAuthority,
+        ) -> R,
+    ) -> Result<R, RuntimeAdmissionMismatch> {
+        let process = stored_process(&self.process);
+        if process.status != ProcessStatus::Created || process.execution_root_counts().total() != 0
+        {
+            return Err(RuntimeAdmissionMismatch);
+        }
+        Ok(self.process.heap.with_term_scope(|scope| {
+            run(scope, SelectedFiberEvalFreshRootAuthority { _private: () })
+        }))
     }
 
     /// Configure an exact native child before its first shared publication.

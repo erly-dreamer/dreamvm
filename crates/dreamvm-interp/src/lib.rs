@@ -21511,6 +21511,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
+    /// Lend the exact fresh entry X prefix to one selected Fiber Eval import.
+    ///
+    /// The callback cannot retain a resident word. All capacity is established
+    /// before the prefix is exposed, so a successful guarded import can fill
+    /// the still-private child without a later allocation or word escape.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_selected_fiber_eval_argument_slots<R>(
+        &mut self,
+        argument_count: usize,
+        install: impl FnOnce(&mut [ProcessWord]) -> R,
+    ) -> Option<R> {
+        if argument_count != 0 && !self.ensure_x(argument_count - 1) {
+            return None;
+        }
+        Some(install(&mut self.x_regs[..argument_count]))
+    }
+
     /// Record a pending exception on this process.
     ///
     /// Called by `#[bif]`-generated pool wrappers when the BIF returns

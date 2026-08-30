@@ -123,10 +123,19 @@ impl Drop for ProcessCapacityReleaseWakeGuard {
 enum PendingResidentMaterializationAttempt {
     Installed,
     NativeFiber(crate::task::PendingNativeFiberSendSuccess),
+    FiberEval(crate::task::PreparedResidentFiberEval),
     FiberDeliver(dreamvm_process::FiberDeliver),
     ExceptionFrom(crate::task::CompletedResidentExceptionFromSequence),
     Retry(PendingResidentMaterialization),
     Fatal(InterpError),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedFiberEvalAdmission {
+    Ready(DreamPid),
+    Retry(crate::task::PreparedResidentFiberEval),
+    Unavailable,
+    Fatal,
 }
 
 fn direct_placement_reservation_error(
@@ -652,6 +661,11 @@ pub(crate) enum PostBeamSlotEffect {
         pid: DreamPid,
         module: AtomIndex,
     },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    FiberEvalStart {
+        fiber: DreamPid,
+        request: crate::task::PreparedResidentFiberEval,
+    },
 }
 
 /// Heap-independent active-BEAM result retained until owner-exit commits.
@@ -801,6 +815,9 @@ impl BeamSlotDriver<'_> {
             }
             PostBeamSlotEffect::Autoload { .. } => {
                 unreachable!("an owner-exit completion cannot retain an autoload request")
+            }
+            PostBeamSlotEffect::FiberEvalStart { .. } => {
+                unreachable!("an owner-exit completion cannot retain a Fiber Eval start")
             }
         }
         if let Some(reason) = self.io.pending_node_termination.take() {
@@ -2158,6 +2175,161 @@ impl Scheduler {
         })
     }
 
+    /// Admit one private selected Fiber Eval child from canonical argument
+    /// owners, then publish it only after every fallible import step completes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn spawn_selected_fiber_eval_runner(
+        &mut self,
+        request: crate::task::PreparedResidentFiberEval,
+    ) -> SelectedFiberEvalAdmission {
+        use dreamvm_gc::ProcessRegionOwnedTermImportBatchInstallPreparationFailure as ImportFailure;
+
+        let crate::task::PreparedResidentFiberEval {
+            module,
+            function,
+            deadline_ms,
+            arguments,
+        } = request;
+        let argument_count = arguments.len();
+        let Ok(arity) = u32::try_from(argument_count) else {
+            drop(arguments);
+            return SelectedFiberEvalAdmission::Unavailable;
+        };
+        let module_idx = AtomIndex::pack(module.clone(), 0, 0);
+        let function_idx = AtomIndex::pack(function.clone(), 0, 0);
+        let activated = if let Some((module, _entry_ip)) =
+            self.env.native_entry(module_idx.atom(), function_idx.atom(), arity)
+        {
+            module
+        } else {
+            let Some(module) = self.acquire_current_dispatch_module(&module_idx) else {
+                drop(arguments);
+                return SelectedFiberEvalAdmission::Unavailable;
+            };
+            if module
+                .module()
+                .resolve_function(function_idx.atom(), arity)
+                .is_none()
+            {
+                drop(arguments);
+                return SelectedFiberEvalAdmission::Unavailable;
+            }
+            module
+        };
+        if !activated.belongs_to_vm(self.kernel.state().identity_domain()) {
+            drop(arguments);
+            return SelectedFiberEvalAdmission::Fatal;
+        }
+        let Some(entry_ip) = activated
+            .module()
+            .resolve_function(function_idx.atom(), arity)
+        else {
+            drop(arguments);
+            return SelectedFiberEvalAdmission::Unavailable;
+        };
+
+        let identity_domain = self.kernel.state().identity_domain().clone();
+        let admission_home = self.kernel.state().cross_sched_home();
+        let mut process = match self.kernel.reserve_direct_process(SpawnOpts::default()) {
+            Ok(process) => process,
+            Err(_) => {
+                return SelectedFiberEvalAdmission::Retry(
+                    crate::task::PreparedResidentFiberEval {
+                        module,
+                        function,
+                        deadline_ms,
+                        arguments,
+                    },
+                );
+            }
+        };
+        let pid = process.pid().clone();
+        let placement = if let Some(home) = admission_home
+            && crate::scheduler_set::home_index(
+                &pid,
+                &identity_domain,
+                self.scheduler_count() as usize,
+            ) != Some(home)
+        {
+            match self.env.migration_override.prepare_fresh_set(&pid, home) {
+                Ok(placement) => Some(placement),
+                Err(_) => {
+                    return SelectedFiberEvalAdmission::Retry(
+                        crate::task::PreparedResidentFiberEval {
+                            module,
+                            function,
+                            deadline_ms,
+                            arguments,
+                        },
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut interp = process.with_initial_term_scope(|scope| {
+            ProcessImpl::<LatencyPolicy>::new_in_term_scope(pid.clone(), scope)
+        });
+        let mut arguments = Some(arguments);
+        if argument_count != 0 {
+            let atom_table = self.kernel.state().arc_atom_table();
+            let lease = self.kernel.state().term_domain_lease();
+            let prepared = process.with_selected_fiber_eval_term_scope(|mut scope, roots| {
+                interp
+                    .with_selected_fiber_eval_argument_slots(argument_count, |outputs| {
+                        scope.prepare_guarded_owned_term_import_batch_install(
+                            lease,
+                            &mut arguments,
+                            |atom| atom_table.intern(atom.as_str()),
+                            outputs,
+                            |admission| {
+                                Ok::<_, core::convert::Infallible>(roots.admit(admission))
+                            },
+                        )
+                    })
+                    .expect("a validated BEAM arity fits the resident X bank")
+            });
+            let installer = match prepared {
+                Ok(Ok(installer)) => installer,
+                Ok(Err(ImportFailure::Inventory(_)
+                | ImportFailure::RootScratchAllocationFailure)) => {
+                    return SelectedFiberEvalAdmission::Retry(
+                        crate::task::PreparedResidentFiberEval {
+                            module,
+                            function,
+                            deadline_ms,
+                            arguments: arguments
+                                .take()
+                                .expect("a retryable child import retains every argument"),
+                        },
+                    );
+                }
+                Ok(Err(
+                    ImportFailure::TermDomain(_)
+                    | ImportFailure::OwnedTerm(_)
+                    | ImportFailure::OutputArity { .. },
+                ))
+                | Err(_) => return SelectedFiberEvalAdmission::Fatal,
+            };
+            match installer.install_import_batch() {
+                Ok(commit) if !commit.retirement_incident => {}
+                Ok(_) | Err(_) => return SelectedFiberEvalAdmission::Fatal,
+            }
+        }
+        debug_assert!(arguments.as_ref().is_none_or(Vec::is_empty));
+        interp.ip = entry_ip;
+        let reserved = ReservedBeamProcess {
+            process,
+            placement,
+            task: Task::new(pid.clone(), interp, activated),
+        };
+        match reserved.publish(&mut self.kernel) {
+            Ok(pid) => SelectedFiberEvalAdmission::Ready(pid),
+            Err(_) => SelectedFiberEvalAdmission::Fatal,
+        }
+    }
+
     /// Drive one process for one slot.
     ///
     /// Emit the `{trace, Pid, exit, Reason}` event (if `Pid` is traced) with
@@ -3374,6 +3546,29 @@ impl Scheduler {
                                 }
                             }
                         }
+                        PendingResidentMaterialization::FiberEval(pending) => {
+                            match active_kernel.prepare_running_selected_fiber_eval(
+                                task,
+                                &mut heap_scope,
+                                pending,
+                            ) {
+                                crate::process_kernel::RunningResidentFiberEvalSettlement::Ready(
+                                    request,
+                                ) => PendingResidentMaterializationAttempt::FiberEval(request),
+                                crate::process_kernel::RunningResidentFiberEvalSettlement::Retry(
+                                    pending,
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::FiberEval(pending),
+                                ),
+                                crate::process_kernel::RunningResidentFiberEvalSettlement::Fatal => {
+                                    PendingResidentMaterializationAttempt::Fatal(
+                                        InterpError::SelectedSendFailed(
+                                            dreamvm_interp::SelectedSendFailure::Detach,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
                         PendingResidentMaterialization::FiberTimerArm(pending) => {
                             match active_kernel.prepare_running_selected_fiber_timer(
                                 task,
@@ -3555,6 +3750,23 @@ impl Scheduler {
                     }
                     match attempt {
                         PendingResidentMaterializationAttempt::Installed => continue,
+                        PendingResidentMaterializationAttempt::FiberEval(request) => {
+                            post_effect = PostBeamSlotEffect::FiberEvalStart {
+                                fiber: erl_pid.clone(),
+                                request,
+                            };
+                            active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
+                            selected_native_fiber_wait = true;
+                            break (
+                                Err(InterpError::Yielded {
+                                    resume_ip: task.interp.ip,
+                                }),
+                                std::mem::take(slot.wakeups_scratch),
+                                std::mem::take(slot.signal_wakeups_scratch),
+                                std::mem::take(slot.deleted_modules_scratch),
+                                resume_start.map(|_| operand_materialization_elapsed),
+                            );
+                        }
                         PendingResidentMaterializationAttempt::NativeFiber(outcome) => {
                             match outcome {
                                 crate::task::PendingNativeFiberSendSuccess::EffectDone => {
@@ -7542,6 +7754,10 @@ impl Scheduler {
                             slot_result = RunResult::Yielded(pid);
                         }
                     }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                PostBeamSlotEffect::FiberEvalStart { fiber, request } => {
+                    self.start_selected_fiber_eval(fiber, request);
                 }
             }
             self.drain_spawn_intents();

@@ -455,7 +455,7 @@ pub enum FiberDeliver {
     /// A crash-isolated eval returned normally.
     EvalReturn(
         #[cfg(not(feature = "term-heap-kernel-migration"))] dreamvm_term::OffHeapTerm,
-        #[cfg(feature = "term-heap-kernel-migration")] DetachedTerm,
+        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
     ),
     /// A crash-isolated eval raised with its exception parts preserved.
     EvalRaised {
@@ -468,10 +468,15 @@ pub enum FiberDeliver {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         /// The detached captured stacktrace.
         stacktrace: dreamvm_term::OffHeapTerm,
-        /// One validated, one-backing exception owner awaiting resident
-        /// installation by the scheduler's fiber resume transaction.
+        /// Exact canonical exception class.
         #[cfg(feature = "term-heap-kernel-migration")]
-        exception: dreamvm_error::OwnedException,
+        class: dreamvm_error::Class,
+        /// Exact canonical exception reason.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        reason: OwnedTerm,
+        /// Exact canonical stacktrace.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        stacktrace: OwnedTerm,
     },
     /// The eval deadline elapsed and its runner was cancelled.
     EvalTimedOut,
@@ -513,7 +518,7 @@ impl FiberDeliver {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &dreamvm_term::OffHeapTerm = value;
                 #[cfg(feature = "term-heap-kernel-migration")]
-                let _: &DetachedTerm = value;
+                let _: &OwnedTerm = value;
             }
             Self::EvalRaised {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -523,7 +528,11 @@ impl FiberDeliver {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 stacktrace,
                 #[cfg(feature = "term-heap-kernel-migration")]
-                exception,
+                class,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                reason,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                stacktrace,
             } => {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &dreamvm_error::Class = class;
@@ -532,7 +541,11 @@ impl FiberDeliver {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &dreamvm_term::OffHeapTerm = stacktrace;
                 #[cfg(feature = "term-heap-kernel-migration")]
-                let _: &dreamvm_error::OwnedException = exception;
+                let _: &dreamvm_error::Class = class;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &OwnedTerm = reason;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &OwnedTerm = stacktrace;
             }
             Self::SelfPid(pid) => {
                 let _: &Pid = pid;

@@ -435,7 +435,7 @@ pub use table::{
     PreparedResidentSendTraceFailure, PreparedResidentSeqTraceReceiveFailure,
     PreparedResidentSeqTraceSendFailure, PreparedResidentSignalDelivery,
     PreparedResidentSystemTaskReplyFailure, PreparedSelectedChannelMonitorDown,
-    PreparedSelectedOwnerExit, SelectedExitTraceRequest,
+    PreparedSelectedOwnerExit, SelectedExitTraceRequest, SelectedFiberEvalFreshRootAuthority,
     SelectedInboundAliasExitTarget, SelectedOwnerExitDetachRequest, SelectedOwnerExitDetachedTerms,
     SelectedOwnerExitPrepareError, SelectedOwnerExitReasonReplacementFailure,
     SelectedOwnerExitSupplementalRoles, SelectedRustHostAttachmentReason,
