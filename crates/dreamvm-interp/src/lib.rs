@@ -16857,22 +16857,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         for (ordinal, operand) in operands.iter().enumerate() {
             match operand {
                 Operand::Register(Register::X(index)) => {
-                    let index = usize::from(*index);
+                    let register = *index;
+                    let index = usize::from(register);
                     if index < self.x_regs.len() {
                         arguments.push(self.x_regs[index]);
                     } else if index < X_REG_COUNT {
                         arguments.push(self.nil_word);
                     } else {
                         return Err(InterpError::RegisterOutOfBounds {
-                            reg: Register::X(*index),
+                            reg: Register::X(register),
                         });
                     }
                 }
                 Operand::Register(Register::Y(index)) => {
-                    let index = usize::from(*index);
+                    let register = *index;
+                    let index = usize::from(register);
                     if index >= self.y_top {
                         return Err(InterpError::RegisterOutOfBounds {
-                            reg: Register::Y(*index),
+                            reg: Register::Y(register),
                         });
                     }
                     arguments.push(self.y_stack[self.y_top - 1 - index]);
