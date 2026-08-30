@@ -381,6 +381,82 @@ fn selected_net_kernel_host_consumes_owned_calls_and_node_events() {
 }
 
 #[test]
+fn selected_supervisor_consumes_owned_child_exit_signals() {
+    let root = workspace_root();
+    let supervisor = read(root.join("crates/dreamvm-host-runtime/src/gen_supervisor_host.rs"));
+    let host = rust_item(&supervisor, "impl RustProcess for SupervisedSupervisor");
+    assert!(
+        host.contains(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn handle_message("
+        )
+    );
+    assert!(host.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn handle_message_owned("
+    ));
+
+    let selected_callback = rust_item(host, "fn handle_message_owned(");
+    assert!(selected_callback.contains("self.pending.track(msg)"));
+    for forbidden in ["OffHeapTerm", "detach(", "DreamTerm", "dream_to_etf"] {
+        assert!(
+            !selected_callback.contains(forbidden),
+            "selected supervisor callback retained raw authority: {forbidden}"
+        );
+    }
+
+    assert!(supervisor.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\ntype SupervisorMailboxTerm = OwnedTerm;"
+    ));
+    assert_eq!(
+        supervisor
+            .matches("supervisor_mailbox_to_etf(dream_term)")
+            .count(),
+        2,
+        "child-shutdown and main supervisor waits must share the owned terminal"
+    );
+    let conversion = rust_item(&supervisor, "fn supervisor_mailbox_to_etf(");
+    assert!(conversion.contains("owned_to_etf(term)"));
+    assert!(conversion.contains("dream_to_etf(term.as_term())"));
+
+    let terminate = rust_item(&supervisor, "async fn terminate_surviving_children(");
+    assert!(terminate.contains("PendingMessage<SupervisorMailboxTerm>"));
+    assert!(terminate.contains("WaitInput::Mailbox(term.map(PendingMessage::into_inner))"));
+    assert!(terminate.contains("decode_supervisor_event(&etf)"));
+    assert!(terminate.contains("MonitorDown"));
+    assert!(terminate.contains("WaitInput::Mailbox(None) => return mode"));
+
+    let drive = rust_item(&supervisor, "async fn drive(");
+    assert!(drive.contains("PendingMessage<SupervisorMailboxTerm>"));
+    assert!(drive.contains("DriveInput::Mailbox(term.map(PendingMessage::into_inner))"));
+    assert!(drive.contains("DriveInput::Mailbox(None) => return"));
+    assert!(drive.contains("decode_supervisor_event(&etf)"));
+    assert!(drive.contains("apply_event_until_blocked("));
+    assert!(drive.contains("terminate_surviving_children("));
+    assert!(drive.contains("stop_supervisor("));
+
+    let drop = rust_item(&supervisor, "impl Drop for SupervisedSupervisor");
+    assert!(drop.contains("Dropping both senders wakes the drive task"));
+    let seat = rust_item(&supervisor, "pub(crate) fn seat_supervisor_initializing(");
+    assert!(seat.contains("admission.seat_rust_process(supervised, config)"));
+    assert!(seat.contains("drive("));
+
+    let node = read(root.join("crates/dreamvm-host-runtime/src/node.rs"));
+    let install = rust_item(&node, "pub async fn spawn_supervisor(");
+    assert!(install.contains("spec.plan_top_level_with_thread_pool("));
+    assert!(install.contains("run_child_plan(plan)"));
+    assert!(install.contains("finish_ready_claim()"));
+
+    let host_source = read(root.join("crates/dreamvm-rust-process/src/host.rs"));
+    let selected_drive = rust_item(&host_source, "fn drive_selected_with_residents(");
+    assert_eq!(
+        selected_drive
+            .matches("impl_ref.handle_message_owned(message)")
+            .count(),
+        2,
+        "retained and freshly removed messages must use the owned callback"
+    );
+}
+
+#[test]
 fn gen_server_uses_service_surfaces_around_typed_admission() {
     let source = read(workspace_root().join("crates/dreamvm-host-runtime/src/gen_server_host.rs"));
     let prepare = rust_item(&source, "fn prepare_gen_server");

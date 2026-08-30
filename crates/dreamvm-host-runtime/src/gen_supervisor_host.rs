@@ -29,7 +29,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_etf::dream_to_etf;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{
     DreamSubstrateTx, HostExitControl, HostMailbox, HostOp, SubstrateError,
 };
@@ -39,6 +42,8 @@ use dreamvm_sched::{
     ActiveChildReceipt, ChildAdmission, ChildPlan, ChildSeat, ChildSpawnError, ProcessLinkWitness,
     ResidentChildSpawner, ResidentRuntimeReceiver, Scheduler, SpawnChildRequest,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
 use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServerError;
@@ -62,6 +67,12 @@ pub(crate) type DynamicChildLowerer =
     Arc<dyn Fn(Child) -> Result<SupervisedChildSpec, SupervisorOperationError> + Send + Sync>;
 
 const SUPERVISOR_COMMAND_CAPACITY: usize = 32;
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type SupervisorMailboxTerm = dreamvm_term::OffHeapTerm;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+type SupervisorMailboxTerm = OwnedTerm;
 
 pub(crate) struct ReadyProcess {
     pub(crate) pid: DreamPid,
@@ -503,17 +514,18 @@ pub struct SupervisedChildSpec {
 /// Its resident pid is the supervisor's `self_pid`, so the `{'DOWN', ...}`
 /// signals from monitored children (the monitors are established FROM this pid)
 /// land in this process's mailbox; the scheduler drives them through
-/// [`Self::handle_message`], which forwards each to the drive task. On exit
-/// `Drop` closes the inbound channel and the drive loop ends.
+/// the active [`RustProcess`] mailbox callback, which forwards each to the
+/// drive task. On exit `Drop` closes the inbound channel and the drive loop
+/// ends.
 pub struct SupervisedSupervisor {
-    inbound_tx: UnboundedSender<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    inbound_tx: UnboundedSender<PendingMessage<SupervisorMailboxTerm>>,
     pending: PendingMessageTracker,
     _cancel_tx: tokio::sync::watch::Sender<()>,
 }
 
 /// The receiver half of the inbound bridge, handed to the drive task.
 struct SupervisorInbound {
-    rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    rx: UnboundedReceiver<PendingMessage<SupervisorMailboxTerm>>,
     cancel_rx: tokio::sync::watch::Receiver<()>,
 }
 
@@ -544,10 +556,20 @@ impl RustProcess for SupervisedSupervisor {
         Some(self.pending.clone())
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
             .send(self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg)));
+        Vec::new()
+    }
+
+    /// Move one selected mailbox owner into the supervisor task. Every
+    /// channel-close, cancellation, and tree-stop path retires queued owners
+    /// when the receiver drops.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+        let _ = self.inbound_tx.send(self.pending.track(msg));
         Vec::new()
     }
 }
@@ -1270,7 +1292,7 @@ fn exit_atom(name: &'static str) -> DreamTerm {
 /// controlled-exit route provides the same no-orphan boundary explicitly.
 async fn terminate_surviving_children(
     sup: &SupervisorHost<HostMailbox>,
-    inbound_rx: &mut UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    inbound_rx: &mut UnboundedReceiver<PendingMessage<SupervisorMailboxTerm>>,
     nested_exit_rx: &mut UnboundedReceiver<EtfTerm>,
     tx: &mut DreamSubstrateTx,
     _atom_table: &AtomTable,
@@ -1314,7 +1336,7 @@ async fn terminate_surviving_children(
         // kill can interrupt an in-progress graceful nested shutdown.
         loop {
             enum WaitInput {
-                Mailbox(Option<dreamvm_term::OffHeapTerm>),
+                Mailbox(Option<SupervisorMailboxTerm>),
                 NestedExit(EtfTerm),
                 Timeout,
             }
@@ -1359,7 +1381,7 @@ async fn terminate_surviving_children(
                 WaitInput::Mailbox(Some(term)) => term,
                 WaitInput::Mailbox(None) => return mode,
             };
-            let Ok(etf) = dream_to_etf(dream_term.as_term()) else {
+            let Ok(etf) = supervisor_mailbox_to_etf(dream_term) else {
                 continue;
             };
             let Some(SubstrateEvent::MonitorDown { target, .. }) = decode_supervisor_event(&etf)
@@ -1373,6 +1395,22 @@ async fn terminate_surviving_children(
         }
     }
     mode
+}
+
+/// Consume one supervisor mailbox owner into the substrate-neutral event
+/// representation. The default runtime preserves its detached-term bridge;
+/// selected runtime never reconstructs a raw DREAM term.
+fn supervisor_mailbox_to_etf(
+    term: SupervisorMailboxTerm,
+) -> Result<EtfTerm, dreamvm_etf::EtfError> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        dream_to_etf(term.as_term())
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        owned_to_etf(term)
+    }
 }
 
 /// Decode one inbound mailbox term into the [`SubstrateEvent`] the supervisor
@@ -1413,7 +1451,7 @@ fn decode_supervisor_event(etf: &EtfTerm) -> Option<SubstrateEvent> {
 /// core's `handle_event` + the spawn-seam (re)start drain.
 #[allow(clippy::too_many_arguments)]
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    mut inbound_rx: UnboundedReceiver<PendingMessage<SupervisorMailboxTerm>>,
     cancel_rx: tokio::sync::watch::Receiver<()>,
     host_op_tx: RuntimeHostEffects,
     spawn_child_tx: ResidentChildSpawner,
@@ -1521,7 +1559,7 @@ async fn drive(
     > = None;
     loop {
         enum DriveInput {
-            Mailbox(Option<dreamvm_term::OffHeapTerm>),
+            Mailbox(Option<SupervisorMailboxTerm>),
             NestedExit(EtfTerm),
             Command(SupervisorCommand),
             Timeout,
@@ -1653,7 +1691,7 @@ async fn drive(
             DriveInput::Mailbox(Some(term)) => term,
             DriveInput::Mailbox(None) => return,
         };
-        let Ok(etf) = dream_to_etf(dream_term.as_term()) else {
+        let Ok(etf) = supervisor_mailbox_to_etf(dream_term) else {
             continue;
         };
         let Some(event) = decode_supervisor_event(&etf) else {
