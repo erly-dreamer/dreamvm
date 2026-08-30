@@ -1133,6 +1133,18 @@ impl PendingResidentSend {
         }
     }
 
+    pub(crate) fn native_registered(
+        name: erly_symbols::Atom,
+        target: Pid,
+        recipe: dreamvm_nif::SelectedEncodeRecipe,
+    ) -> Self {
+        Self::NativeUnprepared {
+            target: PendingResidentSendTarget::Registered { name, target },
+            source: PendingNativeResidentSendSource::Encode(recipe),
+            completion: PendingNativeFiberSendContinuation::EffectDone,
+        }
+    }
+
     /// Continue one Rust-host send after its exact inventory built all source
     /// roles under the frozen destination preflight.
     pub(crate) fn rust_host_prepared(
@@ -1179,6 +1191,10 @@ impl PendingResidentSendPreflight {
 pub(crate) enum PendingResidentSendTarget {
     Pid(Pid),
     Alias(dreamvm_term::Ref),
+    Registered {
+        name: erly_symbols::Atom,
+        target: Pid,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1192,21 +1208,24 @@ impl From<dreamvm_messaging::runtime::ReplyTarget> for PendingResidentSendTarget
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl From<PendingResidentSendTarget> for dreamvm_messaging::runtime::ReplyTarget {
-    fn from(target: PendingResidentSendTarget) -> Self {
-        match target {
-            PendingResidentSendTarget::Pid(pid) => Self::Pid(pid),
-            PendingResidentSendTarget::Alias(alias) => Self::Alias(alias),
+impl PendingResidentSendTarget {
+    pub(crate) fn into_reply_target(
+        self,
+    ) -> Result<dreamvm_messaging::runtime::ReplyTarget, Self> {
+        match self {
+            Self::Pid(pid) => Ok(dreamvm_messaging::runtime::ReplyTarget::Pid(pid)),
+            Self::Alias(alias) => Ok(dreamvm_messaging::runtime::ReplyTarget::Alias(alias)),
+            registered @ Self::Registered { .. } => Err(registered),
         }
     }
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
-impl PendingResidentSendTarget {
     pub(crate) fn trace_target(&self) -> dreamvm_process::ResidentSendTraceTarget {
         match self {
             Self::Pid(pid) => dreamvm_process::ResidentSendTraceTarget::Pid(pid.clone()),
             Self::Alias(alias) => dreamvm_process::ResidentSendTraceTarget::Alias(alias.clone()),
+            Self::Registered { name, .. } => {
+                dreamvm_process::ResidentSendTraceTarget::Registered(name.clone())
+            }
         }
     }
 }

@@ -633,6 +633,26 @@ fn prepare_selected_send_destination_in(
                 }
             }
         }
+        PendingResidentSendTarget::Registered {
+            name: _,
+            target: pid,
+        } => {
+            match state.prepare_resident_delivery_route(pid) {
+                Ok(Some(route)) => {
+                    let mut roots = Vec::new();
+                    if roots.try_reserve_exact(2).is_err() {
+                        return Err(target);
+                    }
+                    Destination::LocalPid {
+                        target: pid.clone(),
+                        route,
+                        roots,
+                    }
+                }
+                Ok(None) => Destination::Dead,
+                Err(()) => return Err(target),
+            }
+        }
     };
     let operation = if matches!(destination, Destination::Dead) {
         Operation::SendToNonExistingProcess
@@ -12157,7 +12177,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let prepared = match self.prepare_selected_send_destination(&sender, target.into()) {
             Ok(prepared) => prepared,
-            Err(target) => return RustHostResidentSendPreflightOutcome::Retry(target.into()),
+            Err(target) => {
+                let target = target
+                    .into_reply_target()
+                    .unwrap_or_else(|_| unreachable!("RustHost preflight starts with ReplyTarget"));
+                return RustHostResidentSendPreflightOutcome::Retry(target);
+            }
         };
         RustHostResidentSendPreflightOutcome::Ready(PendingResidentSendPreflight {
             completion: PendingResidentSendCompletion::RustHost,
@@ -27330,7 +27355,12 @@ impl ProcessKernel {
         let prepared =
             match prepare_selected_send_destination_in(&mut self.state, &sender, target.into()) {
                 Ok(prepared) => prepared,
-                Err(target) => return RustHostResidentSendPreflightOutcome::Retry(target.into()),
+                Err(target) => {
+                    let target = target.into_reply_target().unwrap_or_else(|_| {
+                        unreachable!("RustHost preflight starts with ReplyTarget")
+                    });
+                    return RustHostResidentSendPreflightOutcome::Retry(target);
+                }
             };
         RustHostResidentSendPreflightOutcome::Ready(PendingResidentSendPreflight {
             completion: PendingResidentSendCompletion::RustHost,

@@ -604,6 +604,67 @@ fn fiber_send_and_self_pid_effect_verbs() {
 }
 
 #[test]
+fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let collector = sched.test_admit_resident(SpawnOpts::default());
+    let tracer = sched.test_admit_resident(SpawnOpts::default());
+    let name = erly_symbols::Atom::known("fiber_registered_collector");
+    let name_index = sched
+        .atom_table()
+        .intern(name.as_str())
+        .expect("intern collector name");
+    sched
+        .test_with_resident_ops(|residents| {
+            residents.register_name(name_index, collector.clone())
+        })
+        .expect("register collector");
+
+    let tracer_pid = local_pid(&sched, &tracer);
+    let expected_name = name.clone();
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("registered-send"), move |fiber| {
+            fiber
+                .send(expected_name, 43_u32)
+                .expect("a registered local name resolves");
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+    sched
+        .test_with_resident_mut_preserving_membership(&fiber_pid, |process| {
+            process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
+            process.flags.tracer = Some(tracer_pid);
+        })
+        .expect("fiber process exists");
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+        .expect("the registered send resumes its fiber");
+    assert_eq!(reason, ExitReason::Normal);
+    let message = sched
+        .test_with_resident(&collector, |process| {
+            process.inbox.peek_all().first().cloned()
+        })
+        .flatten()
+        .expect("the observed registered process receives the message");
+    assert!(matches!(message.view(), ReprView::Int(43)));
+
+    let trace_events = sched
+        .test_with_resident(&tracer, |process| process.inbox.peek_all())
+        .expect("tracer exists");
+    assert!(trace_events.iter().any(|event| {
+        matches!(event.view(), ReprView::Tuple(fields)
+            if fields.len() == 5
+                && matches!(fields[1].view(), ReprView::Pid(pid) if pid == &fiber_pid)
+                && matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "send")
+                && matches!(fields[3].view(), ReprView::Int(43))
+                && matches!(fields[4].view(), ReprView::Atom(atom)
+                    if atom.atom().as_str() == name.as_str()))
+    }));
+}
+
+#[test]
 fn fiber_exit_queues_exact_reason_and_ignores_absent_pid() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);

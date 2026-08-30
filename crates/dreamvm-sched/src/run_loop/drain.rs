@@ -10576,14 +10576,73 @@ impl Scheduler {
             Desire::Send { dest, msg } => {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
-                    let target = match dest {
+                    let pending = match dest {
                         dreamvm_messaging::Dest::Pid(target) => {
-                            dreamvm_messaging::runtime::ReplyTarget::Pid(target)
+                            crate::task::PendingResidentSend::native(
+                                dreamvm_messaging::runtime::ReplyTarget::Pid(target),
+                                msg,
+                            )
                         }
                         dreamvm_messaging::Dest::Alias(alias) => {
-                            dreamvm_messaging::runtime::ReplyTarget::Alias(alias)
+                            crate::task::PendingResidentSend::native(
+                                dreamvm_messaging::runtime::ReplyTarget::Alias(alias),
+                                msg,
+                            )
                         }
-                        _ => {
+                        dreamvm_messaging::Dest::Name(name) => {
+                            let registered = AtomIndex::pack(name.clone(), 0, 0);
+                            match self.kernel.services.whereis_name(&registered) {
+                                Some(RegName::Pid(target)) => {
+                                    crate::task::PendingResidentSend::native_registered(
+                                        name, target, msg,
+                                    )
+                                }
+                                _ => {
+                                    if let Err(incident) = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| drop(msg)),
+                                    ) {
+                                        crate::host_attachment::retire_panic_contained(incident);
+                                    }
+                                    self.kernel.with_resident_mut(pid, |proc| {
+                                        proc.set_fiber_park(FiberPark::Deliver(
+                                            FiberDeliver::EffectUnroutable,
+                                        ));
+                                    });
+                                    return true;
+                                }
+                            }
+                        }
+                        dreamvm_messaging::Dest::NameOnNode(name, node)
+                            if self.kernel.services.is_local_node(node.atom()) =>
+                        {
+                            let registered = AtomIndex::pack(name.clone(), 0, 0);
+                            match self.kernel.services.whereis_name(&registered) {
+                                Some(RegName::Pid(target)) => {
+                                    crate::task::PendingResidentSend::native_registered(
+                                        name, target, msg,
+                                    )
+                                }
+                                _ => {
+                                    if let Err(incident) = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| drop(msg)),
+                                    ) {
+                                        crate::host_attachment::retire_panic_contained(incident);
+                                    }
+                                    self.kernel.with_resident_mut(pid, |proc| {
+                                        proc.set_fiber_park(FiberPark::Deliver(
+                                            FiberDeliver::EffectUnroutable,
+                                        ));
+                                    });
+                                    return true;
+                                }
+                            }
+                        }
+                        rejected => {
+                            if let Err(incident) = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| drop((rejected, msg))),
+                            ) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
                             self.kernel.with_resident_mut(pid, |proc| {
                                 proc.set_fiber_park(FiberPark::Deliver(
                                     FiberDeliver::EffectUnroutable,
@@ -10599,7 +10658,7 @@ impl Scheduler {
                         );
                         task.pending_resident_materialization =
                             Some(crate::task::PendingResidentMaterialization::Send(
-                                crate::task::PendingResidentSend::native(target, msg),
+                                pending,
                             ));
                     });
                     if installed.is_none() {

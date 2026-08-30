@@ -2605,6 +2605,32 @@ mod selected_tests {
     }
 
     #[test]
+    fn selected_registered_send_retains_the_name_and_recipe() {
+        let domain = VmIdentityDomain::new();
+        let name = Atom::known("selected_registered_send");
+        let expected = name.clone();
+        let mut future = FiberFuture::from_body(build("selected-registered-send"), move |fiber| {
+            assert_eq!(fiber.send(name, 75_i64), Ok(()));
+            Ok(Term::nil())
+        })
+        .unwrap();
+        future.identity_domain_setter()(domain);
+
+        let (poll, desire) = poll_once(&mut future, Resume::Start);
+        assert!(matches!(poll, Poll::Pending));
+        let Some(Desire::Send { dest, msg }) = desire else {
+            panic!("selected registered send must retain its semantic recipe")
+        };
+        assert!(matches!(dest, Dest::Name(name) if name == expected));
+        let (roles, _plan) = msg.into_parts();
+        assert!(roles.is_empty());
+
+        let (poll, desire) = poll_once(&mut future, Resume::EffectDone);
+        assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
+        assert!(desire.is_none());
+    }
+
+    #[test]
     fn selected_call_reports_recipe_rejection_without_publishing_a_desire() {
         let domain = VmIdentityDomain::new();
         let target = domain.mint_pid(72, 0).unwrap();
