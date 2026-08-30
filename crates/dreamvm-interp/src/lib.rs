@@ -26648,12 +26648,13 @@ fn with_loaded_resource_call_route<R>(
     }
 }
 
-/// Dispatch the process-context BIF at `idx`, handing its body the borrow its
-/// pole asks for.
+/// Dispatch one default-runtime direct process-context BIF at `idx`, handing
+/// its body the borrow its pole asks for.
 ///
 /// The helper evaluates and charges the slot's flat or argument-dependent cost
-/// before decoding or invoking the body. Every production process-BIF path
-/// enters through this function or [`dispatch_process_bif_with_args`].
+/// before decoding or invoking the body. Selected direct calls instead use the
+/// resident request and settlement transaction. Dynamic apply and higher-order
+/// re-entry retain [`dispatch_process_bif_with_args`].
 ///
 /// The single site where DREAM builds a production [`Env`](dreamvm_bif_traits::Env).
 /// Both poles need the executing process plus mutable node state; they differ in
@@ -26673,6 +26674,7 @@ fn with_loaded_resource_call_route<R>(
 /// `&mut ctx` (it is a shared `&'a` reference, so the copy outlives the borrow),
 /// and the caller pid is cloned for the same reason -- the two moves the Env's
 /// borrow shape requires, and the whole of it.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn dispatch_process_bif_slot<P: SchedulingPolicy>(
     idx: usize,
     process: &mut ProcessImpl<P>,
@@ -26699,6 +26701,7 @@ fn dispatch_process_bif_slot<P: SchedulingPolicy>(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn copy_process_bif_args(args: &[Term]) -> SmallVec<[Term; 4]> {
     args.iter().cloned().collect()
 }
@@ -42765,7 +42768,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .or_else(|| ctx.process_bif_table.lookup(module_name, func_name, arity));
             if let Some(idx) = process_bif_idx {
                 #[cfg(feature = "term-heap-kernel-migration")]
-                if let Some(selected) = ctx.process_bif_table.selected_index(idx) {
+                {
+                    let selected = ctx
+                        .process_bif_table
+                        .selected_index(idx)
+                        .expect("selected process table contains only lexical registrations");
                     trace_dispatch(
                         trace_label,
                         module_name,
@@ -42795,160 +42802,178 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     return Handled(result);
                 }
-                let requires_committed_activation =
-                    process_bif_target_requires_wrapper(ctx.process_bif_table, idx, module_name);
-                let loaded_resource_call = if requires_committed_activation {
-                    current_loaded_resource_call_route(ctx.process_bif_table, idx, module_name, ctx)
-                } else {
-                    None
-                };
-                if requires_committed_activation && loaded_resource_call.is_none() {
-                    return Handled(Err(InterpError::Exception(nif_not_loaded_exception())));
-                }
-                trace_dispatch(
-                    trace_label,
-                    module_name,
-                    func_name,
-                    arity,
-                    DispatchOutcome::ProcessBif,
-                );
-                trace_send_bif(
-                    trace_label,
-                    module_name,
-                    func_name,
-                    u64::from(self.process.pid.id()),
-                    &self.process.x_regs[..arg_count],
-                );
-                discard_pending_pdict_writes(self.process, ctx);
-                // Chain B (f): OTP's single callee-entry breakpoint, reached
-                // here through the PROCESS-BIF table. `ctx` is reborrowed
-                // afterwards because the seam needs `&mut self`.
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
-                self.native_call_entry_trace(module_name, func_name, arity, arg_count, is_tail);
-                let ctx = self.proc_ctx.as_mut().expect("checked above");
-                let result = with_loaded_resource_call_route(loaded_resource_call, || {
-                    dispatch_process_bif_slot(idx, self.process, ctx, arg_count)
-                });
-                // Charge any post-hoc body-computed reductions a process-BIF
-                // body recorded for a whole-term walk it just did (K3 Gap B
-                // residual: binary_to_term decodes the whole payload). `ctx`
-                // borrows `self.proc_ctx`, but `self.process` is a distinct
-                // field, so the charge is allowed here. Draining unconditionally
-                // also clears any value set by an earlier BIF on a path that did
-                // not drain, so it cannot leak into a later charge.
                 {
-                    let extra = dreamvm_error::extra_reductions::take_extra_reductions();
-                    if extra != 0 {
-                        let scaled = extra
-                            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                            .unwrap_or(0);
-                        self.process.charge_reductions(scaled);
-                    }
-                }
-                let step = match result {
-                    NativeOutcome::Return(value) => {
-                        self.process.x_regs[0] = value;
-                        // Mint-site trace: when `erlang:monitor/3` just
-                        // returned a ref that got registered as a demonitor-class
-                        // alias (`alias_monitors_out`), name the gen.erl CALLER
-                        // function (`function_at_ip` at the call site) so the
-                        // orphaned ref's mint API is CONFIRMED from real-daemon
-                        // data -- `gen:do_call/4` (sync) vs `gen:do_send_request/3`
-                        // (async). Zero-cost off (one relaxed load); only reached
-                        // for `erlang:monitor/3` returning a Ref when the trace is on.
-                        if dreamvm_resources::alias_trace::enabled()
-                            && module_name == "erlang"
-                            && func_name == "monitor"
-                            && arity == 3
-                            && let ReprView::Ref(r) = self.process.x_regs[0].view()
-                        {
-                            let alias = r.clone();
-                            let ctx = self.proc_ctx.as_ref().expect("checked above");
-                            let pid = self.process.pid.clone();
-                            let is_alias = ctx.resident_ops.has_alias_monitor(&pid, &alias);
-                            if is_alias {
-                                let mfa = match self.cur_module.function_at_ip(self.process.ip) {
-                                    Some(f) => format!(
-                                        "{}:{}/{}",
-                                        self.cur_module.atom(self.cur_module.name).atom().as_str(),
-                                        self.cur_module.atom(f.name).atom().as_str(),
-                                        f.arity
-                                    ),
-                                    None => format!(
-                                        "{}:?ip={}",
-                                        self.cur_module.atom(self.cur_module.name).atom().as_str(),
-                                        self.process.ip
-                                    ),
-                                };
-                                dreamvm_resources::alias_trace::record_mint(
-                                    &alias,
-                                    &pid.to_string(),
-                                    &mfa,
-                                );
-                            }
-                        }
-                        let ctx = self.proc_ctx.as_mut().expect("checked above");
-                        // Sync trace_flags immediately after erts_internal:trace
-                        // or erlang:trace when the BIF has just mutated the
-                        // current process's trace flags.  OTP keeps trace flags
-                        // directly on the PCB so call sites see changes
-                        // instantaneously; DREAM's slot-entry cache would
-                        // otherwise delay the effect until the next slot
-                        // boundary, causing within-slot call_time / call_memory
-                        // to miss counts (the cache is checked at every
-                        // call_time_enter / call_memory gate).
-                        let is_trace_bif = (module_name == "erts_internal"
-                            || module_name == "erlang")
-                            && func_name == "trace";
-                        if is_trace_bif {
-                            let cur = self.process.pid.clone();
-                            if let Some(flags) = ctx.resident_ops.process_trace_flags(&cur) {
-                                self.process.trace_flags = flags;
-                            }
-                        }
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        drain_pending_pdict_writes(self.process, ctx);
-                        ctx.signal_wakeups
-                            .extend(ctx.resident_ops.take_pending_wakeups());
-                        self.advance_after_intercept(is_tail)
-                    }
-                    NativeOutcome::Trap(future) => {
-                        let ctx = self.proc_ctx.as_mut().expect("checked above");
-                        discard_pending_pdict_writes(self.process, ctx);
-                        self.bif_trap_step(future, is_tail)
-                    }
-                    NativeOutcome::Yielding(continuation) => {
-                        let ctx = self.proc_ctx.as_mut().expect("checked above");
-                        discard_pending_pdict_writes(self.process, ctx);
-                        self.bif_yielding_step(continuation, is_tail)
-                    }
-                    NativeOutcome::AwaitMailbox(spec) => {
-                        let ctx = self.proc_ctx.as_mut().expect("checked above");
-                        discard_pending_pdict_writes(self.process, ctx);
-                        self.bif_await_mailbox_step(spec, is_tail)
-                    }
-                    NativeOutcome::ApplyFunCall { cont, execution } => {
-                        let ctx = self.proc_ctx.as_mut().expect("checked above");
-                        discard_pending_pdict_writes(self.process, ctx);
-                        self.bif_apply_fun_call_step(cont, execution, is_tail)
-                    }
-                    NativeOutcome::Except(exc) => {
-                        let ctx = self.proc_ctx.as_mut().expect("checked above");
-                        discard_pending_pdict_writes(self.process, ctx);
-                        let args: SmallVec<[Term; 4]> = (0..arg_count)
-                            .map(|i| self.process.x_regs[i].clone())
-                            .collect();
-                        Err(InterpError::Exception(Self::maybe_wrap_apply_top_frame(
-                            site,
-                            exc,
+                    let requires_committed_activation = process_bif_target_requires_wrapper(
+                        ctx.process_bif_table,
+                        idx,
+                        module_name,
+                    );
+                    let loaded_resource_call = if requires_committed_activation {
+                        current_loaded_resource_call_route(
+                            ctx.process_bif_table,
+                            idx,
                             module_name,
-                            func_name,
-                            &args,
-                        )))
+                            ctx,
+                        )
+                    } else {
+                        None
+                    };
+                    if requires_committed_activation && loaded_resource_call.is_none() {
+                        return Handled(Err(InterpError::Exception(nif_not_loaded_exception())));
                     }
-                };
-                return Handled(step);
+                    trace_dispatch(
+                        trace_label,
+                        module_name,
+                        func_name,
+                        arity,
+                        DispatchOutcome::ProcessBif,
+                    );
+                    trace_send_bif(
+                        trace_label,
+                        module_name,
+                        func_name,
+                        u64::from(self.process.pid.id()),
+                        &self.process.x_regs[..arg_count],
+                    );
+                    discard_pending_pdict_writes(self.process, ctx);
+                    // Chain B (f): OTP's single callee-entry breakpoint,
+                    // reached here through the PROCESS-BIF table. `ctx` is
+                    // reborrowed afterwards because the seam needs `&mut self`.
+                    self.native_call_entry_trace(module_name, func_name, arity, arg_count, is_tail);
+                    let ctx = self.proc_ctx.as_mut().expect("checked above");
+                    let result = with_loaded_resource_call_route(loaded_resource_call, || {
+                        dispatch_process_bif_slot(idx, self.process, ctx, arg_count)
+                    });
+                    // Charge any post-hoc body-computed reductions a
+                    // process-BIF body recorded for a whole-term walk it just
+                    // did (K3 Gap B residual: binary_to_term decodes the whole
+                    // payload). `ctx` borrows `self.proc_ctx`, but
+                    // `self.process` is a distinct field, so the charge is
+                    // allowed here. Draining unconditionally also clears any
+                    // value set by an earlier BIF on a path that did not drain,
+                    // so it cannot leak into a later charge.
+                    {
+                        let extra = dreamvm_error::extra_reductions::take_extra_reductions();
+                        if extra != 0 {
+                            let scaled = extra
+                                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                                .unwrap_or(0);
+                            self.process.charge_reductions(scaled);
+                        }
+                    }
+                    let step = match result {
+                        NativeOutcome::Return(value) => {
+                            self.process.x_regs[0] = value;
+                            // Mint-site trace: when `erlang:monitor/3` just
+                            // returned a ref that got registered as a demonitor-class
+                            // alias (`alias_monitors_out`), name the gen.erl CALLER
+                            // function (`function_at_ip` at the call site) so the
+                            // orphaned ref's mint API is CONFIRMED from real-daemon
+                            // data -- `gen:do_call/4` (sync) vs `gen:do_send_request/3`
+                            // (async). Zero-cost off (one relaxed load); only reached
+                            // for `erlang:monitor/3` returning a Ref when the trace is on.
+                            if dreamvm_resources::alias_trace::enabled()
+                                && module_name == "erlang"
+                                && func_name == "monitor"
+                                && arity == 3
+                                && let ReprView::Ref(r) = self.process.x_regs[0].view()
+                            {
+                                let alias = r.clone();
+                                let ctx = self.proc_ctx.as_ref().expect("checked above");
+                                let pid = self.process.pid.clone();
+                                let is_alias = ctx.resident_ops.has_alias_monitor(&pid, &alias);
+                                if is_alias {
+                                    let mfa = match self.cur_module.function_at_ip(self.process.ip)
+                                    {
+                                        Some(f) => format!(
+                                            "{}:{}/{}",
+                                            self.cur_module
+                                                .atom(self.cur_module.name)
+                                                .atom()
+                                                .as_str(),
+                                            self.cur_module.atom(f.name).atom().as_str(),
+                                            f.arity
+                                        ),
+                                        None => format!(
+                                            "{}:?ip={}",
+                                            self.cur_module
+                                                .atom(self.cur_module.name)
+                                                .atom()
+                                                .as_str(),
+                                            self.process.ip
+                                        ),
+                                    };
+                                    dreamvm_resources::alias_trace::record_mint(
+                                        &alias,
+                                        &pid.to_string(),
+                                        &mfa,
+                                    );
+                                }
+                            }
+                            let ctx = self.proc_ctx.as_mut().expect("checked above");
+                            // Sync trace_flags immediately after erts_internal:trace
+                            // or erlang:trace when the BIF has just mutated the
+                            // current process's trace flags.  OTP keeps trace flags
+                            // directly on the PCB so call sites see changes
+                            // instantaneously; DREAM's slot-entry cache would
+                            // otherwise delay the effect until the next slot
+                            // boundary, causing within-slot call_time / call_memory
+                            // to miss counts (the cache is checked at every
+                            // call_time_enter / call_memory gate).
+                            let is_trace_bif = (module_name == "erts_internal"
+                                || module_name == "erlang")
+                                && func_name == "trace";
+                            if is_trace_bif {
+                                let cur = self.process.pid.clone();
+                                if let Some(flags) = ctx.resident_ops.process_trace_flags(&cur) {
+                                    self.process.trace_flags = flags;
+                                }
+                            }
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            drain_pending_pdict_writes(self.process, ctx);
+                            ctx.signal_wakeups
+                                .extend(ctx.resident_ops.take_pending_wakeups());
+                            self.advance_after_intercept(is_tail)
+                        }
+                        NativeOutcome::Trap(future) => {
+                            let ctx = self.proc_ctx.as_mut().expect("checked above");
+                            discard_pending_pdict_writes(self.process, ctx);
+                            self.bif_trap_step(future, is_tail)
+                        }
+                        NativeOutcome::Yielding(continuation) => {
+                            let ctx = self.proc_ctx.as_mut().expect("checked above");
+                            discard_pending_pdict_writes(self.process, ctx);
+                            self.bif_yielding_step(continuation, is_tail)
+                        }
+                        NativeOutcome::AwaitMailbox(spec) => {
+                            let ctx = self.proc_ctx.as_mut().expect("checked above");
+                            discard_pending_pdict_writes(self.process, ctx);
+                            self.bif_await_mailbox_step(spec, is_tail)
+                        }
+                        NativeOutcome::ApplyFunCall { cont, execution } => {
+                            let ctx = self.proc_ctx.as_mut().expect("checked above");
+                            discard_pending_pdict_writes(self.process, ctx);
+                            self.bif_apply_fun_call_step(cont, execution, is_tail)
+                        }
+                        NativeOutcome::Except(exc) => {
+                            let ctx = self.proc_ctx.as_mut().expect("checked above");
+                            discard_pending_pdict_writes(self.process, ctx);
+                            let args: SmallVec<[Term; 4]> = (0..arg_count)
+                                .map(|i| self.process.x_regs[i].clone())
+                                .collect();
+                            Err(InterpError::Exception(Self::maybe_wrap_apply_top_frame(
+                                site,
+                                exc,
+                                module_name,
+                                func_name,
+                                &args,
+                            )))
+                        }
+                    };
+                    return Handled(step);
+                }
             } else if module_name == "lists"
                 && let Some(idx) = ctx
                     .lists_ho_bif_table

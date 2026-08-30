@@ -49,6 +49,30 @@ fn assert_selected_only(source: &str, declaration: &str) {
     );
 }
 
+fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
+    let start = source
+        .find(declaration)
+        .unwrap_or_else(|| panic!("missing declaration: {declaration}"));
+    let body_start = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("declaration body must open");
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
+        match *byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..body_start + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("declaration body must close: {declaration}")
+}
+
 fn attribute_string(attribute: &str, key: &str) -> String {
     let prefix = format!("{key} = \"");
     let value = attribute
@@ -359,4 +383,82 @@ fn selected_provider_hides_default_resident_runtime_hooks() {
     assert!(
         receive_recipe.contains("None => builder.atom(erly_symbols::Atom::known(\"undefined\"))?")
     );
+}
+
+#[test]
+fn selected_call_ext_process_bifs_reach_the_direct_resident_terminal() {
+    let interp = read("crates/dreamvm-interp/src/lib.rs");
+    let kernel = read("crates/dreamvm-sched/src/process_kernel.rs");
+    let run_loop = read("crates/dreamvm-sched/src/run_loop/mod.rs");
+
+    assert_default_only(&interp, "fn dispatch_process_bif_slot<");
+    assert_default_only(&interp, "fn copy_process_bif_args(");
+
+    let dispatch = declaration_body(&interp, "fn dispatch_resolved_mfa_after_preflight(");
+    let process_bif = dispatch
+        .split_once("if let Some(idx) = process_bif_idx {")
+        .expect("resolved process BIF branch remains present")
+        .1
+        .split_once("} else if module_name == \"lists\"")
+        .expect("process BIF branch remains bounded before lists higher-order dispatch")
+        .0;
+    let default_tail = format!("{DEFAULT_ONLY}\n                {{");
+    let (selected, default) = process_bif
+        .split_once(&default_tail)
+        .expect("selected direct branch precedes one default raw tail");
+    for required in [
+        ".selected_index(idx)",
+        "selected process table contains only lexical registrations",
+        "ResidentStatelessBifSite::CallExtOnly",
+        "ResidentStatelessBifSite::CallExt",
+        "dispatch_direct_process_bif_x_prefix(",
+        "InterpError::ProcessBifNotHandled",
+    ] {
+        assert!(
+            selected.contains(required),
+            "selected CallExt process BIF retains direct law: {required}"
+        );
+    }
+    assert!(!selected.contains("dispatch_process_bif_slot("));
+    assert!(default.contains("dispatch_process_bif_slot("));
+    assert!(default.contains("NativeOutcome::Return(value)"));
+
+    let direct = declaration_body(&interp, "fn dispatch_direct_process_bif(");
+    assert!(direct.contains("invoke_direct_process_bif("));
+    assert!(direct.contains("InterpError::ProcessBifSettlementReady"));
+    assert!(!direct.contains("Vec<Term>"));
+
+    let invoke = declaration_body(&interp, "pub fn invoke_direct_process_bif(");
+    for required in [
+        "BifArgs::from_scope(term_scope)",
+        "dispatch_selected(call.bif",
+        "ResidentStatelessBifInvocation::Synchronous",
+        "process.take_effect()",
+    ] {
+        assert!(
+            invoke.contains(required),
+            "direct invocation retains lexical law: {required}"
+        );
+    }
+    for forbidden in ["Vec<Term>", "OffHeapTerm", "dispatch_process_bif_slot"] {
+        assert!(
+            !invoke.contains(forbidden),
+            "direct invocation must not recover old authority: {forbidden}"
+        );
+    }
+
+    let settlement = declaration_body(&kernel, "pub(crate) fn settle_running_direct_process_bif(");
+    for required in [
+        "ResidentStatelessBifStagedTerminal::ReturnBuild",
+        "ResidentStatelessBifStagedTerminal::Exception",
+        "finish_direct_process_bif_return_build",
+        "finish_direct_process_bif_exception",
+    ] {
+        assert!(
+            settlement.contains(required),
+            "ProcessKernel retains destination-owned terminal: {required}"
+        );
+    }
+    assert!(run_loop.contains("Err(InterpError::ProcessBifSettlementReady { completion })"));
+    assert!(run_loop.contains("settle_running_direct_process_bif("));
 }
