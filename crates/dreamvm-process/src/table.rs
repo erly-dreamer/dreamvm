@@ -10410,6 +10410,29 @@ impl SelectedFiberEvalFreshRootAuthority {
     }
 }
 
+/// Proof that one still-private Fiber resolver child has no resident roots.
+///
+/// The token exists only inside the exact process-table HRTB scope while the
+/// candidate remains `Created`. It admits the empty inventory for the sole
+/// `whereis_name/1` argument import and exposes no heap authority itself.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedFiberResolverFreshRootAuthority {
+    _private: (),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedFiberResolverFreshRootAuthority {
+    /// Admit the proven-empty process inventory for one guarded import.
+    #[doc(hidden)]
+    pub fn admit<'scan>(
+        &self,
+        _admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'scan>,
+    ) -> dreamvm_gc::Rootset<'scan> {
+        dreamvm_gc::Rootset::with_capacity(0)
+    }
+}
+
 /// A fresh parentless process whose fallible publication work is complete.
 ///
 /// This move-only token is the process-table half of direct BEAM admission. It
@@ -10500,6 +10523,29 @@ impl ReservedProcess {
         }
         Ok(self.process.heap.with_term_scope(|scope| {
             run(scope, SelectedFiberEvalFreshRootAuthority { _private: () })
+        }))
+    }
+
+    /// Run one selected Fiber resolver import under an exact empty inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_selected_fiber_resolver_term_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(
+            dreamvm_gc::ProcessTermScope<'scope>,
+            SelectedFiberResolverFreshRootAuthority,
+        ) -> R,
+    ) -> Result<R, RuntimeAdmissionMismatch> {
+        let process = stored_process(&self.process);
+        if process.status != ProcessStatus::Created || process.execution_root_counts().total() != 0
+        {
+            return Err(RuntimeAdmissionMismatch);
+        }
+        Ok(self.process.heap.with_term_scope(|scope| {
+            run(
+                scope,
+                SelectedFiberResolverFreshRootAuthority { _private: () },
+            )
         }))
     }
 

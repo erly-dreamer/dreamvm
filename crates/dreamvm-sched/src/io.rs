@@ -434,12 +434,20 @@ pub enum FiberResolvedOperation {
     /// Route one fire-and-forget message to the resolved pid.
     Send {
         /// Detached message retained across callback slots.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         msg: dreamvm_term::OffHeapTerm,
+        /// Canonical message owner retained across selected callback slots.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        msg: dreamvm_term::OwnedTerm,
     },
     /// Start the existing monitored gen_call path against the resolved pid.
     Call {
         /// Detached request retained across callback slots.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         req: dreamvm_term::OffHeapTerm,
+        /// Canonical request owner retained across selected callback slots.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        req: dreamvm_term::OwnedTerm,
         /// Relative reply timeout, started when the resolver completes.
         deadline_ms: Option<u64>,
     },

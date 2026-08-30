@@ -267,6 +267,17 @@ pub(crate) enum RunningResidentFiberEvalSettlement {
     Fatal,
 }
 
+/// One bounded selected native-fiber resolver source-build pass.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningResidentFiberResolverSettlement {
+    /// The resolver name and retained operation payload are canonical owners.
+    Ready(crate::task::PreparedResidentFiberResolver),
+    /// No child or callback route became visible and the exact sources retry.
+    Retry(crate::task::PendingResidentFiberResolver),
+    /// Source construction failed and every remaining owner was contained.
+    Fatal,
+}
+
 /// One bounded selected native-fiber `exit/2` pass.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RunningResidentFiberExitSettlement {
@@ -10549,6 +10560,157 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 RunningResidentFiberEvalSettlement::Fatal
             }
+        }
+    }
+
+    /// Build at most one selected native-fiber resolver source.
+    ///
+    /// The resolver name is completed before the retained send or call payload.
+    /// Both builds run under the source fiber's complete root inventory. Only
+    /// canonical owners may cross the later postlease child-admission gate.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_running_selected_fiber_resolver(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        pending: crate::task::PendingResidentFiberResolver,
+    ) -> RunningResidentFiberResolverSettlement {
+        use crate::task::{
+            PendingResidentFiberResolver, PendingResidentFiberResolverOperation,
+            PreparedResidentFiberResolver, PreparedResidentFiberResolverOperation,
+        };
+
+        let (module, name_source, built_name, operation) = pending.into_parts();
+        if let Some(name_source) = name_source {
+            return match self.build_running_native_send_source(task, heap_scope, name_source) {
+                RunningNativeEncodeBuild::Ready {
+                    source,
+                    retirement_incident: false,
+                } => RunningResidentFiberResolverSettlement::Retry(
+                    PendingResidentFiberResolver::from_parts(
+                        module,
+                        None,
+                        Some(source),
+                        operation,
+                    ),
+                ),
+                RunningNativeEncodeBuild::Ready {
+                    source,
+                    retirement_incident: true,
+                } => {
+                    if let Some(incident) = retire_selected_send_values((source, operation)) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    RunningResidentFiberResolverSettlement::Fatal
+                }
+                RunningNativeEncodeBuild::Retry(name_source) => {
+                    RunningResidentFiberResolverSettlement::Retry(
+                        PendingResidentFiberResolver::from_parts(
+                            module,
+                            Some(name_source),
+                            built_name,
+                            operation,
+                        ),
+                    )
+                }
+                RunningNativeEncodeBuild::Fatal => {
+                    drop(PendingResidentFiberResolver::from_parts(
+                        module, None, built_name, operation,
+                    ));
+                    RunningResidentFiberResolverSettlement::Fatal
+                }
+            };
+        }
+
+        let name = built_name.expect("a resolver payload build retains its canonical name");
+        match operation {
+            PendingResidentFiberResolverOperation::Send { message } => {
+                match self.build_running_native_send_source(task, heap_scope, message) {
+                    RunningNativeEncodeBuild::Ready {
+                        source,
+                        retirement_incident: false,
+                    } => RunningResidentFiberResolverSettlement::Ready(
+                        PreparedResidentFiberResolver {
+                            module,
+                            name,
+                            operation: PreparedResidentFiberResolverOperation::Send {
+                                message: source,
+                            },
+                        },
+                    ),
+                    RunningNativeEncodeBuild::Ready {
+                        source,
+                        retirement_incident: true,
+                    } => {
+                        if let Some(incident) = retire_selected_send_values((name, source)) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        RunningResidentFiberResolverSettlement::Fatal
+                    }
+                    RunningNativeEncodeBuild::Retry(message) => {
+                        RunningResidentFiberResolverSettlement::Retry(
+                            PendingResidentFiberResolver::from_parts(
+                                module,
+                                None,
+                                Some(name),
+                                PendingResidentFiberResolverOperation::Send { message },
+                            ),
+                        )
+                    }
+                    RunningNativeEncodeBuild::Fatal => {
+                        if let Some(incident) = retire_selected_send_values(name) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        RunningResidentFiberResolverSettlement::Fatal
+                    }
+                }
+            }
+            PendingResidentFiberResolverOperation::Call {
+                request,
+                deadline_ms,
+            } => match self.build_running_native_send_source(task, heap_scope, request) {
+                RunningNativeEncodeBuild::Ready {
+                    source,
+                    retirement_incident: false,
+                } => RunningResidentFiberResolverSettlement::Ready(
+                    PreparedResidentFiberResolver {
+                        module,
+                        name,
+                        operation: PreparedResidentFiberResolverOperation::Call {
+                            request: source,
+                            deadline_ms,
+                        },
+                    },
+                ),
+                RunningNativeEncodeBuild::Ready {
+                    source,
+                    retirement_incident: true,
+                } => {
+                    if let Some(incident) = retire_selected_send_values((name, source)) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    RunningResidentFiberResolverSettlement::Fatal
+                }
+                RunningNativeEncodeBuild::Retry(request) => {
+                    RunningResidentFiberResolverSettlement::Retry(
+                        PendingResidentFiberResolver::from_parts(
+                            module,
+                            None,
+                            Some(name),
+                            PendingResidentFiberResolverOperation::Call {
+                                request,
+                                deadline_ms,
+                            },
+                        ),
+                    )
+                }
+                RunningNativeEncodeBuild::Fatal => {
+                    if let Some(incident) = retire_selected_send_values(name) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    RunningResidentFiberResolverSettlement::Fatal
+                }
+            },
         }
     }
 

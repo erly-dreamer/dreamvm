@@ -49,6 +49,7 @@ pub(crate) enum PendingResidentMaterialization {
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(SelectedCallTraceEmissionRequest),
     FiberEval(PendingResidentFiberEval),
+    FiberResolver(PendingResidentFiberResolver),
     FiberExit(PendingResidentFiberExit),
     FiberTimerArm(PendingResidentFiberTimerArm),
     FiberGenCall(PendingResidentFiberGenCall),
@@ -223,6 +224,134 @@ pub(crate) struct PreparedResidentFiberEval {
     pub(crate) function: erly_symbols::Atom,
     pub(crate) deadline_ms: u64,
     pub(crate) arguments: Vec<dreamvm_term::OwnedTerm>,
+}
+
+/// One bounded selected native-fiber resolver transaction.
+///
+/// The resolver name and retained send or call payload are built under the
+/// source fiber's complete running inventory. Only canonical owners cross the
+/// postlease gate into the private `whereis_name/1` child and its one-shot
+/// result route.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentFiberResolver {
+    module: Option<erly_symbols::Atom>,
+    name: Option<PendingNativeResidentSendSource>,
+    built_name: Option<dreamvm_term::OwnedTerm>,
+    operation: Option<PendingResidentFiberResolverOperation>,
+}
+
+/// Selected resolver payload retained before its owner-backed build.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentFiberResolverOperation {
+    Send {
+        message: PendingNativeResidentSendSource,
+    },
+    Call {
+        request: PendingNativeResidentSendSource,
+        deadline_ms: Option<u64>,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentFiberResolver {
+    pub(crate) fn send(
+        module: erly_symbols::Atom,
+        name: dreamvm_nif::SelectedEncodeRecipe,
+        message: dreamvm_nif::SelectedEncodeRecipe,
+    ) -> Self {
+        Self {
+            module: Some(module),
+            name: Some(PendingNativeResidentSendSource::Encode(name)),
+            built_name: None,
+            operation: Some(PendingResidentFiberResolverOperation::Send {
+                message: PendingNativeResidentSendSource::Encode(message),
+            }),
+        }
+    }
+
+    pub(crate) fn call(
+        module: erly_symbols::Atom,
+        name: dreamvm_nif::SelectedEncodeRecipe,
+        request: dreamvm_nif::SelectedEncodeRecipe,
+        deadline_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            module: Some(module),
+            name: Some(PendingNativeResidentSendSource::Encode(name)),
+            built_name: None,
+            operation: Some(PendingResidentFiberResolverOperation::Call {
+                request: PendingNativeResidentSendSource::Encode(request),
+                deadline_ms,
+            }),
+        }
+    }
+
+    pub(crate) fn from_parts(
+        module: erly_symbols::Atom,
+        name: Option<PendingNativeResidentSendSource>,
+        built_name: Option<dreamvm_term::OwnedTerm>,
+        operation: PendingResidentFiberResolverOperation,
+    ) -> Self {
+        Self {
+            module: Some(module),
+            name,
+            built_name,
+            operation: Some(operation),
+        }
+    }
+
+    pub(crate) fn into_parts(
+        mut self,
+    ) -> (
+        erly_symbols::Atom,
+        Option<PendingNativeResidentSendSource>,
+        Option<dreamvm_term::OwnedTerm>,
+        PendingResidentFiberResolverOperation,
+    ) {
+        (
+            self.module
+                .take()
+                .expect("a pending resolver retains its exact module"),
+            self.name.take(),
+            self.built_name.take(),
+            self.operation
+                .take()
+                .expect("a pending resolver retains its exact operation"),
+        )
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingResidentFiberResolver {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.name.take());
+            drop(self.built_name.take());
+            drop(self.operation.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+/// Rootless postlease handoff for one fully encoded resolver request.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PreparedResidentFiberResolver {
+    pub(crate) module: erly_symbols::Atom,
+    pub(crate) name: dreamvm_term::OwnedTerm,
+    pub(crate) operation: PreparedResidentFiberResolverOperation,
+}
+
+/// Canonical selected payload retained through one resolver callback.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PreparedResidentFiberResolverOperation {
+    Send {
+        message: dreamvm_term::OwnedTerm,
+    },
+    Call {
+        request: dreamvm_term::OwnedTerm,
+        deadline_ms: Option<u64>,
+    },
 }
 
 /// Move-only selected native-fiber `exit/2` transaction.
@@ -1150,6 +1279,17 @@ impl PendingResidentSend {
         Self::NativeUnprepared {
             target: target.into(),
             source: PendingNativeResidentSendSource::Encode(recipe),
+            completion: PendingNativeFiberSendContinuation::EffectDone,
+        }
+    }
+
+    pub(crate) fn native_owned(
+        target: dreamvm_messaging::runtime::ReplyTarget,
+        message: dreamvm_term::OwnedTerm,
+    ) -> Self {
+        Self::NativeUnprepared {
+            target: target.into(),
+            source: PendingNativeResidentSendSource::Owned(message),
             completion: PendingNativeFiberSendContinuation::EffectDone,
         }
     }

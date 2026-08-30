@@ -5396,6 +5396,9 @@ impl Scheduler {
             crate::io::ApplyResultRoute::FiberEval { fiber } => {
                 self.deliver_selected_fiber_eval_return(fiber, result);
             }
+            crate::io::ApplyResultRoute::FiberResolver(payload) => {
+                self.continue_selected_fiber_after_resolver(*payload, result);
+            }
             route => {
                 drop(result);
                 self.fail_selected_apply_result_route(route);
@@ -5595,13 +5598,142 @@ impl Scheduler {
         self.kernel.queue_wakeup(fiber);
     }
 
+    /// Cross one selected resolver request into a private `whereis_name/1`
+    /// child after the source fiber's running owner and inventory have ended.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn start_selected_fiber_resolver(
+        &mut self,
+        fiber: DreamPid,
+        request: crate::task::PreparedResidentFiberResolver,
+    ) {
+        let pending = self.kernel.with_resident(&fiber, |process| {
+            matches!(
+                process.fiber_park(),
+                Some(FiberPark::ResolverPending { .. })
+            )
+        }) == Some(true);
+        if !pending {
+            drop(request);
+            return;
+        }
+        if self.io.apply_result_routes.try_reserve(1).is_err() {
+            self.restore_selected_fiber_resolver_request(fiber, request);
+            return;
+        }
+
+        match self.spawn_selected_fiber_resolver_runner(request) {
+            super::SelectedFiberResolverAdmission::Ready { runner, operation } => {
+                let operation = match operation {
+                    crate::task::PreparedResidentFiberResolverOperation::Send { message } => {
+                        crate::io::FiberResolvedOperation::Send { msg: message }
+                    }
+                    crate::task::PreparedResidentFiberResolverOperation::Call {
+                        request,
+                        deadline_ms,
+                    } => crate::io::FiberResolvedOperation::Call {
+                        req: request,
+                        deadline_ms,
+                    },
+                };
+                let route = crate::io::ApplyResultRoute::FiberResolver(Box::new(
+                    crate::io::FiberResolverPayload {
+                        fiber: fiber.clone(),
+                        operation,
+                    },
+                ));
+                let key = self
+                    .apply_result_route_key(&runner)
+                    .expect("a selected resolver runner belongs to this VM");
+                self.register_apply_runner_for_route(&route, &runner);
+                self.io.apply_result_routes.insert(key, route);
+            }
+            super::SelectedFiberResolverAdmission::Retry(request) => {
+                self.restore_selected_fiber_resolver_request(fiber, request);
+            }
+            super::SelectedFiberResolverAdmission::Unavailable(operation) => {
+                let operation = match operation {
+                    crate::task::PreparedResidentFiberResolverOperation::Send { message } => {
+                        crate::io::FiberResolvedOperation::Send { msg: message }
+                    }
+                    crate::task::PreparedResidentFiberResolverOperation::Call {
+                        request,
+                        deadline_ms,
+                    } => crate::io::FiberResolvedOperation::Call {
+                        req: request,
+                        deadline_ms,
+                    },
+                };
+                let payload = crate::io::FiberResolverPayload { fiber, operation };
+                self.fail_selected_fiber_resolver(payload);
+            }
+            super::SelectedFiberResolverAdmission::Fatal => {
+                self.terminate_process_immediately(&fiber, ExitReason::SystemLimit);
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_selected_fiber_resolver_request(
+        &mut self,
+        fiber: DreamPid,
+        request: crate::task::PreparedResidentFiberResolver,
+    ) {
+        let crate::task::PreparedResidentFiberResolver {
+            module,
+            name,
+            operation,
+        } = request;
+        let operation = match operation {
+            crate::task::PreparedResidentFiberResolverOperation::Send { message } => {
+                crate::task::PendingResidentFiberResolverOperation::Send {
+                    message: crate::task::PendingNativeResidentSendSource::Owned(message),
+                }
+            }
+            crate::task::PreparedResidentFiberResolverOperation::Call {
+                request,
+                deadline_ms,
+            } => crate::task::PendingResidentFiberResolverOperation::Call {
+                request: crate::task::PendingNativeResidentSendSource::Owned(request),
+                deadline_ms,
+            },
+        };
+        let pending = crate::task::PendingResidentFiberResolver::from_parts(
+            module,
+            None,
+            Some(name),
+            operation,
+        );
+        let installed = self.kernel.with_beam_task_mut(&fiber, |task| {
+            assert!(
+                task.pending_resident_materialization
+                    .replace(crate::task::PendingResidentMaterialization::FiberResolver(
+                        pending,
+                    ))
+                    .is_none(),
+                "one selected resolver retains one postlease retry"
+            );
+        });
+        if installed.is_none() {
+            return;
+        }
+        self.kernel.with_resident_mut(&fiber, |process| {
+            process.status = ProcessStatus::Runnable;
+        });
+        self.kernel.queue_wakeup(fiber);
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn fail_selected_fiber_resolver(&mut self, payload: crate::io::FiberResolverPayload) {
         let crate::io::FiberResolverPayload { fiber, operation } = payload;
-        let delivery = match operation {
+        let delivery = match &operation {
             crate::io::FiberResolvedOperation::Send { .. } => FiberDeliver::EffectUnroutable,
             crate::io::FiberResolvedOperation::Call { .. } => FiberDeliver::CallUnroutable,
         };
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(operation)))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
         let pending = self.kernel.with_resident_mut(&fiber, |process| {
             if !matches!(
                 process.fiber_park(),
@@ -5675,6 +5807,125 @@ impl Scheduler {
             .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
     }
 
+    /// Continue one selected resolver result without exposing its resident
+    /// representation or rebuilding the retained application payload.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn continue_selected_fiber_after_resolver(
+        &mut self,
+        payload: crate::io::FiberResolverPayload,
+        result: OwnedTerm,
+    ) {
+        fn retire<T>(value: T) {
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+
+        fn decode_pid(result: OwnedTerm) -> Result<(OwnedTerm, DreamPid), OwnedTerm> {
+            use dreamvm_nif::{OwnedDecodeProgress, OwnedDecodeSession};
+
+            let first = OwnedDecodeSession::<DreamPid>::new(result).resume(1);
+            let session = match first {
+                OwnedDecodeProgress::Ready { source, value, .. } => {
+                    return Ok((source, value));
+                }
+                OwnedDecodeProgress::Pending { session, .. } => session,
+                OwnedDecodeProgress::NeedCapacity { session, .. } => {
+                    return Err(session.into_source());
+                }
+                OwnedDecodeProgress::Failed { source, .. } => return Err(source),
+            };
+            match session.resume(1) {
+                OwnedDecodeProgress::Ready { source, value, .. } => Ok((source, value)),
+                OwnedDecodeProgress::Pending { session, .. }
+                | OwnedDecodeProgress::NeedCapacity { session, .. } => {
+                    Err(session.into_source())
+                }
+                OwnedDecodeProgress::Failed { source, .. } => Err(source),
+            }
+        }
+
+        let crate::io::FiberResolverPayload { fiber, operation } = payload;
+        if self.kernel.with_resident(&fiber, |process| {
+            matches!(
+                process.fiber_park(),
+                Some(FiberPark::ResolverPending { .. })
+            )
+        }) != Some(true)
+        {
+            retire((operation, result));
+            return;
+        }
+
+        let target = match decode_pid(result) {
+            Ok((source, target)) => {
+                retire(source);
+                target
+            }
+            Err(source) => {
+                retire(source);
+                let delivery = match &operation {
+                    crate::io::FiberResolvedOperation::Send { .. } => {
+                        FiberDeliver::EffectUnroutable
+                    }
+                    crate::io::FiberResolvedOperation::Call { .. } => FiberDeliver::CallNoProc,
+                };
+                retire(operation);
+                self.kernel.with_resident_mut(&fiber, |process| {
+                    process.set_fiber_park(FiberPark::Deliver(delivery));
+                });
+                self.kernel
+                    .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
+                return;
+            }
+        };
+
+        let pending = match operation {
+            crate::io::FiberResolvedOperation::Send { msg } => {
+                crate::task::PendingResidentMaterialization::Send(
+                    crate::task::PendingResidentSend::native_owned(
+                        dreamvm_messaging::runtime::ReplyTarget::Pid(target),
+                        msg,
+                    ),
+                )
+            }
+            crate::io::FiberResolvedOperation::Call { req, deadline_ms } => {
+                let reply_ref = self.kernel.state().mint_ref();
+                let deadline_abs = super::absolute_deadline(dreamvm_timer::now_ms(), deadline_ms);
+                if let Some(delay_ms) = deadline_ms {
+                    self.schedule_timer_wake(delay_ms);
+                }
+                crate::task::PendingResidentMaterialization::FiberGenCall(
+                    crate::task::PendingResidentFiberGenCall::from_parts(
+                        crate::task::PendingResidentFiberGenCallTarget::Pid(target),
+                        crate::task::PendingResidentFiberGenCallSource::Request(
+                            crate::task::PendingNativeResidentSendSource::Owned(req),
+                        ),
+                        reply_ref,
+                        deadline_abs,
+                    ),
+                )
+            }
+        };
+        let installed = self.kernel.with_beam_task_mut(&fiber, |task| {
+            assert!(
+                task.pending_resident_materialization
+                    .replace(pending)
+                    .is_none(),
+                "one selected resolver installs one follow-on transaction"
+            );
+        });
+        if installed.is_none() {
+            return;
+        }
+        self.kernel.with_resident_mut(&fiber, |process| {
+            process.status = ProcessStatus::Runnable;
+        });
+        self.kernel.queue_wakeup(fiber);
+    }
+
     /// Route a transient applier's raised exception without first collapsing
     /// it into OTP `catch`'s `{'EXIT', Reason}` shape. Eval callers receive the
     /// class, reason, and stacktrace separately; legacy apply consumers retain
@@ -5745,6 +5996,10 @@ impl Scheduler {
             crate::io::ApplyResultRoute::FiberEval { fiber } => {
                 drop(caught_reason);
                 self.deliver_selected_fiber_eval_raise(fiber, class, reason, stacktrace);
+            }
+            crate::io::ApplyResultRoute::FiberResolver(payload) => {
+                drop((class, reason, stacktrace, caught_reason));
+                self.fail_selected_fiber_resolver(*payload);
             }
             route => {
                 drop((class, reason, stacktrace, caught_reason));
@@ -10688,6 +10943,34 @@ impl Scheduler {
                 }
             }
             Desire::ResolveSend { module, name, msg } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let pending = crate::task::PendingResidentFiberResolver::send(
+                        module, name, msg,
+                    );
+                    let installed = self.kernel.with_beam_task_mut(pid, |task| {
+                        assert!(
+                            task.pending_resident_materialization
+                                .replace(
+                                    crate::task::PendingResidentMaterialization::FiberResolver(
+                                        pending,
+                                    ),
+                                )
+                                .is_none(),
+                            "one parked fiber retains at most one resolver transaction"
+                        );
+                    });
+                    if installed.is_none() {
+                        return true;
+                    }
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.set_fiber_park(FiberPark::ResolverPending { runner: None });
+                        process.status = ProcessStatus::Runnable;
+                    });
+                    self.kernel.queue_wakeup(dream_pid);
+                    return false;
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 self.start_fiber_resolver(
                     pid,
                     module,
@@ -10956,6 +11239,37 @@ impl Scheduler {
                 req,
                 deadline_ms,
             } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let pending = crate::task::PendingResidentFiberResolver::call(
+                        module,
+                        name,
+                        req,
+                        deadline_ms,
+                    );
+                    let installed = self.kernel.with_beam_task_mut(pid, |task| {
+                        assert!(
+                            task.pending_resident_materialization
+                                .replace(
+                                    crate::task::PendingResidentMaterialization::FiberResolver(
+                                        pending,
+                                    ),
+                                )
+                                .is_none(),
+                            "one parked fiber retains at most one resolver transaction"
+                        );
+                    });
+                    if installed.is_none() {
+                        return true;
+                    }
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.set_fiber_park(FiberPark::ResolverPending { runner: None });
+                        process.status = ProcessStatus::Runnable;
+                    });
+                    self.kernel.queue_wakeup(dream_pid);
+                    return false;
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 self.start_fiber_resolver(
                     pid,
                     module,
@@ -13197,13 +13511,13 @@ mod selected_apply_route_fail_close_tests {
         let cases = [
             (
                 crate::io::FiberResolvedOperation::Send {
-                    msg: OffHeapTerm::detach(&Term::nil()),
+                    msg: OwnedTerm::portable_nil(),
                 },
                 false,
             ),
             (
                 crate::io::FiberResolvedOperation::Call {
-                    req: OffHeapTerm::detach(&Term::nil()),
+                    req: OwnedTerm::portable_nil(),
                     deadline_ms: Some(100),
                 },
                 true,

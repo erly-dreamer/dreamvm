@@ -172,6 +172,16 @@ continues the ordinary send or monitored gen_call path against the returned
 pid. A native-only runtime reports those destinations as unroutable because it
 has no BEAM engine.
 
+In the selected composition, the source fiber builds the resolver name and
+message or request under its complete running root inventory, one source per
+scheduler pass. A fresh private child imports only the canonical name owner
+into `X0`; the payload remains in the scheduler's one-shot result route. A pid
+return continues through the ordinary trace-aware send or monitored call
+transaction. A non-pid return, raised callback, missing module, or missing
+function settles the purpose-specific unroutable result without publishing a
+message. Exiting the fiber retires the route and resolver child together, so a
+late callback cannot replay the retained payload or resume the body.
+
 `eval` runs the MFA in a transient BEAM process and parks the fiber until it
 returns, raises, or reaches its deadline. Raised exceptions retain their class,
 reason, and stacktrace. Timeout or fiber exit kills the runner, so abandoned

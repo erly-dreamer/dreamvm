@@ -21767,6 +21767,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Some(install(&mut self.x_regs[..argument_count]))
     }
 
+    /// Lend the sole fresh entry X slot to a selected Fiber resolver import.
+    ///
+    /// The higher-ranked process scope owns the callback. No resident word can
+    /// escape the still-private `whereis_name/1` child before publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_selected_fiber_resolver_argument_slot<R>(
+        &mut self,
+        install: impl FnOnce(&mut [ProcessWord]) -> R,
+    ) -> Option<R> {
+        if !self.ensure_x(0) {
+            return None;
+        }
+        Some(install(&mut self.x_regs[..1]))
+    }
+
     /// Record a pending exception on this process.
     ///
     /// Called by `#[bif]`-generated pool wrappers when the BIF returns

@@ -5,6 +5,7 @@
 //! keeps the scheduler active while the coroutine parks and resumes.
 
 use std::collections::HashMap;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use dreamvm_fiber::{
     FiberOutcome, Timeout, normal_result_term,
 };
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_messaging::{Delivery, KernelMask, ProcessEffectError, Request, Sig, classify};
+use dreamvm_messaging::{Delivery, Dest, KernelMask, ProcessEffectError, Request, Sig, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_process::{
     DistMonitorTarget, DistSendTarget, ExitReason, FiberPark, PendingDistMonitor, PendingDistSend,
@@ -71,6 +72,15 @@ fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, Arc<ActivatedExecutio
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("node_eval_probe"))
             .expect("parse node_eval_probe");
     let eval_probe: DreamModule = lower(&eval_repr, &bif_table).expect("lower node_eval_probe");
+    let global_repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("global"))
+        .expect("parse global resolver fixture");
+    let global_resolver: DreamModule =
+        lower(&global_repr, &bif_table).expect("lower global resolver fixture");
+    let via_repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fiber_via_registry"))
+            .expect("parse via resolver fixture");
+    let via_resolver: DreamModule =
+        lower(&via_repr, &bif_table).expect("lower via resolver fixture");
     let mut sched = Scheduler::new(atom_table, bif_table);
     if let Some(node) = node {
         let token = sched
@@ -93,7 +103,75 @@ fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, Arc<ActivatedExecutio
     sched
         .activate_portable_module(Arc::new(eval_probe))
         .expect("activate exact eval owner");
+    sched
+        .activate_portable_module(Arc::new(global_resolver))
+        .expect("activate exact global resolver owner");
+    sched
+        .activate_portable_module(Arc::new(via_resolver))
+        .expect("activate exact via resolver owner");
     (sched, sibling)
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn via_probe_dest(target: DreamPid) -> Dest {
+    Dest::via(
+        erly_symbols::Atom::known("fiber_via_registry"),
+        (target, erly_symbols::Atom::known("resolver_probe")),
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn via_probe_dest(target: DreamPid) -> Dest {
+    Dest::via(
+        erly_symbols::Atom::known("fiber_via_registry"),
+        (target, erly_symbols::Atom::known("resolver_probe")),
+    )
+    .expect("the selected via name has a bounded encode recipe")
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn global_probe_dest(target: DreamPid) -> Dest {
+    Dest::global((target, erly_symbols::Atom::known("resolver_probe")))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn global_probe_dest(target: DreamPid) -> Dest {
+    Dest::global((target, erly_symbols::Atom::known("resolver_probe")))
+        .expect("the selected global name has a bounded encode recipe")
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn unavailable_via_dest() -> Dest {
+    Dest::via(
+        erly_symbols::Atom::known("fiber_via_registry"),
+        erly_symbols::Atom::known("unknown_resolver_name"),
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn unavailable_via_dest() -> Dest {
+    Dest::via(
+        erly_symbols::Atom::known("fiber_via_registry"),
+        erly_symbols::Atom::known("unknown_resolver_name"),
+    )
+    .expect("the selected missing name has a bounded encode recipe")
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn blocking_via_dest() -> Dest {
+    Dest::via(
+        erly_symbols::Atom::known("fiber_via_registry"),
+        erly_symbols::Atom::known("block_forever"),
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn blocking_via_dest() -> Dest {
+    Dest::via(
+        erly_symbols::Atom::known("fiber_via_registry"),
+        erly_symbols::Atom::known("block_forever"),
+    )
+    .expect("the selected blocking name has a bounded encode recipe")
 }
 
 fn spawn_sibling(
@@ -615,9 +693,7 @@ fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
         .intern(name.as_str())
         .expect("intern collector name");
     sched
-        .test_with_resident_ops(|residents| {
-            residents.register_name(name_index, collector.clone())
-        })
+        .test_with_resident_ops(|residents| residents.register_name(name_index, collector.clone()))
         .expect("register collector");
 
     let tracer_pid = local_pid(&sched, &tracer);
@@ -662,6 +738,174 @@ fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
                 && matches!(fields[4].view(), ReprView::Atom(atom)
                     if atom.atom().as_str() == name.as_str()))
     }));
+}
+
+#[test]
+fn fiber_via_send_runs_the_real_resolver_before_common_delivery() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let collector = sched.test_admit_resident(SpawnOpts::default());
+    let collector_for_fiber = local_pid(&sched, &collector);
+    let fiber = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("via-send"), move |fiber| {
+            fiber
+                .send(via_probe_dest(collector_for_fiber), 47_u32)
+                .expect("the real via resolver returns the collector pid");
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber, 200_000)
+        .expect("the via send resumes after common delivery");
+    assert_eq!(reason, ExitReason::Normal);
+    let message = sched
+        .test_with_resident(&collector, |process| {
+            process.inbox.peek_all().first().cloned()
+        })
+        .flatten()
+        .expect("the resolved collector receives the message");
+    assert!(matches!(message.view(), ReprView::Int(47)));
+}
+
+#[test]
+fn fiber_global_call_runs_the_real_resolver_then_monitored_gen_call() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let server = sched.test_admit_resident(SpawnOpts::default());
+    let server_for_fiber = local_pid(&sched, &server);
+    let fiber = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("global-call"), move |fiber| {
+            let pong = fiber
+                .call(
+                    global_probe_dest(server_for_fiber),
+                    Ping { seq: 19 },
+                    Timeout::infinity(),
+                )
+                .expect("the real global resolver starts a monitored gen_call");
+            assert_eq!(pong, Pong { seq: 19 });
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    let envelope = (0..40_000)
+        .find_map(|_| {
+            let _ = sched.run_one();
+            sched
+                .test_with_resident(&server, |process| process.inbox.peek_all().first().cloned())
+                .flatten()
+        })
+        .expect("the resolved gen_call reaches the server");
+    let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope), KernelMask::EMPTY) {
+        Delivery::Call { msg, from } => {
+            assert_eq!(msg, Ping { seq: 19 });
+            from
+        }
+        other => panic!("expected the resolved gen_call envelope, got {other:?}"),
+    };
+    let (_target, reply) = from
+        .into_unscoped_reply_message(&Pong { seq: 19 })
+        .expect("the test reply remains destination scoped");
+    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber, reply)));
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber, 200_000)
+        .expect("the global call resumes on its typed reply");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn fiber_resolver_failure_returns_the_purpose_error_once() {
+    let (mut sched, _sibling_mod) = build_fiber_sched();
+    let fiber = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("resolver-failure"), move |fiber| {
+            assert!(matches!(
+                fiber.send(unavailable_via_dest(), 53_u32),
+                Err(ProcessEffectError::UnroutableDestination)
+            ));
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber, 200_000)
+        .expect("the unavailable resolver resumes its fiber exactly once");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn exiting_a_fiber_cancels_its_real_resolver_runner() {
+    let (mut sched, _sibling_mod) = build_fiber_sched();
+    let resumed = Arc::new(AtomicBool::new(false));
+    let resumed_in_body = Arc::clone(&resumed);
+    let fiber = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("resolver-cancel"), move |fiber| {
+            fiber
+                .send(blocking_via_dest(), 59_u32)
+                .expect("the blocking resolver would eventually return");
+            resumed_in_body.store(true, Ordering::Release);
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    let runner = (0..40_000)
+        .find_map(|_| {
+            let _ = sched.run_one();
+            sched
+                .test_with_resident(&fiber, |process| match process.fiber_park() {
+                    Some(FiberPark::ResolverPending {
+                        runner: Some(runner),
+                    }) => Some(runner.clone()),
+                    _ => None,
+                })
+                .flatten()
+        })
+        .expect("the real resolver child is published behind the fiber park");
+
+    sched.terminate_process(&fiber, ExitReason::Kill);
+    let _ = sched.run_one();
+    assert!(
+        !sched.test_contains_resident(&runner),
+        "a resolver child must not outlive its fiber"
+    );
+    assert!(
+        !resumed.load(Ordering::Acquire),
+        "cancellation cannot resume the fiber body"
+    );
+}
+
+#[test]
+fn fiber_via_resolver_contract_matches_pinned_otp() {
+    let Ok(otp) = dreamvm_test_toolchain::OtpInstallation::discover() else {
+        eprintln!("pinned OTP unavailable; fiber resolver oracle excluded precisely");
+        return;
+    };
+    let fixture = dreamvm_test_fixtures::fixture_path("fiber_via_registry");
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,fiber_via_registry}} = code:load_abs(\"{}\"), \
+         P = self(), \
+         io:format(\"~0p~n\", \
+                   [fiber_via_registry:whereis_name({{P,resolver_probe}}) =:= P]), \
+         halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(otp.root().join("bin/erl"))
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP resolver oracle");
+    assert!(
+        output.status.success(),
+        "OTP resolver oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "true\n");
 }
 
 #[test]
