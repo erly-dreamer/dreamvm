@@ -660,6 +660,8 @@ impl DistributionRuntime {
                 }
                 WorkerDistOp::SpawnReplies(batch) => {
                     crate::driver::flush_dist_spawn_replies(&mut self.node, batch).await;
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    return drained;
                 }
                 WorkerDistOp::SpawnLinks(batch) => {
                     crate::driver::flush_dist_spawn_links(&mut self.node, batch, scheduler).await;
@@ -740,6 +742,8 @@ impl DistributionRuntime {
                 }
                 WorkerDistOp::SpawnReplies(batch) => {
                     crate::driver::flush_dist_spawn_replies(&mut self.node, batch).await;
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    return drained;
                 }
                 WorkerDistOp::SpawnLinks(batch) => {
                     crate::driver::flush_dist_spawn_links(&mut self.node, batch, scheduler).await;

@@ -43,11 +43,103 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dreamvm_term::{OffHeapTerm, Pid, Port, Ref, VmIdentityDomain};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::{Pid, Port, Ref, VmIdentityDomain};
 use erly_symbols::NodeName;
 
 #[cfg(feature = "term-heap-kernel-migration")]
+use erly_symbols::Atom;
+
+#[cfg(feature = "term-heap-kernel-migration")]
 use crate::cross_sched::{OwnedMessageEnvelope, SelectedEtfExitEnvelope, SelectedEtfExitReason};
+
+/// Immutable selected authority for one inbound distributed-spawn request.
+///
+/// The distribution owner validates the wire identities and compiles the two
+/// variable ETF graphs before publishing the event. The destination scheduler
+/// remains the only authority that can materialize either graph into resident
+/// storage. Wrapping the recipes in [`Arc`] lets an event cross the exact
+/// scheduler-owner route without cloning a graph or inventing a temporary term
+/// owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+pub enum SelectedInboundDistSpawnRequest {
+    /// A structurally valid request ready for option validation and child
+    /// admission at its scheduler owner.
+    Build {
+        /// Canonical module atom from the wire MFA.
+        module: Atom,
+        /// Canonical function atom from the wire MFA.
+        function: Atom,
+        /// Arity declared by the wire MFA.
+        arity: u32,
+        /// Complete ETF argument-list recipe.
+        arguments: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+        /// Bounded, OTP-validated process and relationship options.
+        options: SelectedInboundDistSpawnOptions,
+    },
+    /// A protocol-level request failure that still requires a spawn reply.
+    Reject(SelectedInboundDistSpawnRejection),
+}
+
+/// Scalar selected priority retained by an inbound spawn request.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedInboundDistSpawnPriority {
+    /// Maximum process priority.
+    Max,
+    /// High process priority.
+    High,
+    /// Normal process priority.
+    Normal,
+    /// Low process priority.
+    Low,
+}
+
+/// Process-creation and relationship options accepted from one wire request.
+///
+/// The distribution parser validates the complete ETF option list against
+/// OTP's closed grammar before this value is published. This carrier contains
+/// no term tree or process word, so a retained inbox front remains rootless.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectedInboundDistSpawnOptions {
+    /// Establish a link between the remote requester and the child.
+    pub link: bool,
+    /// Establish a monitor from the remote requester to the child.
+    pub monitor: bool,
+    /// Requested initial heap size in words.
+    pub min_heap_size: Option<usize>,
+    /// Requested process priority.
+    pub priority: Option<SelectedInboundDistSpawnPriority>,
+    /// Requested maximum heap size in words.
+    pub max_heap_size: Option<usize>,
+    /// Whether exceeding the maximum heap size terminates the child.
+    pub max_heap_size_kill: Option<bool>,
+    /// Whether exceeding the maximum heap size emits an error report.
+    pub max_heap_size_error_logger: Option<bool>,
+    /// Requested number of minor collections before a full sweep.
+    pub fullsweep_after: Option<u32>,
+    /// Requested initial binary virtual heap size in words.
+    pub min_bin_vheap_size: Option<usize>,
+    /// Whether the child stores mailbox payloads off heap.
+    pub message_queue_data_off_heap: Option<bool>,
+    /// Whether the child may use asynchronous distribution sends.
+    pub async_dist: Option<bool>,
+    /// Requested one-based scheduler binding.
+    pub scheduler: Option<usize>,
+}
+
+/// Terminal selected rejection for an inbound distributed-spawn request.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedInboundDistSpawnRejection {
+    /// The option list is improper or outside OTP's accepted grammar.
+    BadOpt,
+    /// A bounded representation or atom admission could not be reserved.
+    SystemLimit,
+}
 
 /// Soft-cap depth at which the dist inbox flags backlog on the `soft_cap_hits`
 /// counter.
@@ -651,12 +743,16 @@ pub enum DistEvent {
         /// The group leader for the new process.
         group_leader: Pid,
         /// Module to spawn.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         module: String,
         /// Function to spawn.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         function: String,
         /// Arity of the function.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         arity: u32,
         /// Detached argument list (already converted from ETF).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         args: OffHeapTerm,
         /// Detached wire `Opts` list, verbatim (already converted from ETF).
         ///
@@ -669,7 +765,31 @@ pub enum DistEvent {
         /// `erl_create_process`'s `ErlSpawnOpts`.
         ///
         /// OTP: `erts_parse_spawn_opts(&so, opts, NULL, 0)` at `dist.c:2930`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         options: OffHeapTerm,
+        /// Canonical selected request or its exact reply-producing rejection.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        request: SelectedInboundDistSpawnRequest,
+    },
+
+    /// A selected inbound spawn reply could not become wire-visible because
+    /// its exact peer disappeared before frame installation.
+    ///
+    /// The child was already published locally with private link/monitor
+    /// halves. Its owner consumes this durable event before the reply FIFO head
+    /// retires and removes only those unconfirmed relationship halves.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SpawnRequestReplyLost {
+        /// Published child whose unconfirmed relationships must be removed.
+        child: Pid,
+        /// Remote requester named by the failed reply.
+        remote_parent: Pid,
+        /// Exact spawn request reference used as the monitor identity.
+        request_id: Ref,
+        /// Whether an unconfirmed child-side link was installed.
+        link: bool,
+        /// Whether an unconfirmed child-side monitor was installed.
+        monitor: bool,
     },
 
     /// A spawn reply arrived from a remote node (`DOP_SPAWN_REPLY`, op 31/32).
@@ -853,6 +973,8 @@ impl DistEvent {
             | Self::DemonitorP { to, .. }
             | Self::SetGroupLeader { to, .. }
             | Self::SpawnReply { to, .. } => Some(to),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::SpawnRequestReplyLost { child, .. } => Some(child),
             Self::MonitorPExit {
                 recipient: DistMonitorRecipient::Process(to),
                 ..

@@ -128,6 +128,33 @@ impl DistLinkTable {
         }
     }
 
+    /// Reserve the exact storage needed to insert one link without allocating.
+    ///
+    /// A duplicate needs no seat. Callers invoke this immediately before the
+    /// irreversible publication which calls [`Self::insert_prepared`], while
+    /// retaining the same exclusive connection borrow.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn try_reserve_insert(
+        &mut self,
+        local_pid: &DreamPid,
+        remote_pid: &ErlPid,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if !self.contains(local_pid, remote_pid) {
+            self.links.try_reserve(1)?;
+        }
+        Ok(())
+    }
+
+    /// Publish one link after [`Self::try_reserve_insert`] succeeded.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn insert_prepared(&mut self, local_pid: DreamPid, remote_pid: ErlPid) {
+        if self.contains(&local_pid, &remote_pid) {
+            return;
+        }
+        debug_assert!(self.links.len() < self.links.capacity());
+        self.links.push((local_pid, remote_pid));
+    }
+
     /// Remove a link between a local and a remote process (e.g. on unlink).
     pub fn remove(&mut self, local_pid: &DreamPid, remote_pid: &ErlPid) {
         self.links
@@ -293,6 +320,40 @@ impl DistMonitorTable {
 
     /// Record a monitor placed by `watcher_pid` on `local_pid` under `ref_`.
     pub fn insert(&mut self, ref_: ErlRef, local_pid: DreamPid, watcher_pid: ErlPid) {
+        self.monitors.push(RemoteMonitorEntry {
+            ref_,
+            local_target: Some(local_pid.clone()),
+            wire_target: MonitorTarget::Pid(local_pid.to_erly()),
+            remote_watcher: watcher_pid,
+        });
+    }
+
+    /// Reserve the exact storage needed to insert one monitor without
+    /// allocating. An already-recorded reference is idempotent and needs no
+    /// additional seat.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn try_reserve_insert(
+        &mut self,
+        ref_: &ErlRef,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if !self.contains(ref_) {
+            self.monitors.try_reserve(1)?;
+        }
+        Ok(())
+    }
+
+    /// Publish one monitor after [`Self::try_reserve_insert`] succeeded.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn insert_prepared(
+        &mut self,
+        ref_: ErlRef,
+        local_pid: DreamPid,
+        watcher_pid: ErlPid,
+    ) {
+        if self.contains(&ref_) {
+            return;
+        }
+        debug_assert!(self.monitors.len() < self.monitors.capacity());
         self.monitors.push(RemoteMonitorEntry {
             ref_,
             local_target: Some(local_pid.clone()),
@@ -757,6 +818,41 @@ mod tests {
         t.insert(local.clone(), remote.clone());
         assert_eq!(t.len(), 1);
         assert!(t.contains(&local, &remote));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_spawn_relationship_inserts_use_reserved_seats() {
+        let domain = VmIdentityDomain::new();
+        let child = local_pid(&domain, 1);
+        let requester = pid("otp@host", 2);
+        let request_ref = mref(7);
+
+        let mut links = DistLinkTable::new();
+        links
+            .try_reserve_insert(&child, &requester)
+            .expect("one link seat is admitted");
+        links.insert_prepared(child.clone(), requester.clone());
+        links
+            .try_reserve_insert(&child, &requester)
+            .expect("an existing link needs no new seat");
+        links.insert_prepared(child.clone(), requester.clone());
+        assert_eq!(links.len(), 1, "the prepared link commit is idempotent");
+
+        let mut monitors = DistMonitorTable::new();
+        monitors
+            .try_reserve_insert(&request_ref)
+            .expect("one monitor seat is admitted");
+        monitors.insert_prepared(request_ref.clone(), child.clone(), requester.clone());
+        monitors
+            .try_reserve_insert(&request_ref)
+            .expect("an existing monitor needs no new seat");
+        monitors.insert_prepared(request_ref.clone(), child, requester);
+        assert_eq!(
+            monitors.len(),
+            1,
+            "the prepared monitor commit is idempotent"
+        );
     }
 
     #[test]

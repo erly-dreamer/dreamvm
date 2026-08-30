@@ -157,3 +157,73 @@ fn owner_exit_censuses_and_contains_every_spawn_reply_owner() {
     assert!(commit.contains("catch_unwind"));
     assert!(commit.contains("retain_first_selected_incident"));
 }
+
+#[test]
+fn inbound_spawn_reply_head_preserves_fifo_source_on_capacity_retry() {
+    let driver = include_str!("../../dreamvm-node/src/driver.rs");
+    let drive = rust_item(
+        driver,
+        "fn drive(\n        mut self,\n        node: &mut DreamNode,",
+    );
+    let prepared = drive
+        .find("SelectedDistSpawnReplyStage::Prepared { entry, frame }")
+        .expect("the reply head reaches a prepared frame");
+    let relationship_retry = drive[prepared..]
+        .find("RelationshipStorage {\n                            frame,")
+        .map(|offset| prepared + offset)
+        .expect("relationship storage retains the frame");
+    let backpressure_retry = drive[prepared..]
+        .find("Failure::BackpressureStorage { frame }")
+        .map(|offset| prepared + offset)
+        .expect("backpressure storage retains the frame");
+    let queue_busy = drive[prepared..]
+        .find("PreparedFrameAdmissionFailureKind::QueueBusy")
+        .map(|offset| prepared + offset)
+        .expect("queue saturation is a retry");
+    let retained = drive[queue_busy..]
+        .find("SelectedDistSpawnReplyStage::Prepared { entry, frame }")
+        .map(|offset| queue_busy + offset)
+        .expect("queue saturation restores the exact head");
+    assert!(prepared < relationship_retry);
+    assert!(prepared < backpressure_retry);
+    assert!(backpressure_retry < queue_busy && queue_busy < retained);
+}
+
+#[test]
+fn inbound_spawn_reply_loss_is_targeted_before_head_completion() {
+    let driver = include_str!("../../dreamvm-node/src/driver.rs");
+    let drive = rust_item(
+        driver,
+        "fn drive(\n        mut self,\n        node: &mut DreamNode,",
+    );
+    for terminal in [
+        "SelectedNodePreparedSpawnReplyFailure::NoConnection",
+        "SelectedNodePreparedSpawnReplyCommitFailure::NoConnection",
+        "Failure::Routability",
+    ] {
+        let start = drive
+            .find(terminal)
+            .unwrap_or_else(|| panic!("missing lost-peer terminal: {terminal}"));
+        let arm = &drive[start..];
+        let publish = arm
+            .find("publish_selected_spawn_reply_lost(entry, scheduler)")
+            .expect("lost peer publishes targeted rollback");
+        let complete = arm
+            .find("return SelectedDistSpawnReplyDrive::Complete")
+            .expect("the failed head completes after rollback publication");
+        assert!(publish < complete, "rollback must precede head retirement");
+    }
+
+    let publish = rust_item(driver, "fn publish_selected_spawn_reply_lost(");
+    assert!(publish.contains("DistEvent::SpawnRequestReplyLost"));
+    assert!(publish.contains("child"));
+    assert!(publish.contains("remote_parent: to"));
+    assert!(publish.contains("request_id"));
+
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let apply = rust_item(drain, "fn apply_selected_dist_event(");
+    let rollback = apply
+        .find("DistEvent::SpawnRequestReplyLost")
+        .expect("the scheduler consumes targeted rollback");
+    assert!(apply[rollback..].contains("rollback_selected_dist_spawn_reply"));
+}

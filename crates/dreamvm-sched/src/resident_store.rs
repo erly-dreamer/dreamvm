@@ -44,6 +44,17 @@ use dreamvm_fiber::FiberFuture;
 
 const RESCHEDULE_LOW: u8 = 8;
 
+/// Why an inbound selected spawn could not cross its private publication.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum SelectedDistSpawnAdmissionFailure {
+    /// Child admission or private configuration hit the process resource
+    /// limit. The caller receives its unchanged reply seat and answers
+    /// `system_limit` without rebuilding the source event.
+    SystemLimit(dreamvm_process::SelectedDistSpawnReplyAdmission),
+    /// A fully seated private candidate failed its directory publication.
+    Fatal,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct SlotId(u32);
 
@@ -1953,6 +1964,71 @@ impl ResidentStore {
         if !publication.try_publish() {
             return Err(SpawnLimitError);
         }
+        let _ = resident.commit();
+        Ok(child)
+    }
+
+    /// Admit one inbound distributed-spawn child and publish its reply seat
+    /// through the same allocation-complete terminal.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_selected_dist_spawn_child(
+        &mut self,
+        state: &mut ProcessState,
+        opts: SpawnOpts,
+        intent: SpawnIntent,
+        peer_node: erly_symbols::NodeName,
+        remote_parent: Pid,
+        group_leader: Pid,
+        request_ref: DreamRef,
+        link: bool,
+        monitor: bool,
+        reply: dreamvm_process::SelectedDistSpawnReplyAdmission,
+    ) -> Result<Pid, SelectedDistSpawnAdmissionFailure> {
+        let reserved = match state.reserve_child_process(opts, self.home()) {
+            Ok(reserved) => reserved,
+            Err(_) => return Err(SelectedDistSpawnAdmissionFailure::SystemLimit(reply)),
+        };
+        let (mut candidate, mut publication) = match reserved.into_runtime_admission() {
+            Ok(admission) => admission,
+            Err(_) => return Err(SelectedDistSpawnAdmissionFailure::SystemLimit(reply)),
+        };
+        if candidate
+            .prepare_selected_dist_spawn_child(
+                group_leader,
+                remote_parent.clone(),
+                request_ref.clone(),
+                link,
+                monitor,
+            )
+            .is_err()
+        {
+            return Err(SelectedDistSpawnAdmissionFailure::SystemLimit(reply));
+        }
+        let child = candidate.pid().clone();
+        let seat = match self.prepare_runtime_seat(
+            candidate,
+            &publication,
+            ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)),
+            InitialMembership::Parked,
+        ) {
+            Ok(seat) => seat,
+            Err(_) => return Err(SelectedDistSpawnAdmissionFailure::SystemLimit(reply)),
+        };
+        let resident = seat.install();
+        if !publication.try_publish() {
+            return Err(SelectedDistSpawnAdmissionFailure::Fatal);
+        }
+        let reply = reply.fill(dreamvm_process::PendingDistSpawnReply {
+            peer_node,
+            to: remote_parent,
+            request_id: request_ref,
+            result: Some(child.clone()),
+            error_reason: erly_symbols::Atom::known("undefined"),
+            link_setup: link,
+            monitor_setup: monitor,
+        });
+        state.commit_selected_dist_spawn_reply(reply);
         let _ = resident.commit();
         Ok(child)
     }
@@ -6532,6 +6608,38 @@ impl ActiveBeamResidentScope<'_> {
     ) -> Result<Pid, SpawnLimitError> {
         self.prevalidate().map_err(|_| SpawnLimitError)?;
         self.store.admit_boundary_beam_child(state, opts, intent)
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_selected_dist_spawn_child(
+        &mut self,
+        state: &mut ProcessState,
+        opts: SpawnOpts,
+        intent: SpawnIntent,
+        peer_node: erly_symbols::NodeName,
+        remote_parent: Pid,
+        group_leader: Pid,
+        request_ref: DreamRef,
+        link: bool,
+        monitor: bool,
+        reply: dreamvm_process::SelectedDistSpawnReplyAdmission,
+    ) -> Result<Pid, SelectedDistSpawnAdmissionFailure> {
+        if self.prevalidate().is_err() {
+            return Err(SelectedDistSpawnAdmissionFailure::SystemLimit(reply));
+        }
+        self.store.admit_selected_dist_spawn_child(
+            state,
+            opts,
+            intent,
+            peer_node,
+            remote_parent,
+            group_leader,
+            request_ref,
+            link,
+            monitor,
+            reply,
+        )
     }
 }
 

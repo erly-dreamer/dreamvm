@@ -478,6 +478,72 @@ fn retire_native_resume_owner<T>(owner: T) -> bool {
     true
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_inbound_dist_spawn_options(
+    options: &dreamvm_resources::SelectedInboundDistSpawnOptions,
+    defaults: &dreamvm_process::SpawnDefaults,
+    scheduler_count: usize,
+) -> Result<dreamvm_process::DistSpawnOptions, Atom> {
+    use dreamvm_process::ProcessPriority;
+    use dreamvm_resources::SelectedInboundDistSpawnPriority as Priority;
+
+    if options
+        .scheduler
+        .is_some_and(|scheduler| scheduler > scheduler_count)
+    {
+        return Err(Atom::known("badopt"));
+    }
+    let effective_min = options
+        .min_heap_size
+        .unwrap_or(0)
+        .max(defaults.min_heap_size);
+    if options.max_heap_size.is_some_and(|max| max < effective_min) {
+        return Err(Atom::known("badopt"));
+    }
+    Ok(dreamvm_process::DistSpawnOptions {
+        link: options.link,
+        monitor: options.monitor,
+        spawn_opts: SpawnOpts {
+            min_heap_size: options.min_heap_size,
+            priority: options.priority.map(|priority| match priority {
+                Priority::Max => ProcessPriority::Max,
+                Priority::High => ProcessPriority::High,
+                Priority::Normal => ProcessPriority::Normal,
+                Priority::Low => ProcessPriority::Low,
+            }),
+            max_heap_size: options.max_heap_size,
+            max_heap_size_kill: options.max_heap_size_kill,
+            max_heap_size_error_logger: options.max_heap_size_error_logger,
+            fullsweep_after: options.fullsweep_after,
+            min_bin_vheap_size: options.min_bin_vheap_size,
+            message_queue_data_off_heap: options.message_queue_data_off_heap,
+            async_dist: options.async_dist,
+            pending_work_limits: dreamvm_process::PendingWorkLimits::default(),
+        },
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn commit_selected_inbound_dist_spawn_rejection(
+    state: &mut dreamvm_process::ProcessState,
+    admission: dreamvm_process::SelectedDistSpawnReplyAdmission,
+    peer_node: NodeName,
+    remote_parent: DreamPid,
+    request_ref: DreamRef,
+    reason: Atom,
+) {
+    let reply = admission.fill(PendingDistSpawnReply {
+        peer_node,
+        to: remote_parent,
+        request_id: request_ref,
+        result: None,
+        error_reason: reason,
+        link_setup: false,
+        monitor_setup: false,
+    });
+    state.commit_selected_dist_spawn_reply(reply);
+}
+
 impl Scheduler {
     /// Enforce queue backstops for fiber process homes before their poller can
     /// consume a delivery. Fibers do not pass through the ordinary bytecode
@@ -8380,6 +8446,211 @@ impl Scheduler {
                         Ok(())
                     }
                 }
+            }
+            DistEvent::SpawnRequest {
+                peer_node,
+                request_id,
+                from,
+                group_leader,
+                request,
+            } => {
+                use dreamvm_resources::{
+                    SelectedInboundDistSpawnRejection as Rejection,
+                    SelectedInboundDistSpawnRequest as Request,
+                };
+
+                let admission = match self.kernel.state().prepare_selected_dist_spawn_reply() {
+                    Ok(admission) => admission,
+                    Err(()) => return Err(event),
+                };
+                let Request::Build {
+                    module,
+                    function,
+                    arity,
+                    arguments,
+                    options,
+                } = request
+                else {
+                    let reason = match request {
+                        Request::Reject(Rejection::BadOpt) => Atom::known("badopt"),
+                        Request::Reject(Rejection::SystemLimit) => Atom::known("system_limit"),
+                        Request::Build { .. } => unreachable!(),
+                    };
+                    commit_selected_inbound_dist_spawn_rejection(
+                        self.kernel.state_mut(),
+                        admission,
+                        peer_node.clone(),
+                        from.clone(),
+                        request_id.clone(),
+                        reason,
+                    );
+                    return Ok(());
+                };
+
+                let defaults = self.kernel.state().spawn_defaults().get();
+                let spawn = match selected_inbound_dist_spawn_options(
+                    options,
+                    &defaults,
+                    self.scheduler_count() as usize,
+                ) {
+                    Ok(spawn) => spawn,
+                    Err(reason) => {
+                        commit_selected_inbound_dist_spawn_rejection(
+                            self.kernel.state_mut(),
+                            admission,
+                            peer_node.clone(),
+                            from.clone(),
+                            request_id.clone(),
+                            reason,
+                        );
+                        return Ok(());
+                    }
+                };
+                let module = self
+                    .env
+                    .atom_table
+                    .intern(module.as_str())
+                    .expect("the distribution producer admitted the module atom");
+                let function = self
+                    .env
+                    .atom_table
+                    .intern(function.as_str())
+                    .expect("the distribution producer admitted the function atom");
+                let (source, retirement_incident) = match self
+                    .kernel
+                    .build_selected_inbound_exit_role(arguments.as_ref())
+                {
+                    Ok(source) => source,
+                    Err(crate::process_kernel::SelectedInboundExitRoleBuildFailure::Retry) => {
+                        return Err(event);
+                    }
+                    Err(crate::process_kernel::SelectedInboundExitRoleBuildFailure::Fatal) => {
+                        tracing::error!(
+                            target: "dreamvm_sched::distribution",
+                            "inbound spawn argument build failed after source qualification"
+                        );
+                        return Ok(());
+                    }
+                };
+                let argument_count = usize::try_from(*arity)
+                    .expect("the selected ETF recipe has a host-sized argument count");
+                let arguments = if argument_count == 0 {
+                    if retire_native_resume_owner(source) {
+                        tracing::error!(
+                            target: "dreamvm_sched::distribution",
+                            "inbound zero-arity spawn source retirement panicked"
+                        );
+                        return Ok(());
+                    }
+                    Vec::new()
+                } else {
+                    let mut paths = Vec::new();
+                    if paths.try_reserve_exact(argument_count).is_err()
+                        || paths.capacity() != argument_count
+                    {
+                        if retire_native_resume_owner(source) {
+                            return Ok(());
+                        }
+                        return Err(event);
+                    }
+                    let mut cursor = dreamvm_term::OwnedTermRolePath::root();
+                    for _ in 0..argument_count {
+                        let Ok(head) = cursor.cons_head() else {
+                            if retire_native_resume_owner(source) {
+                                return Ok(());
+                            }
+                            return Err(event);
+                        };
+                        paths.push(head);
+                        let Ok(tail) = cursor.cons_tail() else {
+                            if retire_native_resume_owner(source) {
+                                return Ok(());
+                            }
+                            return Err(event);
+                        };
+                        cursor = tail;
+                    }
+                    match source.select_same_backing_roles(paths.into_boxed_slice()) {
+                        Ok(selection) => selection.into_roles(),
+                        Err(failure)
+                            if failure.rejection
+                                == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+                        {
+                            if retire_native_resume_owner(failure) {
+                                return Ok(());
+                            }
+                            return Err(event);
+                        }
+                        Err(failure) => {
+                            let _ = retire_native_resume_owner(failure);
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "validated inbound spawn argument roles failed qualification"
+                            );
+                            return Ok(());
+                        }
+                    }
+                };
+                if retirement_incident {
+                    tracing::error!(
+                        target: "dreamvm_sched::distribution",
+                        "inbound spawn temporary owner retirement contained a panic"
+                    );
+                }
+                let intent =
+                    dreamvm_process::SpawnIntent::resident_mfa(module, function, arguments);
+                match self.kernel.admit_selected_dist_spawn_child(
+                    spawn.spawn_opts,
+                    intent,
+                    peer_node.clone(),
+                    from.clone(),
+                    group_leader.clone(),
+                    request_id.clone(),
+                    spawn.link,
+                    spawn.monitor,
+                    admission,
+                ) {
+                    Ok(_) => Ok(()),
+                    Err(crate::resident_store::SelectedDistSpawnAdmissionFailure::SystemLimit(
+                        admission,
+                    )) => {
+                        commit_selected_inbound_dist_spawn_rejection(
+                            self.kernel.state_mut(),
+                            admission,
+                            peer_node.clone(),
+                            from.clone(),
+                            request_id.clone(),
+                            Atom::known("system_limit"),
+                        );
+                        Ok(())
+                    }
+                    Err(crate::resident_store::SelectedDistSpawnAdmissionFailure::Fatal) => {
+                        tracing::error!(
+                            target: "dreamvm_sched::distribution",
+                            "inbound spawn private publication failed"
+                        );
+                        Ok(())
+                    }
+                }
+            }
+            DistEvent::SpawnRequestReplyLost {
+                child,
+                remote_parent,
+                request_id,
+                link,
+                monitor,
+            } => {
+                if self.forward_dist_event_to_owner(&event, child) {
+                    return Ok(());
+                }
+                self.kernel.rollback_selected_dist_spawn_reply(
+                    child,
+                    remote_parent,
+                    request_id,
+                    *link,
+                    *monitor,
+                );
+                Ok(())
             }
             DistEvent::SpawnReply {
                 to,

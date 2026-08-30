@@ -19,6 +19,8 @@ use dreamvm_process::{
     PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest,
     PendingDistUnlink,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::OwnedBatchDrain;
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient};
 use dreamvm_sched::{NoprocReply, RunResult, Scheduler};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -27,8 +29,9 @@ use dreamvm_term::{Pid as DreamPid, Term};
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_erldist::{
     PreencodedEtfTerm, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailureKind,
-    PreparedDistSendTarget, PreparedDistSpawnRequest, PreparedDistSpawnRequestFailureKind,
-    PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
+    PreparedDistSendTarget, PreparedDistSpawnReply, PreparedDistSpawnReplyFailureKind,
+    PreparedDistSpawnRequest, PreparedDistSpawnRequestFailureKind,
+    PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure, SpawnReplyFlags, SpawnResult,
 };
 use erly_symbols::NodeName;
 
@@ -283,6 +286,54 @@ impl Drop for SelectedDistSpawnIngress {
         while let Some(request) = self.pending.next() {
             retire_selected_dist_spawn_request(request);
         }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDistSpawnReplyStage {
+    Source(PendingDistSpawnReply),
+    FrameSource {
+        entry: PendingDistSpawnReply,
+        reply: PreparedDistSpawnReply,
+    },
+    Prepared {
+        entry: PendingDistSpawnReply,
+        frame: PreparedDistFrame,
+    },
+    Installed {
+        peer: NodeName,
+    },
+}
+
+/// Sole selected spawn-reply FIFO head.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedDistSpawnReplyHead {
+    stage: Option<SelectedDistSpawnReplyStage>,
+}
+
+/// Durable suffix behind the sole selected spawn-reply head.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedDistSpawnReplyIngress {
+    pending: OwnedBatchDrain<PendingDistSpawnReply>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistSpawnReplyIngress {
+    fn new(pending: OwnedBatchDrain<PendingDistSpawnReply>) -> Self {
+        Self { pending }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Iterator for SelectedDistSpawnReplyIngress {
+    type Item = PendingDistSpawnReply;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.pending.next()
     }
 }
 
@@ -1185,6 +1236,184 @@ impl Drop for SelectedDistSpawnHead {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistSpawnReplyHead {
+    fn new(entry: PendingDistSpawnReply) -> Self {
+        Self {
+            stage: Some(SelectedDistSpawnReplyStage::Source(entry)),
+        }
+    }
+
+    fn drive(
+        mut self,
+        node: &mut DreamNode,
+        scheduler: &mut Scheduler,
+    ) -> SelectedDistSpawnReplyDrive {
+        let stage = self
+            .stage
+            .take()
+            .expect("one selected spawn reply retains one FIFO stage");
+        let next = match stage {
+            SelectedDistSpawnReplyStage::Source(entry) => {
+                let flags = SpawnReplyFlags {
+                    link_setup: entry.link_setup,
+                    monitor_setup: entry.monitor_setup,
+                    reserved: 0,
+                };
+                let result = entry.result.as_ref().map_or_else(
+                    || SpawnResult::Error(entry.error_reason.clone()),
+                    |child| SpawnResult::Spawned(child.to_erly()),
+                );
+                let reply = PreparedDistSpawnReply::new(
+                    entry.request_id.to_erly(),
+                    entry.to.to_erly(),
+                    flags,
+                    result,
+                );
+                SelectedDistSpawnReplyStage::FrameSource { entry, reply }
+            }
+            SelectedDistSpawnReplyStage::FrameSource { entry, reply } => {
+                match node.prepare_selected_dist_spawn_reply(&entry.peer_node, reply) {
+                    Ok(frame) => SelectedDistSpawnReplyStage::Prepared { entry, frame },
+                    Err(crate::node::SelectedNodePreparedSpawnReplyFailure::NoConnection {
+                        reply,
+                        ..
+                    }) => {
+                        drop(reply);
+                        publish_selected_spawn_reply_lost(entry, scheduler);
+                        return SelectedDistSpawnReplyDrive::Complete;
+                    }
+                    Err(crate::node::SelectedNodePreparedSpawnReplyFailure::Frame(error)) => {
+                        let (kind, reply) = error.into_parts();
+                        if kind == PreparedDistSpawnReplyFailureKind::Allocation {
+                            SelectedDistSpawnReplyStage::FrameSource { entry, reply }
+                        } else {
+                            drop(reply);
+                            publish_selected_spawn_reply_lost(entry, scheduler);
+                            return SelectedDistSpawnReplyDrive::Complete;
+                        }
+                    }
+                }
+            }
+            SelectedDistSpawnReplyStage::Prepared { entry, frame } => {
+                let peer = entry.peer_node.clone();
+                let requester = entry.to.to_erly();
+                let request_ref = entry.request_id.to_erly();
+                let commit = node.commit_selected_dist_spawn_reply(
+                    &peer,
+                    frame,
+                    entry.result.as_ref(),
+                    &requester,
+                    &request_ref,
+                    entry.link_setup,
+                    entry.monitor_setup,
+                    || Ok::<(), core::convert::Infallible>(()),
+                );
+                match commit {
+                    Ok(()) => SelectedDistSpawnReplyStage::Installed { peer },
+                    Err(crate::node::SelectedNodePreparedSpawnReplyCommitFailure::NoConnection {
+                        frame,
+                        ..
+                    }) => {
+                        drop(frame);
+                        publish_selected_spawn_reply_lost(entry, scheduler);
+                        return SelectedDistSpawnReplyDrive::Complete;
+                    }
+                    Err(crate::node::SelectedNodePreparedSpawnReplyCommitFailure::Peer(
+                        dreamvm_distribution::SelectedPreparedSpawnReplyCommitFailure::RelationshipStorage {
+                            frame,
+                        },
+                    )) => SelectedDistSpawnReplyStage::Prepared { entry, frame },
+                    Err(crate::node::SelectedNodePreparedSpawnReplyCommitFailure::Peer(
+                        dreamvm_distribution::SelectedPreparedSpawnReplyCommitFailure::Send(
+                            failure,
+                        ),
+                    )) => {
+                        use dreamvm_distribution::SelectedPreparedSendCommitFailure as Failure;
+                        match failure {
+                            Failure::BackpressureStorage { frame } => {
+                                SelectedDistSpawnReplyStage::Prepared { entry, frame }
+                            }
+                            Failure::Precommit(PreparedFrameCommitFailure::Admission(error)) => {
+                                let (kind, frame) = error.into_parts();
+                                if matches!(
+                                    kind,
+                                    PreparedFrameAdmissionFailureKind::QueueBusy { .. }
+                                ) {
+                                    SelectedDistSpawnReplyStage::Prepared { entry, frame }
+                                } else {
+                                    drop(frame);
+                                    publish_selected_spawn_reply_lost(entry, scheduler);
+                                    return SelectedDistSpawnReplyDrive::Complete;
+                                }
+                            }
+                            Failure::Precommit(PreparedFrameCommitFailure::Publication {
+                                error,
+                                frame,
+                            }) => match error {},
+                            Failure::Routability { frame, .. } => {
+                                drop(frame);
+                                publish_selected_spawn_reply_lost(entry, scheduler);
+                                return SelectedDistSpawnReplyDrive::Complete;
+                            }
+                            Failure::Installed(error) => {
+                                tracing::trace!(
+                                    target: "dreamvm_distribution::dist_spawn_reply",
+                                    %error,
+                                    "selected spawn reply installed before transport failure",
+                                );
+                                SelectedDistSpawnReplyStage::Installed { peer }
+                            }
+                        }
+                    }
+                }
+            }
+            SelectedDistSpawnReplyStage::Installed { peer } => {
+                if node.selected_dist_send_installed_pending(&peer) {
+                    SelectedDistSpawnReplyStage::Installed { peer }
+                } else {
+                    return SelectedDistSpawnReplyDrive::Complete;
+                }
+            }
+        };
+        self.stage = Some(next);
+        SelectedDistSpawnReplyDrive::Pending(self)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn publish_selected_spawn_reply_lost(entry: PendingDistSpawnReply, scheduler: &mut Scheduler) {
+    let PendingDistSpawnReply {
+        peer_node: _,
+        to,
+        request_id,
+        result,
+        error_reason,
+        link_setup,
+        monitor_setup,
+    } = entry;
+    drop(error_reason);
+    let Some(child) = result else {
+        return;
+    };
+    scheduler
+        .dist_inbox_sender()
+        .push(DistEvent::SpawnRequestReplyLost {
+            child,
+            remote_parent: to,
+            request_id,
+            link: link_setup,
+            monitor: monitor_setup,
+        });
+    scheduler.dist_inbox_notify().notify_one();
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDistSpawnReplyDrive {
+    Pending(SelectedDistSpawnReplyHead),
+    Complete,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDistSpawnDrive {
     Pending(SelectedDistSpawnHead),
     Complete,
@@ -1571,7 +1800,10 @@ pub(crate) enum WorkerDistOp {
     Demonitors(Vec<PendingDistDemonitor>),
     Exits(Vec<PendingDistExit>),
     SpawnRequests(Vec<PendingDistSpawnRequest>),
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     SpawnReplies(Vec<PendingDistSpawnReply>),
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SpawnReplies(OwnedBatchDrain<PendingDistSpawnReply>),
     SpawnLinks(Vec<DetachedDistSpawnLink>),
     SpawnMonitors(Vec<PendingDistSpawnMonitor>),
     RelationshipNoprocs(Vec<PendingDistRelationshipNoproc>),
@@ -1825,6 +2057,8 @@ impl DreamNode {
             self.drive_selected_dist_send_once();
         } else if self.selected_dist_spawn_pending() {
             self.drive_selected_dist_spawn_once(scheduler);
+        } else if self.selected_dist_spawn_reply_pending() {
+            self.drive_selected_dist_spawn_reply_once(scheduler);
         }
 
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -2414,8 +2648,19 @@ impl DreamNode {
     }
 
     #[must_use]
+    pub(crate) fn selected_dist_spawn_reply_pending(&self) -> bool {
+        self.selected_dist_spawn_reply_head.is_some()
+            || self
+                .selected_dist_spawn_reply_ingress
+                .as_ref()
+                .is_some_and(|pending| !pending.is_empty())
+    }
+
+    #[must_use]
     pub(crate) fn selected_dist_outbound_pending(&self) -> bool {
-        self.selected_dist_send_pending() || self.selected_dist_spawn_pending()
+        self.selected_dist_send_pending()
+            || self.selected_dist_spawn_pending()
+            || self.selected_dist_spawn_reply_pending()
     }
 
     /// Advance one bounded step of the sole selected distribution FIFO head.
@@ -2477,6 +2722,36 @@ impl DreamNode {
             self.selected_dist_spawn_ingress = None;
         }
     }
+
+    /// Advance one bounded step of the sole selected spawn-reply FIFO head.
+    pub(crate) fn drive_selected_dist_spawn_reply_once(&mut self, scheduler: &mut Scheduler) {
+        if self.selected_dist_spawn_reply_head.is_none() {
+            self.selected_dist_spawn_reply_head = self
+                .selected_dist_spawn_reply_ingress
+                .as_mut()
+                .and_then(Iterator::next)
+                .map(SelectedDistSpawnReplyHead::new);
+            if self.selected_dist_spawn_reply_head.is_none() {
+                self.selected_dist_spawn_reply_ingress = None;
+                return;
+            }
+        }
+        let head = self
+            .selected_dist_spawn_reply_head
+            .take()
+            .expect("the selected spawn-reply head was installed above");
+        if let SelectedDistSpawnReplyDrive::Pending(head) = head.drive(self, scheduler) {
+            self.selected_dist_spawn_reply_head = Some(head);
+        }
+        if self.selected_dist_spawn_reply_head.is_none()
+            && self
+                .selected_dist_spawn_reply_ingress
+                .as_ref()
+                .is_some_and(SelectedDistSpawnReplyIngress::is_empty)
+        {
+            self.selected_dist_spawn_reply_ingress = None;
+        }
+    }
 }
 
 /// Install one selected batch as durable FIFO ingress.
@@ -2511,6 +2786,21 @@ fn install_selected_dist_spawn_requests(
         "a later selected distribution batch cannot pass the durable FIFO head"
     );
     node.selected_dist_spawn_ingress = Some(SelectedDistSpawnIngress::new(pending));
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn install_selected_dist_spawn_replies(
+    node: &mut DreamNode,
+    pending: OwnedBatchDrain<PendingDistSpawnReply>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    assert!(
+        !node.selected_dist_outbound_pending(),
+        "a later selected distribution batch cannot pass the durable FIFO head"
+    );
+    node.selected_dist_spawn_reply_ingress = Some(SelectedDistSpawnReplyIngress::new(pending));
 }
 
 #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
@@ -3119,6 +3409,7 @@ async fn flush_pending_dist_spawn_req_replies(node: &mut DreamNode, scheduler: &
 }
 
 /// Send distributed-spawn replies collected from any scheduler worker.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) async fn flush_dist_spawn_replies(
     node: &mut DreamNode,
     pending: Vec<PendingDistSpawnReply>,
@@ -3157,6 +3448,15 @@ pub(crate) async fn flush_dist_spawn_replies(
             }
         }
     }
+}
+
+/// Retain selected spawn replies as one source-conserving FIFO ingress.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) async fn flush_dist_spawn_replies(
+    node: &mut DreamNode,
+    pending: OwnedBatchDrain<PendingDistSpawnReply>,
+) {
+    install_selected_dist_spawn_replies(node, pending);
 }
 
 /// Reconcile successful distributed-spawn link replies with the connection.

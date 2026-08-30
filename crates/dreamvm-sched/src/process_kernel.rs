@@ -2055,6 +2055,48 @@ enum ResidentDeliveryWake {
 impl ResidentCallbackContext<'_, '_> {
     const CALLBACKS: ResidentCallbacks<Self> = Self::callbacks();
 
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[allow(clippy::too_many_arguments)]
+    fn admit_selected_dist_spawn_child(
+        &mut self,
+        opts: SpawnOpts,
+        intent: dreamvm_process::SpawnIntent,
+        peer_node: erly_symbols::NodeName,
+        remote_parent: DreamPid,
+        group_leader: DreamPid,
+        request_ref: DreamRef,
+        link: bool,
+        monitor: bool,
+        reply: dreamvm_process::SelectedDistSpawnReplyAdmission,
+    ) -> Result<DreamPid, crate::resident_store::SelectedDistSpawnAdmissionFailure> {
+        match &mut self.residents {
+            ResidentAccess::Current(lease) => lease.admit_selected_dist_spawn_child(
+                self.state,
+                opts,
+                intent,
+                peer_node,
+                remote_parent,
+                group_leader,
+                request_ref,
+                link,
+                monitor,
+                reply,
+            ),
+            ResidentAccess::Unleased(store) => store.admit_selected_dist_spawn_child(
+                self.state,
+                opts,
+                intent,
+                peer_node,
+                remote_parent,
+                group_leader,
+                request_ref,
+                link,
+                monitor,
+                reply,
+            ),
+        }
+    }
+
     /// Assemble the resident callbacks this context answers `ResidentOps` with.
     ///
     /// The selective-receive observation callbacks are installed in a separate
@@ -6191,7 +6233,7 @@ enum SelectedMailboxPayload {
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-enum SelectedInboundExitRoleBuildFailure {
+pub(crate) enum SelectedInboundExitRoleBuildFailure {
     Retry,
     Fatal,
 }
@@ -22887,7 +22929,7 @@ impl ProcessKernel {
     }
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-    fn build_selected_inbound_exit_role(
+    pub(crate) fn build_selected_inbound_exit_role(
         &self,
         recipe: &dreamvm_etf::SelectedEtfTermBuildRecipe,
     ) -> Result<(OwnedTerm, bool), SelectedInboundExitRoleBuildFailure> {
@@ -33847,6 +33889,58 @@ impl ProcessKernel {
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
         };
         run(&mut context)
+    }
+
+    /// Publish one configured inbound distributed-spawn child and its
+    /// allocation-complete reply seat through the same owner transaction.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_selected_dist_spawn_child(
+        &mut self,
+        opts: SpawnOpts,
+        intent: dreamvm_process::SpawnIntent,
+        peer_node: erly_symbols::NodeName,
+        remote_parent: DreamPid,
+        group_leader: DreamPid,
+        request_ref: DreamRef,
+        link: bool,
+        monitor: bool,
+        reply: dreamvm_process::SelectedDistSpawnReplyAdmission,
+    ) -> Result<DreamPid, crate::resident_store::SelectedDistSpawnAdmissionFailure> {
+        self.with_resident_owner(|owner| {
+            owner.admit_selected_dist_spawn_child(
+                opts,
+                intent,
+                peer_node,
+                remote_parent,
+                group_leader,
+                request_ref,
+                link,
+                monitor,
+                reply,
+            )
+        })
+    }
+
+    /// Retire child-side distributed-spawn relationships after its reply lost
+    /// the peer before frame installation.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn rollback_selected_dist_spawn_reply(
+        &mut self,
+        child: &DreamPid,
+        remote_parent: &DreamPid,
+        request_ref: &DreamRef,
+        link: bool,
+        monitor: bool,
+    ) {
+        let _ = self.with_resident_mut(child, |process| {
+            process.rollback_selected_dist_spawn_relationships(
+                remote_parent,
+                request_ref,
+                link,
+                monitor,
+            );
+        });
     }
 
     /// Whether any resident holds a published trap awaiting a scheduler poll.

@@ -33,8 +33,9 @@ use erly_erldist::AltactTarget;
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_erldist::{
     PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedDistSendFailureKind,
-    PreparedDistSendTarget, PreparedDistSpawnRequest, PreparedDistSpawnRequestFailure,
-    PreparedDistSpawnRequestFailureKind, PreparedFrameCommitFailure,
+    PreparedDistSendTarget, PreparedDistSpawnReply, PreparedDistSpawnReplyFailure,
+    PreparedDistSpawnRequest, PreparedDistSpawnRequestFailure, PreparedDistSpawnRequestFailureKind,
+    PreparedFrameCommitFailure,
 };
 use erly_erldist_tls_tokio::{
     TlsConnectOptions, connect as tls_connect, connect_at as tls_connect_at,
@@ -365,6 +366,21 @@ pub enum SelectedPreparedSendCommitFailure<PublicationError> {
     Installed(DistError),
 }
 
+/// Failure to commit one prepared spawn reply and its connection
+/// relationships as a single publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum SelectedPreparedSpawnReplyCommitFailure<PublicationError> {
+    /// Link or monitor storage could not be reserved before publication.
+    RelationshipStorage {
+        /// Exact uninstalled reply frame.
+        frame: PreparedDistFrame,
+    },
+    /// The common prepared-frame admission failed.
+    Send(SelectedPreparedSendCommitFailure<PublicationError>),
+}
+
 impl PeerConnection {
     fn ensure_routable(&self) -> Result<(), DistError> {
         if self.pending_local_activation.is_some() {
@@ -436,6 +452,101 @@ impl PeerConnection {
         request: PreparedDistSpawnRequest,
     ) -> Result<PreparedDistFrame, PreparedDistSpawnRequestFailure> {
         self.conn.prepare_preencoded_spawn_request(request)
+    }
+
+    /// Frame one spawn reply through this exact negotiated peer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_selected_preencoded_spawn_reply(
+        &self,
+        reply: PreparedDistSpawnReply,
+    ) -> Result<PreparedDistFrame, PreparedDistSpawnReplyFailure> {
+        self.conn.prepare_preencoded_spawn_reply(reply)
+    }
+
+    /// Atomically publish successful spawn relationships and the prepared
+    /// reply frame.
+    ///
+    /// Every fallible relationship reservation occurs before the frame
+    /// admission invokes `publish`. The closure itself only pushes into the
+    /// reserved tables, so link/monitor visibility and frame installation
+    /// share one irreversible boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    pub fn commit_selected_prepared_spawn_reply<PublicationError>(
+        &mut self,
+        frame: PreparedDistFrame,
+        child: Option<&DreamPid>,
+        remote_requester: &ErlPid,
+        request_ref: &ErlRef,
+        link_setup: bool,
+        monitor_setup: bool,
+        publish: impl FnOnce() -> Result<(), PublicationError>,
+    ) -> Result<(), SelectedPreparedSpawnReplyCommitFailure<PublicationError>> {
+        if let Err(error) = self.ensure_routable() {
+            return Err(SelectedPreparedSpawnReplyCommitFailure::Send(
+                SelectedPreparedSendCommitFailure::Routability { error, frame },
+            ));
+        }
+        if let Some(child) = child {
+            if link_setup
+                && self
+                    .dist_links
+                    .try_reserve_insert(child, remote_requester)
+                    .is_err()
+            {
+                return Err(SelectedPreparedSpawnReplyCommitFailure::RelationshipStorage { frame });
+            }
+            if monitor_setup && self.dist_monitors.try_reserve_insert(request_ref).is_err() {
+                return Err(SelectedPreparedSpawnReplyCommitFailure::RelationshipStorage { frame });
+            }
+        }
+        if self
+            .out_queue
+            .reserve_prepared_frame_notifications(None)
+            .is_err()
+        {
+            return Err(SelectedPreparedSpawnReplyCommitFailure::Send(
+                SelectedPreparedSendCommitFailure::BackpressureStorage { frame },
+            ));
+        }
+
+        let queued_len = frame.remaining_len() as u64;
+        let links = &mut self.dist_links;
+        let monitors = &mut self.dist_monitors;
+        self.conn
+            .enqueue_prepared_with(frame, || {
+                publish()?;
+                if let Some(child) = child {
+                    if link_setup {
+                        links.insert_prepared(child.clone(), remote_requester.clone());
+                    }
+                    if monitor_setup {
+                        monitors.insert_prepared(
+                            request_ref.clone(),
+                            child.clone(),
+                            remote_requester.clone(),
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|failure| {
+                SelectedPreparedSpawnReplyCommitFailure::Send(
+                    SelectedPreparedSendCommitFailure::Precommit(failure),
+                )
+            })?;
+        self.out_queue.note_frame_queued(None, queued_len);
+        self.conn.try_flush().map_err(|error| {
+            SelectedPreparedSpawnReplyCommitFailure::Send(
+                SelectedPreparedSendCommitFailure::Installed(error),
+            )
+        })?;
+        self.out_queue
+            .reconcile_flushed(self.conn.pending_write_bytes() as u64);
+        Ok(())
     }
 
     /// Admit one prepared FIFO head, run its irreversible publication exactly

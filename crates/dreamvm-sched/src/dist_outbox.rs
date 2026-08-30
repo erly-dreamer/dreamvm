@@ -141,7 +141,18 @@ impl DistOutbox<'_> {
 
     /// Claim the replies this scheduler owes peers whose inbound spawn
     /// requests it handled.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn take_spawn_replies(&mut self) -> Vec<PendingDistSpawnReply> {
+        self.kernel
+            .state_mut()
+            .take_pending_dist_spawn_req_replies()
+    }
+
+    /// Claim the selected reply FIFO without copying or rebuilding its entries.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn take_spawn_replies(
+        &mut self,
+    ) -> dreamvm_resources::OwnedBatchDrain<PendingDistSpawnReply> {
         self.kernel
             .state_mut()
             .take_pending_dist_spawn_req_replies()

@@ -177,6 +177,12 @@ pub use dist_inbox::{
     DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,
     DistInboxSender, DistMonitorObject, DistMonitorRecipient,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use dist_inbox::{
+    SelectedInboundDistSpawnOptions, SelectedInboundDistSpawnPriority,
+    SelectedInboundDistSpawnRejection, SelectedInboundDistSpawnRequest,
+};
 pub use error::ResourceError;
 /// Rustler loaded-resource call compatibility plumbing.
 ///

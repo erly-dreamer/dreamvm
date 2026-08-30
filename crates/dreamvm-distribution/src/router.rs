@@ -222,6 +222,185 @@ fn spawn_opts_to_etf(options: &SpawnOptList) -> Result<erly_etf::Term, DistError
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn parse_selected_dist_spawn_options(
+    options: &SpawnOptList,
+) -> Result<dreamvm_resources::SelectedInboundDistSpawnOptions, ()> {
+    use dreamvm_resources::{
+        SelectedInboundDistSpawnOptions as Selected, SelectedInboundDistSpawnPriority as Priority,
+    };
+    use erly_etf::Term;
+
+    fn atom_is(term: &Term, name: &str) -> bool {
+        matches!(term, Term::Atom(atom) if atom.as_str() == name)
+    }
+
+    fn bool_value(term: &Term) -> Result<bool, ()> {
+        if atom_is(term, "true") {
+            Ok(true)
+        } else if atom_is(term, "false") {
+            Ok(false)
+        } else {
+            Err(())
+        }
+    }
+
+    fn proper_elements(term: &Term) -> Result<&[Term], ()> {
+        match term {
+            Term::Nil => Ok(&[]),
+            Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => Ok(elements),
+            _ => Err(()),
+        }
+    }
+
+    fn validate_link_options(term: &Term) -> Result<(), ()> {
+        proper_elements(term)?.iter().try_for_each(|option| {
+            if atom_is(option, "priority") {
+                Ok(())
+            } else {
+                Err(())
+            }
+        })
+    }
+
+    fn validate_monitor_options(term: &Term) -> Result<(), ()> {
+        proper_elements(term)?.iter().try_for_each(|option| {
+            if atom_is(option, "priority") {
+                return Ok(());
+            }
+            let Term::Tuple(fields) = option else {
+                return Err(());
+            };
+            let [key, value] = fields.as_slice() else {
+                return Err(());
+            };
+            if atom_is(key, "tag") {
+                return Ok(());
+            }
+            if atom_is(key, "alias")
+                && ["explicit_unalias", "demonitor", "reply_demonitor"]
+                    .iter()
+                    .any(|name| atom_is(value, name))
+            {
+                return Ok(());
+            }
+            Err(())
+        })
+    }
+
+    fn usize_value(term: &Term) -> Result<usize, ()> {
+        erly_etf::term_to_u64(term)
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or(())
+    }
+
+    fn set_max_heap_size(term: &Term, selected: &mut Selected) -> Result<(), ()> {
+        match term {
+            Term::Map(entries) => {
+                let mut saw_size = false;
+                for (key, value) in entries {
+                    if atom_is(key, "size") {
+                        let size = usize_value(value)?;
+                        selected.max_heap_size = (size != 0).then_some(size);
+                        saw_size = true;
+                    } else if atom_is(key, "kill") {
+                        selected.max_heap_size_kill = Some(bool_value(value)?);
+                    } else if atom_is(key, "error_logger") {
+                        selected.max_heap_size_error_logger = Some(bool_value(value)?);
+                    } else if atom_is(key, "include_shared_binaries") {
+                        let _ = bool_value(value)?;
+                    }
+                }
+                saw_size.then_some(()).ok_or(())
+            }
+            _ => {
+                let size = usize_value(term)?;
+                selected.max_heap_size = (size != 0).then_some(size);
+                Ok(())
+            }
+        }
+    }
+
+    let elements = options.options().map_err(|_| ())?;
+    let mut selected = Selected::default();
+    for option in elements {
+        match option {
+            SpawnOption::Link => selected.link = true,
+            SpawnOption::Monitor => selected.monitor = true,
+            SpawnOption::Priority(priority) => {
+                selected.priority = Some(match priority.as_str() {
+                    "max" => Priority::Max,
+                    "high" => Priority::High,
+                    "normal" => Priority::Normal,
+                    "low" => Priority::Low,
+                    _ => return Err(()),
+                });
+            }
+            SpawnOption::MaxHeapSize(size) => {
+                let size = usize::try_from(*size).map_err(|_| ())?;
+                selected.max_heap_size = (size != 0).then_some(size);
+            }
+            SpawnOption::Other(Term::Tuple(fields)) => {
+                let [key, value] = fields.as_slice() else {
+                    return Err(());
+                };
+                let Term::Atom(key) = key else {
+                    return Err(());
+                };
+                match key.as_str() {
+                    "priority" => {
+                        let Term::Atom(priority) = value else {
+                            return Err(());
+                        };
+                        selected.priority = Some(match priority.as_str() {
+                            "max" => Priority::Max,
+                            "high" => Priority::High,
+                            "normal" => Priority::Normal,
+                            "low" => Priority::Low,
+                            _ => return Err(()),
+                        });
+                    }
+                    "async_dist" => selected.async_dist = Some(bool_value(value)?),
+                    "message_queue_data" => {
+                        selected.message_queue_data_off_heap =
+                            Some(if atom_is(value, "off_heap") {
+                                true
+                            } else if atom_is(value, "on_heap") {
+                                false
+                            } else {
+                                return Err(());
+                            });
+                    }
+                    "min_heap_size" => selected.min_heap_size = Some(usize_value(value)?),
+                    "max_heap_size" => set_max_heap_size(value, &mut selected)?,
+                    "min_bin_vheap_size" => {
+                        selected.min_bin_vheap_size = Some(usize_value(value)?);
+                    }
+                    "fullsweep_after" => {
+                        selected.fullsweep_after = Some(
+                            u32::try_from(erly_etf::term_to_u64(value).ok_or(())?)
+                                .map_err(|_| ())?,
+                        );
+                    }
+                    "scheduler" => selected.scheduler = Some(usize_value(value)?),
+                    "link" => {
+                        validate_link_options(value)?;
+                        selected.link = true;
+                    }
+                    "monitor" => {
+                        validate_monitor_options(value)?;
+                        selected.monitor = true;
+                    }
+                    _ => return Err(()),
+                }
+            }
+            SpawnOption::Other(_) => return Err(()),
+            _ => return Err(()),
+        }
+    }
+    Ok(selected)
+}
+
 fn decode_inbound_payload(
     payload: &erly_etf::Term,
     atom_table: &Arc<AtomTable>,
@@ -1590,63 +1769,149 @@ pub fn collect_dist_events_for_recipient(
             )?;
             let from =
                 admitted_external_pid(from.clone(), identity_domain, "SPAWN_REQUEST parent pid")?;
-            // Decode the ETF arg list under the inbox's VM identity domain.
-            // Exact-current identities become provenance-bearing local
-            // wrappers; stale and foreign identities remain external.
-            // The `Opts` list travels whole: the receiver validates a closed
-            // set and answers `badopt` for anything outside it, which it cannot
-            // decide from link/monitor booleans. Re-materialise the ETF list
-            // the peer sent (`SpawnOption::Other` already holds unrecognised
-            // elements verbatim) and decode it under the same identity domain
-            // as the arguments -- a `{monitor, [{tag, Pid}]}` tag can carry an
-            // identity, and it must be classified, not trusted.
-            // A variant this build cannot render is dropped like any other
-            // undecodable payload in this arm (`Ok(None)` below takes the same
-            // exit): silently answering `badopt` would tell the peer its option
-            // list was wrong when the truth is that this node is behind.
-            let Ok(opts_etf) = spawn_opts_to_etf(options) else {
-                return Ok(false);
-            };
-            let opts_term = match decode_inbound_payload(&opts_etf, atom_table, identity_domain) {
-                Ok(Some(term)) => term,
-                Ok(None) => return Ok(false),
-                Err(e) => {
-                    if matches!(
-                        e,
-                        DistError::AtomCapExceeded { .. } | DistError::IdentityClassification(_)
-                    ) {
-                        return Err(e);
+            let group_leader = identity_domain.classify_pid(group_leader.clone(), None)?;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                use dreamvm_resources::{
+                    SelectedInboundDistSpawnRejection, SelectedInboundDistSpawnRequest,
+                };
+
+                let system_limit = || {
+                    SelectedInboundDistSpawnRequest::Reject(
+                        SelectedInboundDistSpawnRejection::SystemLimit,
+                    )
+                };
+                let request = if !options.is_proper() {
+                    SelectedInboundDistSpawnRequest::Reject(
+                        SelectedInboundDistSpawnRejection::BadOpt,
+                    )
+                } else {
+                    let module_admitted = atom_table.intern(module.as_str()).is_ok();
+                    let function_admitted = atom_table.intern(function.as_str()).is_ok();
+                    if !module_admitted || !function_admitted {
+                        system_limit()
+                    } else {
+                        let options = match parse_selected_dist_spawn_options(options) {
+                            Ok(options) => options,
+                            Err(()) => {
+                                inbox.push(DistEvent::SpawnRequest {
+                                    peer_node: peer_node.clone(),
+                                    request_id,
+                                    from,
+                                    group_leader,
+                                    request: SelectedInboundDistSpawnRequest::Reject(
+                                        SelectedInboundDistSpawnRejection::BadOpt,
+                                    ),
+                                });
+                                return Ok(true);
+                            }
+                        };
+                        let arguments_are_exact = match arg_list {
+                            erly_etf::Term::Nil => *arity == 0,
+                            erly_etf::Term::List { elements, tail } => {
+                                matches!(tail.as_ref(), erly_etf::Term::Nil)
+                                    && usize::try_from(*arity).ok() == Some(elements.len())
+                            }
+                            _ => false,
+                        };
+                        if !arguments_are_exact {
+                            return Err(DistError::UnsupportedTermShape {
+                                reason: "SPAWN_REQUEST argument list does not match MFA arity",
+                            });
+                        }
+                        let arguments = match compile_selected_etf_recipe(
+                            arg_list,
+                            atom_table,
+                            identity_domain,
+                        ) {
+                            Ok(Some(arguments)) => Some(arguments),
+                            Ok(None) | Err(DistError::AtomCapExceeded { .. }) => None,
+                            Err(error) => return Err(error),
+                        };
+                        match arguments {
+                            Some(arguments) => SelectedInboundDistSpawnRequest::Build {
+                                module: module.clone(),
+                                function: function.clone(),
+                                arity: *arity,
+                                arguments: Arc::new(arguments),
+                                options,
+                            },
+                            None => system_limit(),
+                        }
                     }
+                };
+                inbox.push(DistEvent::SpawnRequest {
+                    peer_node: peer_node.clone(),
+                    request_id,
+                    from,
+                    group_leader,
+                    request,
+                });
+                Ok(true)
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                // Decode the ETF arg list under the inbox's VM identity domain.
+                // Exact-current identities become provenance-bearing local
+                // wrappers; stale and foreign identities remain external.
+                // The `Opts` list travels whole: the receiver validates a closed
+                // set and answers `badopt` for anything outside it, which it cannot
+                // decide from link/monitor booleans. Re-materialise the ETF list
+                // the peer sent (`SpawnOption::Other` already holds unrecognised
+                // elements verbatim) and decode it under the same identity domain
+                // as the arguments -- a `{monitor, [{tag, Pid}]}` tag can carry an
+                // identity, and it must be classified, not trusted.
+                // A variant this build cannot render is dropped like any other
+                // undecodable payload in this arm (`Ok(None)` below takes the same
+                // exit): silently answering `badopt` would tell the peer its option
+                // list was wrong when the truth is that this node is behind.
+                let Ok(opts_etf) = spawn_opts_to_etf(options) else {
                     return Ok(false);
-                }
-            };
-            match decode_inbound_payload(arg_list, atom_table, identity_domain) {
-                Ok(Some(args_term)) => {
-                    inbox.push(DistEvent::SpawnRequest {
-                        peer_node: peer_node.clone(),
-                        request_id,
-                        from,
-                        // Like DOP_GROUP_LEADER's leader field, the spawn
-                        // group leader is forwarded verbatim by the sender and
-                        // may identify a process in the receiving VM.
-                        group_leader: identity_domain.classify_pid(group_leader.clone(), None)?,
-                        module: module.as_str().to_owned(),
-                        function: function.as_str().to_owned(),
-                        arity: *arity,
-                        args: transfer_term(args_term),
-                        options: transfer_term(opts_term),
-                    });
-                    Ok(true)
-                }
-                Ok(None) => Ok(false),
-                Err(e) => {
-                    if matches!(
-                        e,
-                        DistError::AtomCapExceeded { .. } | DistError::IdentityClassification(_)
-                    ) {
-                        return Err(e);
+                };
+                let opts_term = match decode_inbound_payload(&opts_etf, atom_table, identity_domain)
+                {
+                    Ok(Some(term)) => term,
+                    Ok(None) => return Ok(false),
+                    Err(e) => {
+                        if matches!(
+                            e,
+                            DistError::AtomCapExceeded { .. }
+                                | DistError::IdentityClassification(_)
+                        ) {
+                            return Err(e);
+                        }
+                        return Ok(false);
                     }
-                    Ok(false)
+                };
+                match decode_inbound_payload(arg_list, atom_table, identity_domain) {
+                    Ok(Some(args_term)) => {
+                        inbox.push(DistEvent::SpawnRequest {
+                            peer_node: peer_node.clone(),
+                            request_id,
+                            from,
+                            // Like DOP_GROUP_LEADER's leader field, the spawn
+                            // group leader is forwarded verbatim by the sender and
+                            // may identify a process in the receiving VM.
+                            group_leader,
+                            module: module.as_str().to_owned(),
+                            function: function.as_str().to_owned(),
+                            arity: *arity,
+                            args: transfer_term(args_term),
+                            options: transfer_term(opts_term),
+                        });
+                        Ok(true)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(e) => {
+                        if matches!(
+                            e,
+                            DistError::AtomCapExceeded { .. }
+                                | DistError::IdentityClassification(_)
+                        ) {
+                            return Err(e);
+                        }
+                        Ok(false)
+                    }
                 }
             }
         }

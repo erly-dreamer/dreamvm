@@ -516,6 +516,13 @@ pub struct DreamNode {
     /// adapter drive calls.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) selected_dist_spawn_head: Option<crate::driver::SelectedDistSpawnHead>,
+    /// Durable selected inbound-spawn reply suffix.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) selected_dist_spawn_reply_ingress:
+        Option<crate::driver::SelectedDistSpawnReplyIngress>,
+    /// Sole selected inbound-spawn reply head.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) selected_dist_spawn_reply_head: Option<crate::driver::SelectedDistSpawnReplyHead>,
     /// The dialer used for outbound `connect`.
     ///
     /// A single `DistClient` carrying the local identity + EPMD address;
@@ -796,12 +803,30 @@ pub(crate) enum SelectedNodePreparedSpawnRequestFailure {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedNodePreparedSpawnReplyFailure {
+    NoConnection {
+        peer: NodeName,
+        reply: erly_erldist::PreparedDistSpawnReply,
+    },
+    Frame(erly_erldist::PreparedDistSpawnReplyFailure),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum SelectedNodePreparedCommitFailure<PublicationError> {
     NoConnection {
         peer: NodeName,
         frame: erly_erldist::PreparedDistFrame,
     },
     Peer(dreamvm_distribution::SelectedPreparedSendCommitFailure<PublicationError>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedNodePreparedSpawnReplyCommitFailure<PublicationError> {
+    NoConnection {
+        peer: NodeName,
+        frame: erly_erldist::PreparedDistFrame,
+    },
+    Peer(dreamvm_distribution::SelectedPreparedSpawnReplyCommitFailure<PublicationError>),
 }
 
 impl DreamNode {
@@ -908,6 +933,35 @@ impl DreamNode {
 
     #[cfg(feature = "term-heap-kernel-migration")]
     #[allow(clippy::result_large_err)]
+    pub(crate) fn prepare_selected_dist_spawn_reply(
+        &mut self,
+        peer: &NodeName,
+        reply: erly_erldist::PreparedDistSpawnReply,
+    ) -> Result<erly_erldist::PreparedDistFrame, SelectedNodePreparedSpawnReplyFailure> {
+        let Some(connection) = self.pool.get_mut(peer) else {
+            return Err(SelectedNodePreparedSpawnReplyFailure::NoConnection {
+                peer: peer.clone(),
+                reply,
+            });
+        };
+        if connection
+            .conn
+            .preflight_selected_preencoded_send()
+            .is_err()
+        {
+            return Err(SelectedNodePreparedSpawnReplyFailure::NoConnection {
+                peer: peer.clone(),
+                reply,
+            });
+        }
+        connection
+            .conn
+            .prepare_selected_preencoded_spawn_reply(reply)
+            .map_err(SelectedNodePreparedSpawnReplyFailure::Frame)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::result_large_err)]
     pub(crate) fn commit_selected_dist_send<PublicationError>(
         &mut self,
         peer: &NodeName,
@@ -925,6 +979,39 @@ impl DreamNode {
             .conn
             .commit_selected_prepared_send(frame, Some(from), publish)
             .map_err(SelectedNodePreparedCommitFailure::Peer)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    pub(crate) fn commit_selected_dist_spawn_reply<PublicationError>(
+        &mut self,
+        peer: &NodeName,
+        frame: erly_erldist::PreparedDistFrame,
+        child: Option<&DreamPid>,
+        remote_requester: &erly_symbols::Pid,
+        request_ref: &erly_symbols::Ref,
+        link_setup: bool,
+        monitor_setup: bool,
+        publish: impl FnOnce() -> Result<(), PublicationError>,
+    ) -> Result<(), SelectedNodePreparedSpawnReplyCommitFailure<PublicationError>> {
+        let Some(connection) = self.pool.get_mut(peer) else {
+            return Err(SelectedNodePreparedSpawnReplyCommitFailure::NoConnection {
+                peer: peer.clone(),
+                frame,
+            });
+        };
+        connection
+            .conn
+            .commit_selected_prepared_spawn_reply(
+                frame,
+                child,
+                remote_requester,
+                request_ref,
+                link_setup,
+                monitor_setup,
+                publish,
+            )
+            .map_err(SelectedNodePreparedSpawnReplyCommitFailure::Peer)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1057,6 +1144,10 @@ impl DreamNode {
             selected_dist_spawn_ingress: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_dist_spawn_head: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_dist_spawn_reply_ingress: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_dist_spawn_reply_head: None,
             dialer,
             acceptor: None,
             net_ticktime: std::time::Duration::from_secs(60),

@@ -69,7 +69,7 @@ use dreamvm_mailbox::SweepAction;
 use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
 use dreamvm_resources::cross_sched::{CrossSchedSignal, CrossSchedulerActivity};
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_resources::{OwnedBatchQueue, PreparedOwnedBatch};
+use dreamvm_resources::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch};
 
 /// A cross-scheduler inbox sender carrying [`CrossSchedSignal`] (multi-scheduler R2).
 type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
@@ -1669,7 +1669,12 @@ pub struct PendingDistSpawnReply {
     /// Spawn succeeded: `Some(new_child_pid)`. Failed: `None`.
     pub result: Option<Pid>,
     /// On failure: the error reason atom name.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub error_reason: String,
+    /// Canonical selected failure atom. Success carries `undefined` only as a
+    /// scalar placeholder which never reaches the wire result arm.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub error_reason: erly_symbols::Atom,
     /// Whether a link was established between the requester and the new process.
     pub link_setup: bool,
     /// Whether a monitor (remote requester -> new child) was established. The
@@ -1697,9 +1702,38 @@ impl PendingDistSpawnReply {
         let _: &Pid = to;
         let _: &DreamRef = request_id;
         let _: &Option<Pid> = result;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &String = error_reason;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &erly_symbols::Atom = error_reason;
         let _: &bool = link_setup;
         let _: &bool = monitor_setup;
+    }
+}
+
+/// Allocation-complete selected seat for one inbound spawn reply.
+///
+/// Preparation occurs before any child or relationship becomes visible. The
+/// seat remains private until [`ProcessState::commit_selected_dist_spawn_reply`]
+/// joins it to the node-facing FIFO without allocating.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected spawn-reply seat must be filled or explicitly dropped"]
+pub struct SelectedDistSpawnReplyAdmission(PreparedOwnedBatch<PendingDistSpawnReply>);
+
+/// One filled selected spawn reply ready for allocation-free FIFO commit.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared selected spawn reply must be committed or explicitly dropped"]
+pub struct PreparedSelectedDistSpawnReply(PreparedOwnedBatch<PendingDistSpawnReply>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDistSpawnReplyAdmission {
+    /// Fill the exact preallocated seat without touching the destination FIFO.
+    #[doc(hidden)]
+    pub fn fill(mut self, reply: PendingDistSpawnReply) -> PreparedSelectedDistSpawnReply {
+        self.0.push_prepared(reply);
+        PreparedSelectedDistSpawnReply(self.0)
     }
 }
 
@@ -2997,7 +3031,10 @@ pub struct ProcessState {
     /// when it handles incoming `DistEvent::SpawnRequest` events via the
     /// inbox-drain path. The daemon drains this and sends each reply over the
     /// appropriate peer connection.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub pending_dist_spawn_req_replies: Vec<PendingDistSpawnReply>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub pending_dist_spawn_req_replies: OwnedBatchQueue<PendingDistSpawnReply>,
 
     /// Node-global process alias table (K-A chunk 5e).
     ///
@@ -7458,7 +7495,10 @@ impl ProcessState {
             pending_dist_spawn_links: Vec::new(),
             pending_dist_spawn_monitors: Vec::new(),
             dist_spawn_cleanup: Arc::new(DistSpawnCleanupRegistry::default()),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_dist_spawn_req_replies: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_dist_spawn_req_replies: OwnedBatchQueue::new(),
             alias_table: crate::alias_registry::new_shared(identity_domain),
             name_registry: crate::name_registry::new_shared(),
             timers,
@@ -8386,6 +8426,23 @@ impl ProcessState {
         self.pending_dist_spawn_req_replies.push(pending);
     }
 
+    /// Reserve the complete private storage for one selected spawn reply.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_dist_spawn_reply(&self) -> Result<SelectedDistSpawnReplyAdmission, ()> {
+        PreparedOwnedBatch::try_with_capacity(1)
+            .map(SelectedDistSpawnReplyAdmission)
+            .map_err(|_| ())
+    }
+
+    /// Commit one filled selected reply to the durable node-facing FIFO.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_dist_spawn_reply(&mut self, prepared: PreparedSelectedDistSpawnReply) {
+        self.pending_dist_spawn_req_replies
+            .commit_prepared(prepared.0);
+    }
+
     #[doc(hidden)]
     pub fn holds_pending_distribution_for(&self, pid: &Pid) -> bool {
         self.pending_dist_links
@@ -8642,8 +8699,17 @@ impl ProcessState {
     /// scheduler when it handles incoming `DistEvent::SpawnRequest` events.
     /// The daemon flushes these as `DOP_SPAWN_REPLY` frames to the appropriate
     /// peer connection.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn take_pending_dist_spawn_req_replies(&mut self) -> Vec<PendingDistSpawnReply> {
         std::mem::take(&mut self.pending_dist_spawn_req_replies)
+    }
+
+    /// Claim the selected spawn-reply FIFO as an allocation-free owned drain.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn take_pending_dist_spawn_req_replies(
+        &mut self,
+    ) -> OwnedBatchDrain<PendingDistSpawnReply> {
+        self.pending_dist_spawn_req_replies.drain()
     }
 
     /// Drain peers whose next unretained cleanup requires connection teardown.
@@ -10984,6 +11050,32 @@ impl RuntimeResidentCandidate {
         Arc::ptr_eq(&self.directory, directory)
     }
 
+    /// Configure one inbound distributed-spawn child while its PID remains
+    /// private to the admission transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_dist_spawn_child(
+        &mut self,
+        group_leader: Pid,
+        remote_parent: Pid,
+        request_ref: DreamRef,
+        link: bool,
+        monitor: bool,
+    ) -> Result<(), SpawnLimitError> {
+        assert_eq!(
+            self.phase,
+            RuntimeResidentPhase::PendingSpawn,
+            "a distributed BEAM child uses pending-spawn publication"
+        );
+        let process = stored_process_mut(&mut self.process);
+        process
+            .try_reserve_selected_dist_spawn_relationships(link, monitor)
+            .map_err(|_| SpawnLimitError)?;
+        process.group_leader = Some(group_leader);
+        process.commit_selected_dist_spawn_relationships(remote_parent, request_ref, link, monitor);
+        Ok(())
+    }
+
     /// Preflight and configure one concrete BEAM child admission.
     ///
     /// The child half stays private in this candidate. The returned parent
@@ -12241,7 +12333,10 @@ impl ProcessState {
         let _: &Vec<PendingDistSpawnLink> = pending_dist_spawn_links;
         let _: &Vec<PendingDistSpawnMonitor> = pending_dist_spawn_monitors;
         let _: &Arc<DistSpawnCleanupRegistry> = dist_spawn_cleanup;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<PendingDistSpawnReply> = pending_dist_spawn_req_replies;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &OwnedBatchQueue<PendingDistSpawnReply> = pending_dist_spawn_req_replies;
         let _: &SharedAliasRegistry = alias_table;
         let _: &SharedNameRegistry = name_registry;
         let _: &TimerWheel = timers;
@@ -20052,6 +20147,50 @@ mod selected_tests {
             request_ref,
             options: dreamvm_term::OwnedTerm::portable_atom(Atom::known("options")),
         }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_spawn_reply_admission_publishes_one_fifo_entry() {
+        let mut state = process_state();
+        let domain = state.identity_domain().clone();
+        let child = domain
+            .mint_pid(17, 0)
+            .expect("the spawned child identity is valid");
+        let request_ref = domain
+            .mint_ref([17, 0, 0])
+            .expect("the spawn request reference is valid");
+        let requester = Pid::external(ErlPid::new(Atom::known("peer@host"), 19, 0, 1));
+        let peer = NodeName::parse("peer@host").expect("the peer node is valid");
+        let reply = PendingDistSpawnReply {
+            peer_node: peer.clone(),
+            to: requester.clone(),
+            request_id: request_ref.clone(),
+            result: Some(child.clone()),
+            error_reason: Atom::known("undefined"),
+            link_setup: true,
+            monitor_setup: true,
+        };
+
+        let prepared = state
+            .prepare_selected_dist_spawn_reply()
+            .expect("one private reply seat is admitted")
+            .fill(reply);
+        assert!(
+            state.take_pending_dist_spawn_req_replies().is_empty(),
+            "preparation alone cannot publish the reply"
+        );
+
+        state.commit_selected_dist_spawn_reply(prepared);
+        let mut claimed = state.take_pending_dist_spawn_req_replies();
+        let published = claimed.next().expect("the committed reply is visible");
+        assert_eq!(published.peer_node, peer);
+        assert_eq!(published.to, requester);
+        assert_eq!(published.request_id, request_ref);
+        assert_eq!(published.result, Some(child));
+        assert!(published.link_setup);
+        assert!(published.monitor_setup);
+        assert!(claimed.next().is_none(), "one seat publishes one reply");
     }
 
     #[test]

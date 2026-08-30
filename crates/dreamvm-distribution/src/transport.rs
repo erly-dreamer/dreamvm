@@ -48,8 +48,9 @@ use std::time::Duration;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_erldist::{
-    PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedDistSpawnRequest,
-    PreparedDistSpawnRequestFailure, PreparedFrameCommitFailure,
+    PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedDistSpawnReply,
+    PreparedDistSpawnReplyFailure, PreparedDistSpawnRequest, PreparedDistSpawnRequestFailure,
+    PreparedFrameCommitFailure,
 };
 use erly_erldist_tls_tokio::{TlsDistConnection, TlsDistListener, TlsDistListenerNoEpmd};
 use erly_erldist_tokio::{
@@ -177,6 +178,21 @@ impl DistTransport {
         match self {
             DistTransport::Plain(c, _) => c.prepare_preencoded_spawn_request(request),
             DistTransport::Tls(c, _) => c.prepare_preencoded_spawn_request(request),
+        }
+    }
+
+    /// Frame one control-only spawn reply through this exact negotiated
+    /// connection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_preencoded_spawn_reply(
+        &self,
+        reply: PreparedDistSpawnReply,
+    ) -> Result<PreparedDistFrame, PreparedDistSpawnReplyFailure> {
+        match self {
+            DistTransport::Plain(c, _) => c.prepare_preencoded_spawn_reply(reply),
+            DistTransport::Tls(c, _) => c.prepare_preencoded_spawn_reply(reply),
         }
     }
 

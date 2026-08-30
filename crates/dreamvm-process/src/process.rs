@@ -3354,9 +3354,14 @@ pub enum SpawnIntent {
         /// Positional arguments. Arity is derived from `args.len()`.
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         args: Vec<dreamvm_term::OffHeapTerm>,
-        /// One validated cross-owner argument cohort.
+        /// Canonical cross-owner arguments in call order.
+        ///
+        /// An exact vector is used here because a valid MFA may have arity
+        /// zero, while [`OwnedTermCohort`] deliberately rejects an empty
+        /// cohort. Producers still validate common backing before converting
+        /// a nonempty cohort into this retained purpose holder.
         #[cfg(feature = "term-heap-kernel-migration")]
-        args: OwnedTermCohort,
+        args: Vec<OwnedTerm>,
     },
     /// Spawn-a-fun intent recorded by `spawn_opt(Fun, _)` when `Fun`'s
     /// arity does not match the empty arg list. The scheduler dispatches
@@ -3415,7 +3420,7 @@ impl SpawnIntent {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Vec<dreamvm_term::OffHeapTerm> = args;
                 #[cfg(feature = "term-heap-kernel-migration")]
-                let _: &OwnedTermCohort = args;
+                let _: &Vec<OwnedTerm> = args;
             }
             Self::BadArityFun { closure } => {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -3439,7 +3444,7 @@ impl SpawnIntent {
     pub fn resident_mfa(
         module: dreamvm_term::AtomIndex,
         function: dreamvm_term::AtomIndex,
-        args: OwnedTermCohort,
+        args: Vec<OwnedTerm>,
     ) -> Self {
         Self::Mfa {
             module,
@@ -7452,6 +7457,83 @@ impl Process {
             rare.name_monitors_in.try_reserve(1)?;
         }
         Ok(())
+    }
+
+    /// Reserve the complete child-side relationship storage for one inbound
+    /// distributed spawn before the child becomes visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_dist_spawn_relationships(
+        &mut self,
+        link: bool,
+        monitor: bool,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if !link && !monitor {
+            return Ok(());
+        }
+        if self.rare.is_none() {
+            self.rare = Some(ProcessRareStateBox::try_new(self.identity_domain.clone())?);
+        }
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("a successful distributed-spawn reservation installs cold state");
+        if link {
+            rare.links.try_reserve(1)?;
+        }
+        if monitor {
+            rare.monitors_in.try_reserve(1)?;
+        }
+        Ok(())
+    }
+
+    /// Commit the pre-reserved child halves of one inbound distributed spawn.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_dist_spawn_relationships(
+        &mut self,
+        remote_parent: Pid,
+        request_ref: DreamRef,
+        link: bool,
+        monitor: bool,
+    ) {
+        if !link && !monitor {
+            return;
+        }
+        let rare = self.rare_mut();
+        if link {
+            let inserted = rare.links.insert(remote_parent.clone());
+            assert!(inserted, "one fresh distributed spawn installs one link");
+        }
+        if monitor {
+            let displaced = rare.monitors_in.insert(request_ref, remote_parent);
+            assert!(
+                displaced.is_none(),
+                "one fresh distributed spawn installs one monitor reference"
+            );
+        }
+    }
+
+    /// Remove only the child-side relationships whose spawn reply never
+    /// became wire-visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn rollback_selected_dist_spawn_relationships(
+        &mut self,
+        remote_parent: &Pid,
+        request_ref: &DreamRef,
+        link: bool,
+        monitor: bool,
+    ) {
+        let Some(rare) = self.rare_opt_mut() else {
+            return;
+        };
+        if link {
+            rare.links.remove(remote_parent);
+        }
+        if monitor && rare.monitors_in.get(request_ref) == Some(remote_parent) {
+            rare.monitors_in.remove(request_ref);
+        }
     }
 
     /// Reserve one internal CPC holder while its boxed signal remains installed.
