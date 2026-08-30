@@ -939,6 +939,28 @@ mod tests {
     }
 
     #[test]
+    fn deep_event_stream_advances_one_admitted_edge_at_a_time() {
+        const DEPTH: usize = 1_024;
+        let mut visitor = SelectedEtfChunkVisitor::new(u32::MAX as usize);
+        for _ in 0..DEPTH {
+            visitor
+                .visit(OwnedTermBoundedVisitEvent::BeginCons)
+                .unwrap();
+            visitor.visit(OwnedTermBoundedVisitEvent::Small(1)).unwrap();
+        }
+        visitor.visit(OwnedTermBoundedVisitEvent::Nil).unwrap();
+        for _ in 0..DEPTH {
+            visitor.visit(OwnedTermBoundedVisitEvent::End).unwrap();
+        }
+        let chunks = visitor.finish().unwrap();
+        assert_eq!(chunks.len(), DEPTH * 2 + 1);
+        assert!(
+            chunks.iter().all(|chunk| chunk.len() <= 5),
+            "one event may allocate only its admitted scalar or container segment"
+        );
+    }
+
+    #[test]
     fn wire_limit_rejects_before_the_crossing_segment_and_returns_source() {
         let mut session = SelectedOwnedEtfEncodeSession::new_with_wire_limit(
             OwnedTerm::portable_atom(Atom::known("normal")),

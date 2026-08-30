@@ -44,16 +44,33 @@ fn selected_send_retains_one_bounded_fifo_head_across_drive_calls() {
 #[test]
 fn selected_fifo_publishes_one_irreversible_hook_per_admission() {
     let driver = include_str!("../src/driver.rs");
+    let one_shot_source = include_str!("../src/selected_publication.rs");
+    let one_shot = between(
+        one_shot_source,
+        "fn publish_one_deferred<T, E>(",
+        "#[cfg(test)]",
+    );
+    assert!(one_shot.contains("first.next().or_else(|| second.next())"));
+    assert!(one_shot.contains("catch_unwind"));
+
     let publication = between(
         driver,
         "fn publish_one_magic_reference(",
         "fn retire_selected_owned(",
     );
     assert!(publication.contains("message_saves"));
-    assert!(publication.contains("token_saves.next()"));
-    assert!(publication.contains("save.publish()"));
+    assert!(publication.contains("token_saves"));
+    assert!(publication.contains("DeferredMagicReferenceSave::publish"));
     assert!(publication.contains("SelectedDistPublicationFailure::More"));
-    assert!(publication.contains("catch_unwind"));
+
+    let terminal = between(
+        driver,
+        "SelectedDistPublicationFailure::Terminal { incident }",
+        "Failure::Installed(error)",
+    );
+    assert!(terminal.contains("drop(frame)"));
+    assert!(terminal.contains("retained.retire()"));
+    assert!(terminal.contains("return SelectedDistHeadDrive::Complete"));
 }
 
 #[test]
@@ -61,12 +78,67 @@ fn selected_ingress_never_loops_a_batch_to_completion() {
     let driver = include_str!("../src/driver.rs");
     let flush = between(
         driver,
-        "pub(crate) async fn flush_dist_sends(\n    node: &mut DreamNode,\n    pending: Vec<DetachedOwnedDistSend>",
+        "pub(crate) fn flush_dist_sends(\n    node: &mut DreamNode,\n    pending: Vec<DetachedOwnedDistSend>",
         "#[cfg(all(test, not(feature = \"term-heap-kernel-migration\")))]",
     );
     assert!(flush.contains("selected_dist_send_ingress = Some(pending.into_iter())"));
+    assert!(flush.contains("std::future::ready(())"));
+    assert!(!flush.contains("async fn"));
+    assert!(!flush.contains(".await"));
     assert!(!flush.contains("for send in pending"));
     assert!(!flush.contains("while"));
     assert!(!flush.contains("block_on"));
     assert!(!flush.contains("send_preencoded_owned"));
+
+    let head = between(
+        driver,
+        "impl SelectedDistSendHead {",
+        "enum SelectedDistHeadDrive",
+    );
+    assert_eq!(head.matches("node.commit_selected_dist_send").count(), 1);
+}
+
+#[test]
+fn selected_destination_matrix_and_publication_order_are_complete() {
+    let kernel = include_str!("../../dreamvm-sched/src/process_kernel.rs");
+    let destination = between(
+        kernel,
+        "fn prepare_selected_send_destination_in(",
+        "/// Result of settling one rootless selected `exception_from` event.",
+    );
+    for required in [
+        "PendingResidentSendTarget::Pid(pid)",
+        "Destination::LocalPid",
+        "DistSendTarget::Pid(pid.clone())",
+        "Destination::Remote { admission }",
+        "PendingResidentSendTarget::Alias(alias)",
+        "DistSendTarget::AliasRef",
+        "Destination::LocalAlias",
+        "Destination::ChannelAlias",
+    ] {
+        assert!(
+            destination.contains(required),
+            "missing destination row {required}"
+        );
+    }
+
+    let settlement = between(
+        kernel,
+        "fn settle_rust_host_selected_send_in(",
+        "fn finish_prepared_selected_send(",
+    );
+    let ordinary = settlement
+        .find("let mut ordinary = ordinary.into_iter()")
+        .expect("ordinary trace commit loop");
+    let sequential = settlement[ordinary..]
+        .find("if let Some(event) = seq_trace")
+        .map(|offset| ordinary + offset)
+        .expect("sequential trace commit");
+    let payload = settlement[sequential..]
+        .find("match payload")
+        .map(|offset| sequential + offset)
+        .expect("payload commit");
+    assert!(ordinary < sequential && sequential < payload);
+    assert!(settlement.contains("PendingResidentSendPayload::Remote { admission, payload }"));
+    assert!(settlement.contains("commit_owned_dist_send(admission, payload)"));
 }

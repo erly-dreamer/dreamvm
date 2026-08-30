@@ -80,6 +80,8 @@ mod link_fault;
 mod listener;
 mod node;
 mod runtime;
+#[cfg(any(test, feature = "term-heap-kernel-migration"))]
+mod selected_publication;
 mod vm_cookies;
 mod worker_bridge;
 

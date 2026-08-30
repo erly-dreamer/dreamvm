@@ -31,6 +31,8 @@ use erly_erldist::{
 };
 use erly_symbols::NodeName;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::selected_publication::{DeferredPublicationStep, publish_one_deferred};
 use crate::{DreamNode, NodeCoordError};
 
 fn poll_read_window(
@@ -623,24 +625,19 @@ enum SelectedDistPublicationFailure {
 #[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistRetainedSources {
     fn publish_one_magic_reference(&mut self) -> Result<(), SelectedDistPublicationFailure> {
-        let next = self
-            .message_saves
-            .next()
-            .or_else(|| self.token_saves.next());
-        let Some(save) = next else {
-            return Ok(());
-        };
-        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save.publish()));
-        match published {
-            Ok(Ok(())) => {
-                if self.message_saves.len() + self.token_saves.len() == 0 {
-                    Ok(())
-                } else {
-                    Err(SelectedDistPublicationFailure::More)
-                }
+        match publish_one_deferred(
+            &mut self.message_saves,
+            &mut self.token_saves,
+            DeferredMagicReferenceSave::publish,
+        ) {
+            DeferredPublicationStep::Complete => Ok(()),
+            DeferredPublicationStep::More => Err(SelectedDistPublicationFailure::More),
+            DeferredPublicationStep::Rejected(_) => {
+                Err(SelectedDistPublicationFailure::Terminal { incident: false })
             }
-            Ok(Err(_)) => Err(SelectedDistPublicationFailure::Terminal { incident: false }),
-            Err(_) => Err(SelectedDistPublicationFailure::Terminal { incident: true }),
+            DeferredPublicationStep::Panicked => {
+                Err(SelectedDistPublicationFailure::Terminal { incident: true })
+            }
         }
     }
 
@@ -1111,13 +1108,25 @@ impl DreamNode {
     ///
     /// # Cancellation
     ///
-    /// Not cancellation-safe: the batch is owned by this call, so dropping the
-    /// future drops whatever it had not yet written.
+    /// The selected runtime installs the complete batch into its durable FIFO
+    /// before returning an already-ready future, so later cancellation cannot
+    /// drop the claimed source. The default runtime writes inside the future
+    /// and still requires callers to let a started call finish.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn flush_dist_send_batch(&mut self, batch: PendingDistSendBatch) {
         if batch.sends.is_empty() {
             return;
         }
         flush_dist_sends(self, batch.sends, &batch.atom_table).await;
+    }
+
+    /// Install one selected batch into the durable distribution FIFO.
+    ///
+    /// Installation occurs before this method returns. The ready future keeps
+    /// the common caller shape without retaining the batch across a yield.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn flush_dist_send_batch(&mut self, batch: PendingDistSendBatch) -> std::future::Ready<()> {
+        flush_dist_sends(self, batch.sends, &batch.atom_table)
     }
 
     async fn drive_scheduler_once_with_read_policy(
@@ -1769,21 +1778,22 @@ impl DreamNode {
     }
 }
 
-/// Install one selected batch and advance only its current FIFO head.
+/// Install one selected batch as durable FIFO ingress.
 #[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) async fn flush_dist_sends(
+pub(crate) fn flush_dist_sends(
     node: &mut DreamNode,
     pending: Vec<DetachedOwnedDistSend>,
     _atom_table: &dreamvm_atom_table::AtomTable,
-) {
+) -> std::future::Ready<()> {
     if pending.is_empty() {
-        return;
+        return std::future::ready(());
     }
     assert!(
         !node.selected_dist_send_pending(),
         "a later selected distribution batch cannot pass the durable FIFO head"
     );
     node.selected_dist_send_ingress = Some(pending.into_iter());
+    std::future::ready(())
 }
 
 #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]

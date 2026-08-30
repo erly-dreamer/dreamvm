@@ -220,6 +220,8 @@ pub struct DistOutQueue {
     /// scheduler must resume ALL at once. Drained via
     /// [`crate::PeerConnection::take_busy_dist_resumes`].
     resumes: Vec<DreamPort>,
+    #[cfg(test)]
+    fail_next_prepared_notification_reservation: bool,
 }
 
 impl DistOutQueue {
@@ -231,6 +233,8 @@ impl DistOutQueue {
             suspends: Vec::new(),
             parks: Vec::new(),
             resumes: Vec::new(),
+            #[cfg(test)]
+            fail_next_prepared_notification_reservation: false,
         }
     }
 
@@ -280,6 +284,10 @@ impl DistOutQueue {
         &mut self,
         from: Option<&DreamPid>,
     ) -> Result<(), std::collections::TryReserveError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_prepared_notification_reservation) {
+            return Vec::<u8>::new().try_reserve(usize::MAX);
+        }
         if self.dist_port.is_none() {
             return Ok(());
         }
@@ -289,6 +297,11 @@ impl DistOutQueue {
             self.parks.try_reserve(1)?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn fail_next_prepared_notification_reservation(&mut self) {
+        self.fail_next_prepared_notification_reservation = true;
     }
 
     /// Enqueue an outbound frame's `len` wire bytes under the ACCUMULATING
@@ -557,6 +570,24 @@ mod tests {
         assert!(q.is_busy());
         assert!(q.take_parks().is_empty());
         assert!(q.take_suspends().is_empty());
+    }
+
+    #[test]
+    fn prepared_notification_reservation_failure_is_state_neutral() {
+        let mut q = DistOutQueue::new(1000, Some(dist_port()));
+        let sender = pid(7);
+        q.fail_next_prepared_notification_reservation();
+        assert!(
+            q.reserve_prepared_frame_notifications(Some(&sender))
+                .is_err()
+        );
+        assert_eq!(q.queue_size(), 0);
+        assert!(!q.is_busy());
+        assert!(q.take_suspends().is_empty());
+        assert!(q.take_parks().is_empty());
+        assert!(q.take_resumes().is_empty());
+        q.reserve_prepared_frame_notifications(Some(&sender))
+            .expect("the exact retry can reserve after the injected failure");
     }
 
     /// The FAST-PEER path: a frame flushed within the same send (synchronous
