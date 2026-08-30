@@ -40,7 +40,8 @@
     is_map_false/0,
     is_port_false/0,
     tagged_tuple/1,
-    init_yregs_probe/0
+    init_yregs_probe/0,
+    swap_probe/0
 ]).
 
 is_int(X) -> is_integer(X).
@@ -110,3 +111,11 @@ init_yregs_probe() ->
     Value.
 
 init_yregs_identity(Value) -> Value.
+
+%% Keep the first call result live while the saved pid becomes the next call's
+%% argument. The compiler exchanges the live X and Y words with `swap`.
+swap_probe() ->
+    Pid = self(),
+    Value = init_yregs_identity(41),
+    Swapped = init_yregs_identity(Pid),
+    {is_pid(Swapped), Value}.

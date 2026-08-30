@@ -15346,6 +15346,37 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.nil_word
     }
 
+    /// Exchange two selected resident register words without exposing either
+    /// word outside the process execution holder.
+    ///
+    /// Both coordinates and any required X-bank growth are admitted before a
+    /// source word is copied. The exchange itself is therefore infallible and
+    /// allocation-free, including the cross-bank X/Y case.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn swap_resident_register_words(
+        &mut self,
+        left: Register,
+        right: Register,
+    ) -> Result<(), InterpError> {
+        let left_destination = self.reserve_operand_destination(left)?;
+        let right_destination = self.reserve_operand_destination(right)?;
+
+        let read = |register| match register {
+            Register::X(index) => self
+                .x_regs
+                .get(usize::from(index))
+                .copied()
+                .unwrap_or(self.nil_word),
+            Register::Y(index) => self.y_stack[self.y_top - 1 - usize::from(index)],
+        };
+        let left_value = read(left);
+        let right_value = read(right);
+
+        *self.prepared_operand_destination_slot(left_destination) = right_value;
+        *self.prepared_operand_destination_slot(right_destination) = left_value;
+        Ok(())
+    }
+
     fn code_load_epoch(&self) -> &Arc<CodeLoadEpoch> {
         self.code_load_epoch
             .as_ref()
@@ -44408,7 +44439,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.process.swap_resident_register_words(*a, *b)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::data::swap(self.process, *a, *b)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.process.ip += 1;
+        }
         Ok(DispatchStep::Continue)
     }
 

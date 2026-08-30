@@ -59,6 +59,8 @@ storage crate process-mailbox authority.
 Selected `init_yregs` execution fills only the listed in-range live Y slots
 with the process owner's exact nil word, then advances the instruction once.
 It performs no allocation or lexical term read while mutating the frame.
+Selected `swap` likewise exchanges exact resident X/Y words inside the process
+holder after validating both coordinates and admitting any X-bank growth.
 
 `Process` is the ordinary `LatencyPolicy` specialization. The scheduler keeps
 process ownership outside this crate and lends the interpreter the tables and

@@ -215,6 +215,7 @@ pub(crate) fn get_list<P: SchedulingPolicy>(
 }
 
 /// swap {a, b} -- exchange the contents of two registers.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn swap<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     a: Register,
