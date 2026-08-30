@@ -44440,10 +44440,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let y_top = self.process.y_top;
+        let nil = self.process.nil_value();
         for &idx in regs {
             let idx = idx as usize;
             if idx < y_top {
-                self.process.y_stack[y_top - 1 - idx] = dreamvm_term::Term::nil();
+                self.process.y_stack[y_top - 1 - idx] = nil.clone();
             }
             // Out-of-range: ignore; the slot was never allocated.
         }

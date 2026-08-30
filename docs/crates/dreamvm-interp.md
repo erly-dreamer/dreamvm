@@ -56,6 +56,10 @@ storage crate process-mailbox authority.
 - the previous CPU sample used by that process's `cpu_sup:util/0,1` calls;
 - reductions, receive timers, hibernation state, and scheduler handoff data.
 
+Selected `init_yregs` execution fills only the listed in-range live Y slots
+with the process owner's exact nil word, then advances the instruction once.
+It performs no allocation or lexical term read while mutating the frame.
+
 `Process` is the ordinary `LatencyPolicy` specialization. The scheduler keeps
 process ownership outside this crate and lends the interpreter the tables and
 services required for the current slot.

@@ -39,7 +39,8 @@
     is_map_true/0,
     is_map_false/0,
     is_port_false/0,
-    tagged_tuple/1
+    tagged_tuple/1,
+    init_yregs_probe/0
 ]).
 
 is_int(X) -> is_integer(X).
@@ -100,3 +101,12 @@ is_port_false() -> is_port(x).
 %% failures to this single record test.
 tagged_tuple(Value) when is_record(Value, selected_tag, 2) -> element(2, Value);
 tagged_tuple(_) -> -3.
+
+%% Keep one local-call result live across a second call so the loader emits an
+%% `init_yregs` slot clear before the first call can collect.
+init_yregs_probe() ->
+    Value = init_yregs_identity(41),
+    init_yregs_identity(ok),
+    Value.
+
+init_yregs_identity(Value) -> Value.
