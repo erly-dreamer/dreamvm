@@ -190,7 +190,10 @@ exceptions, timeouts, and reply decode failures use the same `ImportError`
 contract as the generated async and blocking wrappers.
 
 When send tracing is enabled for the fiber pid, `send` emits the ordinary
-sender-side `erlang:trace/3` event before delivery.
+sender-side `erlang:trace/3` event before delivery. Pid and process-alias
+destinations share one scheduler transaction: all ordinary and sequential
+trace events prepare before the payload, and a channel alias is consumed only
+after the payload route is ready.
 
 Lifecycle effects accept local and remote pids. A dead local link target
 returns `ProcessEffectError::NoProcess`; unlinking an absent link or a peer that

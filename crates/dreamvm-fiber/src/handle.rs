@@ -2546,6 +2546,65 @@ mod selected_tests {
     }
 
     #[test]
+    fn selected_alias_send_retains_the_exact_alias_and_recipe() {
+        let domain = VmIdentityDomain::new();
+        let alias = domain.mint_ref([71, 0, 0]).expect("valid local alias");
+        let expected = alias.clone();
+        let mut future = FiberFuture::from_body(build("selected-alias-send"), move |fiber| {
+            assert_eq!(fiber.send(Dest::Alias(alias), 73_i64), Ok(()));
+            Ok(Term::nil())
+        })
+        .unwrap();
+        future.identity_domain_setter()(domain);
+
+        let (poll, desire) = poll_once(&mut future, Resume::Start);
+        assert!(matches!(poll, Poll::Pending));
+        let Some(Desire::Send { dest, msg }) = desire else {
+            panic!("selected alias send must park with its semantic recipe")
+        };
+        assert!(matches!(dest, Dest::Alias(alias) if alias == expected));
+        let (roles, _plan) = msg.into_parts();
+        assert!(roles.is_empty());
+
+        let (poll, desire) = poll_once(&mut future, Resume::EffectDone);
+        assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
+        assert!(desire.is_none());
+    }
+
+    #[test]
+    fn selected_reply_to_alias_uses_the_same_send_desire() {
+        let domain = VmIdentityDomain::new();
+        let caller = domain.mint_pid(72, 0).expect("valid local caller");
+        let alias = domain.mint_ref([72, 0, 0]).expect("valid local alias");
+        let expected = alias.clone();
+        let reply = ReplyTo::from_selected_parts(
+            caller,
+            alias,
+            OwnedTerm::portable_atom(Atom::known("reply_tag")),
+            true,
+        );
+        let mut future = FiberFuture::from_body(build("selected-alias-reply"), move |fiber| {
+            assert_eq!(fiber.reply(reply, 74_i64), Ok(()));
+            Ok(Term::nil())
+        })
+        .unwrap();
+        future.identity_domain_setter()(domain);
+
+        let (poll, desire) = poll_once(&mut future, Resume::Start);
+        assert!(matches!(poll, Poll::Pending));
+        let Some(Desire::Send { dest, msg }) = desire else {
+            panic!("selected alias reply must enter the ordinary send desire")
+        };
+        assert!(matches!(dest, Dest::Alias(alias) if alias == expected));
+        let (roles, _plan) = msg.into_parts();
+        assert_eq!(roles.len(), 1, "the reply tag remains one exact owned role");
+
+        let (poll, desire) = poll_once(&mut future, Resume::EffectDone);
+        assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
+        assert!(desire.is_none());
+    }
+
+    #[test]
     fn selected_call_reports_recipe_rejection_without_publishing_a_desire() {
         let domain = VmIdentityDomain::new();
         let target = domain.mint_pid(72, 0).unwrap();

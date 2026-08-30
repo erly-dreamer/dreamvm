@@ -10577,7 +10577,12 @@ impl Scheduler {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
                     let target = match dest {
-                        dreamvm_messaging::Dest::Pid(target) => target,
+                        dreamvm_messaging::Dest::Pid(target) => {
+                            dreamvm_messaging::runtime::ReplyTarget::Pid(target)
+                        }
+                        dreamvm_messaging::Dest::Alias(alias) => {
+                            dreamvm_messaging::runtime::ReplyTarget::Alias(alias)
+                        }
                         _ => {
                             self.kernel.with_resident_mut(pid, |proc| {
                                 proc.set_fiber_park(FiberPark::Deliver(

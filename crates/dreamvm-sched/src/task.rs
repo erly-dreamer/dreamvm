@@ -1110,12 +1110,15 @@ pub(crate) enum PendingResidentSend {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PendingResidentSend {
-    pub(crate) fn native(target: Pid, recipe: dreamvm_nif::SelectedEncodeRecipe) -> Self {
-        Self::native_with_completion(
-            target,
-            recipe,
-            PendingNativeFiberSendContinuation::EffectDone,
-        )
+    pub(crate) fn native(
+        target: dreamvm_messaging::runtime::ReplyTarget,
+        recipe: dreamvm_nif::SelectedEncodeRecipe,
+    ) -> Self {
+        Self::NativeUnprepared {
+            target: target.into(),
+            source: PendingNativeResidentSendSource::Encode(recipe),
+            completion: PendingNativeFiberSendContinuation::EffectDone,
+        }
     }
 
     pub(crate) fn native_with_completion(
