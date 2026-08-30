@@ -136,6 +136,19 @@ fn selected_send_call_graph_is_recursively_resident() {
             .count(),
         1
     );
+
+    let port_classifiers = [
+        cfg_item(
+            &interp,
+            "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn try_intercept_send(",
+            "fn try_intercept_send(",
+        ),
+        rust_item(&interp, "fn try_selected_port_send_opcode("),
+    ];
+    for item in port_classifiers {
+        assert!(item.contains("Some(dreamvm_process::RegName::Port(_))"));
+        assert!(!item.contains("Some(RegName::Port(_))"));
+    }
 }
 
 #[test]
@@ -181,4 +194,16 @@ fn real_send_differentials_cover_local_alias_remote_trace_and_seq_trace() {
         read(root.join("crates/dreamvm-cli/tests/dream_seq_trace_dist_send_reset_diff.rs"));
     assert!(remote_seq.contains("fn tokenless_inbound_dist_send_resets_receiver_matching_otp()"));
     assert!(remote_seq.contains("requires mise-pinned OTP 29.0.5"));
+
+    let port = read(root.join("crates/dreamvm-sched/tests/port_bif_wiring.rs"));
+    assert!(port.contains("fn send_2_to_port_command_reaches_port_like_bang()"));
+    assert!(
+        port.contains(
+            "fn bang_operator_to_port_malformed_surfaces_badsig_exit_to_trapping_owner()"
+        )
+    );
+
+    let port_trace = read(root.join("crates/dreamvm-cli/tests/dream_intercept_send_trace_diff.rs"));
+    assert!(port_trace.contains("fn an_intercepted_port_send_is_traced_and_ordered_like_otp()"));
+    assert!(port_trace.contains("fn a_busy_port_send_traces_once_per_do_send_attempt()"));
 }

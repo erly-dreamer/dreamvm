@@ -37026,7 +37026,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
             if let ResidentPortTarget::Registered(atom) = &target {
                 let name = dreamvm_term::AtomIndex::pack(atom.clone(), 0, 0);
-                if !matches!(ctx.services.whereis_name(&name), Some(RegName::Port(_))) {
+                if !matches!(
+                    ctx.services.whereis_name(&name),
+                    Some(dreamvm_process::RegName::Port(_))
+                ) {
                     return Err(ResidentStatelessBifFailure::Dispatch);
                 }
             }
@@ -46854,7 +46857,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .ok()??;
             if let ResidentPortTarget::Registered(atom) = &target {
                 let name = dreamvm_term::AtomIndex::pack(atom.clone(), 0, 0);
-                if !matches!(ctx.services.whereis_name(&name), Some(RegName::Port(_))) {
+                if !matches!(
+                    ctx.services.whereis_name(&name),
+                    Some(dreamvm_process::RegName::Port(_))
+                ) {
                     return None;
                 }
             }
