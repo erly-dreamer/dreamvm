@@ -8657,10 +8657,11 @@ enum ModuleActivationRetryOperation {
     LoadNif,
 }
 
-/// Exact direct instruction retained while another module activation owns the
-/// mutation lane. The retry observation is moved into `pending_trap`; the
-/// operation metadata and original X0 stay process-owned until the same
-/// instruction replays.
+/// Exact code-mutation instruction retained while another module activation
+/// owns the mutation lane. The retry observation is moved into `pending_trap`;
+/// operation metadata stays process-owned until the same instruction replays.
+/// Direct calls keep X0 in the sidecar below. Dynamic apply restores its
+/// complete pre-splat register shape and replays from the ordinary X inventory.
 struct PendingModuleActivationRetry {
     retry: Option<dreamvm_code_server::ModuleActivationRetry>,
     operation: ModuleActivationRetryOperation,
@@ -15352,6 +15353,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     pub fn cancel_module_activation_retry(&mut self) {
         self.pending_module_activation_retry = None;
+    }
+
+    /// Keep a dynamic apply instruction's replay inputs in the ordinary X
+    /// register inventory instead of the direct-call X0 sidecar. The caller
+    /// restores its complete pre-splat register shape before returning the
+    /// activation wait to the scheduler.
+    fn rebase_module_activation_retry_on_registers(&mut self) {
+        let pending = self
+            .pending_module_activation_retry
+            .as_mut()
+            .expect("dynamic apply rebase follows an activation reservation");
+        assert!(
+            pending.retry.is_some(),
+            "dynamic apply rebase precedes scheduler trap installation"
+        );
+        pending.original_x0 = None;
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -33365,8 +33382,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // intercepts BEFORE the synchronous `dispatch_code_bif` (whose
         // `spawn_intent`-proxy purge is the audit FALSE NEGATIVE this replaces).
         if let Some((is_hard, return_shape)) = purge_intercept
-            && let Some(res) =
-                self.try_purge_orchestrate(is_hard, return_shape, site.is_direct(), is_tail)
+            && let Some(res) = self.try_purge_orchestrate(is_hard, return_shape, is_tail)
         {
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(res);
@@ -33714,12 +33730,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         is_hard: bool,
         return_shape: dreamvm_process::PurgeReturnShape,
-        direct: bool,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if !direct {
-            return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
-        }
         let module_term = self.process.x_regs[0].clone();
         let ReprView::Atom(module) = module_term.view() else {
             return None;
@@ -38982,6 +38994,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             None,
         ) {
             MfaDispatchOutcome::Handled(step) => {
+                let activation_pending = matches!(
+                    &step,
+                    Err(InterpError::ModuleActivationPending { .. })
+                );
+                if activation_pending {
+                    self.process.rebase_module_activation_retry_on_registers();
+                }
                 // A native-backed target whose BEAM wrapper has not loaded yet
                 // signals autoload from inside the shared MFA funnel. The
                 // scheduler re-runs THIS erlang:apply/3 instruction, so restore
@@ -38990,7 +39009,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // one-argument call retries as Arg:F(Args) (for example,
                 // code:ensure_loaded(gen_server) became
                 // gen_server:ensure_loaded(gen_server)).
-                if runtime_dispatch_requires_register_restore(&step) {
+                if activation_pending || runtime_dispatch_requires_register_restore(&step) {
                     self.process.x_regs[0] = apply_m;
                     self.process.x_regs[1] = apply_f;
                     self.process.x_regs[2] = apply_a;
@@ -39195,7 +39214,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     None,
                 ) {
                     MfaDispatchOutcome::Handled(step) => {
-                        if runtime_dispatch_requires_register_restore(&step) {
+                        let activation_pending = matches!(
+                            &step,
+                            Err(InterpError::ModuleActivationPending { .. })
+                        );
+                        if activation_pending {
+                            self.process.rebase_module_activation_retry_on_registers();
+                        }
+                        if activation_pending || runtime_dispatch_requires_register_restore(&step)
+                        {
                             self.restore_dynamic_apply_args(saved);
                         }
                         return Some(step);
