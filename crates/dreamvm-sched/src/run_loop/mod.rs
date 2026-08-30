@@ -2452,7 +2452,16 @@ impl Scheduler {
                 // timer heap, not the live-entry map: cancelled timers leave tombstones
                 // in the heap, and those still need the normal expiry sweep when they
                 // reach their deadline.
-                if self.kernel.state().timers().has_scheduled_slots() {
+                if self.kernel.state().timers().has_scheduled_slots() || {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        self.kernel.has_pending_selected_timer_delivery()
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        false
+                    }
+                } {
                     let now = dreamvm_timer::now_ms();
                     self.kernel.expire_timers(now);
                 }

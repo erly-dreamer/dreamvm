@@ -156,3 +156,106 @@ fn timer_body_is_published_only_after_arm_settlement() {
     assert!(timer_arm.contains("RunningResidentFiberTimerSettlement::Retry("));
     assert!(timer_arm.contains("PendingResidentMaterialization::FiberTimerArm(pending)"));
 }
+
+#[test]
+fn fired_timer_retains_one_fifo_head_across_every_retry_stage() {
+    let kernel = sched_source("process_kernel.rs");
+    let holder = declaration_body(&kernel, "struct PendingSelectedTimerDelivery");
+    assert!(holder.contains("Option<PendingSelectedTimerDeliveryState>"));
+    let states = declaration_body(&kernel, "enum PendingSelectedTimerDeliveryState");
+    for required in [
+        "Due",
+        "Resolved",
+        "Routed",
+        "Prepared",
+        "OwnedTerm",
+        "ResidentStagedMessage",
+        "PreparedResidentSignalDelivery",
+    ] {
+        assert!(
+            states.contains(required),
+            "missing fired-head state: {required}"
+        );
+    }
+    for forbidden in ["ExecutionWord", "OffHeapTerm", "dreamvm_term::Term"] {
+        assert!(
+            !states.contains(forbidden),
+            "fired timer regained forbidden authority: {forbidden}"
+        );
+    }
+    let drop = declaration_body(&kernel, "impl Drop for PendingSelectedTimerDelivery");
+    assert!(drop.contains("catch_unwind"));
+    assert!(drop.contains("retire_panic_contained"));
+}
+
+#[test]
+fn selected_expiry_freezes_name_then_uses_common_delivery() {
+    let kernel = sched_source("process_kernel.rs");
+    let selected = &kernel[kernel
+        .find("/// Advance one selected fired timer")
+        .expect("selected timer expiry declaration")..];
+    let expiry = declaration_body(
+        selected,
+        "pub(crate) fn expire_timers(&mut self, now: u64) -> usize",
+    );
+    for required in [
+        "take_next_expired_timer(now)",
+        "SelectedTimerDestination::Name(name)",
+        "whereis_name(&AtomIndex::pack(name, 0, 0))",
+        "PendingSelectedTimerDeliveryState::Resolved",
+        "prepare_resident_delivery_route(&target)",
+        "try_from_selected_timer_payload(",
+        "prepare_user_message_recover(message)",
+        "commit_prepared_resident_signal_delivery(owner, delivery)",
+        "pending_selected_timer_delivery = Some(pending)",
+    ] {
+        assert!(expiry.contains(required), "missing expiry law: {required}");
+    }
+    assert!(
+        expiry.find("take_next_expired_timer(now)").unwrap()
+            < expiry
+                .find("PendingSelectedTimerDeliveryState::Resolved")
+                .unwrap()
+    );
+    assert!(
+        expiry
+            .find("prepare_resident_delivery_route(&target)")
+            .unwrap()
+            < expiry.find("try_from_selected_timer_payload(").unwrap()
+    );
+    assert!(
+        expiry.find("try_from_selected_timer_payload(").unwrap()
+            < expiry
+                .find("prepare_user_message_recover(message)")
+                .unwrap()
+    );
+    assert!(
+        expiry
+            .find("prepare_user_message_recover(message)")
+            .unwrap()
+            < expiry
+                .find("commit_prepared_resident_signal_delivery(owner, delivery)")
+                .unwrap()
+    );
+}
+
+#[test]
+fn selected_control_expiry_uses_exact_stale_ref_terminals() {
+    let kernel = sched_source("process_kernel.rs");
+    let selected = &kernel[kernel
+        .find("/// Advance one selected fired timer")
+        .expect("selected timer expiry declaration")..];
+    let expiry = declaration_body(
+        selected,
+        "pub(crate) fn expire_timers(&mut self, now: u64) -> usize",
+    );
+    assert!(expiry.contains("fire_receive_timeout(&target, &timer_ref)"));
+    assert!(expiry.contains("fire_fiber_wake(&target, &timer_ref)"));
+    assert!(expiry.contains("DeliveryKind::AwaitTimeout => {}"));
+
+    let run_loop = sched_source("run_loop/mod.rs");
+    assert!(run_loop.contains("has_pending_selected_timer_delivery()"));
+    let deadline = declaration_body(&kernel, "pub(crate) fn next_scheduler_deadline(");
+    assert!(deadline.contains("pending_selected_timer_delivery"));
+    assert!(deadline.contains("then(dreamvm_timer::now_ms)"));
+}

@@ -19001,6 +19001,73 @@ enum KernelShutdownAuthority {
     EmbeddedConsumed,
 }
 
+/// One selected timer removed from the wheel but not yet fully settled.
+///
+/// The wrapper catches hostile owner retirement on scheduler teardown. The
+/// inner state advances monotonically from the exact fired value to one common
+/// prepared resident delivery, so a capacity refusal never overtakes the next
+/// due timer or repeats fire-time registered-name lookup.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PendingSelectedTimerDelivery {
+    state: Option<PendingSelectedTimerDeliveryState>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum PendingSelectedTimerDeliveryState {
+    Due {
+        destination: dreamvm_timer::SelectedTimerDestination,
+        payload: Option<dreamvm_term::OwnedTerm>,
+        timer_ref: DreamRef,
+        kind: dreamvm_timer::DeliveryKind,
+    },
+    Resolved {
+        target: DreamPid,
+        payload: dreamvm_term::OwnedTerm,
+    },
+    Routed {
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        message: dreamvm_process::ResidentStagedMessage,
+    },
+    Prepared(dreamvm_process::PreparedResidentSignalDelivery),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingSelectedTimerDelivery {
+    fn new(fired: dreamvm_timer::FiredTimer) -> Self {
+        let (destination, payload, timer_ref, kind) = fired.into_parts();
+        Self {
+            state: Some(PendingSelectedTimerDeliveryState::Due {
+                destination,
+                payload,
+                timer_ref,
+                kind,
+            }),
+        }
+    }
+
+    fn take(&mut self) -> PendingSelectedTimerDeliveryState {
+        self.state
+            .take()
+            .expect("a selected fired timer retains one exact settlement state")
+    }
+
+    fn restore(&mut self, state: PendingSelectedTimerDeliveryState) {
+        debug_assert!(self.state.is_none());
+        self.state = Some(state);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingSelectedTimerDelivery {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.state.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
 /// Sole owner of process lifecycle, resident execution, and host ingress for
 /// one scheduler.
 pub struct ProcessKernel {
@@ -19019,6 +19086,8 @@ pub struct ProcessKernel {
     #[cfg(feature = "beam")]
     quiescence_wake: Arc<AtomicBool>,
     pending_quiescence_acks: Vec<dreamvm_node_substrate::QuiescenceAck>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_selected_timer_delivery: Option<PendingSelectedTimerDelivery>,
     query_tx: std::sync::mpsc::Sender<SubstrateQuery>,
     query_rx: std::sync::mpsc::Receiver<SubstrateQuery>,
     #[cfg(feature = "beam")]
@@ -19381,6 +19450,8 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
                 quiescence_wake: _,
             pending_quiescence_acks: _,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                pending_selected_timer_delivery: _,
             query_tx: _,
             query_rx: _,
             #[cfg(feature = "beam")]
@@ -19820,6 +19891,8 @@ impl ProcessKernel {
             external_ingress_active: _external_ingress_active,
             quiescence_wake: _quiescence_wake,
             pending_quiescence_acks: _pending_quiescence_acks,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                pending_selected_timer_delivery: _pending_selected_timer_delivery,
             query_tx: _query_tx,
             query_rx: _query_rx,
             query_router: _query_router,
@@ -19891,6 +19964,7 @@ impl ProcessKernel {
             external_ingress_active: _,
             quiescence_wake: _,
             pending_quiescence_acks: _,
+            pending_selected_timer_delivery: _,
             query_tx: _,
             query_rx: _,
             query_router: _,
@@ -22185,6 +22259,8 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             quiescence_wake: Arc::new(AtomicBool::new(false)),
             pending_quiescence_acks: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_timer_delivery: None,
             query_tx,
             query_rx,
             #[cfg(feature = "beam")]
@@ -23474,7 +23550,16 @@ impl ProcessKernel {
         let process = self.state.next_timer_deadline();
         let owner_exit = self.residents.pending_owner_exit_earliest_deadline();
         let service = self.residents.pending_service_earliest_deadline();
-        process.into_iter().chain(owner_exit).chain(service).min()
+        let fired_head = self
+            .pending_selected_timer_delivery
+            .is_some()
+            .then(dreamvm_timer::now_ms);
+        process
+            .into_iter()
+            .chain(owner_exit)
+            .chain(service)
+            .chain(fired_head)
+            .min()
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -29224,8 +29309,162 @@ impl ProcessKernel {
     // -----------------------------------------------------------------------
 
     /// Fire every timer due at `now`, answering how many fired.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn expire_timers(&mut self, now: u64) -> usize {
         self.with_resident_owner(|owner| owner.expire_timers(now))
+    }
+
+    /// Advance one selected fired timer through the common resident delivery.
+    ///
+    /// The wheel yields only its FIFO head. Once removed, that exact head stays
+    /// here across every allocation refusal, which prevents a later equal-time
+    /// timer from overtaking it. Registered names resolve once at the first
+    /// fire-time pass. A prepared route and message then retain that result
+    /// without a second registry read.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn expire_timers(&mut self, now: u64) -> usize {
+        fn retire_contained<T>(source: T) {
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+
+        let mut pending = match self.pending_selected_timer_delivery.take() {
+            Some(pending) => pending,
+            None => {
+                let Some(fired) = self.state_mut().take_next_expired_timer(now) else {
+                    return 0;
+                };
+                PendingSelectedTimerDelivery::new(fired)
+            }
+        };
+
+        loop {
+            match pending.take() {
+                PendingSelectedTimerDeliveryState::Due {
+                    destination,
+                    payload,
+                    timer_ref,
+                    kind,
+                } => match kind {
+                    dreamvm_timer::DeliveryKind::ReceiveTimeout
+                    | dreamvm_timer::DeliveryKind::AwaitTimeout
+                    | dreamvm_timer::DeliveryKind::FiberWake => {
+                        if let Some(payload) = payload {
+                            retire_contained(payload);
+                        }
+                        let dreamvm_timer::SelectedTimerDestination::Pid(target) = destination
+                        else {
+                            return 1;
+                        };
+                        match kind {
+                            dreamvm_timer::DeliveryKind::ReceiveTimeout => {
+                                self.with_resident_ops(|residents| {
+                                    residents.fire_receive_timeout(&target, &timer_ref)
+                                });
+                            }
+                            dreamvm_timer::DeliveryKind::FiberWake => {
+                                self.with_resident_ops(|residents| {
+                                    residents.fire_fiber_wake(&target, &timer_ref)
+                                });
+                            }
+                            // Selected mailbox waits use the resident receive
+                            // service and never arm this retired legacy kind.
+                            dreamvm_timer::DeliveryKind::AwaitTimeout => {}
+                            dreamvm_timer::DeliveryKind::Wrapped
+                            | dreamvm_timer::DeliveryKind::Bare => unreachable!(),
+                        }
+                        return 1;
+                    }
+                    dreamvm_timer::DeliveryKind::Wrapped | dreamvm_timer::DeliveryKind::Bare => {
+                        let Some(payload) = payload else {
+                            return 1;
+                        };
+                        let target = match destination {
+                            dreamvm_timer::SelectedTimerDestination::Pid(target) => Some(target),
+                            dreamvm_timer::SelectedTimerDestination::Name(name) => self
+                                .services
+                                .whereis_name(&AtomIndex::pack(name, 0, 0))
+                                .and_then(|registered| match registered {
+                                    RegName::Pid(target) => Some(target),
+                                    RegName::Port(_) => None,
+                                }),
+                        };
+                        let Some(target) = target else {
+                            retire_contained(payload);
+                            return 1;
+                        };
+                        pending.restore(PendingSelectedTimerDeliveryState::Resolved {
+                            target,
+                            payload,
+                        });
+                    }
+                },
+                PendingSelectedTimerDeliveryState::Resolved { target, payload } => {
+                    let route = match self.state.prepare_resident_delivery_route(&target) {
+                        Ok(Some(route)) => route,
+                        Ok(None) => {
+                            retire_contained(payload);
+                            return 1;
+                        }
+                        Err(()) => {
+                            pending.restore(PendingSelectedTimerDeliveryState::Resolved {
+                                target,
+                                payload,
+                            });
+                            self.pending_selected_timer_delivery = Some(pending);
+                            return 1;
+                        }
+                    };
+                    let message =
+                        match dreamvm_process::ResidentStagedMessage::try_from_selected_timer_payload(
+                            payload,
+                        ) {
+                            Ok(message) => message,
+                            Err(payload) => {
+                                pending.restore(PendingSelectedTimerDeliveryState::Resolved {
+                                    target,
+                                    payload,
+                                });
+                                self.pending_selected_timer_delivery = Some(pending);
+                                return 1;
+                            }
+                        };
+                    pending.restore(PendingSelectedTimerDeliveryState::Routed { route, message });
+                }
+                PendingSelectedTimerDeliveryState::Routed { route, message } => {
+                    match route.prepare_user_message_recover(message) {
+                        Ok(delivery) => {
+                            pending.restore(PendingSelectedTimerDeliveryState::Prepared(delivery))
+                        }
+                        Err((route, message)) => {
+                            pending.restore(PendingSelectedTimerDeliveryState::Routed {
+                                route,
+                                message,
+                            });
+                            self.pending_selected_timer_delivery = Some(pending);
+                            return 1;
+                        }
+                    }
+                }
+                PendingSelectedTimerDeliveryState::Prepared(delivery) => {
+                    if let Err(incident) = self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                    }) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+
+    /// Whether one removed selected timer still owns the FIFO delivery head.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn has_pending_selected_timer_delivery(&self) -> bool {
+        self.pending_selected_timer_delivery.is_some()
     }
 
     /// Arm one resident's `receive ... after` timer and retain its resume IP.

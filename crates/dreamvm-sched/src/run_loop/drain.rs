@@ -9497,9 +9497,9 @@ impl Scheduler {
             message: dreamvm_nif::SelectedEncodeRecipe,
         ) {
             fn retire_one<T>(source: T) {
-                if let Err(incident) = std::panic::catch_unwind(
-                    std::panic::AssertUnwindSafe(|| drop(source)),
-                ) {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
             }

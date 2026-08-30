@@ -1659,6 +1659,17 @@ entries are harmless because delivery checks the current ref and state.
 runtime owners whose wait lives outside the scheduler, including the
 distribution coordinator's peer read.
 
+In the selected runtime, a native-fiber timer arm retains only scalar route
+metadata plus a destination-owned encode recipe until the running process
+builds its canonical payload. Wrapped timers build the application value and
+the `{timeout, Ref, Value}` envelope in separate bounded passes, and wheel
+storage is reserved before the final build so publication is allocation-free.
+Expiry removes only the next due entry. That exact entry remains the
+scheduler-owned FIFO head across route or mailbox-capacity retries, freezes a
+registered name at its first fire-time lookup, and commits through the same
+prepared resident-delivery terminal as an ordinary local message. Receive and
+fiber-wake deadlines retain no payload and use exact stale-reference checks.
+
 Socket, port, trap, host-ingress, and cross-scheduler producers each have a
 notify path. When no runnable process exists, the scheduler waits on relevant
 notifies plus a bounded fallback and the nearest timer deadline. This prevents
