@@ -55,7 +55,8 @@ use super::structural_fragment::{
 };
 use super::{
     DecodedFragmentStorageWord, FragmentObjectShape, FragmentStorageWord, FragmentStorageWordError,
-    LexicalTermClass, ObjectKind, SMALL_MAX, SMALL_MIN, UniqueFragmentIdentity,
+    LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass, ObjectKind, SMALL_MAX,
+    SMALL_MIN, UniqueFragmentIdentity,
 };
 
 mod semantic_kernel;
@@ -1189,6 +1190,106 @@ impl<'source> CanonicalBigInt<'source> {
             Self::Borrowed { limbs, .. } => limbs.get(index).copied(),
         }
     }
+
+    fn to_f64(self) -> Option<f64> {
+        #[cfg(target_pointer_width = "64")]
+        {
+            const DIGIT_BASE: f64 = 18_446_744_073_709_551_616.0;
+
+            fn magnitude(digits: impl DoubleEndedIterator<Item = u64>) -> Option<f64> {
+                let mut converted = 0.0;
+                for digit in digits.rev() {
+                    converted *= DIGIT_BASE;
+                    converted += digit as f64;
+                    if !converted.is_finite() {
+                        return None;
+                    }
+                }
+                Some(converted)
+            }
+
+            fn indexed_magnitude(
+                len: usize,
+                mut digit: impl FnMut(usize) -> Option<u64>,
+            ) -> Option<f64> {
+                let mut converted = 0.0;
+                for index in (0..len).rev() {
+                    converted *= DIGIT_BASE;
+                    converted += digit(index)? as f64;
+                    if !converted.is_finite() {
+                        return None;
+                    }
+                }
+                Some(converted)
+            }
+
+            let converted = match self {
+                CanonicalBigInt::NumBigInt(value) => magnitude(value.iter_u64_digits())?,
+                CanonicalBigInt::Fragment { limbs, .. } => {
+                    indexed_magnitude(limbs.len(), |index| limbs.get(index))?
+                }
+                CanonicalBigInt::Borrowed { limbs, .. } => magnitude(limbs.iter().copied())?,
+            };
+            return Some(if self.negative() {
+                -converted
+            } else {
+                converted
+            });
+        }
+
+        #[cfg(target_pointer_width = "32")]
+        {
+            const DIGIT_BASE: f64 = 4_294_967_296.0;
+
+            fn magnitude(digits: impl DoubleEndedIterator<Item = u32>) -> Option<f64> {
+                let mut converted = 0.0;
+                for digit in digits.rev() {
+                    converted *= DIGIT_BASE;
+                    converted += f64::from(digit);
+                    if !converted.is_finite() {
+                        return None;
+                    }
+                }
+                Some(converted)
+            }
+
+            fn indexed_magnitude(
+                len: usize,
+                mut limb: impl FnMut(usize) -> Option<u64>,
+            ) -> Option<f64> {
+                let mut converted = 0.0;
+                for index in (0..len).rev() {
+                    let limb = limb(index)?;
+                    for digit in [(limb >> 32) as u32, limb as u32] {
+                        converted *= DIGIT_BASE;
+                        converted += f64::from(digit);
+                        if !converted.is_finite() {
+                            return None;
+                        }
+                    }
+                }
+                Some(converted)
+            }
+
+            let converted = match self {
+                CanonicalBigInt::NumBigInt(value) => magnitude(value.iter_u32_digits())?,
+                CanonicalBigInt::Fragment { limbs, .. } => {
+                    indexed_magnitude(limbs.len(), |index| limbs.get(index))?
+                }
+                CanonicalBigInt::Borrowed { limbs, .. } => magnitude(
+                    limbs
+                        .iter()
+                        .copied()
+                        .flat_map(|limb| [limb as u32, (limb >> 32) as u32]),
+                )?,
+            };
+            return Some(if self.negative() {
+                -converted
+            } else {
+                converted
+            });
+        }
+    }
 }
 
 impl PartialEq for CanonicalBigInt<'_> {
@@ -2028,6 +2129,7 @@ pub(super) enum SemanticObjectHeader<'source> {
         module: &'source str,
         index: u32,
         old_uniq: u32,
+        arity: u32,
         env_count: usize,
     },
     FunExternal {
@@ -2090,6 +2192,7 @@ fn fragment_fun_semantic_header(
             module,
             index: fun.index,
             old_uniq: fun.old_uniq,
+            arity: fun.arity,
             env_count: fun.env.len(),
         }),
         FunKind::External => {
@@ -2229,6 +2332,87 @@ where
                 LexicalTermClass::Map { pairs: pair_count }
             }
         },
+    })
+}
+
+pub(super) fn lexical_exact_f64<Source>(
+    source: &Source,
+) -> Result<Option<f64>, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    Ok(match source.root_value()? {
+        SemanticValue::Scalar(SemanticScalar::Float(value)) => Some(f64::from_bits(value.0)),
+        _ => None,
+    })
+}
+
+pub(super) fn lexical_fconv_f64<Source>(
+    source: &Source,
+) -> Result<LexicalFconvF64, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    Ok(match source.root_value()? {
+        SemanticValue::Scalar(SemanticScalar::Small(value)) => {
+            LexicalFconvF64::Value(value.value() as f64)
+        }
+        SemanticValue::Scalar(SemanticScalar::BigInt(value)) => value
+            .to_f64()
+            .map_or(LexicalFconvF64::Badarith, LexicalFconvF64::Value),
+        SemanticValue::Scalar(SemanticScalar::Float(value)) => {
+            LexicalFconvF64::Value(f64::from_bits(value.0))
+        }
+        _ => LexicalFconvF64::Badarith,
+    })
+}
+
+pub(super) fn lexical_callable_arity<Source>(
+    source: &Source,
+) -> Result<Option<u32>, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    let SemanticValue::Object(object) = source.root_value()? else {
+        return Ok(None);
+    };
+    Ok(match source.object_header(object)? {
+        SemanticObjectHeader::FunLocal { arity, .. }
+        | SemanticObjectHeader::FunExternal { arity, .. } => Some(arity),
+        _ => None,
+    })
+}
+
+pub(super) fn lexical_function_arity_argument<Source>(
+    source: &Source,
+) -> Result<LexicalFunctionArityArgument, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    Ok(match source.root_value()? {
+        SemanticValue::Scalar(SemanticScalar::Small(value)) if value.value() >= 0 => {
+            u32::try_from(value.value()).map_or(
+                LexicalFunctionArityArgument::NeverMatches,
+                LexicalFunctionArityArgument::Exact,
+            )
+        }
+        SemanticValue::Scalar(SemanticScalar::BigInt(value)) if !value.negative() => {
+            if value.limb_count() == 1 {
+                value
+                    .limb(0)
+                    .and_then(|limb| u32::try_from(limb).ok())
+                    .map_or(
+                        LexicalFunctionArityArgument::NeverMatches,
+                        LexicalFunctionArityArgument::Exact,
+                    )
+            } else {
+                LexicalFunctionArityArgument::NeverMatches
+            }
+        }
+        SemanticValue::Scalar(SemanticScalar::Small(_) | SemanticScalar::BigInt(_)) => {
+            LexicalFunctionArityArgument::Invalid
+        }
+        _ => LexicalFunctionArityArgument::Invalid,
     })
 }
 
@@ -4028,12 +4212,14 @@ where
                 module: left_module,
                 index: left_index,
                 old_uniq: left_old_uniq,
+                arity: _,
                 env_count: left_env_count,
             },
             SemanticObjectHeader::FunLocal {
                 module: right_module,
                 index: right_index,
                 old_uniq: right_old_uniq,
+                arity: _,
                 env_count: right_env_count,
             },
         ) => Ok(left_module
@@ -4135,6 +4321,7 @@ where
             module,
             index,
             old_uniq,
+            arity: _,
             env_count,
         } => {
             let mut hasher = routing.build_hasher();
@@ -12182,6 +12369,7 @@ mod tests {
                         module: fun.module.atom().as_str(),
                         index: fun.index,
                         old_uniq: fun.old_uniq,
+                        arity: fun.arity,
                         env_count: fun.env.len(),
                     }),
                     FunKind::External => Ok(SemanticObjectHeader::FunExternal {

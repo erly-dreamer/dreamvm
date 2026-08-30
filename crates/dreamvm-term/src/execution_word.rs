@@ -59,6 +59,37 @@ pub enum LexicalTermClass {
     Binary { bit_len: u64 },
 }
 
+/// Allocation-free result of the BEAM numeric to floating-point projection.
+///
+/// The badarith arm is semantic, not a storage rejection. It lets a lexical
+/// opcode distinguish an invalid numeric operand from malformed owner state
+/// without retaining a term, word, or owner coordinate.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LexicalFconvF64 {
+    /// One finite OTP-compatible conversion result.
+    Value(f64),
+    /// The source is not numeric or its magnitude overflows a finite float.
+    Badarith,
+}
+
+/// Allocation-free classification of an `is_function/2` arity operand.
+///
+/// `NeverMatches` is a nonnegative integer outside the callable arity range.
+/// `Invalid` is a negative integer or a noninteger. Keeping those cases
+/// distinct preserves the direct BIF contract while guard opcodes may route
+/// both to their failure label.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LexicalFunctionArityArgument {
+    /// One nonnegative arity in the callable range.
+    Exact(u32),
+    /// One nonnegative integer outside the callable range.
+    NeverMatches,
+    /// A negative integer or a noninteger operand.
+    Invalid,
+}
+
 pub use fragment_lifecycle::{
     DetachedTerm, FragmentBuildRejection, FragmentLifecycleSnapshot, FragmentOwnerGeneration,
     FragmentShareRejection, FragmentVmDomain, FragmentVmOwner, LocalFragmentBuilding,

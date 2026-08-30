@@ -145,7 +145,8 @@ use dreamvm_process::{DebugFuture, LocalPidKey, ProcessServices, ResidentOps, Si
 use dreamvm_process::{OutgoingMonitorTarget, ProcessTable};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    ActivatedModuleLiteralValue, BuiltTerm, ExecutionWord, OwnedBinaryBytes, OwnedTerm,
+    ActivatedModuleLiteralValue, BuiltTerm, ExecutionWord, LexicalFconvF64,
+    LexicalFunctionArityArgument, OwnedBinaryBytes, OwnedTerm,
     PreparedTermBuildPlan, RegionSetPinnedTerm, RegionSetTermBuildRejection, TermBuilder,
 };
 use dreamvm_term::{
@@ -36883,7 +36884,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let v = eval_operand(src, self.process)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let converted = with_lexical_operand(
+                src,
+                self.process,
+                self.cur_module.activated_module(),
+                terms,
+                |term| {
+                    term.fconv_f64()
+                        .map_err(|_| InterpError::MalformedLexicalOperand)
+                },
+            )?;
+            return match converted {
+                LexicalFconvF64::Value(value) => {
+                    write_freg(self.process, *dst, value);
+                    self.process.ip += 1;
+                    Ok(DispatchStep::Continue)
+                }
+                LexicalFconvF64::Badarith => Err(self
+                    .process
+                    .request_error_atom_materialization("badarith")
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
+            };
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let v = eval_operand(src, self.process, self.cur_module.as_ref())?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         match float_of_term(&v) {
             Some(d) => {
                 write_freg(self.process, *dst, d);
@@ -36894,6 +36926,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::Exception(exc));
             }
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Ok(DispatchStep::Continue)
     }
 
@@ -36909,7 +36942,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let v = eval_operand(src, self.process)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let value = with_lexical_operand(
+                src,
+                self.process,
+                self.cur_module.activated_module(),
+                terms,
+                |term| {
+                    term.exact_f64()
+                        .map_err(|_| InterpError::MalformedLexicalOperand)
+                },
+            )?;
+            return match value {
+                Some(value) => {
+                    write_freg(self.process, *dst, value);
+                    self.process.ip += 1;
+                    Ok(DispatchStep::Continue)
+                }
+                None => Err(self
+                    .process
+                    .request_error_atom_materialization("badarith")
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
+            };
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let v = eval_operand(src, self.process, self.cur_module.as_ref())?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         match v.view() {
             ReprView::Float(d) => {
                 write_freg(self.process, *dst, d);
@@ -36923,6 +36987,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::Exception(exc));
             }
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Ok(DispatchStep::Continue)
     }
 
@@ -41430,7 +41495,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let callable = with_lexical_operand(
+                src,
+                self.process,
+                self.cur_module.activated_module(),
+                terms,
+                |term| {
+                    term.callable_arity()
+                        .map_err(|_| InterpError::MalformedLexicalOperand)
+                },
+            )?
+            .is_some();
+            return if callable {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            } else {
+                self.record_guard_fail(fail)
+            };
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::guards::is_function(self.process, &self.cur_module, *fail, src)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Ok(DispatchStep::Continue)
     }
 
@@ -41445,9 +41537,46 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        // Read-only guard: both operands are inspected, never stored. Borrow
-        // them rather than cloning (a boxed fun / bignum arity would clone).
-        let req_arity = match peek_operand(arity, self.process)?.view() {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let requested = with_lexical_operand(
+                arity,
+                self.process,
+                self.cur_module.activated_module(),
+                terms,
+                |term| {
+                    term.function_arity_argument()
+                        .map_err(|_| InterpError::MalformedLexicalOperand)
+                },
+            )?;
+            let callable = with_lexical_operand(
+                src,
+                self.process,
+                self.cur_module.activated_module(),
+                terms,
+                |term| {
+                    term.callable_arity()
+                        .map_err(|_| InterpError::MalformedLexicalOperand)
+                },
+            )?;
+            let passed = matches!(requested, LexicalFunctionArityArgument::Exact(arity)
+                if callable == Some(arity));
+            return if passed {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            } else {
+                self.record_guard_fail(fail)
+            };
+        }
+        // Read-only default guard: both operands are inspected, never stored.
+        // Borrow them rather than cloning (a boxed fun or bignum arity would clone).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let req_arity = match peek_operand(arity, self.process, self.cur_module.as_ref())?.view() {
             ReprView::Int(n) => n as u32,
             _ => {
                 return Err(InterpError::Exception(
@@ -41455,10 +41584,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ));
             }
         };
-        let is_fun_of_arity = match peek_operand(src, self.process)?.view() {
-            ReprView::Fun(f) => f.arity == req_arity,
-            _ => false,
-        };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let is_fun_of_arity =
+            match peek_operand(src, self.process, self.cur_module.as_ref())?.view() {
+                ReprView::Fun(f) => f.arity == req_arity,
+                _ => false,
+            };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if is_fun_of_arity {
             self.process.ip += 1;
         } else if *fail == Label::NO_FAIL {
@@ -41466,6 +41598,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             self.process.ip = resolve_label(&self.cur_module, *fail)?;
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Ok(DispatchStep::Continue)
     }
 

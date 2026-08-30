@@ -21,16 +21,18 @@ use super::super::persistent_map_store::{
     CanonicalSmall, ExactMapKeySemanticSource, ModuleLiteralMapRepresentation,
     PersistentMapRejection, PersistentMapStore, PersistentSemanticForest,
     PersistentSemanticForestRoot, PreparedSemanticObject, SemanticObjectHeader, SemanticScalar,
-    SemanticValue, lexical_term_class, prepare_module_literal_fragment_map_schedule,
+    SemanticValue, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
+    lexical_function_arity_argument, lexical_term_class,
+    prepare_module_literal_fragment_map_schedule,
 };
 use super::super::{
     BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, ExecutionWordError, FragmentBigIntSign,
     FragmentBuildRejection, FragmentNumericPayloadRejection, FragmentObjectShape,
     FragmentReferenceKind, FragmentResourcePayloadRejection, FragmentRootShape,
-    FragmentShareRejection, FragmentStorageWord, FragmentStorageWordError, LexicalTermClass,
-    ObjectKind, RegionSetTermProjectionRejection, SegmentId, SharedFragmentRoot,
-    StructuralFragmentSealRejection, UniqueFragmentIdentity, WordCount, WordOffset,
-    execution_word_proof, prepare_activated_module_literal_hamt_cohort,
+    FragmentShareRejection, FragmentStorageWord, FragmentStorageWordError, LexicalFconvF64,
+    LexicalFunctionArityArgument, LexicalTermClass, ObjectKind, RegionSetTermProjectionRejection,
+    SegmentId, SharedFragmentRoot, StructuralFragmentSealRejection, UniqueFragmentIdentity,
+    WordCount, WordOffset, execution_word_proof, prepare_activated_module_literal_hamt_cohort,
 };
 use super::SchedulerTermLease;
 
@@ -509,6 +511,28 @@ impl ActivatedModuleLiteralTermRef<'_> {
     /// Project the BEAM-visible family without exposing storage identity.
     pub fn class(&self) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
         lexical_term_class(self).map_err(map_semantic_projection_rejection)
+    }
+
+    /// Project only an exact finite floating-point value.
+    pub fn exact_f64(&self) -> Result<Option<f64>, RegionSetTermProjectionRejection> {
+        lexical_exact_f64(self).map_err(map_semantic_projection_rejection)
+    }
+
+    /// Apply OTP's numeric to floating-point conversion without allocation.
+    pub fn fconv_f64(&self) -> Result<LexicalFconvF64, RegionSetTermProjectionRejection> {
+        lexical_fconv_f64(self).map_err(map_semantic_projection_rejection)
+    }
+
+    /// Project the callable arity of one function value.
+    pub fn callable_arity(&self) -> Result<Option<u32>, RegionSetTermProjectionRejection> {
+        lexical_callable_arity(self).map_err(map_semantic_projection_rejection)
+    }
+
+    /// Classify one `is_function/2` arity operand without retaining its source.
+    pub fn function_arity_argument(
+        &self,
+    ) -> Result<LexicalFunctionArityArgument, RegionSetTermProjectionRejection> {
+        lexical_function_arity_argument(self).map_err(map_semantic_projection_rejection)
     }
 
     /// Project one signed small integer.
@@ -2465,6 +2489,126 @@ mod tests {
             assert!(cohort.select_role(role).is_some());
         }
         assert_eq!(lease.fragment_lifecycle_snapshot_for_test(), before);
+    }
+
+    #[test]
+    fn activated_numeric_and_callable_projections_match_resident_scalar_contract() {
+        let (_runtime, _owner, lease) = term_domain();
+        let float = EtfTerm::Float(erly_etf::EtfFloat::try_from(-0.0).unwrap());
+        let rounded_big = EtfTerm::BigInt(EtfBigInt {
+            sign: EtfSign::Positive,
+            digits: {
+                let mut digits = vec![0; 15];
+                digits[0] = 1;
+                digits[7] = 0x80;
+                digits[14] = 0x10;
+                digits
+            },
+        });
+        let overflow_big = EtfTerm::BigInt(EtfBigInt {
+            sign: EtfSign::Positive,
+            digits: {
+                let mut digits = vec![0; 129];
+                digits[128] = 1;
+                digits
+            },
+        });
+        let local_fun = ModuleLiteralLocalFun::new(
+            Atom::known("projection_fun_module"),
+            Atom::known("projection_fun_function"),
+            7,
+            11,
+            13,
+            17,
+            19,
+            None,
+        );
+        let external_fun = EtfTerm::Export(erly_etf::Export {
+            module: Atom::known("projection_export_module"),
+            function: Atom::known("projection_export_function"),
+            arity: 9,
+        });
+        let inputs = [
+            ModuleLiteralInput::etf(&float),
+            ModuleLiteralInput::etf(&rounded_big),
+            ModuleLiteralInput::etf(&overflow_big),
+            ModuleLiteralInput::local_fun(&local_fun),
+            ModuleLiteralInput::etf(&external_fun),
+        ];
+        let cohort = lease
+            .activate_module_literal_image(&inputs, activation_identity(), resolve_atom)
+            .unwrap();
+
+        cohort
+            .select_role(&cohort.roles()[0])
+            .unwrap()
+            .with_term_ref(|term| {
+                assert_eq!(
+                    term.exact_f64().unwrap().map(f64::to_bits),
+                    Some((-0.0_f64).to_bits())
+                );
+                assert_eq!(term.fconv_f64().unwrap(), LexicalFconvF64::Value(-0.0));
+            })
+            .unwrap();
+        cohort
+            .select_role(&cohort.roles()[1])
+            .unwrap()
+            .with_term_ref(|term| {
+                let LexicalFconvF64::Value(value) = term.fconv_f64().unwrap() else {
+                    panic!("the activated canonical bignum must remain finite")
+                };
+                assert_eq!(value.to_bits(), 0x4730_0000_0000_0000);
+                assert_eq!(
+                    term.function_arity_argument().unwrap(),
+                    LexicalFunctionArityArgument::NeverMatches
+                );
+            })
+            .unwrap();
+        cohort
+            .select_role(&cohort.roles()[2])
+            .unwrap()
+            .with_term_ref(|term| {
+                assert_eq!(term.fconv_f64().unwrap(), LexicalFconvF64::Badarith);
+            })
+            .unwrap();
+        cohort
+            .select_role(&cohort.roles()[3])
+            .unwrap()
+            .with_term_ref(|term| {
+                assert_eq!(term.callable_arity().unwrap(), Some(7));
+                assert_eq!(term.exact_f64().unwrap(), None);
+            })
+            .unwrap();
+        cohort
+            .select_role(&cohort.roles()[4])
+            .unwrap()
+            .with_term_ref(|term| {
+                assert_eq!(term.callable_arity().unwrap(), Some(9));
+            })
+            .unwrap();
+
+        cohort
+            .select_inline_small(3)
+            .unwrap()
+            .with_term_ref(|term| {
+                assert_eq!(term.fconv_f64().unwrap(), LexicalFconvF64::Value(3.0));
+                assert_eq!(
+                    term.function_arity_argument().unwrap(),
+                    LexicalFunctionArityArgument::Exact(3)
+                );
+            })
+            .unwrap();
+        cohort
+            .select_inline_nil()
+            .with_term_ref(|term| {
+                assert_eq!(term.fconv_f64().unwrap(), LexicalFconvF64::Badarith);
+                assert_eq!(term.callable_arity().unwrap(), None);
+                assert_eq!(
+                    term.function_arity_argument().unwrap(),
+                    LexicalFunctionArityArgument::Invalid
+                );
+            })
+            .unwrap();
     }
 
     #[test]

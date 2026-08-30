@@ -99,7 +99,8 @@ use super::super::persistent_map_store::{
     PersistentNestedStoreEdge, PersistentSemanticForest, PreparedSemanticObject,
     PreparedSemanticOperation, SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity,
     SemanticEquality, SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar,
-    SemanticValue, SemanticWorkspaceScratchBudget, scalar_equal_with,
+    SemanticValue, SemanticWorkspaceScratchBudget, lexical_callable_arity, lexical_exact_f64,
+    lexical_fconv_f64, lexical_function_arity_argument, scalar_equal_with,
     semantic_compare_prepared_operation, semantic_equal_prepared_operation,
     semantic_hash_prepared_operation,
 };
@@ -128,9 +129,10 @@ use super::super::{
     BINARY_WINDOW_ALIAS, BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, DecodedExecutionWord,
     DecodedFragmentStorageWord, DirectKind, DirectReference, ExecutionWord, ExecutionWordError,
     ExternalKind, ExternalReference, FragmentBuildRejection, FragmentReferenceKind,
-    FragmentStorageWord, FragmentStorageWordError, LexicalTermClass,
-    MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl,
-    ObjectStorageWord, RegionOwnerGeneration, SegmentId, TermScopeEpoch, WordCount, WordOffset,
+    FragmentStorageWord, FragmentStorageWordError, LexicalFconvF64, LexicalFunctionArityArgument,
+    LexicalTermClass, MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_PROCESS_HEAP_WORDS, ObjectKind,
+    ObjectStorageControl, ObjectStorageWord, RegionOwnerGeneration, SegmentId, TermScopeEpoch,
+    WordCount, WordOffset,
 };
 
 const B5_FORMAT_TAG: u64 = 0b001;
@@ -2901,6 +2903,36 @@ impl RegionSetTermRef<'_> {
             .map_err(map_live_semantic_rejection)?;
         super::super::persistent_map_store::lexical_term_class(&source)
             .map_err(map_live_semantic_rejection)
+    }
+
+    /// Project only an exact finite floating-point value.
+    pub fn exact_f64(&self) -> Result<Option<f64>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_exact_f64(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Apply OTP's numeric to floating-point conversion without allocation.
+    pub fn fconv_f64(&self) -> Result<LexicalFconvF64, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_fconv_f64(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Project the callable arity of one function value.
+    pub fn callable_arity(&self) -> Result<Option<u32>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_callable_arity(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Classify one `is_function/2` arity operand without retaining its source.
+    pub fn function_arity_argument(
+        &self,
+    ) -> Result<LexicalFunctionArityArgument, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_function_arity_argument(&source).map_err(map_live_semantic_rejection)
     }
 
     /// Project a signed small integer.
@@ -15268,6 +15300,7 @@ impl LiveRegionSemanticSource<'_> {
                             module: fun.module.atom().as_str(),
                             index: fun.index,
                             old_uniq: fun.old_uniq,
+                            arity: fun.arity,
                             env_count: fun.environment.len(),
                         }),
                         FunKind::External => Ok(SemanticObjectHeader::FunExternal {
@@ -15732,12 +15765,14 @@ fn resume_exact_header_pair(
                 module: left_module,
                 index: left_index,
                 old_uniq: left_uniq,
+                arity: _,
                 env_count: left_env,
             },
             SemanticObjectHeader::FunLocal {
                 module: right_module,
                 index: right_index,
                 old_uniq: right_uniq,
+                arity: _,
                 env_count: right_env,
             },
         ) => match field {
@@ -34952,6 +34987,22 @@ mod tests {
         })
     }
 
+    fn external_fun(arity: u32) -> ResidentDescriptorInput {
+        ResidentDescriptorInput::Fun(ResidentFunDescriptor {
+            module: atom("external_fun_module"),
+            function: atom("external_fun_function"),
+            creator: None,
+            children: ResidentChildren::new(Box::new([])),
+            new_uniq: None,
+            arity,
+            fun_label: u32::MAX,
+            index: 0,
+            old_index: 0,
+            old_uniq: 0,
+            kind: FunKind::External,
+        })
+    }
+
     fn nil_word() -> ExecutionWord {
         ExecutionWord::nil()
     }
@@ -35242,6 +35293,101 @@ mod tests {
 
     fn external_word(one_based_slot: u32) -> ExecutionWord {
         ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0).unwrap()
+    }
+
+    #[test]
+    fn lexical_numeric_and_callable_projections_are_scalar_and_otp_compatible() {
+        let domain = Domain::new();
+        let mut overflow_limbs = vec![0_u64; 17];
+        overflow_limbs[16] = 1;
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(float(-0.0)),
+                    Some(big_int(
+                        ResidentBigIntSign::Positive,
+                        &[0x8000_0000_0000_0001, 0x0010_0000_0000_0000],
+                    )),
+                    Some(big_int(ResidentBigIntSign::Positive, &overflow_limbs)),
+                    Some(big_int(ResidentBigIntSign::Negative, &[0, 1])),
+                    Some(fun(&domain, Box::new([]))),
+                    Some(external_fun(9)),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 6,
+            },
+        )
+        .unwrap();
+
+        owner
+            .with_term_ref(&domain.lease, external_word(1), |term| {
+                assert_eq!(
+                    term.exact_f64().unwrap().map(f64::to_bits),
+                    Some((-0.0_f64).to_bits())
+                );
+                assert_eq!(term.fconv_f64().unwrap(), LexicalFconvF64::Value(-0.0));
+            })
+            .unwrap();
+        owner
+            .with_term_ref(&domain.lease, external_word(2), |term| {
+                let LexicalFconvF64::Value(value) = term.fconv_f64().unwrap() else {
+                    panic!("the canonical bignum must remain finite")
+                };
+                assert_eq!(value.to_bits(), 0x4730_0000_0000_0000);
+                assert_eq!(
+                    term.function_arity_argument().unwrap(),
+                    LexicalFunctionArityArgument::NeverMatches
+                );
+            })
+            .unwrap();
+        owner
+            .with_term_ref(&domain.lease, external_word(3), |term| {
+                assert_eq!(term.fconv_f64().unwrap(), LexicalFconvF64::Badarith);
+            })
+            .unwrap();
+        owner
+            .with_term_ref(&domain.lease, external_word(4), |term| {
+                assert_eq!(
+                    term.function_arity_argument().unwrap(),
+                    LexicalFunctionArityArgument::Invalid
+                );
+            })
+            .unwrap();
+        owner
+            .with_term_ref(&domain.lease, external_word(5), |term| {
+                assert_eq!(term.callable_arity().unwrap(), Some(2));
+                assert_eq!(term.exact_f64().unwrap(), None);
+            })
+            .unwrap();
+        owner
+            .with_term_ref(&domain.lease, external_word(6), |term| {
+                assert_eq!(term.callable_arity().unwrap(), Some(9));
+            })
+            .unwrap();
+        owner
+            .with_term_ref(&domain.lease, ExecutionWord::small(3).unwrap(), |term| {
+                assert_eq!(term.fconv_f64().unwrap(), LexicalFconvF64::Value(3.0));
+                assert_eq!(
+                    term.function_arity_argument().unwrap(),
+                    LexicalFunctionArityArgument::Exact(3)
+                );
+            })
+            .unwrap();
+        owner
+            .with_term_ref(&domain.lease, ExecutionWord::nil(), |term| {
+                assert_eq!(term.fconv_f64().unwrap(), LexicalFconvF64::Badarith);
+                assert_eq!(term.callable_arity().unwrap(), None);
+                assert_eq!(
+                    term.function_arity_argument().unwrap(),
+                    LexicalFunctionArityArgument::Invalid
+                );
+            })
+            .unwrap();
+        owner.close();
     }
 
     #[test]
