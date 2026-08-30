@@ -11834,6 +11834,33 @@ impl Inbox {
             .unwrap_or(false)
     }
 
+    /// Describe the next selected incoming-monitor storage requirement.
+    ///
+    /// The signal remains in its exact arrival slot while the process reserves
+    /// cold target-side monitor state. A direct kill keeps precedence and
+    /// therefore makes this probe return `None`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn next_signal_selected_monitor_has_registered_name(&self) -> Option<bool> {
+        if !self.high_prio.is_empty() || self.signal_count == 0 {
+            return None;
+        }
+        self.entries
+            .iter()
+            .skip(self.signal_floor)
+            .find_map(|entry| match entry {
+                InboxEntry::Signal(signal) => Some(match &**signal {
+                    Signal::Monitor {
+                        registered_name, ..
+                    } => Some(registered_name.is_some()),
+                    _ => None,
+                }),
+                InboxEntry::Message { .. } => None,
+            })
+            .flatten()
+    }
+
     /// Consume the preclassified internal task after holder reservation.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]

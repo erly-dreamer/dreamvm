@@ -7047,6 +7047,59 @@ impl Process {
         self.inbox.next_signal_is_selected_internal_system_task()
     }
 
+    /// Describe the target storage needed by the next selected monitor signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn next_signal_selected_monitor_has_registered_name(&self) -> Option<bool> {
+        self.inbox
+            .next_signal_selected_monitor_has_registered_name()
+    }
+
+    /// Reserve the process-owned origin half of one selected process monitor.
+    ///
+    /// Allocation failure leaves monitor semantics unchanged. The cold box or
+    /// spare map capacity may remain installed after a later transaction
+    /// retry, but no reference becomes visible until the monitor commits.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_process_monitor_origin(
+        &mut self,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if self.rare.is_none() {
+            self.rare = Some(ProcessRareStateBox::try_new(self.identity_domain.clone())?);
+        }
+        self.rare
+            .as_deref_mut()
+            .expect("a successful selected cold-state reservation installs its box")
+            .monitors_out
+            .try_reserve(1)
+    }
+
+    /// Reserve the target half of one selected process monitor.
+    ///
+    /// A registered-name monitor reserves both maps before its signal leaves
+    /// the mailbox. The later target commit is allocation-free.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_process_monitor_target(
+        &mut self,
+        has_registered_name: bool,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if self.rare.is_none() {
+            self.rare = Some(ProcessRareStateBox::try_new(self.identity_domain.clone())?);
+        }
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("a successful selected cold-state reservation installs its box");
+        rare.monitors_in.try_reserve(1)?;
+        if has_registered_name {
+            rare.name_monitors_in.try_reserve(1)?;
+        }
+        Ok(())
+    }
+
     /// Reserve one internal CPC holder while its boxed signal remains installed.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -8108,6 +8161,142 @@ mod migration_tests {
         assert_eq!(
             process.take_selected_port_monitor_origin(&monitor_ref),
             None
+        );
+    }
+
+    #[test]
+    fn selected_monitor_target_allocation_failure_preserves_the_exact_signal() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let domain = process.identity_domain.clone();
+        let monitor_ref = domain
+            .mint_ref([47, 0, 0])
+            .expect("valid selected monitor ref");
+        let observer = domain
+            .mint_pid(2, 0)
+            .expect("the observer belongs to the process VM");
+        process.push_signal(Signal::Monitor {
+            ref_id: monitor_ref.clone(),
+            by: observer.clone(),
+            registered_name: None,
+        });
+
+        ProcessRareStateBox::reject_next_allocation_for_test();
+        assert!(
+            process
+                .try_reserve_selected_process_monitor_target(false)
+                .is_err(),
+            "cold target-state refusal must remain a retry boundary"
+        );
+        assert!(process.rare_opt().is_none());
+        assert_eq!(
+            process.next_signal_selected_monitor_has_registered_name(),
+            Some(false),
+            "reservation refusal must preserve the exact queued signal"
+        );
+
+        process
+            .try_reserve_selected_process_monitor_target(false)
+            .expect("the retry reserves target monitor storage");
+        let Signal::Monitor {
+            ref_id,
+            by,
+            registered_name,
+        } = process
+            .next_signal()
+            .expect("the exact signal remains installed")
+        else {
+            unreachable!("the immutable probe retains the exact signal variant")
+        };
+        assert_eq!(ref_id, monitor_ref);
+        assert_eq!(by, observer);
+        assert_eq!(registered_name, None);
+        process.record_incoming_monitor(ref_id.clone(), by.clone(), registered_name);
+
+        let rare = process
+            .rare_opt()
+            .expect("successful reservation materialises target state");
+        assert_eq!(rare.monitors_in.get(&ref_id), Some(&by));
+        assert_eq!(rare.name_monitors_in.get(&ref_id), None);
+    }
+
+    #[test]
+    fn selected_registered_name_monitor_reserves_both_target_maps() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let domain = process.identity_domain.clone();
+        let monitor_ref = domain
+            .mint_ref([53, 0, 0])
+            .expect("valid selected monitor ref");
+        let observer = domain
+            .mint_pid(3, 0)
+            .expect("the observer belongs to the process VM");
+        let name = AtomIndex::pack(erly_symbols::Atom::known("selected_server"), 0, 0);
+        process.push_signal(Signal::Monitor {
+            ref_id: monitor_ref.clone(),
+            by: observer.clone(),
+            registered_name: Some(name.clone()),
+        });
+
+        assert_eq!(
+            process.next_signal_selected_monitor_has_registered_name(),
+            Some(true)
+        );
+        process
+            .try_reserve_selected_process_monitor_target(true)
+            .expect("both target maps reserve before the signal leaves its slot");
+        let Signal::Monitor {
+            ref_id,
+            by,
+            registered_name,
+        } = process
+            .next_signal()
+            .expect("the exact monitor signal is next")
+        else {
+            unreachable!("the immutable probe retains the exact signal variant")
+        };
+        process.record_incoming_monitor(ref_id.clone(), by.clone(), registered_name);
+
+        let rare = process
+            .rare_opt()
+            .expect("successful reservation materialises target state");
+        assert_eq!(rare.monitors_in.get(&ref_id), Some(&by));
+        assert_eq!(rare.name_monitors_in.get(&ref_id), Some(&name));
+    }
+
+    #[test]
+    fn selected_monitor_probe_never_skips_an_older_signal() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let domain = process.identity_domain.clone();
+        let older_ref = domain
+            .mint_ref([59, 0, 0])
+            .expect("valid selected demonitor ref");
+        let monitor_ref = domain
+            .mint_ref([61, 0, 0])
+            .expect("valid selected monitor ref");
+        let observer = domain
+            .mint_pid(4, 0)
+            .expect("the observer belongs to the process VM");
+        process.push_signal(Signal::Demonitor { ref_id: older_ref });
+        process.push_signal(Signal::Monitor {
+            ref_id: monitor_ref,
+            by: observer,
+            registered_name: None,
+        });
+
+        assert_eq!(
+            process.next_signal_selected_monitor_has_registered_name(),
+            None,
+            "a later monitor cannot be preflighted across an older signal"
+        );
+        assert!(matches!(
+            process.next_signal(),
+            Some(Signal::Demonitor { .. })
+        ));
+        assert_eq!(
+            process.next_signal_selected_monitor_has_registered_name(),
+            Some(false)
         );
     }
 

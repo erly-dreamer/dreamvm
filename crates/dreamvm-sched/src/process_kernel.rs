@@ -24867,6 +24867,20 @@ impl ProcessKernel {
                 }
                 continue;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if let Some(has_registered_name) = self
+                .with_resident(pid, |process| {
+                    process.next_signal_selected_monitor_has_registered_name()
+                })
+                .flatten()
+                && self
+                    .with_resident_mut(pid, |process| {
+                        process.try_reserve_selected_process_monitor_target(has_registered_name)
+                    })
+                    .is_none_or(Result::is_err)
+            {
+                break;
+            }
             let signal = self
                 .with_resident_mut(pid, dreamvm_process::Process::next_signal)
                 .flatten();
