@@ -9775,7 +9775,11 @@ impl Scheduler {
             .with_resident(pid, |process| {
                 matches!(
                     process.fiber_park(),
-                    Some(FiberPark::RecvRefs | FiberPark::GenCall { .. })
+                    Some(
+                        FiberPark::RecvAny { .. }
+                            | FiberPark::RecvRefs
+                            | FiberPark::GenCall { .. }
+                    )
                 )
             })
             .unwrap_or(false)
@@ -9798,7 +9802,11 @@ impl Scheduler {
                     .flatten();
                 if !matches!(
                     parked,
-                    Some(FiberPark::RecvRefs | FiberPark::GenCall { .. })
+                    Some(
+                        FiberPark::RecvAny { .. }
+                            | FiberPark::RecvRefs
+                            | FiberPark::GenCall { .. }
+                    )
                 ) {
                     if let Err(incident) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume)))
@@ -9968,32 +9976,44 @@ impl Scheduler {
                 fired.then_some(Resume::TimerFired)
             }
             FiberPark::RecvAny { deadline_ms } => {
-                // BEAM plain receive-any: take the HEAD of the queue (any
-                // shape), delivering the bare term. The reference-selective
-                // mailbox scan cannot express this receive-any operation.
-                let message = self.kernel.with_resident_ops(|residents| {
-                    dreamvm_rust_process::take_native_message_with_residents(residents, &dream_pid)
-                });
-                match message {
-                    Some(term) => {
-                        self.kernel.clear_fiber_wake(pid);
-                        self.kernel.with_resident_mut(pid, |proc| {
-                            proc.trap_wants_mailbox = false;
-                        });
-                        Some(Resume::Message(term))
-                    }
-                    None => {
-                        if deadline_ms.is_some_and(|d| now >= d) {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.set_fiber_park(FiberPark::RecvAny { deadline_ms });
+                    })?;
+                    None
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    // Default receive-any owns the mailbox term through the
+                    // legacy native-message semantic operation.
+                    let message = self.kernel.with_resident_ops(|residents| {
+                        dreamvm_rust_process::take_native_message_with_residents(
+                            residents,
+                            &dream_pid,
+                        )
+                    });
+                    match message {
+                        Some(term) => {
                             self.kernel.clear_fiber_wake(pid);
                             self.kernel.with_resident_mut(pid, |proc| {
                                 proc.trap_wants_mailbox = false;
                             });
-                            Some(Resume::TimedOut)
-                        } else {
-                            self.kernel.with_resident_mut(pid, |proc| {
-                                proc.set_fiber_park(FiberPark::RecvAny { deadline_ms });
-                            })?;
-                            None
+                            Some(Resume::Message(term))
+                        }
+                        None => {
+                            if deadline_ms.is_some_and(|d| now >= d) {
+                                self.kernel.clear_fiber_wake(pid);
+                                self.kernel.with_resident_mut(pid, |proc| {
+                                    proc.trap_wants_mailbox = false;
+                                });
+                                Some(Resume::TimedOut)
+                            } else {
+                                self.kernel.with_resident_mut(pid, |proc| {
+                                    proc.set_fiber_park(FiberPark::RecvAny { deadline_ms });
+                                })?;
+                                None
+                            }
                         }
                     }
                 }
@@ -10337,19 +10357,40 @@ impl Scheduler {
                 });
             }
             Desire::MailboxAny { deadline_ms } => {
-                let deadline = deadline_ms.map(|ms| now.saturating_add(ms));
-                if let Some(deadline) = deadline {
-                    let _ = self.kernel.arm_fiber_wake(pid, deadline);
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let deadline = super::absolute_deadline(now, deadline_ms);
+                    if let Some(deadline) = deadline {
+                        let _ = self.kernel.arm_fiber_wake(pid, deadline);
+                    }
+                    if let Some(ms) = deadline_ms {
+                        self.schedule_timer_wake(ms);
+                    }
+                    if !self
+                        .kernel
+                        .install_selected_fiber_receive_any_wait(pid, deadline)
+                    {
+                        self.kernel.clear_fiber_wake(pid);
+                        return false;
+                    }
+                    self.nominate_selected_receive_removal_service(pid, 0);
                 }
-                if let Some(ms) = deadline_ms {
-                    self.schedule_timer_wake(ms);
-                }
-                self.kernel.with_resident_mut(pid, |proc| {
-                    proc.trap_wants_mailbox = true;
-                    proc.set_fiber_park(FiberPark::RecvAny {
-                        deadline_ms: deadline,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let deadline = deadline_ms.map(|ms| now.saturating_add(ms));
+                    if let Some(deadline) = deadline {
+                        let _ = self.kernel.arm_fiber_wake(pid, deadline);
+                    }
+                    if let Some(ms) = deadline_ms {
+                        self.schedule_timer_wake(ms);
+                    }
+                    self.kernel.with_resident_mut(pid, |proc| {
+                        proc.trap_wants_mailbox = true;
+                        proc.set_fiber_park(FiberPark::RecvAny {
+                            deadline_ms: deadline,
+                        });
                     });
-                });
+                }
             }
             Desire::MailboxRefs { refs, deadline_ms } => {
                 #[cfg(feature = "term-heap-kernel-migration")]

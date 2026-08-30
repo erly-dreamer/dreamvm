@@ -352,6 +352,7 @@ fn finish_selected_fiber_multi_call(
     } else {
         PendingResidentFiberReceive::Waiting {
             refs: scatter.refs,
+            select_any: false,
             deadline_abs: scatter.deadline_abs,
             purpose: PendingResidentFiberReceivePurpose::MultiCall {
                 monitors: scatter.monitors,
@@ -13057,8 +13058,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         RunningResidentMaterialization::Installed
     }
 
-    /// Advance one selected BEAM-fiber reference receive under this exact run
-    /// lease.
+    /// Advance one selected BEAM-fiber receive under this exact run lease.
     ///
     /// Candidate inspection and the one-cohort detach run under the complete
     /// synthetic Task root inventory. The trace recipe is published before the
@@ -13082,7 +13082,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return SelectedFiberReceiveDrive::Absent;
         };
         let pid = self.process().pid.clone();
-        let (refs, deadline_abs, removal, message, trace, watched_index, kind, purpose) =
+        let (refs, select_any, deadline_abs, removal, message, trace, watched_index, kind, purpose) =
             match pending {
                 PendingResidentFiberReceive::Ready { resume } => {
                     self.complete_receive_removal_service();
@@ -13090,6 +13090,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 PendingResidentFiberReceive::Waiting {
                     refs,
+                    select_any,
                     deadline_abs,
                     mut purpose,
                 } => {
@@ -13184,6 +13185,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
                     let identity_domain = self.identity_domain().clone();
                     let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+                    let selection = if select_any {
+                        dreamvm_process::ResidentFiberReceiveSelection::Any
+                    } else {
+                        dreamvm_process::ResidentFiberReceiveSelection::Refs(&refs)
+                    };
                     let prepared = self.with_running_root_inventory(
                         task,
                         x_extent,
@@ -13193,7 +13199,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             inventory.prepare_next_exact_resident_fiber_receive(
                                 &term_context,
                                 term_lease,
-                                &refs,
+                                selection,
                                 &identity_domain,
                             )
                         },
@@ -13206,6 +13212,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             task.pending_fiber_receive =
                                 Some(PendingResidentFiberReceive::Waiting {
                                     refs,
+                                    select_any,
                                     deadline_abs,
                                     purpose,
                                 });
@@ -13227,6 +13234,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             task.pending_fiber_receive =
                                 Some(PendingResidentFiberReceive::Waiting {
                                     refs,
+                                    select_any,
                                     deadline_abs,
                                     purpose,
                                 });
@@ -13237,6 +13245,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             task.pending_fiber_receive =
                                 Some(PendingResidentFiberReceive::Waiting {
                                     refs,
+                                    select_any,
                                     deadline_abs,
                                     purpose,
                                 });
@@ -13266,6 +13275,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             });
                             (
                                 refs,
+                                select_any,
                                 deadline_abs,
                                 removal,
                                 message,
@@ -13279,6 +13289,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 PendingResidentFiberReceive::Prepared {
                     refs,
+                    select_any,
                     deadline_abs,
                     removal,
                     message,
@@ -13288,6 +13299,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     purpose,
                 } => (
                     refs,
+                    select_any,
                     deadline_abs,
                     removal,
                     message,
@@ -13385,6 +13397,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             task.pending_fiber_receive =
                                 Some(PendingResidentFiberReceive::Prepared {
                                     refs,
+                                    select_any,
                                     deadline_abs,
                                     removal,
                                     message: PendingFiberReceiveMessage::new(failure.source),
@@ -13465,6 +13478,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         task.pending_fiber_receive = Some(PendingResidentFiberReceive::Prepared {
                             refs,
+                            select_any,
                             deadline_abs,
                             removal,
                             message: PendingFiberReceiveMessage::new(failure.source),
@@ -13504,6 +13518,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(()) => {
                     task.pending_fiber_receive = Some(PendingResidentFiberReceive::Prepared {
                         refs,
+                        select_any,
                         deadline_abs,
                         removal,
                         message,
@@ -13521,6 +13536,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => {
                         task.pending_fiber_receive = Some(PendingResidentFiberReceive::Prepared {
                             refs,
+                            select_any,
                             deadline_abs,
                             removal,
                             message,
@@ -13646,6 +13662,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     self.process_mut().trap_wants_mailbox = true;
                     task.pending_fiber_receive = Some(PendingResidentFiberReceive::Waiting {
                         refs,
+                        select_any: false,
                         deadline_abs,
                         purpose: PendingResidentFiberReceivePurpose::MultiCall {
                             monitors,
@@ -30528,6 +30545,48 @@ impl ProcessKernel {
         self.with_resident_mut(pid, |process| {
             process.take_fiber_wake_timer();
         });
+    }
+
+    /// Install one scalar selected receive-any wait on the exact BEAM-fiber
+    /// Task. The caller has already armed any deadline timer. Failure leaves
+    /// the process holder untouched so the caller can retire that timer.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_selected_fiber_receive_any_wait(
+        &mut self,
+        pid: &DreamPid,
+        deadline_abs: Option<u64>,
+    ) -> bool {
+        if self.residents.claim_current_thread().is_err() {
+            return false;
+        }
+        let Some(mut lease) = (match self.residents.lease_pid(pid) {
+            Ok(lease) => lease,
+            Err(_) => return false,
+        }) else {
+            return false;
+        };
+        let installed = lease
+            .with_active_beam(|scope| {
+                let (task, _heap_scope, _store_roots, mut resident) = scope.into_parts();
+                if !resident.process().flags.is_fiber || task.pending_fiber_receive.is_some() {
+                    return false;
+                }
+                task.pending_fiber_receive = Some(
+                    crate::task::PendingResidentFiberReceive::waiting_any(deadline_abs),
+                );
+                resident.process_mut().trap_wants_mailbox = true;
+                resident
+                    .process_mut()
+                    .set_fiber_park(dreamvm_process::FiberPark::RecvAny {
+                        deadline_ms: deadline_abs,
+                    });
+                true
+            })
+            .unwrap_or(false);
+        lease
+            .restore_origin()
+            .expect("a selected fiber receive-any installation restores its exact origin");
+        installed
     }
 
     /// Install one scalar selected reference wait on the exact BEAM-fiber

@@ -2414,7 +2414,7 @@ impl<'roots> RunningRootInventory<'roots> {
         self,
         term_context: &dreamvm_process::ProcessTermContext<'_>,
         term_lease: &dreamvm_term::SchedulerTermLease,
-        refs: &[dreamvm_term::Ref],
+        selection: dreamvm_process::ResidentFiberReceiveSelection<'_>,
         identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Result<
         dreamvm_process::ResidentFiberReceivePreparation,
@@ -2449,7 +2449,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let result = term_context.prepare_next_exact_resident_fiber_receive(
             process,
             term_lease,
-            refs,
+            selection,
             identity_domain,
         );
         drop((interp, zero, table));

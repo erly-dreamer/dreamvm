@@ -2396,6 +2396,21 @@ pub enum ResidentFiberReceiveMatchKind {
     Other,
 }
 
+/// The scalar selection law for one selected BEAM-fiber receive pass.
+///
+/// `Any` selects the exact current mailbox head without inspecting its term
+/// shape. `Refs` performs the fixed OTP reply and DOWN classification against
+/// the supplied immutable reference set. Neither form owns a resident root.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum ResidentFiberReceiveSelection<'a> {
+    /// Select the exact current mailbox head, regardless of term shape.
+    Any,
+    /// Select only a fixed OTP reply or DOWN carrying one watched reference.
+    Refs(&'a [DreamRef]),
+}
+
 /// Why one selected BEAM-fiber candidate could not be inspected or prepared.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
@@ -2632,8 +2647,11 @@ fn resident_fiber_ref_ordinal(
 #[cfg(feature = "term-heap-kernel-migration")]
 fn resident_fiber_receive_match(
     message: RegionSetTermRef<'_>,
-    refs: &[DreamRef],
+    selection: ResidentFiberReceiveSelection<'_>,
 ) -> Result<Option<(usize, ResidentFiberReceiveMatchKind)>, RegionSetTermProjectionRejection> {
+    let ResidentFiberReceiveSelection::Refs(refs) = selection else {
+        return Ok(Some((0, ResidentFiberReceiveMatchKind::Other)));
+    };
     let Some(arity) = message.tuple_arity()? else {
         return Ok(None);
     };
@@ -2685,7 +2703,7 @@ impl ProcessTermContext<'_> {
         &self,
         process: &mut Process,
         lease: &SchedulerTermLease,
-        refs: &[DreamRef],
+        selection: ResidentFiberReceiveSelection<'_>,
         identity_domain: &VmIdentityDomain,
     ) -> Result<ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure> {
         let Some(candidate) = process
@@ -2701,14 +2719,21 @@ impl ProcessTermContext<'_> {
         let prepared = process
             .inbox
             .with_resident_fiber_receive_candidate_words(&candidate, |payload, live_trace| {
-                let mut matched = None;
-                self.with_term_ref(payload, &mut |message| {
-                    matched = Some(resident_fiber_receive_match(message, refs));
-                })
-                .map_err(ResidentFiberReceivePreparationFailure::Term)?;
-                let matched = matched
-                    .expect("one successful fiber candidate lend invokes its reader")
-                    .map_err(ResidentFiberReceivePreparationFailure::Projection)?;
+                let matched = match selection {
+                    ResidentFiberReceiveSelection::Any => {
+                        Some((0, ResidentFiberReceiveMatchKind::Other))
+                    }
+                    ResidentFiberReceiveSelection::Refs(_) => {
+                        let mut matched = None;
+                        self.with_term_ref(payload, &mut |message| {
+                            matched = Some(resident_fiber_receive_match(message, selection));
+                        })
+                        .map_err(ResidentFiberReceivePreparationFailure::Term)?;
+                        matched
+                            .expect("one successful fiber candidate lend invokes its reader")
+                            .map_err(ResidentFiberReceivePreparationFailure::Projection)?
+                    }
+                };
                 let Some((watched_index, kind)) = matched else {
                     return Ok(None);
                 };
@@ -7882,7 +7907,23 @@ mod native_mailbox_tests {
             ProcessTermContext::new(&mut scope).prepare_next_exact_resident_fiber_receive(
                 process,
                 lease,
-                refs,
+                ResidentFiberReceiveSelection::Refs(refs),
+                identity_domain,
+            )
+        })
+    }
+
+    fn prepare_fiber_receive_any(
+        process: &mut Process,
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure> {
+        heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope).prepare_next_exact_resident_fiber_receive(
+                process,
+                lease,
+                ResidentFiberReceiveSelection::Any,
                 identity_domain,
             )
         })
@@ -8201,6 +8242,114 @@ mod native_mailbox_tests {
             assert!(process.fiber_wake_timer().is_none());
             assert!(process.inbox.has_unscanned_message());
         }
+    }
+
+    #[test]
+    fn selected_fiber_receive_any_selects_and_removes_the_exact_head() {
+        let proof = dreamvm_term::execution_word_proof();
+        for priority in [false, true] {
+            let (mut process, mut heap, table) = fixture_process();
+            let wake_timer = table.mint_ref();
+            process.set_fiber_wake_timer(wake_timer.clone());
+            let head = proof.small(83).expect("head fixture payload");
+            let later = proof.small(84).expect("later fixture payload");
+            publish_message(
+                &mut process,
+                head,
+                None,
+                InboxMessageTokenPurpose::Preserve,
+                priority,
+            );
+            publish_message(
+                &mut process,
+                later,
+                None,
+                InboxMessageTokenPurpose::Preserve,
+                priority,
+            );
+            let roots = process.inbox.resident_root_counts();
+
+            let ResidentFiberReceivePreparation::Matched {
+                removal,
+                message,
+                trace,
+                watched_index,
+                kind,
+            } = prepare_fiber_receive_any(
+                &mut process,
+                &mut heap,
+                table.term_domain_lease(),
+                table.identity_domain(),
+            )
+            .expect("receive-any head prepares")
+            else {
+                panic!("receive-any must select the exact current head")
+            };
+            assert_eq!(watched_index, 0);
+            assert_eq!(kind, ResidentFiberReceiveMatchKind::Other);
+            assert!(trace.is_none());
+            assert_eq!(process.inbox.resident_root_counts(), roots);
+            drop(message);
+
+            assert_eq!(
+                commit_prepared_resident_fiber_receive_removal_from(&mut process, removal),
+                Some(wake_timer)
+            );
+            assert_eq!(process.inbox.resident_root_counts(), (roots.0 - 1, roots.1));
+            assert!(process.fiber_wake_timer().is_none());
+            assert!(process.inbox.has_unscanned_message());
+        }
+    }
+
+    #[test]
+    fn selected_fiber_receive_any_rejection_preserves_source_for_exact_retry() {
+        let proof = dreamvm_term::execution_word_proof();
+        let label = proof.small(98).expect("receive-any trace label");
+        let payload = proof.small(99).expect("receive-any payload");
+        let (mut process, mut heap, table) = fixture_process();
+        publish_message(
+            &mut process,
+            payload,
+            Some(label),
+            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+                29, 31, true, true, false, false, false, false, None,
+            )),
+            false,
+        );
+        let before = process.inbox.native_receive_snapshot_for_test();
+        let roots = process.inbox.resident_root_counts();
+
+        ProcessRareStateBox::reject_next_allocation_for_test();
+        assert!(matches!(
+            prepare_fiber_receive_any(
+                &mut process,
+                &mut heap,
+                table.term_domain_lease(),
+                table.identity_domain(),
+            ),
+            Err(ResidentFiberReceivePreparationFailure::ColdState(_))
+        ));
+        assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+        assert_eq!(process.inbox.resident_root_counts(), roots);
+
+        let ResidentFiberReceivePreparation::Matched { removal, trace, .. } =
+            prepare_fiber_receive_any(
+                &mut process,
+                &mut heap,
+                table.term_domain_lease(),
+                table.identity_domain(),
+            )
+            .expect("receive-any exact retry succeeds")
+        else {
+            panic!("receive-any retry must retain the exact head")
+        };
+        assert!(trace.is_some());
+        assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+        assert_eq!(process.inbox.resident_root_counts(), roots);
+        assert!(
+            commit_prepared_resident_fiber_receive_removal_from(&mut process, removal).is_none()
+        );
+        assert_eq!(process.inbox.resident_root_counts(), (0, 0));
     }
 
     #[test]

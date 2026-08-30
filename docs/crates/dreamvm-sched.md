@@ -618,11 +618,15 @@ ETS caller through a scheduler semantic operation. Host runtime no longer
 binds resident storage for that cold snapshot. The implementation preserves
 Store iteration order and ends Store authority before atom and ETS observation.
 
-File-device delivery and both native-only and BEAM fiber receive-any use the
-same doc-hidden native-message semantic operation. Each production caller
-binds Store-backed `ResidentOps` for exactly one owned message and token
-transition, then ends that borrow before deadline inspection or wake and park
-mutation. Production exposes no bare-table adapter.
+File-device delivery and default native-only fiber receive-any use the same
+doc-hidden native-message semantic operation. Selected BEAM fiber receive-any
+instead enters the task-private receive service with an explicit scalar `Any`
+selector. The complete running root inventory selects and detaches the exact
+mailbox head without projecting its shape, then the scheduler publishes any
+sequential receive event before allocation-free message, token, and wake-timer
+removal. Empty and retry outcomes retain the same selector and later-poll
+holder; timeout wins only before a candidate is prepared. No selected path
+peeks or consumes a legacy current message.
 
 Runtime assembly also installs the erased native-child spawner through one
 doc-hidden `Scheduler` method. The common process kernel delegates that

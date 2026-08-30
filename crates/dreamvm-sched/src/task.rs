@@ -339,11 +339,13 @@ impl Drop for PendingResidentFiberTimerArm {
 pub(crate) enum PendingResidentFiberReceive {
     Waiting {
         refs: Vec<dreamvm_term::Ref>,
+        select_any: bool,
         deadline_abs: Option<u64>,
         purpose: PendingResidentFiberReceivePurpose,
     },
     Prepared {
         refs: Vec<dreamvm_term::Ref>,
+        select_any: bool,
         deadline_abs: Option<u64>,
         removal: dreamvm_process::PreparedResidentFiberReceiveRemoval,
         message: PendingFiberReceiveMessage,
@@ -672,6 +674,16 @@ impl PendingResidentFiberReceive {
     pub(crate) fn waiting_message(refs: Vec<dreamvm_term::Ref>, deadline_abs: Option<u64>) -> Self {
         Self::Waiting {
             refs,
+            select_any: false,
+            deadline_abs,
+            purpose: PendingResidentFiberReceivePurpose::Message,
+        }
+    }
+
+    pub(crate) fn waiting_any(deadline_abs: Option<u64>) -> Self {
+        Self::Waiting {
+            refs: Vec::new(),
+            select_any: true,
             deadline_abs,
             purpose: PendingResidentFiberReceivePurpose::Message,
         }
@@ -713,6 +725,7 @@ impl PendingResidentFiberReceive {
         )?;
         Ok(Self::Waiting {
             refs,
+            select_any: false,
             deadline_abs,
             purpose: PendingResidentFiberReceivePurpose::GenCall {
                 reply_ref,

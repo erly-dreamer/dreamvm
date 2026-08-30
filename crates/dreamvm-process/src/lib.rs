@@ -364,9 +364,9 @@ pub use resident_ops::{
 pub use resident_ops::{
     PreparedResidentFiberReceiveRemoval, PreparedResidentReceiveRemoval,
     ResidentFiberReceiveMatchKind, ResidentFiberReceivePreparation,
-    ResidentFiberReceivePreparationFailure, ResidentOwnedSendSourcePreparationFailure,
-    ResidentReceiveRemovalPreparationFailure, ResidentSendSourcePreparationFailure,
-    ResidentSendSources,
+    ResidentFiberReceivePreparationFailure, ResidentFiberReceiveSelection,
+    ResidentOwnedSendSourcePreparationFailure, ResidentReceiveRemovalPreparationFailure,
+    ResidentSendSourcePreparationFailure, ResidentSendSources,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
