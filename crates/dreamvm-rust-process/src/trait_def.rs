@@ -1,6 +1,9 @@
 //! The synchronous callback implemented by a Rust-backed DREAM process.
 
 use dreamvm_process::PendingMessageTracker;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 
 /// Whether a native host has finished its VM-side exit callback.
@@ -73,7 +76,18 @@ pub trait RustProcess: Send + Sync + 'static {
     ///   down. See `RustProcessHost::drive`.
     /// - Must not perform blocking I/O on the caller thread unless the caller
     ///   is known to be async-aware (for example a `tokio::spawn` context).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn handle_message(&mut self, msg: Term) -> Vec<Term>;
+
+    /// Consume one selected mailbox owner and return independently owned
+    /// replies.
+    ///
+    /// This callback is deliberately separate from the legacy `Term` method.
+    /// A selected host never reconstructs a process-affine term or retains a
+    /// resident heap borrow while Rust code runs.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm>;
 
     /// Called immediately before a VM-side exit tears this native process
     /// down.
@@ -86,6 +100,7 @@ pub trait RustProcess: Send + Sync + 'static {
     /// queue an exit-completion effect after its cleanup has finished.
     /// Untrappable kill and contained-panic teardown may ignore the disposition
     /// and remove the process immediately.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn handle_exit(&mut self, _reason: Term) -> ExitDisposition {
         ExitDisposition::Immediate
     }
@@ -98,7 +113,7 @@ pub trait RustProcess: Send + Sync + 'static {
     /// move the owner into that home and return [`ExitDisposition::Deferred`].
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    fn handle_exit_owned(&mut self, _reason: dreamvm_term::OwnedTerm) -> ExitDisposition {
+    fn handle_exit_owned(&mut self, _reason: OwnedTerm) -> ExitDisposition {
         ExitDisposition::Immediate
     }
 }

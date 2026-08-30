@@ -119,6 +119,7 @@ impl Scheduler {
     /// blocked waiting for exactly this DOWN.
     ///
     /// OTP: `terminate_port` fires the port's monitor tree as the port dies.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(super) fn flush_port_monitor_downs(&mut self) {
         let downs = self.io.port_table.take_monitor_downs();
         if downs.is_empty() {
@@ -145,6 +146,96 @@ impl Scheduler {
                     .with_rescheduled_resident_mut(&observer, |proc| {
                         proc.status = ProcessStatus::Runnable;
                     });
+            }
+        }
+    }
+
+    /// Publish or discard selected busy-port system-monitor events from their
+    /// guarded rootless FIFO.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn flush_busy_port_suspends(&mut self) {
+        let snapshot =
+            dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(&self.env.vm_registries);
+        let monitor = snapshot.busy_port.then(|| snapshot.pid).flatten();
+        loop {
+            let mut suspends = self.io.port_table.guard_busy_suspends();
+            let Some((suspended, port)) = suspends.front() else {
+                break;
+            };
+            let publication = match &monitor {
+                Some(monitor) => {
+                    let plan = match dreamvm_port::prepare_selected_busy_port_plan(suspended, port)
+                    {
+                        Ok(plan) => plan,
+                        Err(_) => break,
+                    };
+                    match self
+                        .kernel
+                        .publish_selected_message_build_plan(monitor, plan, true)
+                    {
+                        Ok(publication) => publication,
+                        Err(_) => break,
+                    }
+                }
+                None => None,
+            };
+            let _event = suspends
+                .commit_front()
+                .expect("one selected busy-port event remains at the front");
+            if publication
+                .as_ref()
+                .is_some_and(|outcome| outcome.retirement_incident)
+            {
+                tracing::error!(
+                    target: "dreamvm_sched::port_delivery",
+                    "busy-port monitor publication contained a destination retirement panic"
+                );
+            }
+        }
+    }
+
+    /// Publish selected port-monitor DOWNs from their guarded source FIFO.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn flush_port_monitor_downs(&mut self) {
+        let local_node = self.kernel.state().local_node().clone();
+        loop {
+            let mut downs = self.io.port_table.guard_monitor_downs();
+            let Some(front) = downs.front() else {
+                break;
+            };
+            let observer = front.observer.clone();
+            let (plan, owned) =
+                match dreamvm_port::prepare_selected_port_monitor_down_plan(front, &local_node) {
+                    Ok(prepared) => prepared,
+                    Err(_) => break,
+                };
+            let publication = match self
+                .kernel
+                .publish_selected_message_owned_build_plan(&observer, plan, owned, true)
+            {
+                Ok(publication) => publication,
+                Err(_) => break,
+            };
+            let down = downs
+                .commit_front()
+                .expect("one prepared selected port DOWN remains at the front");
+            if publication.is_some() {
+                let reference = down.mref.clone();
+                let _ = self.kernel.with_resident_mut(&observer, |process| {
+                    process.take_selected_port_monitor_origin(&reference)
+                });
+            }
+            if publication
+                .as_ref()
+                .is_some_and(|outcome| outcome.retirement_incident)
+            {
+                tracing::error!(
+                    target: "dreamvm_sched::port_delivery",
+                    "port-monitor DOWN publication contained a destination retirement panic"
+                );
+            }
+            if let Err(incident) = down.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
             }
         }
     }
@@ -419,8 +510,10 @@ impl Scheduler {
         }
         if self.io.pending_node_termination.is_none() {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
-            self.io.pending_node_termination =
-                node_down.as_ref().map(dreamvm_term::OffHeapTerm::detach);
+            {
+                self.io.pending_node_termination =
+                    node_down.as_ref().map(dreamvm_term::OffHeapTerm::detach);
+            }
             #[cfg(feature = "term-heap-kernel-migration")]
             {
                 self.io.pending_node_termination = node_down;
@@ -559,19 +652,25 @@ impl Scheduler {
                 .expect("node termination retains the exact external reason")
         });
         let active_completion = completion.map(|completion| {
-            let (pid, result, post_effect) = completion.into_parts();
+            let (pid, outcome, post_effect) = completion.into_parts();
             let result = if node_down {
                 None
             } else {
-                Some(RunResult::Exited(
-                    pid,
-                    crate::SchedulerExitReason::from_owned(
-                        external_reason
-                            .take()
-                            .expect("active completion retains its exact exit reason"),
+                Some(match outcome {
+                    super::PendingActiveBeamOutcome::Returned(result) => RunResult::Exited(
+                        pid,
+                        crate::SchedulerExitReason::from_owned(
+                            external_reason
+                                .take()
+                                .expect("active completion retains its exact exit reason"),
+                        ),
+                        result,
                     ),
-                    result,
-                ))
+                    super::PendingActiveBeamOutcome::Uncaught(exception) => RunResult::Exception(
+                        pid,
+                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                    ),
+                })
             };
             (result, post_effect)
         });
@@ -640,19 +739,25 @@ impl Scheduler {
                 .expect("node termination retains the exact external reason")
         });
         let active_completion = completion.map(|completion| {
-            let (pid, result, post_effect) = completion.into_parts();
+            let (pid, outcome, post_effect) = completion.into_parts();
             let result = if node_down {
                 None
             } else {
-                Some(RunResult::Exited(
-                    pid,
-                    crate::SchedulerExitReason::from_owned(
-                        external_reason
-                            .take()
-                            .expect("active completion retains its exact exit reason"),
+                Some(match outcome {
+                    super::PendingActiveBeamOutcome::Returned(result) => RunResult::Exited(
+                        pid,
+                        crate::SchedulerExitReason::from_owned(
+                            external_reason
+                                .take()
+                                .expect("active completion retains its exact exit reason"),
+                        ),
+                        result,
                     ),
-                    result,
-                ))
+                    super::PendingActiveBeamOutcome::Uncaught(exception) => RunResult::Exception(
+                        pid,
+                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                    ),
+                })
             };
             (result, post_effect)
         });

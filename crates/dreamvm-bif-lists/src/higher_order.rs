@@ -46,6 +46,25 @@ fn reborrow_ctx<'a, C: ?Sized>(ctx: &'a mut Option<&mut C>) -> Option<&'a mut C>
     ctx.as_deref_mut()
 }
 
+#[inline]
+fn synchronous_apply_fun<P: BifProcess + ?Sized>(
+    process: &mut P,
+    fun: &Term,
+    args: &[Term],
+    ctx: Option<&mut P::Ctx<'_>>,
+) -> Result<Term, Exception> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        process.apply_fun(fun, args, ctx)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let _ = (process, fun, args, ctx);
+        unreachable!("selected higher-order callbacks always return an ApplyFunCall continuation")
+    }
+}
+
 fn ok_term() -> Term {
     Term::atom(Atom::from_utf8(b"ok").expect("ok atom"))
 }
@@ -88,7 +107,7 @@ fn call_ord_fun<P: BifProcess + ?Sized>(
     b: &Term,
 ) -> Result<Option<bool>, Exception> {
     process.charge_reductions(1);
-    let result = process.apply_fun(fun, &[a.clone(), b.clone()], reborrow_ctx(ctx))?;
+    let result = synchronous_apply_fun(process, fun, &[a.clone(), b.clone()], reborrow_ctx(ctx))?;
     if callback_requested_halt(process, ctx) {
         return Ok(None);
     }
@@ -711,7 +730,12 @@ pub(crate) fn lists_filtermap_2_inner<P: BifProcess + ?Sized>(
 
     for elem in elems {
         process.charge_reductions(1);
-        let result = process.apply_fun(fun, std::slice::from_ref(&elem), reborrow_ctx(&mut ctx))?;
+        let result = synchronous_apply_fun(
+            process,
+            fun,
+            std::slice::from_ref(&elem),
+            reborrow_ctx(&mut ctx),
+        )?;
         if callback_requested_halt(process, &ctx) {
             return Ok(ok_term());
         }
@@ -830,7 +854,12 @@ pub(crate) fn lists_zipwith_3_inner<P: BifProcess + ?Sized>(
     let mut out: Vec<Term> = Vec::with_capacity(pairs);
     for (x, y) in xs.iter().zip(ys.iter()).take(pairs) {
         process.charge_reductions(1);
-        let result = process.apply_fun(fun, &[x.clone(), y.clone()], reborrow_ctx(&mut ctx))?;
+        let result = synchronous_apply_fun(
+            process,
+            fun,
+            &[x.clone(), y.clone()],
+            reborrow_ctx(&mut ctx),
+        )?;
         if callback_requested_halt(process, &ctx) {
             return Ok(ok_term());
         }
@@ -911,7 +940,8 @@ pub(crate) fn lists_zipwith3_4_inner<P: BifProcess + ?Sized>(
     let mut out: Vec<Term> = Vec::with_capacity(pairs);
     for ((x, y), z) in xs.iter().zip(ys.iter()).zip(zs.iter()).take(pairs) {
         process.charge_reductions(1);
-        let result = process.apply_fun(
+        let result = synchronous_apply_fun(
+            process,
             fun,
             &[x.clone(), y.clone(), z.clone()],
             reborrow_ctx(&mut ctx),
@@ -981,7 +1011,8 @@ pub fn resume_lists_filtermap<P: BifProcess + ?Sized>(
         let mut elem = next_elem;
         loop {
             process.charge_reductions(1);
-            let r = process.apply_fun(
+            let r = synchronous_apply_fun(
+                process,
                 &fun_term,
                 std::slice::from_ref(&elem),
                 reborrow_ctx(&mut ctx),
@@ -1051,7 +1082,8 @@ pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
         let mut acc = out;
         loop {
             process.charge_reductions(1);
-            let r = process.apply_fun(
+            let r = synchronous_apply_fun(
+                process,
                 &fun_term,
                 &[xs[idx].clone(), ys[idx].clone()],
                 reborrow_ctx(&mut ctx),
@@ -1122,7 +1154,8 @@ pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
         let mut acc = out;
         loop {
             process.charge_reductions(1);
-            let r = process.apply_fun(
+            let r = synchronous_apply_fun(
+                process,
                 &fun_term,
                 &[xs[idx].clone(), ys[idx].clone(), zs[idx].clone()],
                 reborrow_ctx(&mut ctx),
@@ -1337,7 +1370,7 @@ fn is_fun_arity(term: &Term, expected_arity: u32) -> bool {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::{AtomIndex, FunClosure, FunKind};

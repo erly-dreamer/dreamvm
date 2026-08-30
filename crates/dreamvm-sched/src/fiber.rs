@@ -122,9 +122,9 @@ fn build_fiber_module() -> DreamModule {
 /// Build and privately activate the synthetic fiber module on `sched`.
 ///
 /// Call once after VM construction (and after [`register_fiber_bif`] seeded
-/// the BIF table). The ordinary CodeServer claim activates the complete image,
-/// then the hidden direct terminal returns an owner without creating pending,
-/// current, old, callable, NIF, native, source, or public-dispatch state.
+/// the BIF table). The CodeServer activates the complete image for the exact
+/// VM and returns a hidden owner without creating pending, current, old,
+/// callable, NIF, native, source, or public-dispatch state.
 ///
 /// # Panics
 ///
@@ -133,37 +133,51 @@ fn build_fiber_module() -> DreamModule {
 /// more than once.
 pub fn install_fiber_module(sched: &mut Scheduler) {
     let module = Arc::new(build_fiber_module());
-    let info = module.loaded_info();
-    let mut claim = {
+    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    let activated = {
         let mut code_server = sched
             .env
             .code_server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         code_server
-            .reserve_module_activation(module, info, None)
-            .expect("the fresh VM reserves its hidden fiber activation")
+            .activate_default_direct(module)
+            .expect("the fixed fiber image activates in its construction VM")
     };
-    claim
-        .prepare_activation(sched.kernel.state().term_domain_lease())
-        .expect("the fixed fiber image activates in its construction VM");
-    let candidate = claim
-        .into_prepared()
-        .expect("successful fiber activation produces a prepared candidate");
-    let completion = {
-        let mut code_server = sched
-            .env
-            .code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        code_server.complete_activated_direct(candidate)
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    let activated = {
+        let info = module.loaded_info();
+        let mut claim = {
+            let mut code_server = sched
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            code_server
+                .reserve_module_activation(module, info, None)
+                .expect("the fresh VM reserves its hidden fiber activation")
+        };
+        claim
+            .prepare_activation(sched.kernel.state().term_domain_lease())
+            .expect("the fixed fiber image activates in its construction VM");
+        let candidate = claim
+            .into_prepared()
+            .expect("successful fiber activation produces a prepared candidate");
+        let completion = {
+            let mut code_server = sched
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            code_server.complete_activated_direct(candidate)
+        };
+        completion.unwrap_or_else(|rejection| {
+            panic!(
+                "the exact fiber activation candidate must complete: {}",
+                rejection.error()
+            )
+        })
     };
-    let activated = completion.unwrap_or_else(|rejection| {
-        panic!(
-            "the exact fiber activation candidate must complete: {}",
-            rejection.error()
-        )
-    });
     sched
         .env
         .install_fiber_module(activated)
@@ -247,7 +261,7 @@ impl Scheduler {
             .map_err(|_| crate::ChildAdmissionError::ActivationFailed)?;
         let entry_ip = module
             .module()
-            .resolve_function(&boot_fn, 1)
+            .resolve_function(boot_fn.atom(), 1)
             .ok_or(crate::ChildAdmissionError::ActivationFailed)?;
         let directory = self.kernel.state().pid_directory_handle();
         let mut lease = self
@@ -397,8 +411,7 @@ mod startup_wait_tests {
             .intern(FIBER_MODULE)
             .expect("fiber module atom is installed at construction");
         let hidden = installed_fiber_module(&scheduler);
-        let snapshot = scheduler.module_table();
-        assert!(!snapshot.contains_key(&name));
+        assert!(scheduler.acquire_current_dispatch_module(&name).is_none());
         assert_eq!(hidden.module().module_name().as_str(), FIBER_MODULE);
         let code_server = scheduler.code_server();
         assert!(code_server.current_module(name.atom()).is_none());

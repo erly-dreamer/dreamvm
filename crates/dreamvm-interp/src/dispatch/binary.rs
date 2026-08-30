@@ -33,14 +33,15 @@
 //! construction side.
 
 use dreamvm_ir::{
-    BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode, DreamModule, Label, Operand,
-    Register,
+    BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode, Label, Operand, Register,
 };
 use dreamvm_term::{
     BinaryBuilder, BinaryMatchContext, BitExtractError, BuildError, BuildFlags, FieldFlags,
     ReprOwned, ReprView, Term, ValueFail, WritableAppendMode, WritableAppendRejection,
 };
 use smallvec::SmallVec;
+
+use crate::ActiveExecutionModule as DreamModule;
 
 #[cfg(feature = "test-observability")]
 use std::cell::Cell;
@@ -238,13 +239,13 @@ pub(crate) fn start_match<P: SchedulingPolicy>(
             process.ip += 1;
             return Ok(());
         }
-        let context = eval_operand(src, process)?;
+        let context = eval_operand(src, process, module)?;
         store_register(dst, context, process)?;
         process.ip += 1;
         return Ok(());
     }
 
-    let value = eval_operand(src, process)?;
+    let value = eval_operand(src, process, module)?;
 
     // OTP's internal match context is itself a bitstring. Starting again from
     // one allocates a fresh context at the current cursor; only the explicit
@@ -326,7 +327,7 @@ pub(crate) fn bs_match<P: SchedulingPolicy>(
     // Slow path: the context is shared (or the register does not hold a unique
     // boxed match context). Run the commands against a CLONE, committing the
     // advanced context + extracted values back only on full success.
-    let value = eval_operand(ctx, process)?;
+    let value = eval_operand(ctx, process, module)?;
     let mut working = match value.as_match_context() {
         Some(c) => {
             #[cfg(feature = "test-observability")]
@@ -688,10 +689,11 @@ fn run_command(
 /// position is preserved exactly as OTP leaves `sb->start`.
 pub(crate) fn get_tail<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
+    module: &DreamModule,
     src: &Operand,
     dst: Register,
 ) -> Result<(), InterpError> {
-    let value = eval_operand(src, process)?;
+    let value = eval_operand(src, process, module)?;
     // Own an independent context so advancing it cannot touch the register's
     // (possibly Arc-shared) copy under the unsafe-arena flip.
     let mut owned = match value.into_repr_owned() {
@@ -724,10 +726,11 @@ pub(crate) fn get_tail<P: SchedulingPolicy>(
 /// `bs_get_position` -- save the current bit position into `dst` as an integer.
 pub(crate) fn get_position<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
+    module: &DreamModule,
     ctx: &Operand,
     dst: Register,
 ) -> Result<(), InterpError> {
-    let value = eval_operand(ctx, process)?;
+    let value = eval_operand(ctx, process, module)?;
     let pos = value
         .as_match_context()
         .ok_or_else(|| InterpError::UnsupportedInstruction {
@@ -750,11 +753,12 @@ pub(crate) fn get_position<P: SchedulingPolicy>(
 /// called on a fully consumed context.
 pub(crate) fn set_position<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
+    module: &DreamModule,
     ctx: &Operand,
     pos: &Operand,
 ) -> Result<(), InterpError> {
     let ctx_reg = ctx_register(ctx)?;
-    let pos_value = eval_operand(pos, process)?;
+    let pos_value = eval_operand(pos, process, module)?;
     let new_pos = i64::try_from(pos_value).map_err(|_| InterpError::UnsupportedInstruction {
         opcode: 168, // bs_set_position
         name: "bs_set_position: position operand was not an integer",
@@ -766,7 +770,7 @@ pub(crate) fn set_position<P: SchedulingPolicy>(
         });
     }
     let new_pos = new_pos as usize;
-    let mut value = eval_operand(ctx, process)?;
+    let mut value = eval_operand(ctx, process, module)?;
     {
         let context =
             value
@@ -857,7 +861,15 @@ fn create_bin_inner<P: SchedulingPolicy>(
                 private,
                 ..
             },
-        ) => match take_append_accumulator(process, dst, &segments[1..], value, *private, *unit)? {
+        ) => match take_append_accumulator(
+            process,
+            module,
+            dst,
+            &segments[1..],
+            value,
+            *private,
+            *unit,
+        )? {
             Ok((term, moved_from)) => (
                 Some(term),
                 moved_from,
@@ -882,7 +894,7 @@ fn create_bin_inner<P: SchedulingPolicy>(
         // post-merge segment list -- adjacent literals merge, so a positional
         // count would under-report (`<<"a", 1, X::binary>>` reports segment 3
         // for a bad `X`, but the merged list has only 2 segments).
-        match apply_segment(process, &mut builder, seg)? {
+        match apply_segment(process, module, &mut builder, seg)? {
             Ok(bits) => copied_bits = copied_bits.saturating_add(bits),
             Err(build_err) => {
                 // This instruction is not going to write its destination, so
@@ -1055,7 +1067,7 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
     let num_bits: Option<usize> = if size_all {
         None
     } else {
-        let value = eval_operand(size, process)?;
+        let value = eval_operand(size, process, module)?;
         match match_field_size_bits(&value, unit) {
             Some(bits) => Some(bits),
             None => return branch_fail(process, module, fail),
@@ -1065,7 +1077,7 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
     // Work against the context held in the register. `eval_operand` returns
     // a clone, but a successful read advances the position, so we write the
     // advanced context back -- mirroring the `bs_match` Binary command path.
-    let mut ctx_term = eval_operand(ms, process)?;
+    let mut ctx_term = eval_operand(ms, process, module)?;
     let ctx =
         ctx_term
             .as_match_context_mut()
@@ -1124,12 +1136,12 @@ pub(crate) fn get_integer2<P: SchedulingPolicy>(
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
 
-    let size_value = eval_operand(size, process)?;
+    let size_value = eval_operand(size, process, module)?;
     let Some(num_bits) = match_field_size_bits(&size_value, unit) else {
         return branch_fail(process, module, fail);
     };
 
-    let mut ctx_term = eval_operand(ms, process)?;
+    let mut ctx_term = eval_operand(ms, process, module)?;
     let ctx =
         ctx_term
             .as_match_context_mut()
@@ -1170,12 +1182,12 @@ pub(crate) fn get_float2<P: SchedulingPolicy>(
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
 
-    let size_value = eval_operand(size, process)?;
+    let size_value = eval_operand(size, process, module)?;
     let Some(num_bits) = match_field_size_bits(&size_value, unit) else {
         return branch_fail(process, module, fail);
     };
 
-    let mut ctx_term = eval_operand(ms, process)?;
+    let mut ctx_term = eval_operand(ms, process, module)?;
     let ctx =
         ctx_term
             .as_match_context_mut()
@@ -1222,12 +1234,12 @@ pub(crate) fn skip_bits2<P: SchedulingPolicy>(
 
     // Resolve the requested bit-count before touching the context so a
     // bad size operand fails atomically.
-    let size_value = eval_operand(size, process)?;
+    let size_value = eval_operand(size, process, module)?;
     let Some(num_bits) = match_field_size_bits(&size_value, unit) else {
         return branch_fail(process, module, fail);
     };
 
-    let mut ctx_term = eval_operand(ms, process)?;
+    let mut ctx_term = eval_operand(ms, process, module)?;
     let ctx =
         ctx_term
             .as_match_context_mut()
@@ -1266,7 +1278,7 @@ pub(crate) fn test_tail2<P: SchedulingPolicy>(
     ms: &Operand,
     bits: u64,
 ) -> Result<(), InterpError> {
-    let value = eval_operand(ms, process)?;
+    let value = eval_operand(ms, process, module)?;
     let ctx = value
         .as_match_context()
         .ok_or_else(|| InterpError::UnsupportedInstruction {
@@ -1301,7 +1313,7 @@ pub(crate) fn match_string<P: SchedulingPolicy>(
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
 
-    let mut ctx_term = eval_operand(ms, process)?;
+    let mut ctx_term = eval_operand(ms, process, module)?;
     let ctx =
         ctx_term
             .as_match_context_mut()
@@ -1338,7 +1350,7 @@ pub(crate) fn get_utf8<P: SchedulingPolicy>(
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
 
-    let mut ctx_term = eval_operand(ms, process)?;
+    let mut ctx_term = eval_operand(ms, process, module)?;
     let ctx =
         ctx_term
             .as_match_context_mut()
@@ -1380,7 +1392,7 @@ pub(crate) fn skip_utf8<P: SchedulingPolicy>(
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
 
-    let mut ctx_term = eval_operand(ms, process)?;
+    let mut ctx_term = eval_operand(ms, process, module)?;
     let ctx =
         ctx_term
             .as_match_context_mut()
@@ -1423,7 +1435,7 @@ pub(crate) fn skip_utf16<P: SchedulingPolicy>(
     flags: BsFieldFlags,
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
-    let mut ctx_term = eval_operand(ms, process)?;
+    let mut ctx_term = eval_operand(ms, process, module)?;
     let ctx =
         ctx_term
             .as_match_context_mut()
@@ -1468,7 +1480,7 @@ pub(crate) fn skip_utf32<P: SchedulingPolicy>(
     flags: BsFieldFlags,
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
-    let mut ctx_term = eval_operand(ms, process)?;
+    let mut ctx_term = eval_operand(ms, process, module)?;
     let ctx =
         ctx_term
             .as_match_context_mut()
@@ -1509,7 +1521,7 @@ pub(crate) fn get_utf16<P: SchedulingPolicy>(
     dst: Register,
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
-    let mut ctx_term = eval_operand(ms, process)?;
+    let mut ctx_term = eval_operand(ms, process, module)?;
     let ctx =
         ctx_term
             .as_match_context_mut()
@@ -1551,7 +1563,7 @@ pub(crate) fn get_utf32<P: SchedulingPolicy>(
     dst: Register,
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
-    let mut ctx_term = eval_operand(ms, process)?;
+    let mut ctx_term = eval_operand(ms, process, module)?;
     let ctx =
         ctx_term
             .as_match_context_mut()
@@ -1673,6 +1685,7 @@ fn take_register<P: SchedulingPolicy>(
 /// write its destination must not have consumed its source either.
 fn take_append_accumulator<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
+    module: &DreamModule,
     dst: Register,
     rest: &[BsConstructSegment],
     value: &Operand,
@@ -1689,7 +1702,7 @@ fn take_append_accumulator<P: SchedulingPolicy>(
     };
     let source = match moved_from {
         Some(reg) => take_register(reg, process)?,
-        None => eval_operand(value, process)?,
+        None => eval_operand(value, process, module)?,
     };
 
     // Classify before consuming, so the EEP-54 cause carries the accumulator
@@ -1749,6 +1762,7 @@ fn bitstring_fits_unit(bit_len: u64, unit: u32) -> bool {
 /// interpreter error from operand evaluation.
 fn apply_segment<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
+    module: &DreamModule,
     builder: &mut BinaryBuilder,
     seg: &BsConstructSegment,
 ) -> Result<Result<u64, SegmentFail>, InterpError> {
@@ -1764,11 +1778,11 @@ fn apply_segment<P: SchedulingPolicy>(
             unit,
             value,
         } => {
-            let size = match segment_bits(process, size, *unit)? {
+            let size = match segment_bits(process, module, size, *unit)? {
                 Ok(s) => s,
                 Err(e) => return Ok(Err(e.into_fail(type_atom))),
             };
-            let value = eval_operand(value, process)?;
+            let value = eval_operand(value, process, module)?;
             builder
                 .push_integer(&value, size.bits, build_flags(*flags))
                 .map(|()| 0)
@@ -1782,7 +1796,7 @@ fn apply_segment<P: SchedulingPolicy>(
         } => {
             let size = match size {
                 None => None,
-                Some(s) => match segment_bits(process, s, *unit)? {
+                Some(s) => match segment_bits(process, module, s, *unit)? {
                     Ok(s) => Some(s),
                     Err(e) => return Ok(Err(e.into_fail(type_atom))),
                 },
@@ -1791,7 +1805,7 @@ fn apply_segment<P: SchedulingPolicy>(
                 Some(SegmentSize { bits, term }) => (Some(bits), Some(term)),
                 None => (None, None),
             };
-            let value = eval_operand(value, process)?;
+            let value = eval_operand(value, process, module)?;
             // Payload copied out of a bitstring source: what OTP's
             // `erts_bs_put_binary` / `erts_bs_put_binary_all` charge for.
             let before = builder.bit_len() as u64;
@@ -1808,7 +1822,7 @@ fn apply_segment<P: SchedulingPolicy>(
                 })
         }
         BsConstructSegment::Utf8 { seg: _, value } => {
-            let value = eval_operand(value, process)?;
+            let value = eval_operand(value, process, module)?;
             builder
                 .push_utf8(&value)
                 .map(|()| 0)
@@ -1819,7 +1833,7 @@ fn apply_segment<P: SchedulingPolicy>(
             flags,
             value,
         } => {
-            let value = eval_operand(value, process)?;
+            let value = eval_operand(value, process, module)?;
             builder
                 .push_utf16(&value, build_flags(*flags))
                 .map(|()| 0)
@@ -1830,7 +1844,7 @@ fn apply_segment<P: SchedulingPolicy>(
             flags,
             value,
         } => {
-            let value = eval_operand(value, process)?;
+            let value = eval_operand(value, process, module)?;
             builder
                 .push_utf32(&value, build_flags(*flags))
                 .map(|()| 0)
@@ -1843,11 +1857,11 @@ fn apply_segment<P: SchedulingPolicy>(
             unit,
             value,
         } => {
-            let size = match segment_bits(process, size, *unit)? {
+            let size = match segment_bits(process, module, size, *unit)? {
                 Ok(s) => s,
                 Err(e) => return Ok(Err(e.into_fail(type_atom))),
             };
-            let value = eval_operand(value, process)?;
+            let value = eval_operand(value, process, module)?;
             let bits = size.bits;
             builder
                 .push_float(&value, bits, build_flags(*flags))
@@ -1897,7 +1911,7 @@ fn apply_segment<P: SchedulingPolicy>(
             // divides 8, and a unit may be anything up to 256, so
             // `<<Bin/binary-unit:16, 0:1>>` with a one-byte `Bin` is 8 bits
             // against unit 16 and must raise `badarg`.
-            let value = eval_operand(value, process)?;
+            let value = eval_operand(value, process, module)?;
             match value.view() {
                 ReprView::Binary(bytes) if bitstring_fits_unit((bytes.len() as u64) * 8, *unit) => {
                     *builder = BinaryBuilder::from_prefix(bytes);
@@ -2066,10 +2080,11 @@ struct SegmentSize {
 /// a true interpreter error from operand eval.
 fn segment_bits<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
+    module: &DreamModule,
     size: &Operand,
     unit: u32,
 ) -> Result<Result<SegmentSize, SizeOutcome>, InterpError> {
-    let size_val = eval_operand(size, process)?;
+    let size_val = eval_operand(size, process, module)?;
     let n = match i64::try_from(size_val.clone()) {
         Ok(n) if n >= 0 => n,
         Ok(_) => return Ok(Err(SizeOutcome::BadSize(size_val))),

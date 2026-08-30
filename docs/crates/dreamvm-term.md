@@ -277,19 +277,27 @@ must preserve its own call lifetime over the kernel callback before it can
 replace the current public codec boundary.
 
 The direct plan builder also admits canonical `Ref`, `Port`, `Pid`, and
-`ResourceRef` identities and exact signed or unsigned machine integers. Local
-identities are qualified against the destination VM before allocation;
-external identities retain their node-incarnation leases. Integers stay inline
-when they fit i61 and otherwise become normalized resident big integers.
-It also admits the current native-result flat-map family through
-`ordered_atom_map`. That constructor accepts only canonical atom keys in
-strict BEAM term order, so duplicate or descending keys reject during semantic
-planning. Direct and fused installs share the existing
+`ResourceRef` identities, exact signed or unsigned machine integers, and
+finite floats. Local identities are qualified against the destination VM
+before allocation; external identities retain their node-incarnation leases.
+Integers stay inline when they fit i61 and otherwise become normalized
+resident big integers. Floats retain their exact IEEE-754 bits, including the
+distinction between negative and positive zero, and reject nonfinite host
+values before publication.
+
+Flat maps may use `ordered_atom_map` when the caller already owns a strictly
+ordered atom-key sequence, or `canonical_map` for arbitrary keys constructed
+by the same owner-free plan. The latter takes explicit pair, comparison,
+semantic-work, and semantic-workspace budgets. It admits every reachable key
+edge and scalar byte or limb before sorting, proves a comparison upper bound,
+and rejects before mutation when that complete envelope does not fit. It uses
+the persistent-map exact semantic kernel and a bounded stable merge order,
+retains exact integer and float keys separately, and applies the
+`maps:from_list/1` rule that the last exact duplicate wins. Direct and fused
+installs share the existing
 `ResidentFlatMapDescriptor` path, publish alternating key and value children
 with the `CanonicalAtBuild` marker, and preserve the enclosing transaction's
-root rewrite, alias, rollback, and fault laws. General mixed-family map keys
-remain owned by the persistent-map semantic scheduler rather than entering
-this bounded builder.
+root rewrite, alias, rollback, and fault laws.
 
 Three purpose-bound extensions preserve the same single-transaction law.
 `RegionSetPinnedTerm` captures one opaque lexical resident value for an
@@ -320,6 +328,15 @@ classifies immediates under the owner borrow and uses the one-root inverse
 copier for compound values, then selects the unique detached root without
 promoting it to shared ownership. Cardinality, source, projection, and
 Fragment failures remain typed and publish no detached result.
+
+One bounded semantic consumer may cache opaque root-relative role paths while
+visiting an `OwnedTerm`, then consume the exact source through
+`select_same_backing_roles`. Selection follows only those tuple, cons, flat
+map, fun-environment, or native-record edges. Compound results retain the same
+immutable backing through a generation-qualified private selector; immediate
+results are portable. The selector returns the exact source and path batch on
+every rejection, refuses persistent-map edges that would cross backing, and
+exposes no path coordinate, execution word, root ID, or owner authority.
 Pairing an independently backed replacement reason with a retained trace label
 uses the same atomic multi-backing import batch. The one-backing cohort law
 remains unchanged; the GC layer delays consuming the separate owners until its

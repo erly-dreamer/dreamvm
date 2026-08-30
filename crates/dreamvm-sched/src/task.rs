@@ -10,8 +10,17 @@
 use std::sync::Arc;
 
 use dreamvm_code_server::ActivatedExecutionModule;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_interp::{
+    ModuleInfoMaterializationRequest, OperandMaterializationRequest,
+    PutRecordMaterializationRequest, ResidentReceiveRemovalRequest, ResidentStatelessBifRequest,
+    SelectValMaterializationRequest, SelectedCallTraceEmissionRequest, SelectedSendRequest,
+    SelectedTracePatternSourceRequest,
+};
 use dreamvm_interp::{ProcessImpl, SchedulingPolicy};
 use dreamvm_term::Pid;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{PreparedLexicalSemanticWorkspace, PreparedLexicalSemanticWorkspaceRejection};
 
 /// Typed scheduler destination retained by one hidden on-load coordinator.
 pub(crate) enum OnLoadCoordinatorDestination {
@@ -22,6 +31,505 @@ pub(crate) enum OnLoadCoordinatorDestination {
         module: erly_symbols::Atom,
         intent: crate::autoload::FlightId,
     },
+}
+
+/// Exact prepublication request retained while a runnable resident reparks.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentMaterialization {
+    Operand(OperandMaterializationRequest),
+    SelectVal(SelectValMaterializationRequest),
+    PutRecord(PutRecordMaterializationRequest),
+    ModuleInfo(ModuleInfoMaterializationRequest),
+    StatelessBif(ResidentStatelessBifRequest),
+    TracePatternSource(SelectedTracePatternSourceRequest),
+    CallTrace(SelectedCallTraceEmissionRequest),
+    Send(PendingResidentSend),
+    ReceiveRemoval(PendingResidentReceiveRemoval),
+    ExceptionFrom(PendingResidentExceptionFromSequence),
+}
+
+/// One selected `exception_from` event retained across route preparation.
+///
+/// The unprepared form owns the exact call-entry mark and one immutable clone
+/// of the exception value. The prepared form has consumed both into the
+/// destination-neutral process recipe. Neither form retains a process word,
+/// resident owner, registry borrow, or destination route.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentExceptionFromEvent {
+    Unprepared {
+        mark: dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark,
+        value: dreamvm_term::OwnedTerm,
+    },
+    Prepared {
+        expected_generation: u64,
+        tracer: Pid,
+        recipe: dreamvm_process::ResidentExceptionFromTraceRecipe,
+    },
+}
+
+/// Ordered selected `exception_from` work retained ahead of continuation.
+///
+/// The interpreter has already consumed the unwind request and detached one
+/// immutable exception value. This holder advances one pre-armed call-entry
+/// mark at a time. A route refusal retains the exact current recipe; an
+/// earlier published event is never reconstructed or replayed.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentExceptionFromSequence {
+    tracee: Pid,
+    class: dreamvm_error::Class,
+    value: dreamvm_term::OwnedTerm,
+    marks: std::vec::IntoIter<dreamvm_interp::ResidentExceptionFromMark>,
+    current: Option<PendingResidentExceptionFromEvent>,
+    continuation: PendingResidentExceptionContinuation,
+    first_incident: Option<crate::host_attachment::HostPanic>,
+}
+
+/// Continuation held behind one selected exception trace sequence.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentExceptionContinuation {
+    Caught,
+    Uncaught {
+        flags: dreamvm_error::ExceptionFlags,
+        stacktrace: dreamvm_term::OwnedTerm,
+        exit_reason: dreamvm_term::OwnedTerm,
+    },
+}
+
+/// Completed sequence returned to the run loop exactly once.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct CompletedResidentExceptionFromSequence {
+    pub(crate) tracee: Pid,
+    pub(crate) class: dreamvm_error::Class,
+    pub(crate) value: dreamvm_term::OwnedTerm,
+    pub(crate) continuation: PendingResidentExceptionContinuation,
+    pub(crate) first_incident: Option<crate::host_attachment::HostPanic>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentExceptionFromSequence {
+    pub(crate) fn caught(
+        tracee: Pid,
+        terminal: dreamvm_interp::ResidentCaughtExceptionFromTerminal,
+    ) -> Self {
+        let (class, value, marks) = terminal.into_parts();
+        debug_assert!(!marks.is_empty());
+        Self {
+            tracee,
+            class,
+            value,
+            marks: marks.into_vec().into_iter(),
+            current: None,
+            continuation: PendingResidentExceptionContinuation::Caught,
+            first_incident: None,
+        }
+    }
+
+    pub(crate) fn uncaught(
+        tracee: Pid,
+        terminal: dreamvm_interp::ResidentExceptionUncaughtTerminal,
+    ) -> Self {
+        let (class, flags, value, stacktrace, exit_reason, marks) = terminal.into_parts();
+        debug_assert!(!marks.is_empty());
+        Self {
+            tracee,
+            class,
+            value,
+            marks: marks.into_vec().into_iter(),
+            current: None,
+            continuation: PendingResidentExceptionContinuation::Uncaught {
+                flags,
+                stacktrace,
+                exit_reason,
+            },
+            first_incident: None,
+        }
+    }
+
+    pub(crate) fn take_event(&mut self) -> Option<PendingResidentExceptionFromEvent> {
+        self.current.take().or_else(|| {
+            self.marks
+                .next()
+                .map(|mark| PendingResidentExceptionFromEvent::Unprepared {
+                    mark: mark.into_provider_mark(),
+                    value: self.value.clone(),
+                })
+        })
+    }
+
+    pub(crate) fn tracee(&self) -> &Pid {
+        &self.tracee
+    }
+
+    pub(crate) fn class(&self) -> dreamvm_error::Class {
+        self.class
+    }
+
+    pub(crate) fn restore_event(&mut self, event: PendingResidentExceptionFromEvent) {
+        assert!(self.current.replace(event).is_none());
+    }
+
+    pub(crate) fn retain_incident(&mut self, incident: crate::host_attachment::HostPanic) {
+        if self.first_incident.is_none() {
+            self.first_incident = Some(incident);
+        } else {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+
+    pub(crate) fn finish(self) -> CompletedResidentExceptionFromSequence {
+        assert!(self.current.is_none());
+        assert!(self.marks.len() == 0);
+        CompletedResidentExceptionFromSequence {
+            tracee: self.tracee,
+            class: self.class,
+            value: self.value,
+            continuation: self.continuation,
+            first_incident: self.first_incident,
+        }
+    }
+}
+
+/// One selected send retained until every destination batch is prepared.
+///
+/// No publication occurs while any event or payload remains in a recipe
+/// state. Once every destination accepts its allocation-complete batch, the
+/// scheduler commits ordinary trace, sequential trace, and payload in one
+/// uninterrupted terminal pass.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentSend {
+    BeamUnprepared {
+        request: SelectedSendRequest,
+    },
+    BeamPreparing {
+        request: SelectedSendRequest,
+        destination: PendingResidentSendDestination,
+        trace_target: dreamvm_process::ResidentSendTraceTarget,
+        operation: dreamvm_process::ResidentSendTraceOperation,
+        routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+        ordinary: Vec<PendingResidentOrdinarySendTrace>,
+    },
+    NativeUnprepared {
+        target: PendingResidentSendTarget,
+        source: PendingNativeResidentSendSource,
+    },
+    NativePreparing {
+        destination: PendingResidentSendDestination,
+        trace_target: dreamvm_process::ResidentSendTraceTarget,
+        operation: dreamvm_process::ResidentSendTraceOperation,
+        provider_generation: u64,
+        routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+        ordinary: Vec<PendingResidentOrdinarySendTrace>,
+        source: PendingNativeResidentSendSource,
+    },
+    SourcesPrepared {
+        preflight: PendingResidentSendPreflight,
+        sources: dreamvm_process::ResidentSendSources,
+        retirement_incident: bool,
+    },
+    Prepared {
+        completion: PendingResidentSendCompletion,
+        provider_generation: u64,
+        ordinary: Vec<PendingResidentOrdinarySendTrace>,
+        seq_trace: Option<PendingResidentSeqTraceSend>,
+        payload: PendingResidentSendPayload,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentSend {
+    pub(crate) fn native(target: Pid, recipe: dreamvm_nif::SelectedEncodeRecipe) -> Self {
+        Self::NativeUnprepared {
+            target: PendingResidentSendTarget::Pid(target),
+            source: PendingNativeResidentSendSource::Encode(recipe),
+        }
+    }
+
+    /// Start one destination-neutral native reply send.
+    pub(crate) fn native_reply(
+        target: dreamvm_messaging::runtime::ReplyTarget,
+        recipe: dreamvm_nif::SelectedEncodeRecipe,
+    ) -> Self {
+        Self::NativeUnprepared {
+            target: target.into(),
+            source: PendingNativeResidentSendSource::Encode(recipe),
+        }
+    }
+
+    /// Continue one Rust-host send after its exact inventory built all source
+    /// roles under the frozen destination preflight.
+    pub(crate) fn rust_host_prepared(
+        preflight: PendingResidentSendPreflight,
+        sources: dreamvm_process::ResidentSendSources,
+        retirement_incident: bool,
+    ) -> Self {
+        Self::SourcesPrepared {
+            preflight,
+            sources,
+            retirement_incident,
+        }
+    }
+
+    /// Retire every retained source under one destructor-unwind boundary.
+    pub(crate) fn retire_with_incident(self) -> Option<crate::host_attachment::HostPanic> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self))).err()
+    }
+}
+
+/// Source-free selected send preflight retained across an owner-local build.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentSendPreflight {
+    pub(crate) completion: PendingResidentSendCompletion,
+    pub(crate) destination: PendingResidentSendDestination,
+    pub(crate) trace_target: dreamvm_process::ResidentSendTraceTarget,
+    pub(crate) operation: dreamvm_process::ResidentSendTraceOperation,
+    pub(crate) provider_generation: u64,
+    pub(crate) routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+    pub(crate) ordinary: Vec<PendingResidentOrdinarySendTrace>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentSendPreflight {
+    /// Exact number of immutable ordinary-trace payload roles the source
+    /// inventory must prepare beside the delivery payload.
+    pub(crate) fn ordinary_trace_count(&self) -> usize {
+        self.routes.len()
+    }
+}
+
+/// Identity-only selected destination retained before source construction.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentSendTarget {
+    Pid(Pid),
+    Alias(dreamvm_term::Ref),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<dreamvm_messaging::runtime::ReplyTarget> for PendingResidentSendTarget {
+    fn from(target: dreamvm_messaging::runtime::ReplyTarget) -> Self {
+        match target {
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => Self::Pid(pid),
+            dreamvm_messaging::runtime::ReplyTarget::Alias(alias) => Self::Alias(alias),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<PendingResidentSendTarget> for dreamvm_messaging::runtime::ReplyTarget {
+    fn from(target: PendingResidentSendTarget) -> Self {
+        match target {
+            PendingResidentSendTarget::Pid(pid) => Self::Pid(pid),
+            PendingResidentSendTarget::Alias(alias) => Self::Alias(alias),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentSendTarget {
+    pub(crate) fn trace_target(&self) -> dreamvm_process::ResidentSendTraceTarget {
+        match self {
+            Self::Pid(pid) => dreamvm_process::ResidentSendTraceTarget::Pid(pid.clone()),
+            Self::Alias(alias) => dreamvm_process::ResidentSendTraceTarget::Alias(alias.clone()),
+        }
+    }
+}
+
+/// Allocation-complete selected destination frozen before source ownership
+/// changes.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentSendDestination {
+    LocalPid {
+        target: Pid,
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        roots: Vec<dreamvm_term::OwnedTerm>,
+    },
+    LocalAlias {
+        alias: dreamvm_term::Ref,
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        priority: bool,
+        roots: Vec<dreamvm_term::OwnedTerm>,
+    },
+    ChannelAlias {
+        reservation: dreamvm_process::SelectedChannelAliasReservation,
+    },
+    Remote {
+        admission: dreamvm_process::PreparedOwnedDistSendAdmission,
+    },
+    Dead,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentSendDestination {
+    pub(crate) fn bind_payload(
+        self,
+        payload: dreamvm_process::ResidentOwnedSendPayload,
+    ) -> PendingResidentSendPayload {
+        match self {
+            Self::LocalPid {
+                target: _,
+                route,
+                roots,
+            } => PendingResidentSendPayload::LocalMessage {
+                route,
+                message: payload.into_local_message_with_storage(false, roots),
+            },
+            Self::LocalAlias {
+                alias,
+                route,
+                priority,
+                roots,
+            } => PendingResidentSendPayload::AliasSignal {
+                route,
+                recipe: payload.into_alias_signal_with_storage(alias, priority, roots),
+            },
+            Self::ChannelAlias { reservation } => PendingResidentSendPayload::ChannelAlias {
+                reservation,
+                payload,
+            },
+            Self::Remote { admission } => PendingResidentSendPayload::Remote { admission, payload },
+            Self::Dead => {
+                drop(payload);
+                PendingResidentSendPayload::Dropped
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingNativeResidentSendSource {
+    Encode(dreamvm_nif::SelectedEncodeRecipe),
+    Build {
+        owned: Vec<dreamvm_term::OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    },
+    Owned(dreamvm_term::OwnedTerm),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentSendCompletion {
+    Beam(SelectedSendRequest),
+    NativeFiber,
+    RustHost,
+}
+
+/// Body-order continuation selected after one send terminal commits.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PendingResidentSendOutcome {
+    BeamContinue,
+    NativeFiberWait,
+    RustHostComplete,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentOrdinarySendTrace {
+    Recipe {
+        tracer: Pid,
+        recipe: dreamvm_process::ResidentSendTraceRecipe,
+    },
+    Ready(dreamvm_process::PreparedResidentSignalDelivery),
+    Dropped,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentSeqTraceSend {
+    Recipe {
+        tracer: Pid,
+        recipe: dreamvm_process::ResidentSeqTraceSendRecipe,
+    },
+    Ready(dreamvm_process::PreparedResidentSignalDelivery),
+    Dropped,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentSendPayload {
+    LocalMessage {
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        message: dreamvm_process::ResidentStagedMessage,
+    },
+    AliasSignal {
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        recipe: dreamvm_process::ResidentSignalPublicationRecipe,
+    },
+    ChannelAlias {
+        reservation: dreamvm_process::SelectedChannelAliasReservation,
+        payload: dreamvm_process::ResidentOwnedSendPayload,
+    },
+    Remote {
+        admission: dreamvm_process::PreparedOwnedDistSendAdmission,
+        payload: dreamvm_process::ResidentOwnedSendPayload,
+    },
+    Ready(dreamvm_process::PreparedResidentSignalDelivery),
+    Dropped,
+}
+
+/// Move-only selected receive state retained across publication retries.
+///
+/// The interpreter retains the sole candidate barrier and matched register
+/// root. This scheduler holder contains only a request generation, a rootless
+/// allocation-complete removal proof, and an optional destination-owned trace
+/// recipe. It can neither inspect nor remove a mailbox entry by itself.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentReceiveRemoval {
+    Unprepared {
+        request: ResidentReceiveRemovalRequest,
+    },
+    Prepared {
+        request: ResidentReceiveRemovalRequest,
+        removal: dreamvm_process::PreparedResidentReceiveRemoval,
+        trace: Option<PendingResidentReceiveTrace>,
+    },
+}
+
+/// Move-only selected receive event retained across destination retries.
+///
+/// Both fields are optional solely so `Drop` can retire them under a caught
+/// boundary. Ordinary settlement consumes them exactly once through
+/// [`Self::into_parts`].
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentReceiveTrace {
+    tracer: Option<Pid>,
+    recipe: Option<dreamvm_process::ResidentSeqTraceReceiveRecipe>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentReceiveTrace {
+    pub(crate) fn new(tracer: Pid, recipe: dreamvm_process::ResidentSeqTraceReceiveRecipe) -> Self {
+        Self {
+            tracer: Some(tracer),
+            recipe: Some(recipe),
+        }
+    }
+
+    pub(crate) fn into_parts(mut self) -> (Pid, dreamvm_process::ResidentSeqTraceReceiveRecipe) {
+        let tracer = self
+            .tracer
+            .take()
+            .expect("a pending receive trace retains its destination");
+        let recipe = self
+            .recipe
+            .take()
+            .expect("a pending receive trace retains its recipe");
+        (tracer, recipe)
+    }
+
+    pub(crate) fn retire_with_incident(mut self) -> Option<crate::host_attachment::HostPanic> {
+        let tracer = self.tracer.take();
+        let recipe = self.recipe.take();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((tracer, recipe)))).err()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingResidentReceiveTrace {
+    fn drop(&mut self) {
+        let tracer = self.tracer.take();
+        let recipe = self.recipe.take();
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((tracer, recipe))))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
 }
 
 /// How the hidden coordinator reached its resident terminal.
@@ -113,7 +621,24 @@ pub struct Task<P: SchedulingPolicy> {
 
     /// Original typed operation destination, absent from ordinary processes.
     pub(crate) on_load_destination: Option<OnLoadCoordinatorDestination>,
+
+    /// Move-only request reparking after a retryable prepublication refusal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_resident_materialization: Option<PendingResidentMaterialization>,
+
+    /// Lazy, host-only scratch for this task's operand-local semantic work.
+    ///
+    /// The boxed one-element array keeps the hot task record to one nullable
+    /// pointer while retaining fallible exact-box construction. Publication
+    /// stamps and activated qualification capabilities revalidate every
+    /// bounded continuation before any row can become ready.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    lexical_semantic_workspace: Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
 }
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const _: [(); core::mem::size_of::<usize>()] =
+    [(); core::mem::size_of::<Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>>()];
 
 #[cfg(test)]
 mod tests {
@@ -230,6 +755,10 @@ impl<P: SchedulingPolicy> Task<P> {
             module,
             profile_runnable: false,
             on_load_destination: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_resident_materialization: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            lexical_semantic_workspace: None,
         }
     }
 
@@ -244,14 +773,113 @@ impl<P: SchedulingPolicy> Task<P> {
             module,
             profile_runnable,
             on_load_destination,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_resident_materialization,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            lexical_semantic_workspace,
         } = self;
         let _: &Pid = pid;
         let _: &Arc<ActivatedExecutionModule> = module;
         let _: &bool = profile_runnable;
         let _: &Option<OnLoadCoordinatorDestination> = on_load_destination;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<PendingResidentMaterialization> = pending_resident_materialization;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<Box<[PreparedLexicalSemanticWorkspace; 1]>> = lexical_semantic_workspace;
         TaskGcRootParts {
             interp,
             detached: TaskDetachedRootAuthority { _private: () },
+        }
+    }
+
+    /// Lazily materialize the task's sole lexical semantic workspace.
+    ///
+    /// The temporary vector proves one exact allocation before its
+    /// allocation-neutral conversion into a thin boxed array. Allocation
+    /// refusal leaves the task field absent, so the scheduler can repark the
+    /// same IP and source without publishing a partial semantic authority.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn try_with_lexical_semantic_workspace<R, F>(
+        &mut self,
+        lend: F,
+    ) -> Result<R, PreparedLexicalSemanticWorkspaceRejection>
+    where
+        F: for<'scope> FnOnce(
+            &'scope mut ProcessImpl<P>,
+            &'scope mut PreparedLexicalSemanticWorkspace,
+            &'scope Arc<ActivatedExecutionModule>,
+        ) -> R,
+    {
+        self.try_prepare_lexical_semantic_workspace()?;
+        Ok(self
+            .with_existing_lexical_semantic_workspace(lend)
+            .expect("a successfully prepared workspace remains installed"))
+    }
+
+    /// Fallibly materialize and preflight the cold root-task slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn try_prepare_lexical_semantic_workspace(
+        &mut self,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        if self.lexical_semantic_workspace.is_none() {
+            let mut exact = Vec::new();
+            exact
+                .try_reserve_exact(1)
+                .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+            if exact.capacity() != 1 {
+                return Err(PreparedLexicalSemanticWorkspaceRejection::Capacity);
+            }
+            exact.push(PreparedLexicalSemanticWorkspace::new());
+            let boxed = exact.into_boxed_slice();
+            let boxed: Box<[PreparedLexicalSemanticWorkspace; 1]> = boxed
+                .try_into()
+                .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Capacity)?;
+            self.lexical_semantic_workspace = Some(boxed);
+        }
+        self.lexical_semantic_workspace
+            .as_deref_mut()
+            .expect("a successfully materialized semantic workspace remains installed")[0]
+            .try_reserve_pair_capacity(1, 0)
+    }
+
+    /// Lend the already-materialized workspace beside disjoint task state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn with_existing_lexical_semantic_workspace<R, F>(&mut self, lend: F) -> Option<R>
+    where
+        F: for<'scope> FnOnce(
+            &'scope mut ProcessImpl<P>,
+            &'scope mut PreparedLexicalSemanticWorkspace,
+            &'scope Arc<ActivatedExecutionModule>,
+        ) -> R,
+    {
+        let Self {
+            interp,
+            module,
+            lexical_semantic_workspace,
+            ..
+        } = self;
+        let workspace = &mut lexical_semantic_workspace.as_deref_mut()?[0];
+        Some(lend(interp, workspace, module))
+    }
+
+    /// Whether this task must resume its same-IP semantic Service barrier.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn has_active_lexical_semantic_workspace(&self) -> bool {
+        self.lexical_semantic_workspace
+            .as_deref()
+            .is_some_and(|workspace| workspace[0].has_instruction_barrier())
+    }
+
+    /// Retire any same-IP semantic instruction authority after a terminal.
+    ///
+    /// This is idempotent because lower semantic rejection normally clears
+    /// its own operation. The scheduler must still call it for failures while
+    /// installing a barrier, including a purpose mismatch against a barrier
+    /// left by an earlier contained operation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn finish_lexical_semantic_instruction(&mut self) {
+        if let Some(workspace) = self.lexical_semantic_workspace.as_deref_mut() {
+            workspace[0].finish_instruction_barrier();
         }
     }
 

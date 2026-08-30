@@ -50,10 +50,15 @@ fn selected_signal_holder_remains_resident_and_recipe_driven() {
 
     let signals = process_source("signal_queue.rs");
     let signal = declaration_body(&signals, "pub enum Signal");
-    assert!(signal.contains("ResidentSignalRoot"));
-    assert!(!signal.contains("OwnedTerm"));
-    assert!(!signal.contains("OwnedMessageEnvelope"));
-    assert!(!signal.contains("OwnedSeqTraceToken"));
+    let signal_fields = signal
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("///"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(signal_fields.contains("ResidentSignalRoot"));
+    assert!(!signal_fields.contains("OwnedTerm"));
+    assert!(!signal_fields.contains("OwnedMessageEnvelope"));
+    assert!(!signal_fields.contains("OwnedSeqTraceToken"));
     assert!(signals.contains("pub(crate) fn visit_execution_roots_mut("));
 }
 
@@ -144,9 +149,15 @@ fn scheduler_built_message_reserves_exact_shape_before_install() {
     }
 
     let reserve = declaration_body(&inbox, "pub fn reserve_message_insertion(");
-    assert!(reserve.contains("publication_identity"));
-    assert!(reserve.contains("try_reserve(1)"));
-    assert!(reserve.contains("after_message(priority, after.0)"));
+    assert!(reserve.contains(
+        "self.reserve_message_insertion_with_monitor(token, None, priority, root_count)"
+    ));
+    let exact_reserve = declaration_body(&inbox, "fn reserve_message_insertion_with_monitor(");
+    assert!(exact_reserve.contains(".publication_identity"));
+    assert!(exact_reserve.contains(".reserve()"));
+    assert!(exact_reserve.contains("try_reserve(1)"));
+    assert!(exact_reserve.contains("after_message(priority, after.0)"));
+    assert!(exact_reserve.contains("reservation: reservation.seal(snapshot)"));
 
     let publish = declaration_body(&inbox, "pub fn publish_reserved_messages(");
     assert!(publish.contains("reservation.credit.reservation.finish()"));

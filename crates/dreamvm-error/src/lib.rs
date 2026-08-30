@@ -1287,6 +1287,17 @@ pub enum ApplyFunExecution {
         /// Module-local closure entry IP.
         entry_ip: usize,
     },
+    /// A selected BEAM closure whose call event must settle before entry.
+    ///
+    /// The callback arguments and captured environment already occupy the
+    /// process's ordinary X-register roots. This rootless coordinate delays
+    /// only the sentinel, instruction pointer, and body until the scheduler
+    /// has published the exact call event.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    BytecodeTracePending {
+        /// Module-local closure entry IP.
+        entry_ip: usize,
+    },
     /// Dispatch a resolved static native external fun exactly once.
     NativePending {
         /// Resolved immutable BIF-table handle.

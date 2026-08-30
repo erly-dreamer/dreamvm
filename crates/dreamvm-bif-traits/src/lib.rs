@@ -500,8 +500,7 @@ pub trait BifProcess {
     /// Decrement the reduction counter by a caller-supplied cost.
     fn charge_reductions(&mut self, cost: u32);
 
-    /// Invoke a fun term with the given args, returning its result or
-    /// the exception it raised.
+    /// Invoke a fun term synchronously in the legacy owning-term runtime.
     ///
     /// Lets higher-order BIFs (`lists:map/2`, `maps:fold/3`, ETS match-spec
     /// body funs) dispatch user-supplied fun values without depending on the
@@ -531,12 +530,39 @@ pub trait BifProcess {
     /// specific, not part of the trait's minimal contract.
     fn apply_fun(
         &mut self,
-        fun_term: &Term,
-        args: &[Term],
-        ctx: Option<&mut Self::Ctx<'_>>,
-    ) -> Result<Term, Exception>;
+        _fun_term: &Term,
+        _args: &[Term],
+        _ctx: Option<&mut Self::Ctx<'_>>,
+    ) -> Result<Term, Exception> {
+        Err(Exception::system_limit_no_interner())
+    }
 
-    /// Return true when the last [`Self::apply_fun`] call used this context to
+    /// Invoke one explicitly non-suspending inline import on the calling
+    /// process under the selected execution-word runtime.
+    ///
+    /// This purpose-specific seam is not the higher-order BIF callback path.
+    /// Higher-order bytecode callbacks use [`Self::setup_closure_entry`] and a
+    /// scheduler-owned [`NativeOutcome::ApplyFunCall`] continuation. Inline
+    /// imports deliberately keep their synchronous Rust API: a callee that
+    /// needs any scheduler continuation returns the typed
+    /// `inline_apply_suspended` exception instead. The interpreter lends the
+    /// calling task's sole lexical semantic workspace through `ctx`, so an
+    /// inline callee never creates a nested semantic authority.
+    ///
+    /// The default is a fail-closed host implementation. The interpreter is
+    /// the sole production implementation that may execute bytecode here.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    fn apply_inline_fun(
+        &mut self,
+        _fun_term: &Term,
+        _args: &[Term],
+        _ctx: Option<&mut Self::Ctx<'_>>,
+    ) -> Result<Term, Exception> {
+        Err(Exception::system_limit_no_interner())
+    }
+
+    /// Return true when the last synchronous callback call used this context to
     /// request that the owning process stop at the callback site.
     ///
     /// The default is false for unit-test stubs and non-interpreter hosts.

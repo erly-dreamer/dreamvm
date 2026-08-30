@@ -28,7 +28,7 @@ num-traits = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false, features = ["runtime"] }
 erly-symbols = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }

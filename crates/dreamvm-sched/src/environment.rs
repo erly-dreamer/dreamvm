@@ -750,6 +750,16 @@ pub struct Environment {
     #[cfg(feature = "term-heap-kernel-migration")]
     term_domain_owner: dreamvm_term::TermDomainOwner,
 
+    /// Exact number of live scheduler owners joined to this environment.
+    ///
+    /// Scheduler-local teardown must not seal shared code or term admission
+    /// while a sibling can still execute. The primary accounts for the first
+    /// owner at construction; each fully constructed sibling retains one
+    /// owner, and `Scheduler::drop` releases it after draining its local
+    /// resident graph. The release that observes one is the sole implicit
+    /// last-owner shutdown edge.
+    live_scheduler_owners: AtomicU32,
+
     /// Runtime BEAM-scheduler count (`+S`), the single source of truth for
     /// `erlang:system_info(schedulers / schedulers_online)`. Each slot copies
     /// this into `ProcessBifCtx::scheduler_info`.
@@ -890,6 +900,26 @@ impl Environment {
         if let Some(payload) = first_panic {
             std::panic::resume_unwind(payload);
         }
+    }
+
+    /// Retain one fully constructed scheduler owner.
+    pub(crate) fn retain_scheduler_owner(&self) {
+        self.live_scheduler_owners
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current > 0).then(|| current.checked_add(1)).flatten()
+            })
+            .expect("a scheduler joins one live, bounded VM owner cohort");
+    }
+
+    /// Release one scheduler owner and report whether it was the last.
+    pub(crate) fn release_scheduler_owner(&self) -> bool {
+        let previous = self
+            .live_scheduler_owners
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_sub(1)
+            })
+            .expect("scheduler owner accounting cannot underflow");
+        previous == 1
     }
 
     /// Publish one VM-global halt through the shutdown authority.
@@ -1045,6 +1075,7 @@ impl Environment {
             halt_cell: SharedHaltCell::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
             term_domain_owner,
+            live_scheduler_owners: AtomicU32::new(1),
             // Scheduler-set construction replaces this with the configured `+S`.
             scheduler_count: AtomicU32::new(1),
             migration_override: Arc::new(MigrationOverride::new(identity_domain)),

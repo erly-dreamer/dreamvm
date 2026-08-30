@@ -829,6 +829,12 @@ pub struct PendingDistSend {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 impl PendingDistSend {
+    /// Borrow the detached route for connection prewarming.
+    #[must_use]
+    pub fn target(&self) -> &DistSendTarget {
+        &self.target
+    }
+
     /// Park an outbound send with every payload detached from process heaps.
     ///
     /// The table queue is scheduler-owned rather than process-owned. In
@@ -896,6 +902,45 @@ impl PendingDistSend {
         let _: fn(&DistSendTarget) = DistSendTarget::assert_detached_root_contract;
         let _: fn(&SeqTraceToken) = SeqTraceToken::assert_gc_field_contract;
     }
+}
+
+/// One selected outbound distribution send with canonical owned roots.
+///
+/// The scheduler queues this only after ordinary and sequential SEND trace
+/// events commit. The node driver later consumes the message and optional
+/// token directly into ETF without reconstructing a resident or legacy term.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "an owned distribution send must route or retire"]
+pub struct PendingOwnedDistSend {
+    target: DistSendTarget,
+    from: Pid,
+    payload: crate::ResidentOwnedSendPayload,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingOwnedDistSend {
+    /// Borrow the rootless route for connection prewarming.
+    #[doc(hidden)]
+    pub fn target(&self) -> &DistSendTarget {
+        &self.target
+    }
+
+    /// Consume the exact route and owned wire sources.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (DistSendTarget, Pid, crate::ResidentOwnedSendPayload) {
+        (self.target, self.from, self.payload)
+    }
+}
+
+/// Allocation-complete queue admission for one selected distribution send.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected distribution admission must commit or retire"]
+pub struct PreparedOwnedDistSendAdmission {
+    target: DistSendTarget,
+    from: Pid,
 }
 
 /// One pending outbound `DOP_DEMONITOR_P` to a remote peer.
@@ -2645,6 +2690,10 @@ pub struct ProcessState {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub pending_dist_sends: Vec<PendingDistSend>,
 
+    /// Selected outbound sends awaiting the node driver's owned ETF terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_owned_dist_sends: Vec<PendingOwnedDistSend>,
+
     /// Pending outbound `DOP_MONITOR_P` requests accumulated by
     /// `bif_monitor_2` / `bif_monitor_3` when the target pid lives on a
     /// remote node.
@@ -3086,6 +3135,53 @@ struct SelectedOwnerExitPublicationRoute {
 #[doc(hidden)]
 pub struct PreparedResidentDeliveryRoute(SelectedOwnerExitPublicationRoute);
 
+/// Selected port-exit preparation outcome which never consumes its source.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a port-exit reason must publish or retire under containment"]
+pub enum PreparedResidentPortExit {
+    /// The stable target, signal entry, and wake are allocation-complete.
+    Ready(PreparedResidentPortExitDelivery),
+    /// The target is no longer live; the borrowed reason remains at source.
+    Missing,
+    /// Route or carrier reservation rejected before source cloning.
+    Retry,
+}
+
+/// Allocation-complete selected port exit and its lexical self-drain duty.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared port exit must commit or retire"]
+pub struct PreparedResidentPortExitDelivery {
+    delivery: PreparedResidentSignalDelivery,
+    drain_self_after_publication: bool,
+}
+
+/// Result of one selected port-exit publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct PreparedResidentPortExitCommit {
+    published: bool,
+    drain_self: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentPortExitCommit {
+    /// Whether the exact target producer accepted the signal.
+    #[must_use]
+    pub fn published(self) -> bool {
+        self.published
+    }
+
+    /// Whether the lexical caller must drain its own newly published signal
+    /// before executing another BEAM instruction.
+    #[must_use]
+    pub fn must_drain_self(self) -> bool {
+        self.published && self.drain_self
+    }
+}
+
 /// Heap-independent selected exit-trace destination sampled before retry.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -3109,9 +3205,14 @@ impl SelectedExitTraceRequest {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedResidentDeliveryBatch {
+    Message(crate::inbox::PreparedResidentMessageBatch),
     Signal(crate::inbox::PreparedResidentSignalBatch),
     SystemTaskReply(crate::inbox::PreparedResidentSystemTaskReplyBatch),
+    CallTrace(crate::inbox::PreparedResidentCallTraceBatch),
+    SendTrace(crate::inbox::PreparedResidentSendTraceBatch),
+    SeqTraceSend(crate::inbox::PreparedResidentSeqTraceSendBatch),
     ExitTrace(crate::inbox::PreparedResidentExitTraceBatch),
+    SeqTraceReceive(crate::inbox::PreparedResidentSeqTraceReceiveBatch),
 }
 
 /// One stable-producer publication paired with its allocation-complete wake.
@@ -3184,6 +3285,48 @@ impl PreparedResidentSystemTaskReplyFailure {
     }
 }
 
+/// Failure to seal one destination-neutral selected call-trace batch.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentCallTraceFailure(crate::inbox::ResidentCallTraceRecipeFailure);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentCallTraceFailure {
+    /// Recover the exact unconsumed event recipe.
+    #[doc(hidden)]
+    pub fn into_recipe(self) -> crate::ResidentCallTraceRecipe {
+        self.0.into_recipe()
+    }
+}
+
+/// Failure to seal one destination-neutral selected send-trace batch.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentSendTraceFailure(crate::inbox::ResidentSendTraceRecipeFailure);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSendTraceFailure {
+    /// Recover the exact unconsumed event recipe.
+    #[doc(hidden)]
+    pub fn into_recipe(self) -> crate::ResidentSendTraceRecipe {
+        self.0.into_recipe()
+    }
+}
+
+/// Failure to seal one destination-neutral selected seq SEND batch.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentSeqTraceSendFailure(crate::inbox::ResidentSeqTraceSendRecipeFailure);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSeqTraceSendFailure {
+    /// Recover the exact unconsumed event recipe.
+    #[doc(hidden)]
+    pub fn into_recipe(self) -> crate::ResidentSeqTraceSendRecipe {
+        self.0.into_recipe()
+    }
+}
+
 /// Failure to seal one destination-neutral selected exit-trace batch.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -3198,8 +3341,95 @@ impl PreparedResidentExitTraceFailure {
     }
 }
 
+/// Failure to seal one destination-neutral receive-trace batch.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentSeqTraceReceiveFailure(
+    crate::inbox::ResidentSeqTraceReceiveRecipeFailure,
+);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSeqTraceReceiveFailure {
+    /// Recover the exact unconsumed event recipe.
+    #[doc(hidden)]
+    pub fn into_recipe(self) -> crate::ResidentSeqTraceReceiveRecipe {
+        self.0.into_recipe()
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentDeliveryRoute {
+    /// Bind one source-conserving resident user message to this stable route.
+    #[doc(hidden)]
+    pub fn prepare_user_message(
+        self,
+        message: crate::ResidentStagedMessage,
+    ) -> Result<PreparedResidentSignalDelivery, crate::ResidentStagedMessage> {
+        let batch = crate::inbox::PreparedResidentMessageBatch::try_new(message)?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Message(batch),
+        })
+    }
+
+    /// Bind one local user message while retaining the exact route on retry.
+    #[doc(hidden)]
+    pub fn prepare_user_message_recover(
+        self,
+        message: crate::ResidentStagedMessage,
+    ) -> Result<
+        PreparedResidentSignalDelivery,
+        (PreparedResidentDeliveryRoute, crate::ResidentStagedMessage),
+    > {
+        let batch = match crate::inbox::PreparedResidentMessageBatch::try_new(message) {
+            Ok(batch) => batch,
+            Err(message) => return Err((self, message)),
+        };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Message(batch),
+        })
+    }
+
+    /// Bind one destination-neutral resident signal recipe to this route.
+    ///
+    /// The selected send terminal uses this only for process-alias delivery.
+    /// The alias identity remains in the signal until receiver-side
+    /// revalidation, matching OTP's arrival-ordered alias conversion.
+    #[doc(hidden)]
+    pub fn prepare_signal_recipe(
+        self,
+        recipe: crate::ResidentSignalPublicationRecipe,
+    ) -> Result<PreparedResidentSignalDelivery, crate::ResidentSignalPublicationRecipe> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_recipe_recover(recipe)?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
+    /// Bind one resident signal while retaining the exact route on retry.
+    #[doc(hidden)]
+    pub fn prepare_signal_recipe_recover(
+        self,
+        recipe: crate::ResidentSignalPublicationRecipe,
+    ) -> Result<
+        PreparedResidentSignalDelivery,
+        (
+            PreparedResidentDeliveryRoute,
+            crate::ResidentSignalPublicationRecipe,
+        ),
+    > {
+        let batch = match crate::inbox::PreparedResidentSignalBatch::try_recipe_recover(recipe) {
+            Ok(batch) => batch,
+            Err(recipe) => return Err((self, recipe)),
+        };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Bind one default-false liveness reply to this stable caller route.
     #[doc(hidden)]
     pub fn prepare_process_liveness_reply(
@@ -3328,6 +3558,69 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
+    /// Bind one destination-built selected call trace to this stable route.
+    #[doc(hidden)]
+    pub fn prepare_call_trace(
+        self,
+        recipe: crate::ResidentCallTraceRecipe,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentCallTraceFailure> {
+        let batch = crate::inbox::PreparedResidentCallTraceBatch::try_new(recipe)
+            .map_err(PreparedResidentCallTraceFailure)?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::CallTrace(batch),
+        })
+    }
+
+    /// Bind one destination-built selected exception event to this route.
+    #[doc(hidden)]
+    pub fn prepare_exception_from_trace(
+        self,
+        recipe: crate::ResidentExceptionFromTraceRecipe,
+    ) -> Result<PreparedResidentSignalDelivery, crate::ResidentExceptionFromTraceRecipe> {
+        let batch =
+            match crate::inbox::PreparedResidentCallTraceBatch::try_new(recipe.into_call_trace()) {
+                Ok(batch) => batch,
+                Err(failure) => {
+                    return Err(crate::ResidentExceptionFromTraceRecipe::from_call_trace(
+                        failure.into_recipe(),
+                    ));
+                }
+            };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::CallTrace(batch),
+        })
+    }
+
+    /// Bind one destination-built selected ordinary send trace to this route.
+    #[doc(hidden)]
+    pub fn prepare_send_trace(
+        self,
+        recipe: crate::ResidentSendTraceRecipe,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentSendTraceFailure> {
+        let batch = crate::inbox::PreparedResidentSendTraceBatch::try_new(recipe)
+            .map_err(PreparedResidentSendTraceFailure)?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::SendTrace(batch),
+        })
+    }
+
+    /// Bind one destination-built selected sequential SEND to this route.
+    #[doc(hidden)]
+    pub fn prepare_seq_trace_send(
+        self,
+        recipe: crate::ResidentSeqTraceSendRecipe,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentSeqTraceSendFailure> {
+        let batch = crate::inbox::PreparedResidentSeqTraceSendBatch::try_new(recipe)
+            .map_err(PreparedResidentSeqTraceSendFailure)?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::SeqTraceSend(batch),
+        })
+    }
+
     /// Bind one destination-built selected process-exit trace to this route.
     #[doc(hidden)]
     pub fn prepare_exit_trace(
@@ -3342,6 +3635,20 @@ impl PreparedResidentDeliveryRoute {
         Ok(PreparedResidentSignalDelivery {
             route: self.0,
             batch: PreparedResidentDeliveryBatch::ExitTrace(batch),
+        })
+    }
+
+    /// Bind one destination-built sequential-trace receive event to this route.
+    #[doc(hidden)]
+    pub fn prepare_seq_trace_receive(
+        self,
+        recipe: crate::ResidentSeqTraceReceiveRecipe,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentSeqTraceReceiveFailure> {
+        let batch = crate::inbox::PreparedResidentSeqTraceReceiveBatch::try_new(recipe)
+            .map_err(PreparedResidentSeqTraceReceiveFailure)?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::SeqTraceReceive(batch),
         })
     }
 }
@@ -5278,6 +5585,40 @@ impl ProcessState {
             .map_err(|_| ())
     }
 
+    /// Prepare one selected port exit against the target's stable producer.
+    ///
+    /// Route, wake, queue, and owned-reason cohort reservations all precede
+    /// the destructive port close. A dead or retrying target leaves the exact
+    /// reason in the borrowed port-close source, without a compatibility
+    /// `Term` bridge. The retained self-drain bit records only scheduling duty;
+    /// it owns no body, argument, or process root.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_port_exit(
+        &self,
+        target: &Pid,
+        sender: &Pid,
+        from: &dreamvm_term::Port,
+        reason: crate::PreparedResidentPortExitReason<'_>,
+    ) -> PreparedResidentPortExit {
+        let route = match self.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => route,
+            Ok(None) => return PreparedResidentPortExit::Missing,
+            Err(()) => return PreparedResidentPortExit::Retry,
+        };
+        let batch = match crate::inbox::PreparedResidentSignalBatch::try_port_exit(from, reason) {
+            Ok(batch) => batch,
+            Err(()) => return PreparedResidentPortExit::Retry,
+        };
+        PreparedResidentPortExit::Ready(PreparedResidentPortExitDelivery {
+            delivery: PreparedResidentSignalDelivery {
+                route: route.0,
+                batch: PreparedResidentDeliveryBatch::Signal(batch),
+            },
+            drain_self_after_publication: target == sender,
+        })
+    }
+
     fn prepare_selected_owner_exit_publication_route(
         &self,
         target: &Pid,
@@ -5381,16 +5722,93 @@ pub fn commit_prepared_resident_signal_delivery(
 ) -> std::thread::Result<bool> {
     let PreparedResidentSignalDelivery { route, batch } = delivery;
     match batch {
+        PreparedResidentDeliveryBatch::Message(message) => {
+            commit_selected_resident_message(owner, route, message)
+        }
         PreparedResidentDeliveryBatch::Signal(signal) => {
             commit_selected_owner_exit_publication(owner, Some(route), signal)
         }
         PreparedResidentDeliveryBatch::SystemTaskReply(reply) => {
             commit_selected_system_task_reply(owner, route, reply)
         }
+        PreparedResidentDeliveryBatch::CallTrace(trace) => {
+            commit_selected_call_trace(owner, route, trace)
+        }
+        PreparedResidentDeliveryBatch::SendTrace(trace) => {
+            commit_selected_send_trace(owner, route, trace)
+        }
+        PreparedResidentDeliveryBatch::SeqTraceSend(trace) => {
+            commit_selected_seq_trace_send(owner, route, trace)
+        }
         PreparedResidentDeliveryBatch::ExitTrace(trace) => {
             commit_selected_exit_trace(owner, route, trace)
         }
+        PreparedResidentDeliveryBatch::SeqTraceReceive(trace) => {
+            commit_selected_seq_trace_receive(owner, route, trace)
+        }
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn commit_selected_resident_message(
+    owner: &mut impl ResidentOwner,
+    route: SelectedOwnerExitPublicationRoute,
+    message: crate::inbox::PreparedResidentMessageBatch,
+) -> std::thread::Result<bool> {
+    let SelectedOwnerExitPublicationRoute { producer, wake } = route;
+    let Some(message_commit) = producer.begin_prepared_resident_message_commit(message) else {
+        drop(wake);
+        return Ok(false);
+    };
+    match wake {
+        SelectedOwnerExitWake::Local(batch) => {
+            owner.commit_prepared_local_wakeup(batch);
+            message_commit.commit();
+            Ok(true)
+        }
+        SelectedOwnerExitWake::Routed { home, batch } => {
+            let Some(outbox) = owner.state().cross_sched.as_ref() else {
+                drop(message_commit);
+                drop(batch);
+                return Ok(false);
+            };
+            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
+                Ok(wake_commit) => wake_commit,
+                Err(batch) => {
+                    drop(message_commit);
+                    drop(batch);
+                    return Ok(false);
+                }
+            };
+            message_commit.commit();
+            wake_commit.commit();
+            outbox.finish_prepared_routed_wake(home)?;
+            Ok(true)
+        }
+    }
+}
+
+/// Publish one allocation-complete selected port exit.
+///
+/// The caller must arm the current resident's self-signal drain when the
+/// returned commit says so. Keeping that owner-local action outside this
+/// stable-route terminal avoids giving the process table scheduler authority.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn commit_prepared_resident_port_exit(
+    owner: &mut impl ResidentOwner,
+    prepared: PreparedResidentPortExitDelivery,
+) -> std::thread::Result<PreparedResidentPortExitCommit> {
+    let PreparedResidentPortExitDelivery {
+        delivery,
+        drain_self_after_publication,
+    } = prepared;
+    commit_prepared_resident_signal_delivery(owner, delivery).map(|published| {
+        PreparedResidentPortExitCommit {
+            published,
+            drain_self: drain_self_after_publication,
+        }
+    })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5550,6 +5968,162 @@ fn commit_selected_exit_trace(
 ) -> std::thread::Result<bool> {
     let SelectedOwnerExitPublicationRoute { producer, wake } = route;
     let Some(trace_commit) = producer.begin_prepared_exit_trace_commit(trace) else {
+        drop(wake);
+        return Ok(false);
+    };
+    match wake {
+        SelectedOwnerExitWake::Local(batch) => {
+            owner.commit_prepared_local_wakeup(batch);
+            trace_commit.commit();
+            Ok(true)
+        }
+        SelectedOwnerExitWake::Routed { home, batch } => {
+            let Some(outbox) = owner.state().cross_sched.as_ref() else {
+                drop(trace_commit);
+                drop(batch);
+                return Ok(false);
+            };
+            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
+                Ok(wake_commit) => wake_commit,
+                Err(batch) => {
+                    drop(trace_commit);
+                    drop(batch);
+                    return Ok(false);
+                }
+            };
+            trace_commit.commit();
+            wake_commit.commit();
+            outbox.finish_prepared_routed_wake(home)?;
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn commit_selected_call_trace(
+    owner: &mut impl ResidentOwner,
+    route: SelectedOwnerExitPublicationRoute,
+    trace: crate::inbox::PreparedResidentCallTraceBatch,
+) -> std::thread::Result<bool> {
+    let SelectedOwnerExitPublicationRoute { producer, wake } = route;
+    let Some(trace_commit) = producer.begin_prepared_call_trace_commit(trace) else {
+        drop(wake);
+        return Ok(false);
+    };
+    match wake {
+        SelectedOwnerExitWake::Local(batch) => {
+            owner.commit_prepared_local_wakeup(batch);
+            trace_commit.commit();
+            Ok(true)
+        }
+        SelectedOwnerExitWake::Routed { home, batch } => {
+            let Some(outbox) = owner.state().cross_sched.as_ref() else {
+                drop(trace_commit);
+                drop(batch);
+                return Ok(false);
+            };
+            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
+                Ok(wake_commit) => wake_commit,
+                Err(batch) => {
+                    drop(trace_commit);
+                    drop(batch);
+                    return Ok(false);
+                }
+            };
+            trace_commit.commit();
+            wake_commit.commit();
+            outbox.finish_prepared_routed_wake(home)?;
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn commit_selected_send_trace(
+    owner: &mut impl ResidentOwner,
+    route: SelectedOwnerExitPublicationRoute,
+    trace: crate::inbox::PreparedResidentSendTraceBatch,
+) -> std::thread::Result<bool> {
+    let SelectedOwnerExitPublicationRoute { producer, wake } = route;
+    let Some(trace_commit) = producer.begin_prepared_send_trace_commit(trace) else {
+        drop(wake);
+        return Ok(false);
+    };
+    match wake {
+        SelectedOwnerExitWake::Local(batch) => {
+            owner.commit_prepared_local_wakeup(batch);
+            trace_commit.commit();
+            Ok(true)
+        }
+        SelectedOwnerExitWake::Routed { home, batch } => {
+            let Some(outbox) = owner.state().cross_sched.as_ref() else {
+                drop(trace_commit);
+                drop(batch);
+                return Ok(false);
+            };
+            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
+                Ok(wake_commit) => wake_commit,
+                Err(batch) => {
+                    drop(trace_commit);
+                    drop(batch);
+                    return Ok(false);
+                }
+            };
+            trace_commit.commit();
+            wake_commit.commit();
+            outbox.finish_prepared_routed_wake(home)?;
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn commit_selected_seq_trace_send(
+    owner: &mut impl ResidentOwner,
+    route: SelectedOwnerExitPublicationRoute,
+    trace: crate::inbox::PreparedResidentSeqTraceSendBatch,
+) -> std::thread::Result<bool> {
+    let SelectedOwnerExitPublicationRoute { producer, wake } = route;
+    let Some(trace_commit) = producer.begin_prepared_seq_trace_send_commit(trace) else {
+        drop(wake);
+        return Ok(false);
+    };
+    match wake {
+        SelectedOwnerExitWake::Local(batch) => {
+            owner.commit_prepared_local_wakeup(batch);
+            trace_commit.commit();
+            Ok(true)
+        }
+        SelectedOwnerExitWake::Routed { home, batch } => {
+            let Some(outbox) = owner.state().cross_sched.as_ref() else {
+                drop(trace_commit);
+                drop(batch);
+                return Ok(false);
+            };
+            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
+                Ok(wake_commit) => wake_commit,
+                Err(batch) => {
+                    drop(trace_commit);
+                    drop(batch);
+                    return Ok(false);
+                }
+            };
+            trace_commit.commit();
+            wake_commit.commit();
+            outbox.finish_prepared_routed_wake(home)?;
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn commit_selected_seq_trace_receive(
+    owner: &mut impl ResidentOwner,
+    route: SelectedOwnerExitPublicationRoute,
+    trace: crate::inbox::PreparedResidentSeqTraceReceiveBatch,
+) -> std::thread::Result<bool> {
+    let SelectedOwnerExitPublicationRoute { producer, wake } = route;
+    let Some(trace_commit) = producer.begin_prepared_seq_trace_receive_commit(trace) else {
         drop(wake);
         return Ok(false);
     };
@@ -5993,6 +6567,8 @@ impl ProcessState {
             dist_port_suspends,
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_dist_sends: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_owned_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
             pending_off_vm_remote_channel_monitors: Vec::new(),
             established_off_vm_remote_channel_monitors: HashMap::new(),
@@ -6545,6 +7121,36 @@ impl ProcessState {
         self.pending_dist_sends.push(pending);
     }
 
+    /// Reserve one selected distribution queue slot before trace publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_owned_dist_send(
+        &mut self,
+        target: DistSendTarget,
+        from: Pid,
+    ) -> Result<PreparedOwnedDistSendAdmission, ()> {
+        self.pending_owned_dist_sends
+            .try_reserve(1)
+            .map_err(|_| ())?;
+        Ok(PreparedOwnedDistSendAdmission { target, from })
+    }
+
+    /// Publish one allocation-complete selected distribution send.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_owned_dist_send(
+        &mut self,
+        admission: PreparedOwnedDistSendAdmission,
+        payload: crate::ResidentOwnedSendPayload,
+    ) {
+        let PreparedOwnedDistSendAdmission { target, from } = admission;
+        self.pending_owned_dist_sends.push(PendingOwnedDistSend {
+            target,
+            from,
+            payload,
+        });
+    }
+
     #[doc(hidden)]
     pub fn queue_dist_spawn_request(&mut self, request: PendingDistSpawnRequest) {
         self.pending_dist_spawn_requests.push(request);
@@ -6673,6 +7279,13 @@ impl ProcessState {
         &self.pending_dist_sends
     }
 
+    /// Observe selected distribution routes without borrowing their roots.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn pending_owned_dist_sends(&self) -> &[PendingOwnedDistSend] {
+        &self.pending_owned_dist_sends
+    }
+
     /// Observe monitor requests awaiting distribution transport.
     #[doc(hidden)]
     pub fn pending_dist_monitors(&self) -> &[PendingDistMonitor] {
@@ -6709,6 +7322,13 @@ impl ProcessState {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn take_pending_dist_sends(&mut self) -> Vec<PendingDistSend> {
         std::mem::take(&mut self.pending_dist_sends)
+    }
+
+    /// Drain selected owned sends awaiting distribution transport.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_pending_owned_dist_sends(&mut self) -> Vec<PendingOwnedDistSend> {
+        std::mem::take(&mut self.pending_owned_dist_sends)
     }
 
     /// Drain monitor requests awaiting distribution transport.
@@ -7239,6 +7859,20 @@ impl ProcessState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(alias)
+    }
+
+    /// Reserve one exact local off-VM channel alias without consuming it.
+    ///
+    /// `Ok(None)` distinguishes an absent alias or a process alias. A
+    /// temporary `Err(())` means another selected send currently owns the
+    /// channel reservation, so later replies cannot overtake it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn reserve_selected_channel_alias(
+        &self,
+        alias: &DreamRef,
+    ) -> Result<Option<crate::SelectedChannelAliasReservation>, ()> {
+        crate::reserve_selected_channel_alias(&self.alias_table, alias)
     }
 
     /// Remove one local process alias.
@@ -9986,6 +10620,8 @@ impl ProcessState {
             dist_port_suspends,
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_dist_sends,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_owned_dist_sends,
             pending_dist_monitors,
             pending_off_vm_remote_channel_monitors,
             established_off_vm_remote_channel_monitors,
@@ -10034,6 +10670,8 @@ impl ProcessState {
         let _: &PortRegistryMap<PidRegistrySet> = dist_port_suspends;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<PendingDistSend> = pending_dist_sends;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Vec<PendingOwnedDistSend> = pending_owned_dist_sends;
         let _: &Vec<PendingDistMonitor> = pending_dist_monitors;
         let _: &Vec<PendingOffVmRemoteChannelMonitor> = pending_off_vm_remote_channel_monitors;
         let _: &HashMap<LocalRefIdentityKey, EstablishedOffVmRemoteChannelMonitor> =

@@ -1,13 +1,13 @@
 //! Host Rust code as DREAM processes with real pids, mailboxes, links, and
 //! monitors.
 //!
-//! A [`RustProcess`] implementation is a Rust value that receives terms from
-//! an ordinary process-table mailbox and returns zero or more reply terms per
-//! message. [`RustProcessHost`] drives that implementation: it drains the
-//! mailbox, dispatches each message through `handle_message`, and owns the
-//! resource wrapper whose closure runs `T::drop` deterministically on exit.
-//! The doc-hidden [`spawn_rust_process`] adapter admits a process directly to a
-//! `ProcessTable` for low-level composition and focused tests.
+//! A [`RustProcess`] implementation is a Rust value that receives values from
+//! an ordinary process mailbox and returns zero or more replies per message.
+//! The default runtime uses `Term`; the selected term kernel uses move-only
+//! `OwnedTerm` callbacks. [`RustProcessHost`] dispatches those callbacks and
+//! owns the resource wrapper whose closure runs `T::drop` deterministically on
+//! exit. The doc-hidden [`spawn_rust_process`] adapter admits a fully prepared
+//! native process through the runtime's exact process-table authority.
 //!
 //! Most application authors do not use this crate directly. The process and
 //! service APIs in `dreamvm-native` and the process homes in
@@ -17,29 +17,35 @@
 //!
 //! # Low-level composition
 //!
-//! A focused test can admit an echo process into a bare `ProcessTable`, send it
-//! a term, and drive the host to collect its replies:
+//! A focused test can admit an echo process into a bare `ProcessTable`:
 //!
 //! ```
 //! use std::sync::Arc;
 //! use dreamvm_atom_table::AtomTable;
 //! use dreamvm_process::{ProcessTable, SpawnOpts};
 //! use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+//! #[cfg(feature = "term-heap-kernel-migration")]
+//! use dreamvm_term::OwnedTerm;
+//! #[cfg(not(feature = "term-heap-kernel-migration"))]
 //! use dreamvm_term::Term;
 //!
 //! struct Echo;
 //! impl RustProcess for Echo {
+//!     #[cfg(not(feature = "term-heap-kernel-migration"))]
 //!     fn handle_message(&mut self, msg: Term) -> Vec<Term> {
+//!         vec![msg]
+//!     }
+//!
+//!     #[cfg(feature = "term-heap-kernel-migration")]
+//!     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
 //!         vec![msg]
 //!     }
 //! }
 //!
 //! let atom_table = Arc::new(AtomTable::new(64));
 //! let mut table = ProcessTable::new(atom_table);
-//! let (pid, mut host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table)?;
-//! table.send(&pid, Term::from(42_i64));
-//! let replies = host.drive(&mut table);
-//! assert_eq!(replies, vec![Term::from(42_i64)]);
+//! let (pid, _host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table)?;
+//! assert!(table.contains(&pid));
 //! # Ok::<(), dreamvm_process::SpawnLimitError>(())
 //! ```
 //!
@@ -59,14 +65,14 @@
 //! execution context; the [`RustProcess`] trait implemented here is the
 //! synchronous surface they reduce to.
 //!
-//! `handle_message` runs on the thread that calls `drive`. It must not block a
-//! scheduler thread; work that waits on I/O or performs blocking calls belongs
-//! in the async, thread, or fiber home, not in this callback.
+//! The message callback runs on the thread that drives the host. It must not
+//! block a scheduler thread; work that waits on I/O or performs blocking calls
+//! belongs in the async, thread, or fiber home, not in this callback.
 //!
 //! # Core entry points
 //!
 //! - [`RustProcess`]: the synchronous message callback a Rust type implements.
-//! - [`RustProcessHost`]: drives one implementation against a `ProcessTable`.
+//! - [`RustProcessHost`]: owns and drives one concrete implementation.
 //! - [`DriveRustProcess`]: the object-safe view a scheduler uses to drive a
 //!   heterogeneous set of hosts.
 //! - [`spawn_rust_process`]: the doc-hidden bare-table composition adapter.
@@ -111,17 +117,23 @@ mod host;
 mod spawn;
 mod trait_def;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests;
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests;
 
 // The hook lives in dreamvm-gc so both dreamvm-process and dreamvm-sched can
 // use it without introducing an upward dependency on this host adapter.
 pub use dreamvm_gc::ForceCloseResourceDropHook;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use host::take_native_message;
 pub use host::{
-    DriveOutcome, DriveRustProcess, RustProcessHost, take_native_message,
-    take_native_message_with_residents,
+    DriveOutcome, DriveRustProcess, RustProcessHost, take_native_message_with_residents,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use host::{RustHostFatalExit, SelectedNativeReceiveTrace, SelectedRustProcessDriveStop};
 #[doc(hidden)]
 pub use spawn::{prepare_reserved_rust_process, spawn_rust_process};
 pub use trait_def::{ExitDisposition, RustProcess};

@@ -189,6 +189,18 @@ pub enum AliasTarget {
     /// The off-VM completion route: the ref resolves to a waiting operation's
     /// channel and a send hands the term to it. Never BEAM-visible.
     Channel(CompletionSender),
+    /// One selected send has reserved this channel's sole completion.
+    ///
+    /// The sender remains in the registry so cancellation or monitored target
+    /// exit can still win while ordinary and sequential trace events prepare.
+    /// Other sends observe the busy reservation and cannot overtake it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ChannelReserved {
+        /// Nonwrapping claim identity used to reject stale commit and drop.
+        generation: core::num::NonZeroU64,
+        /// Exact completion route, present until cancellation or commit.
+        sender: Option<CompletionSender>,
+    },
 }
 
 impl AliasTarget {
@@ -199,6 +211,11 @@ impl AliasTarget {
             }
             Self::Channel(sender) => {
                 let _: &CompletionSender = sender;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ChannelReserved { generation, sender } => {
+                let _: &core::num::NonZeroU64 = generation;
+                let _: &Option<CompletionSender> = sender;
             }
         }
         let _: fn(&CompletionSender) = CompletionSender::assert_opaque_owner_contract;
@@ -273,6 +290,8 @@ pub struct AliasRegistry {
     /// `Pid` aliases are ever priority aliases (channel aliases are not
     /// BEAM-visible).
     priority_aliases: HashSet<AliasRefKey>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    next_channel_reservation: core::num::NonZeroU64,
 }
 
 impl AliasRegistry {
@@ -283,11 +302,15 @@ impl AliasRegistry {
             alias_to_target,
             channel_monitors_by_target,
             priority_aliases,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            next_channel_reservation,
         } = self;
         let _: &VmIdentityDomain = domain;
         let _: &HashMap<AliasRefKey, (Ref, AliasTarget)> = alias_to_target;
         let _: &HashMap<AliasPidKey, (Pid, HashSet<AliasRefKey>)> = channel_monitors_by_target;
         let _: &HashSet<AliasRefKey> = priority_aliases;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &core::num::NonZeroU64 = next_channel_reservation;
         let _: fn(&AliasTarget) = AliasTarget::assert_root_contract;
         let _: fn(&AliasRefKey) = AliasRefKey::assert_gc_field_contract;
         let _: fn(&AliasPidKey) = AliasPidKey::assert_gc_field_contract;
@@ -303,6 +326,8 @@ impl AliasRegistry {
             alias_to_target: HashMap::new(),
             channel_monitors_by_target: HashMap::new(),
             priority_aliases: HashSet::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            next_channel_reservation: core::num::NonZeroU64::MIN,
         }
     }
 
@@ -426,6 +451,8 @@ impl AliasRegistry {
         match self.alias_to_target.get(&key) {
             Some((_, AliasTarget::Pid(owner))) => Some(owner.clone()),
             Some((_, AliasTarget::Channel(_))) | None => None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Some((_, AliasTarget::ChannelReserved { .. })) => None,
         }
     }
 
@@ -449,6 +476,11 @@ impl AliasRegistry {
                 self.alias_to_target.insert(key, (stored_alias, target));
                 return None;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Some((stored_alias, target @ AliasTarget::ChannelReserved { .. })) => {
+                self.alias_to_target.insert(key, (stored_alias, target));
+                return None;
+            }
             None => return None,
         };
         self.remove_channel_monitor_target(alias, sender.monitor_target.take());
@@ -457,11 +489,61 @@ impl AliasRegistry {
 
     /// Whether `alias` is currently a live off-VM channel route.
     pub fn contains_channel(&self, alias: &Ref) -> bool {
-        matches!(
-            self.alias_key(alias)
-                .and_then(|key| self.alias_to_target.get(&key)),
-            Some((_, AliasTarget::Channel(_)))
-        )
+        match self
+            .alias_key(alias)
+            .and_then(|key| self.alias_to_target.get(&key))
+        {
+            Some((_, AliasTarget::Channel(_))) => true,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Some((_, AliasTarget::ChannelReserved { .. })) => true,
+            Some((_, AliasTarget::Pid(_))) | None => false,
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn reserve_channel(
+        &mut self,
+        shared: SharedAliasRegistry,
+        alias: &Ref,
+    ) -> Result<Option<SelectedChannelAliasReservation>, ()> {
+        let Some(key) = self.alias_key(alias) else {
+            return Ok(None);
+        };
+        let generation = self.next_channel_reservation;
+        let Some(next) = generation.get().checked_add(1) else {
+            return Err(());
+        };
+        let Some((_, target)) = self.alias_to_target.get_mut(&key) else {
+            return Ok(None);
+        };
+        match target {
+            AliasTarget::Pid(_) => Ok(None),
+            AliasTarget::ChannelReserved { .. } => Err(()),
+            AliasTarget::Channel(_) => {
+                let previous = std::mem::replace(
+                    target,
+                    AliasTarget::ChannelReserved {
+                        generation,
+                        sender: None,
+                    },
+                );
+                let AliasTarget::Channel(sender) = previous else {
+                    unreachable!("one channel reservation replaces a live channel")
+                };
+                *target = AliasTarget::ChannelReserved {
+                    generation,
+                    sender: Some(sender),
+                };
+                self.next_channel_reservation = core::num::NonZeroU64::new(next)
+                    .expect("one incremented channel reservation remains nonzero");
+                Ok(Some(SelectedChannelAliasReservation {
+                    registry: shared,
+                    alias: alias.clone(),
+                    generation,
+                    active: true,
+                }))
+            }
+        }
     }
 
     /// Remove a single alias (`erlang:unalias/1` or demonitor-with-flush).
@@ -476,6 +558,8 @@ impl AliasRegistry {
         match self.alias_to_target.remove(&key) {
             Some((_, AliasTarget::Pid(owner))) => Some(owner),
             Some((_, AliasTarget::Channel(_))) | None => None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Some((_, AliasTarget::ChannelReserved { .. })) => None,
         }
     }
 
@@ -495,6 +579,8 @@ impl AliasRegistry {
             .retain(|_alias, (_, target)| match target {
                 AliasTarget::Pid(o) => o != owner,
                 AliasTarget::Channel(_) => true,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                AliasTarget::ChannelReserved { .. } => true,
             });
     }
 
@@ -533,8 +619,15 @@ impl AliasRegistry {
             .map(|(_, aliases)| aliases)
             .unwrap_or_default();
         for alias in aliases {
-            if let Some((_, AliasTarget::Channel(sender))) = self.alias_to_target.remove(&alias) {
-                senders.push(sender);
+            match self.alias_to_target.remove(&alias) {
+                Some((_, AliasTarget::Channel(sender))) => senders.push(sender),
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Some((_, AliasTarget::ChannelReserved { sender, .. })) => {
+                    if let Some(sender) = sender {
+                        senders.push(sender);
+                    }
+                }
+                Some((_, AliasTarget::Pid(_))) | None => {}
             }
         }
     }
@@ -555,6 +648,10 @@ impl AliasRegistry {
         let target = match self.alias_to_target.get_mut(&key) {
             Some((_, AliasTarget::Channel(sender))) => sender.monitor_target.take(),
             Some((_, AliasTarget::Pid(_))) | None => None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Some((_, AliasTarget::ChannelReserved { sender, .. })) => sender
+                .as_mut()
+                .and_then(|sender| sender.monitor_target.take()),
         };
         self.remove_channel_monitor_target(alias, target);
     }
@@ -588,6 +685,120 @@ impl AliasRegistry {
     pub fn is_empty(&self) -> bool {
         self.alias_to_target.is_empty()
     }
+}
+
+/// Move-only claim on one selected off-VM channel alias.
+///
+/// The claim leaves the completion sender inside the shared registry. This
+/// lets cancellation or monitored process exit retire the route while a send
+/// prepares trace publications, and prevents a later send from overtaking the
+/// claimant. Dropping an unpublished claim restores the live channel.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected channel alias reservation must commit or restore"]
+pub struct SelectedChannelAliasReservation {
+    registry: SharedAliasRegistry,
+    alias: Ref,
+    generation: core::num::NonZeroU64,
+    active: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedChannelAliasReservation {
+    /// Consume the exact reservation and unregister its completion route.
+    ///
+    /// `None` means cancellation or target exit won while trace publication
+    /// was pending. The caller silently retires the undelivered payload.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn commit(mut self) -> Option<CompletionSender> {
+        let sender = {
+            let mut registry = self
+                .registry
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = registry.alias_key(&self.alias)?;
+            let exact = matches!(
+                registry.alias_to_target.get(&key),
+                Some((_, AliasTarget::ChannelReserved { generation, .. }))
+                    if *generation == self.generation
+            );
+            if !exact {
+                self.active = false;
+                return None;
+            }
+            let Some((_stored_alias, AliasTarget::ChannelReserved { mut sender, .. })) =
+                registry.alias_to_target.remove(&key)
+            else {
+                unreachable!("an exact channel reservation retains its route")
+            };
+            let sender = sender
+                .take()
+                .expect("an exact channel reservation retains one completion sender");
+            registry.remove_channel_monitor_target(&self.alias, sender.monitor_target.clone());
+            sender
+        };
+        self.active = false;
+        Some(sender)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedChannelAliasReservation {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut registry = self
+            .registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(key) = registry.alias_key(&self.alias) else {
+            return;
+        };
+        let Some((_, target)) = registry.alias_to_target.get_mut(&key) else {
+            return;
+        };
+        let exact = matches!(
+            target,
+            AliasTarget::ChannelReserved { generation, .. }
+                if *generation == self.generation
+        );
+        if !exact {
+            return;
+        }
+        let previous = std::mem::replace(
+            target,
+            AliasTarget::ChannelReserved {
+                generation: self.generation,
+                sender: None,
+            },
+        );
+        let AliasTarget::ChannelReserved { mut sender, .. } = previous else {
+            unreachable!("one dropped reservation restores its exact channel")
+        };
+        *target = AliasTarget::Channel(
+            sender
+                .take()
+                .expect("one active reservation retains its completion sender"),
+        );
+    }
+}
+
+/// Reserve one local channel alias without consuming its completion route.
+///
+/// `Ok(None)` means the alias is absent or is a process alias. `Err(())`
+/// means another send owns the route or the nonwrapping generation exhausted.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn reserve_selected_channel_alias(
+    registry: &SharedAliasRegistry,
+    alias: &Ref,
+) -> Result<Option<SelectedChannelAliasReservation>, ()> {
+    registry
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reserve_channel(Arc::clone(registry), alias)
 }
 
 #[cfg(test)]
@@ -855,5 +1066,93 @@ mod tests {
         );
         assert!(reg.take_channel(&alias).is_none());
         assert!(reg.take_channel_monitors(&target).is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_channel_reservation_blocks_overtake_and_drop_restores() {
+        let domain = VmIdentityDomain::new();
+        let alias = alias_ref(&domain, 12);
+        let registry = new_shared(domain);
+        registry
+            .write()
+            .expect("registry lock")
+            .insert_channel(alias.clone(), CompletionSender::new_owned(drop));
+
+        let reservation = reserve_selected_channel_alias(&registry, &alias)
+            .expect("first reservation")
+            .expect("live channel");
+        assert!(
+            reserve_selected_channel_alias(&registry, &alias).is_err(),
+            "a later sender cannot overtake the exact reservation"
+        );
+        drop(reservation);
+        assert!(
+            registry
+                .write()
+                .expect("registry lock")
+                .take_channel(&alias)
+                .is_some(),
+            "an unpublished reservation restores the channel"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_channel_reservation_commit_is_exact_and_one_shot() {
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let delivered_writer = Arc::clone(&delivered);
+        let domain = VmIdentityDomain::new();
+        let alias = alias_ref(&domain, 13);
+        let registry = new_shared(domain);
+        registry.write().expect("registry lock").insert_channel(
+            alias.clone(),
+            CompletionSender::new_owned(move |term| {
+                delivered_writer.lock().expect("sink lock").push(term)
+            }),
+        );
+
+        let reservation = reserve_selected_channel_alias(&registry, &alias)
+            .expect("reservation capacity")
+            .expect("live channel");
+        reservation
+            .commit()
+            .expect("exact reservation wins")
+            .send_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known("reply")));
+
+        assert_eq!(delivered.lock().expect("sink lock").len(), 1);
+        assert!(
+            reserve_selected_channel_alias(&registry, &alias)
+                .expect("spent lookup")
+                .is_none(),
+            "the committed channel is consumed exactly once"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_channel_cancellation_beats_unpublished_reservation() {
+        let domain = VmIdentityDomain::new();
+        let alias = alias_ref(&domain, 14);
+        let registry = new_shared(domain);
+        registry
+            .write()
+            .expect("registry lock")
+            .insert_channel(alias.clone(), CompletionSender::new_owned(drop));
+        let reservation = reserve_selected_channel_alias(&registry, &alias)
+            .expect("reservation capacity")
+            .expect("live channel");
+
+        assert!(
+            registry
+                .write()
+                .expect("registry lock")
+                .remove(&alias)
+                .is_none()
+        );
+        assert!(
+            reservation.commit().is_none(),
+            "cancellation retires the unpublished destination"
+        );
     }
 }

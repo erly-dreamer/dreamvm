@@ -148,6 +148,10 @@ cargo test -p dreamvm-jit-cranelift --no-default-features \
     --features term-heap-kernel-migration --lib \
     compiler::tests::production_static_emission_seam_returns_one_exact_product \
     -- --exact
+cargo test -p dreamvm-jit-cranelift --no-default-features \
+    --features term-heap-kernel-migration --lib \
+    compiler::tests::portable_image_literal_fails_closed_without_a_selected_native_value_abi \
+    -- --exact
 cargo test -p dreamvm-gc --no-default-features \
     --features term-heap-kernel-migration \
     --test process_heap_region_set_authority

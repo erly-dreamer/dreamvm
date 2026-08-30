@@ -480,6 +480,15 @@ breakpoint mutation; DREAM's equivalent is failing the JIT's per-site epoch
 guards so native code compiled before the mutation deopts and the interpreter
 honors the updated registry.
 
+Selected call tracing parks a running task at its unchanged call instruction
+while the exact tracer route prepares and commits one resident call recipe.
+Publication revalidates the provider generation before withdrawing the recipe,
+restores the same recipe on capacity retry, and acknowledges completion before
+the interpreter can enter the callee. Higher-order BEAM callbacks retain a
+rootless trace-pending entry coordinate; their arguments and captures remain in
+the task's ordinary X-register inventory. Native higher-order callbacks install
+their sentinel and in-flight one-shot only after the shared preflight succeeds.
+
 `dreamvm-process` retains concrete `ResidentOps<'scope>` and
 its private operation table. This crate calls its safe, doc-hidden
 higher-ranked callback constructor with stack-borrowed semantic callbacks
@@ -1054,6 +1063,13 @@ Spawning on any worker consumes the VM's `+P` budget. Later resident movement
 must retain that exact admission rather than release or duplicate a slot.
 `erlang:system_info(process_limit)` therefore reports the same configured
 ceiling from every worker.
+When an on-load recovery cannot reserve a process seat, its typed terminal
+retains the observed capacity epoch and the drive result exposes a
+`ProcessCapacityWait`. Every production drive loop arms the scheduler's
+existing notify before rechecking that epoch, so a release cannot be lost in
+the park window. A slot-scoped release guard compares the shared epoch on every
+normal or unwind return and fans one wake to each sibling scheduler. This uses
+the scheduler inbox notify rather than a second capacity channel.
 
 Sibling schedulers also share one atom table and its checked `AtomLimit`.
 Loading or interning on any worker consumes the same VM allowance, and
@@ -1277,6 +1293,18 @@ released. DREAM's current absolute deadline continues while the process is
 held, so the scheduler must not treat plain parked-receive coverage as proof
 of receive-timer suspension parity.
 
+Selected `remove_message` settlement is a same-IP scheduler service while its
+task-private candidate barrier is active. The first attempt prepares the exact
+mailbox removal under the complete running root inventory and, when the inbound
+token requests a receive event, retains only a destination PID and move-only
+owned recipe across route or capacity retry. Ordinary ingress remains behind
+that service marker. Trace publication settles before the allocation-free
+mailbox, token, cursor, and timer commit; a dead tracer is an explicit no-event
+settlement. A publication incident is retained through that commit and then
+selects contained process failure. Successful settlement retires the barrier
+and advances the body IP once, so neither retry nor task teardown can replay
+the receive event or message body.
+
 Suspension parks execution, not signal handling. The owning scheduler's wake
 drains route a signal wake for a `Suspended` task-backed resident into the
 parked signal service (`service_suspended_process_signals`), whose contract
@@ -1377,6 +1405,13 @@ authority and snapshots the route and timestamp once, so retries cannot
 retarget an event or resample time. Process tracer publication is the current
 supported route; module and IP trace enablement is explicitly rejected at the
 BIF boundary until their owned transports migrate.
+
+Selected local call tracing uses the same destination-owned publication law.
+The interpreter yields a move-only call recipe at the call instruction. The
+scheduler either commits it to the exact stable tracer producer and
+acknowledges that instruction, restores the exact recipe for retry, drops it
+when the tracer is already dead, or contains a fatal publication failure. The
+callee body cannot run until one of those terminal outcomes settles.
 
 OTP authority: `erl_process.c` `schedule()` treats `ERTS_PSFLG_ACTIVE_SYS`
 as overriding `ERTS_PSFLG_SUSPENDED`, so a suspended process is still picked
@@ -1824,13 +1859,15 @@ one scalar target ready and immediately re-enters the withdrawn slot at the
 same IP. No portable case becomes a `Term` or `OffHeapTerm`, and no execution
 generation can change between qualification and selection.
 
-Resident exception builds derive their local input cohort from an exact
-X-register prefix of the immutable `RootCountPlan`. X registers are the first
-category-major range, so local ordinal `i` maps only to complete-inventory
-ordinal `i`; an oversized prefix and ordinal-scratch allocation reject before
-root admission or heap mutation. The map stays move-only and enters the same
-complete running inventory transaction. No caller guesses a global root
-ordinal or opens a second root enumeration.
+Resident exception builds derive their local input cohort from the immutable
+`RootCountPlan`. An X prefix maps directly into the first category-major range.
+A single logical X or Y coordinate is translated to its exact complete
+ordinal, including the reverse logical-to-physical Y-stack mapping. An
+activated literal source instead enters the fused same-VM literal and enclosing
+term build under the request's exact execution owner. Oversized coordinates,
+foreign literals, and ordinal-scratch allocation reject before heap mutation.
+The process kernel admits the same complete inventory for either transaction;
+no lower layer receives a raw root word, owner backing, or second enumeration.
 
 The same plan can derive the complete exact Exception category for a later
 resident exception rebuild. That purpose API accepts no category, start, or
@@ -1841,6 +1878,17 @@ through one stacktrace and handler-register build, then publishes X0 through X3
 and consumes the holder in one terminal. A precommit failure retires the
 request and follows the same resident `system_limit` terminal as metadata
 reflection. An empty category produces an exact empty map.
+
+Call-entry `exception_from` events use a separate Task-owned ordered service
+sequence. The holder contains one detached immutable exception value, scalar
+class and tracee identity, move-only provider marks, and at most one prepared
+destination recipe. Each resumed slot attempts one mark. Capacity rejection
+restores that exact recipe; a committed, stale-generation, or dead-tracer event
+advances the sequence once and is never rebuilt. Caught handler execution and
+uncaught reporting, transient delivery, exit fanout, and physical close all
+remain behind this sequence. A publication incident is retained as the
+chronological first payload of fail-closed owner exit rather than returning to
+the handler or replaying a durable event.
 
 The ProcessState bundle carries resident-independent process, outbound
 distribution, and timer authorities. Store collection joins that bundle with
@@ -2140,6 +2188,16 @@ links and monitors, unregisters names, clears static placement state, cancels tr
 timers, and closes owned ports, sockets, ETS tables, and native resources.
 Fiber destruction must occur on its pinned thread; a runtime owner must not
 drop a live scheduler with polled fibers from an arbitrary shutdown thread.
+An embedded scheduler therefore activates one kernel shutdown authority at
+construction and consumes it exactly once in `Scheduler::drop`. The consuming
+scope settles abandoned lease recovery, extracts typed on-load terminal
+effects into a pre-reserved rootless journal, and closes every resident on the
+owner thread. Each scheduler then releases one exact environment owner. Only
+the last release seals shared code and term admission before settling its
+terminal effects; dropping an individual sibling leaves the surviving VM open.
+A consumed `ProcessKernel` may reach its lower destructor only with an empty
+resident, host, and fiber graph; an unconsumed embedded kernel is an invariant
+failure rather than a second best-effort shutdown.
 Rustler finalizer admission enters its stopping state with shutdown, rejects
 new allocations, and drains already-reserved payloads before idle. That state
 belongs to the native resource domain in `dreamvm-resources`, which owns the

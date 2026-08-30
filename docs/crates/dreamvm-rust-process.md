@@ -16,19 +16,20 @@ APIs and by DREAM's Rust implementations of OTP services.
 
 ## Owned surface
 
-- `RustProcess` is the synchronous message callback. It may update its state,
-  return zero or more terms to its driver, and observe a fatal VM-side exit
-  through `handle_exit`.
+- `RustProcess` is the synchronous message callback. The default runtime uses
+  `Term`; the selected term kernel uses the separate move-only
+  `handle_message_owned` and `handle_exit_owned` callbacks. There is no
+  selected compatibility conversion back to `Term`.
 - `spawn_rust_process` is the doc-hidden bare-table adapter for low-level
   composition and focused tests. Production scheduler roots instead use one
   typed admission that prepares the host and tracker before joining resident
   publication to its scheduler-owned attachment.
-- `RustProcessHost` drives one concrete implementation. Its direct `drive`
-  method is useful for lower-level composition with a bare `ProcessTable` and
-  binds the same semantic resident capability used by the scheduler.
+- `RustProcessHost` drives one concrete implementation. Its direct bare-table
+  `drive` method belongs to the default runtime. Selected driving requires the
+  scheduler's exact term lease and resident scope.
 - `DriveRustProcess` is the object-safe scheduler view used to store and drive
-  heterogeneous native hosts. Its drive call receives only `ResidentOps`, not
-  raw process storage.
+  heterogeneous native hosts. A selected drive call receives a
+  `SchedulerTermLease` plus `ResidentOps`, never raw process storage.
 - `take_native_message_with_residents` is the doc-hidden semantic
   mailbox-consumption seam. It applies the same sequential-trace token
   transition as bytecode `remove_message`. The bare-table
@@ -52,13 +53,12 @@ port, ETS, native-route, and resource-owner state.
 Before a scheduler-hosted callback runs, drive gating, deferred-message
 builder ordering, and PID attribution complete under scheduler ownership. One
 call-scoped `ResidentOps` bind then supplies the only mailbox authority. It
-returns an owned term plus the exact inline trace-token state, adds no cache or
-allocation, and cannot escape the callback. Bare-table `drive`,
-`drive_counted`, and `take_native_message` remain lower-level composition
-adapters. Scheduler host driving, file-device delivery, and both native-only
-and BEAM fiber receive-any paths instead bind `ResidentOps` once for the take.
-Those callers retain only the owned term after the bind ends, before they
-inspect deadlines or mutate wake and park state.
+returns an owned term plus an optional owned trace event, adds no cache, and
+cannot escape the callback. The selected Inbox removes its source only after
+the payload, live trace label, and any missing receiver cold state are prepared
+fallibly. Rejection preserves the message, both save cursors, packed root and
+message counts, receiver token, and absent cold state. The default bare-table
+`drive`, `drive_counted`, and `take_native_message` adapters remain unchanged.
 
 Channel-backed implementations publish a generation-local pending-message
 tracker when they are spawned. Each forwarded envelope retains that count
@@ -74,10 +74,13 @@ complete without a fallible allocation between them. Optional root gen_server
 registration follows immediately; a collision extracts the unstarted host,
 tears down the exact PID and runtime claims, and drops user state last.
 
-`RustProcess::handle_message` runs synchronously on its driver. It must not
-block a scheduler thread. Application work that waits on I/O or performs
-blocking calls belongs in the async, thread, or fiber process homes exposed by
-`dreamvm-native`, not in this callback.
+`RustProcess::handle_message` or selected `handle_message_owned` runs
+synchronously on its driver. It must not block a scheduler thread. Selected
+driving dispatches at most one message per call, which gives receive tracing,
+allocation retry, and reduction charging one exact scheduler boundary.
+Application work that waits on I/O or performs blocking calls belongs in the
+async, thread, or fiber process homes exposed by `dreamvm-native`, not in this
+callback.
 
 Every native process forces `message_queue_data = off_heap`. Native hosts do
 not execute bytecode and therefore have no ordinary interpreter GC boundary;
@@ -93,11 +96,11 @@ composition performs the wider VM cleanup before removal. Dropping a host
 without an explicit exit still closes the Rust resource, but cannot remove the
 process-table entry because `Drop` has no table access.
 
-A panic from `handle_message` is caught at the drive boundary. The host closes
-the resource and reports an abnormal `{rust_panic, Message}` exit; the
-scheduler then applies ordinary lifecycle propagation. The exit message is
-bounded, while the full panic payload is sent to structured logging. Panics
-from VM invariants outside the callback remain fail-fast.
+A panic from either message callback is caught at the drive boundary. The host
+closes the resource. The default runtime reports an abnormal
+`{rust_panic, Message}` term; selected driving reports a rootless bounded panic
+message which the scheduler materializes during its exact owner-exit
+transaction. Panics from VM invariants outside the callback remain fail-fast.
 
 If a retained resource handle closes the process state independently, the next
 drive reports an abnormal `closed` exit even when the mailbox is empty. The
@@ -106,11 +109,11 @@ resident process without a driver.
 
 ### Replies
 
-The low-level callback returns a `Vec<Term>` to its driver. Direct callers
-receive that vector and decide where to send it. Scheduler-hosted OTP services
-reply through their scheduler-owned host-effect channel, so the object-safe
-driver discards inline return terms and retains only the work count and fatal
-exit outcome.
+The default low-level callback returns a `Vec<Term>`. The selected callback
+returns `Vec<OwnedTerm>`. Scheduler-hosted OTP services reply through their
+scheduler-owned host-effect channel, so the object-safe driver discards inline
+return owners and retains only the work count, optional owned receive-trace
+event, and typed stop outcome.
 
 ## Feature flags
 
@@ -119,9 +122,12 @@ exit outcome.
 - `native-processes` keeps mailbox and trace-token state transitions without
   depending on the Erlang BIF implementation crate. This is the mode used by
   the native-only SDK build.
+- `term-heap-kernel-migration` selects owned callback values, transactional
+  mailbox detach, private reserved-process publication, and lease-bound
+  scheduler driving.
 
-The feature choice does not change pid, mailbox, admission, or lifecycle
-semantics.
+The callback representation changes under the term-kernel feature; pid,
+mailbox ordering, admission, trace-token, and lifecycle semantics do not.
 
 ## Verification
 

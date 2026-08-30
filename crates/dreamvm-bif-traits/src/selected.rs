@@ -8,8 +8,8 @@ use dreamvm_error::{
     YieldingBifStart,
 };
 use dreamvm_term::{
-    BuiltTerm, OwnedBinaryBytes, Pid, PreparedTermBuildPlan, RegionSetListItem, RegionSetListVisit,
-    RegionSetNumber, RegionSetPinnedTerm, RegionSetTermBuildRejection,
+    BuiltTerm, OwnedBinaryBytes, Pid, Port, PreparedTermBuildPlan, Ref, RegionSetListItem,
+    RegionSetListVisit, RegionSetNumber, RegionSetPinnedTerm, RegionSetTermBuildRejection,
     RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
     RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkEvent,
     RegionSetTermWalkVisit, TermBuildRootCohort, TermBuilder,
@@ -295,6 +295,30 @@ impl TermRef<'_> {
         read: impl for<'identity> FnOnce(&'identity Pid) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
         self.joined.with_pid(read)
+    }
+
+    /// Project one canonical port identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn as_port(self) -> Result<Option<Port>, RegionSetTermProjectionRejection> {
+        self.joined.as_port()
+    }
+
+    /// Lend one ordinary reference identity for this callback invocation.
+    ///
+    /// Payload-bearing magic references and every non-reference family return
+    /// `Ok(None)` without invoking `read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn with_ordinary_ref<R>(
+        self,
+        read: impl for<'identity> FnOnce(&'identity Ref) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_ordinary_ref(read)
     }
 
     /// Lend one whole-byte resident binary for this callback invocation.
@@ -1805,6 +1829,68 @@ mod tests {
         (ResidentArgs { owner, lease, word }, pid)
     }
 
+    fn resident_port() -> (ResidentArgs, Port) {
+        let identity = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(identity.clone());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let port = identity.mint_port(19).expect("fixture port");
+        let mut owner = dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap();
+        let expected = port.clone();
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let value = builder.port(expected)?;
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> { unreachable!() },
+            term_crate::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                .unwrap(),
+        )
+        .unwrap();
+        let word = owner
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        (ResidentArgs { owner, lease, word }, port)
+    }
+
+    fn resident_reference() -> (ResidentArgs, Ref) {
+        let identity = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(identity.clone());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let reference = identity.mint_ref([23, 0, 0]).expect("fixture reference");
+        let mut owner = dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap();
+        let expected = reference.clone();
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let value = builder.reference(expected)?;
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> { unreachable!() },
+            term_crate::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                .unwrap(),
+        )
+        .unwrap();
+        let word = owner
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        (ResidentArgs { owner, lease, word }, reference)
+    }
+
     fn resident_list(elements: usize, improper_tail: Option<i64>) -> ResidentArgs {
         let runtime =
             dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
@@ -1910,6 +1996,37 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        assert_eq!(projected, expected);
+        assert_eq!(callbacks.get(), 1);
+    }
+
+    #[test]
+    fn term_ref_facade_projects_port_and_lends_ordinary_reference_identity() {
+        let (resident, expected) = resident_port();
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        assert_eq!(
+            args.with_term_ref(0, |port| port.as_port())
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+
+        let (resident, expected) = resident_reference();
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        let callbacks = Cell::new(0_usize);
+        let projected = args
+            .with_term_ref(0, |reference| {
+                reference.with_ordinary_ref(|actual| {
+                    callbacks.set(callbacks.get() + 1);
+                    actual.clone()
+                })
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(projected, expected);
         assert_eq!(callbacks.get(), 1);
     }

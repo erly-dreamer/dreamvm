@@ -15,8 +15,8 @@ use dreamvm_ir::{Operand, Register};
 use dreamvm_term::{ReprView, Term};
 
 use crate::{
-    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, eval_register, peek_operand,
-    store_register,
+    ActiveExecutionModule as DreamModule, InterpError, ProcessImpl, SchedulingPolicy, eval_operand,
+    eval_register, peek_operand, store_register,
 };
 
 /// Charge `words` heap words to the process's cumulative allocated-word counter
@@ -39,12 +39,13 @@ fn charge_alloc_words<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, words: 
 /// put_list {head, tail, dst} -- build a cons cell.
 pub(crate) fn put_list<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
+    module: &DreamModule,
     head: &Operand,
     tail: &Operand,
     dst: Register,
 ) -> Result<(), InterpError> {
-    let h = eval_operand(head, process)?;
-    let t = eval_operand(tail, process)?;
+    let h = eval_operand(head, process, module)?;
+    let t = eval_operand(tail, process, module)?;
     let cons = Term::cons(h, t);
     store_register(dst, cons, process)?;
     // OTP heap cost of a cons cell: 2 words (head + tail).
@@ -56,26 +57,30 @@ pub(crate) fn put_list<P: SchedulingPolicy>(
 /// put_tuple {dst, elements} -- build a tuple.
 pub(crate) fn put_tuple<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
+    module: &DreamModule,
     dst: Register,
     elements: &[Operand],
 ) -> Result<(), InterpError> {
     let tuple = match elements {
-        [a, b] => Term::tuple2(eval_operand(a, process)?, eval_operand(b, process)?),
+        [a, b] => Term::tuple2(
+            eval_operand(a, process, module)?,
+            eval_operand(b, process, module)?,
+        ),
         [a, b, c] => Term::tuple3(
-            eval_operand(a, process)?,
-            eval_operand(b, process)?,
-            eval_operand(c, process)?,
+            eval_operand(a, process, module)?,
+            eval_operand(b, process, module)?,
+            eval_operand(c, process, module)?,
         ),
         [a, b, c, d] => Term::tuple4(
-            eval_operand(a, process)?,
-            eval_operand(b, process)?,
-            eval_operand(c, process)?,
-            eval_operand(d, process)?,
+            eval_operand(a, process, module)?,
+            eval_operand(b, process, module)?,
+            eval_operand(c, process, module)?,
+            eval_operand(d, process, module)?,
         ),
         _ => {
             let mut terms = Vec::with_capacity(elements.len());
             for elem in elements {
-                terms.push(eval_operand(elem, process)?);
+                terms.push(eval_operand(elem, process, module)?);
             }
             Term::tuple(terms)
         }
@@ -90,6 +95,7 @@ pub(crate) fn put_tuple<P: SchedulingPolicy>(
 /// get_tuple_element {src, index, dst} -- read the `index`-th tuple element.
 pub(crate) fn get_tuple_element<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
+    module: &DreamModule,
     src: &Operand,
     index: u32,
     dst: Register,
@@ -97,7 +103,7 @@ pub(crate) fn get_tuple_element<P: SchedulingPolicy>(
     // Borrow the source tuple, clone out only the selected element. Cloning the
     // whole tuple via `eval_operand` first (a boxed deep-copy / Arc bump of
     // every element) is wasted -- the opcode keeps exactly one element.
-    let elem = match peek_operand(src, process)?.view() {
+    let elem = match peek_operand(src, process, module)?.view() {
         ReprView::Tuple(elems) => {
             let idx = index as usize;
             elems
@@ -125,17 +131,18 @@ pub(crate) fn get_tuple_element<P: SchedulingPolicy>(
 /// OTP source: erts/emulator/beam/emu/instrs.tab get_hd/2.
 pub(crate) fn get_hd<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
+    module: &DreamModule,
     src: &Operand,
     dst: Register,
 ) -> Result<(), InterpError> {
     // Borrow the source cons, clone out only the head. Cloning the whole cons
     // via `eval_operand` (a full O(n) spine rebuild under the default collector)
     // and then taking its head is pure waste -- the opcode keeps only the head.
-    let head = match peek_operand(src, process)?.view() {
+    let head = match peek_operand(src, process, module)?.view() {
         ReprView::Cons(pair_h, _pair_t) => pair_h.clone(),
         // Cold mismatch path: clone the term to build the badmatch reason.
         _ => {
-            let v = eval_operand(src, process)?;
+            let v = eval_operand(src, process, module)?;
             return Err(InterpError::Exception(
                 dreamvm_error::Exception::badmatch_no_interner(v),
             ));
@@ -152,16 +159,17 @@ pub(crate) fn get_hd<P: SchedulingPolicy>(
 /// Semantics: `$Tl = CDR(list_val($Src));`
 pub(crate) fn get_tl<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
+    module: &DreamModule,
     src: &Operand,
     dst: Register,
 ) -> Result<(), InterpError> {
     // Borrow the source cons, clone out only the tail. Cloning the whole cons
     // first and then taking its tail is pure waste.
-    let tail = match peek_operand(src, process)?.view() {
+    let tail = match peek_operand(src, process, module)?.view() {
         ReprView::Cons(_pair_h, pair_t) => pair_t.clone(),
         // Cold mismatch path: clone the term to build the badmatch reason.
         _ => {
-            let v = eval_operand(src, process)?;
+            let v = eval_operand(src, process, module)?;
             return Err(InterpError::Exception(
                 dreamvm_error::Exception::badmatch_no_interner(v),
             ));
@@ -178,6 +186,7 @@ pub(crate) fn get_tl<P: SchedulingPolicy>(
 /// Semantics: `$Hd = CAR(list_val($Src)); $Tl = CDR(list_val($Src));`
 pub(crate) fn get_list<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
+    module: &DreamModule,
     src: &Operand,
     hd: Register,
     tl: Register,
@@ -185,11 +194,11 @@ pub(crate) fn get_list<P: SchedulingPolicy>(
     // Borrow the source cons, clone out only head and tail. Cloning the whole
     // cons via `eval_operand` (a full O(n) spine rebuild) before destructuring
     // it is pure waste.
-    let (head, tail) = match peek_operand(src, process)?.view() {
+    let (head, tail) = match peek_operand(src, process, module)?.view() {
         ReprView::Cons(pair_h, pair_t) => (pair_h.clone(), pair_t.clone()),
         // Cold mismatch path: clone the term to build the badmatch reason.
         _ => {
-            let v = eval_operand(src, process)?;
+            let v = eval_operand(src, process, module)?;
             return Err(InterpError::Exception(
                 dreamvm_error::Exception::badmatch_no_interner(v),
             ));

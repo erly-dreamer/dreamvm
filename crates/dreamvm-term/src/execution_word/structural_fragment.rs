@@ -107,6 +107,18 @@ impl FragmentRootLocation {
     ) -> Self {
         Self::new(shape, segment, offset)
     }
+
+    pub(super) const fn same_backing_selector(self) -> u64 {
+        self.0
+    }
+
+    pub(super) const fn from_same_backing_selector(selector: u64) -> Option<Self> {
+        if selector < (1_u64 << 63) {
+            Some(Self(selector))
+        } else {
+            None
+        }
+    }
 }
 
 impl fmt::Debug for FragmentRootLocation {
@@ -1587,6 +1599,10 @@ pub(super) struct ResolvedFragmentRoot {
 }
 
 impl ResolvedFragmentRoot {
+    pub(super) const fn root_location(self) -> FragmentRootLocation {
+        self.location
+    }
+
     #[allow(
         dead_code,
         reason = "slice 2 proves resolution before RegionSet projection consumes it"

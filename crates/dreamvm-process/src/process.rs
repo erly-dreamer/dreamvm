@@ -3617,6 +3617,41 @@ pub struct PortMonitorOut {
     pub name: Option<AtomIndex>,
 }
 
+/// Allocation-complete selected origin half of one port monitor.
+///
+/// The guard keeps the exact process mutable until the port-table target half
+/// has also reserved its storage. Committing then installs the already-minted
+/// reference without growing the process-owned authority map.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared port-monitor origin must commit before release"]
+pub struct PreparedPortMonitorOrigin<'process> {
+    process: &'process mut Process,
+    monitor_ref: DreamRef,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedPortMonitorOrigin<'_> {
+    /// Exact fresh monitor reference retained by this origin preparation.
+    #[must_use]
+    pub fn monitor_ref(&self) -> &DreamRef {
+        &self.monitor_ref
+    }
+
+    /// Commit the origin half without allocation.
+    pub fn commit(self, monitor: PortMonitorOut) {
+        let displaced = self
+            .process
+            .rare_mut()
+            .port_monitors_out
+            .insert(self.monitor_ref, monitor);
+        debug_assert!(
+            displaced.is_none(),
+            "a fresh selected port-monitor ref cannot displace an origin"
+        );
+    }
+}
+
 impl PortMonitorOut {
     /// Compile-time ownership contract for a process-owned port monitor.
     fn assert_gc_field_contract(&self) {
@@ -3705,6 +3740,10 @@ impl<V> RefRegistryMap<V> {
 
     fn domain(&self) -> &VmIdentityDomain {
         &self.domain
+    }
+
+    fn try_reserve(&mut self, additional: usize) -> Result<(), std::collections::TryReserveError> {
+        self.entries.try_reserve(additional)
     }
 
     pub fn insert(&mut self, reference: DreamRef, value: V) -> Option<V> {
@@ -4513,7 +4552,7 @@ impl ProcessRareState {
         let _: fn(&FiberPark) = FiberPark::assert_gc_field_contract;
     }
 
-    fn new(identity_domain: VmIdentityDomain) -> Self {
+    pub(crate) fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
@@ -4556,6 +4595,69 @@ impl ProcessRareState {
             fiber_wake_timer: None,
         }
     }
+}
+
+/// One fallibly materialized selected cold-state allocation.
+///
+/// A one-element boxed array has the same one-pointer resident footprint as
+/// `Box<ProcessRareState>`, while its exact-capacity `Vec` precursor makes
+/// allocation rejection observable before a source transaction commits.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct ProcessRareStateBox(Box<[ProcessRareState; 1]>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRareStateBox {
+    pub(crate) fn try_new(
+        identity_domain: VmIdentityDomain,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        #[cfg(test)]
+        if REJECT_NEXT_PROCESS_RARE_STATE_ALLOCATION.with(|reject| reject.replace(false)) {
+            return Err(Vec::<u8>::new()
+                .try_reserve(usize::MAX)
+                .expect_err("an impossible reservation produces a typed rejection"));
+        }
+
+        let mut exact = Vec::new();
+        exact.try_reserve_exact(1)?;
+        assert_eq!(
+            exact.capacity(),
+            1,
+            "one selected rare-state reservation has exact capacity"
+        );
+        exact.push(ProcessRareState::new(identity_domain));
+        let exact: Box<[ProcessRareState; 1]> = exact
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one rare-state element fills one boxed array"));
+        Ok(Self(exact))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reject_next_allocation_for_test() {
+        REJECT_NEXT_PROCESS_RARE_STATE_ALLOCATION.with(|reject| reject.set(true));
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::ops::Deref for ProcessRareStateBox {
+    type Target = ProcessRareState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::ops::DerefMut for ProcessRareStateBox {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+std::thread_local! {
+    static REJECT_NEXT_PROCESS_RARE_STATE_ALLOCATION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 // ---------------------------------------------------------------------------
@@ -4846,7 +4948,10 @@ pub struct Process {
     /// machinery). `None` until the first cold-field access, so a process that
     /// never touches a rare feature pays nothing for the cluster at spawn, per
     /// slot, or exit. See `ProcessRareState` and [`Process::rare_mut`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub rare: Option<Box<ProcessRareState>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) rare: Option<ProcessRareStateBox>,
 }
 
 /// One private process admission before its physical owner seat publishes.
@@ -6527,6 +6632,21 @@ impl Process {
         if let Some(fsa) = effective_fsa {
             heap.set_max_minor_gcs(fsa.min(u16::MAX as u32) as u16);
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let rare = pending_work_limits.map(|pending_work_limits| {
+            let mut rare = ProcessRareState::new(identity_domain.clone());
+            rare.pending_work_limits = Some(pending_work_limits);
+            Box::new(rare)
+        });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let rare = if let Some(pending_work_limits) = pending_work_limits {
+            let mut rare = ProcessRareStateBox::try_new(identity_domain.clone())
+                .map_err(|_| RegionSetOwnerBuildRejection::AllocationFailure)?;
+            rare.pending_work_limits = Some(pending_work_limits);
+            Some(rare)
+        } else {
+            None
+        };
         let process = Self {
             pid,
             identity_domain: identity_domain.clone(),
@@ -6583,11 +6703,7 @@ impl Process {
             // An unconstrained process policy is the common case and keeps the
             // cold cluster unmaterialised. Only an explicit finite constraint
             // pays for the box.
-            rare: pending_work_limits.map(|pending_work_limits| {
-                let mut rare = ProcessRareState::new(identity_domain.clone());
-                rare.pending_work_limits = Some(pending_work_limits);
-                Box::new(rare)
-            }),
+            rare,
         };
         #[cfg(feature = "term-heap-kernel-migration")]
         {
@@ -6613,8 +6729,18 @@ impl Process {
     #[inline]
     pub fn rare_mut(&mut self) -> &mut ProcessRareState {
         let identity_domain = self.identity_domain.clone();
-        self.rare
-            .get_or_insert_with(|| Box::new(ProcessRareState::new(identity_domain)))
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.rare
+                .get_or_insert_with(|| Box::new(ProcessRareState::new(identity_domain)))
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.rare.get_or_insert_with(|| {
+                ProcessRareStateBox::try_new(identity_domain)
+                    .unwrap_or_else(|_| panic!("selected cold process state allocation failed"))
+            })
+        }
     }
 
     /// Record the complete target half of one incoming process monitor.
@@ -6634,6 +6760,53 @@ impl Process {
                 rare.name_monitors_in.remove(&monitor_ref);
             }
         }
+    }
+
+    /// Reserve the selected process-owned half of one fresh port monitor.
+    ///
+    /// `Ok(None)` rejects a reference outside this process's VM domain before
+    /// materializing the cold state. Storage rejection leaves the process and
+    /// reference unchanged. The returned guard keeps sole mutable process
+    /// authority so its commit cannot race another insertion.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_port_monitor_origin(
+        &mut self,
+        monitor_ref: DreamRef,
+    ) -> Result<Option<PreparedPortMonitorOrigin<'_>>, std::collections::TryReserveError> {
+        if RefRegistryKey::for_domain(&monitor_ref, &self.identity_domain).is_none() {
+            return Ok(None);
+        }
+        self.rare_mut().port_monitors_out.try_reserve(1)?;
+        Ok(Some(PreparedPortMonitorOrigin {
+            process: self,
+            monitor_ref,
+        }))
+    }
+
+    /// Clone the identity-only origin metadata for one selected port monitor.
+    ///
+    /// This view lets the lexical demonitor frame prepare the target-table and
+    /// mailbox work before it withdraws the exact process-owned origin. It
+    /// never projects a process-local term or a resident word.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_port_monitor_origin(&self, monitor_ref: &DreamRef) -> Option<PortMonitorOut> {
+        self.rare_opt()?.port_monitors_out.get(monitor_ref).cloned()
+    }
+
+    /// Withdraw the exact process-owned half of one selected port monitor.
+    ///
+    /// The caller prepares every target removal and optional DOWN sweep before
+    /// this allocation-free commit. A foreign or absent reference is a no-op.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_port_monitor_origin(
+        &mut self,
+        monitor_ref: &DreamRef,
+    ) -> Option<PortMonitorOut> {
+        self.rare_opt_mut()?.port_monitors_out.remove(monitor_ref)
     }
 
     /// Remove the complete target half of one incoming process monitor.
@@ -7898,6 +8071,47 @@ mod migration_tests {
     }
 
     #[test]
+    fn selected_port_monitor_origin_is_prepared_then_withdrawn_exactly() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let domain = process.identity_domain.clone();
+        let monitor_ref = domain
+            .mint_ref([43, 0, 0])
+            .expect("valid selected monitor ref");
+        let port = domain.mint_port(47).expect("valid selected monitor port");
+        let name = AtomIndex::pack(erly_symbols::Atom::known("selected_port"), 0, 0);
+
+        process
+            .prepare_port_monitor_origin(monitor_ref.clone())
+            .expect("origin reservation")
+            .expect("local monitor ref")
+            .commit(PortMonitorOut {
+                port: port.clone(),
+                name: Some(name.clone()),
+            });
+
+        assert_eq!(
+            process.selected_port_monitor_origin(&monitor_ref),
+            Some(PortMonitorOut {
+                port: port.clone(),
+                name: Some(name.clone()),
+            })
+        );
+        assert_eq!(
+            process.take_selected_port_monitor_origin(&monitor_ref),
+            Some(PortMonitorOut {
+                port,
+                name: Some(name),
+            })
+        );
+        assert_eq!(process.selected_port_monitor_origin(&monitor_ref), None);
+        assert_eq!(
+            process.take_selected_port_monitor_origin(&monitor_ref),
+            None
+        );
+    }
+
+    #[test]
     fn process_admission_rejects_a_scheduler_lease_from_another_vm() {
         let process_vm = VmIdentityDomain::new();
         let lease_vm = VmIdentityDomain::new();
@@ -8007,6 +8221,44 @@ mod migration_tests {
                 ProcessExecutionRootKind::PendingProcessDictionaryValue,
                 ProcessExecutionRootKind::IoOption,
             ]
+        );
+    }
+
+    #[test]
+    fn pending_abnormal_owner_exit_reason_is_counted_visited_and_withdrawn_once() {
+        let mut fixture = process_admission();
+        let reason_word = dreamvm_term::execution_word_proof()
+            .small(73)
+            .expect("the fixture reason is an exact scalar word");
+        let process = fixture.0.process_mut();
+        process.restore_claimed_owner_exit_reason(ExitReason::Abnormal(
+            ResidentSignalRoot::unpublished(reason_word),
+        ));
+
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::PendingOwnerExitReason),
+            1
+        );
+        let mut observed = Vec::new();
+        let authority = process.visit_execution_roots_mut(|kind, word| {
+            if kind == ProcessExecutionRootKind::PendingOwnerExitReason {
+                observed.push(*word);
+            }
+        });
+        authority.retain_selected();
+        assert_eq!(observed, vec![reason_word]);
+
+        assert!(matches!(
+            process.take_pending_owner_exit_reason(),
+            ExitReason::Abnormal(_)
+        ));
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::PendingOwnerExitReason),
+            0
         );
     }
 

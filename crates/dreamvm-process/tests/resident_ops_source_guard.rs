@@ -242,7 +242,13 @@ fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
             "rooted authority escaped into the native rootless branch: {forbidden}"
         );
     }
-    assert!(consumer.contains("self.exit_process(target, containment.reason)"));
+    assert_eq!(
+        scheduler
+            .matches("selected.replace_reason(containment.reason);")
+            .count(),
+        1,
+        "fatal staged-prefix containment replaces the already-inventoried owner-exit reason once"
+    );
     assert!(!consumer.contains("ResidentStagedDrainTransaction::Retry"));
     assert!(!consumer.contains("ResidentStagedDrainOutcome::Retry"));
     assert!(process.contains("pub fn prepare_running_rootless_resident_inbox<'drain, 'producer>("));
@@ -374,8 +380,24 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
     );
     assert_eq!(
         inbox.matches("ResidentSignalRoot::unpublished(").count(),
-        7,
-        "only the fixed one-root and two-root purpose constructors mint installed roles"
+        9,
+        "the fixed purpose constructors and exact in-module census fixtures are the only root minters"
+    );
+    let one_root_install = function_body(&inbox, "impl PreparedOneRootSignal");
+    assert_eq!(
+        one_root_install
+            .matches("ResidentSignalRoot::unpublished(")
+            .count(),
+        5,
+        "every one-root signal purpose mints its installed role once"
+    );
+    let two_root_install = function_body(&inbox, "impl PreparedTwoRootSignal");
+    assert_eq!(
+        two_root_install
+            .matches("ResidentSignalRoot::unpublished(")
+            .count(),
+        2,
+        "every two-root signal purpose mints its installed roles once"
     );
     assert!(!inbox.contains("pub fn resident_signal_roots"));
     assert!(!inbox.contains("pub fn resident_signal_roots_mut"));
@@ -434,7 +456,17 @@ fn migration_signal_and_cold_holders_have_no_raw_or_off_heap_fallback() {
     assert!(staged_signal.contains("Resident(ResidentSignalPublicationRecipe)"));
     assert!(!staged_signal.contains("DetachedTerm"));
     assert!(!staged_signal.contains("ExecutionWord"));
-    assert!(!inbox.contains("DetachedTerm"));
+    assert_eq!(
+        inbox.matches("DetachedTerm").count(),
+        1,
+        "only the purpose-bound introspection result may enter inbox staging detached"
+    );
+    let introspect = function_body(&inbox, "pub(crate) fn select_introspect_result(");
+    assert!(inbox.contains(
+        "pub(crate) fn select_introspect_result(&mut self, result: dreamvm_term::DetachedTerm)"
+    ));
+    assert!(introspect.contains("fence.select_result(result)"));
+    assert!(!introspect.contains("StagedSignalKind::Resident"));
     assert!(
         inbox.contains(
             "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn from_identity_signal"
@@ -462,14 +494,14 @@ fn migration_signal_and_cold_holders_have_no_raw_or_off_heap_fallback() {
     for required in [
         "pub type IoReplyCell = Arc<Mutex<Option<ResidentIoReply>>>;",
         "pub struct ResidentIoReply {",
-        "pub type IntrospectReplyCell = Arc<Mutex<Option<DetachedTerm>>>;",
+        "pub type IntrospectReplyCell = Arc<Mutex<Option<OwnedTerm>>>;",
         "replies: Vec<(usize, DetachedTerm)>",
         "server_down: Vec<(usize, DetachedTerm)>",
         "exception: dreamvm_error::OwnedException",
         "args: OwnedTermCohort",
         "closure: OwnedTerm",
         "tuple: OwnedTerm",
-        "pub request_id: DetachedTerm",
+        "pub request_id: ResidentSignalRoot",
     ] {
         assert!(
             process.contains(required),
@@ -521,6 +553,8 @@ fn native_host_driving_uses_only_semantic_resident_operations() {
     assert!(take.contains("residents.take_native_mailbox_message(pid)?"));
     assert!(!take.contains("ProcessTable"));
     assert!(!take.contains("ResidentOps::bind"));
+    assert!(host.contains("residents.take_native_mailbox_message_owned(pid)"));
+    assert!(!host.contains("take_native_mailbox_message_owned(lease, pid)"));
 
     // Resident authority for a host drive belongs to the kernel, which owns the
     // resident storage. The attachment store owns opaque payloads and their
@@ -536,6 +570,32 @@ fn native_host_driving_uses_only_semantic_resident_operations() {
     );
     assert!(!scheduler_drive.contains("ResidentOps::bind("));
     assert!(scheduler_drive.contains("|residents| host.drive(residents)"));
+    let selected_scheduler_drive = scheduler
+        .split_once("/// Drive selected Rust hosts through the sole current-resident term scope.")
+        .expect("the selected native host drive remains explicit")
+        .1
+        .split_once("\n    /// Drive the nonresident file-device service")
+        .expect("the selected native host drive remains bounded")
+        .0;
+    for required in [
+        "with_exact_resident",
+        "ProcessTermContext::new(&mut heap_scope)",
+        "with_callbacks_with_current_heap",
+        "|residents| host.drive(residents)",
+        "prepare_selected_receive_event",
+        "release_trace_blocked_owner_exit",
+    ] {
+        assert!(
+            selected_scheduler_drive.contains(required),
+            "the selected native host join lost {required}"
+        );
+    }
+    for forbidden in ["ProcessTable", "ExecutionWord", "MsgToken"] {
+        assert!(
+            !selected_scheduler_drive.contains(forbidden),
+            "the selected native host join regained {forbidden}"
+        );
+    }
 
     let attachments = read(workspace_root().join("crates/dreamvm-sched/src/host_attachment.rs"));
     let drive = function_body(&attachments, "pub(crate) fn drive_with(");
@@ -545,6 +605,8 @@ fn native_host_driving_uses_only_semantic_resident_operations() {
     );
     assert!(drive.contains("drive(&host_pid, host.as_mut())"));
     assert!(!drive.contains("host.drive("));
+    assert!(attachments.contains("pub(crate) fn drive_selected_with("));
+    assert!(attachments.contains("SelectedHostServiceWork::Settle(trace)"));
 }
 
 fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
@@ -985,29 +1047,37 @@ fn production_only(source: &str) -> String {
 #[test]
 fn the_scheduler_scopes_resident_authority_only_at_its_owners() {
     let root = workspace_root();
-    for (relative, expected_with, expected_backend) in [
+    for (relative, expected_with, expected_current_heap, expected_backend) in [
         // Kernel boundaries scope their concrete callback contexts through
-        // with_callbacks. The run slice builds one callback backend beside
-        // its disjoint interpreter and IO borrows. The active interpreter
-        // binds one backend, while the parked-signal fold and borrowed
-        // owner-exit fanout each use one exact-current scope before the outer
-        // terminal policy runs.
-        ("crates/dreamvm-sched/src/process_kernel.rs", 8, 1),
+        // with_callbacks. The selected native-host path refines one of those
+        // scopes with the exact current heap. Interpreter dispatch borrows its
+        // backend through the active run scope, so no production kernel item
+        // binds a callback backend directly.
+        // The selected Rust-host mailbox drive adds one exact-current heap
+        // refinement for its purpose-bound owned-message detach.
+        ("crates/dreamvm-sched/src/process_kernel.rs", 7, 2, 0),
         // The run loop binds the ordinary backend and its exact-current heap
         // refinement through the same named callback surface.
-        ("crates/dreamvm-sched/src/run_loop/mod.rs", 0, 2),
-        ("crates/dreamvm-sched/src/run_loop/drain.rs", 0, 0),
-        ("crates/dreamvm-sched/src/run_loop/helpers.rs", 0, 0),
-        ("crates/dreamvm-sched/src/beam.rs", 0, 0),
-        ("crates/dreamvm-sched/src/break_info.rs", 0, 0),
-        ("crates/dreamvm-sched/src/crashdump.rs", 0, 0),
-        ("crates/dreamvm-sched/src/host_attachment.rs", 0, 0),
+        ("crates/dreamvm-sched/src/run_loop/mod.rs", 0, 0, 2),
+        ("crates/dreamvm-sched/src/run_loop/drain.rs", 0, 0, 0),
+        ("crates/dreamvm-sched/src/run_loop/helpers.rs", 0, 0, 0),
+        ("crates/dreamvm-sched/src/beam.rs", 0, 0, 0),
+        ("crates/dreamvm-sched/src/break_info.rs", 0, 0, 0),
+        ("crates/dreamvm-sched/src/crashdump.rs", 0, 0, 0),
+        ("crates/dreamvm-sched/src/host_attachment.rs", 0, 0, 0),
     ] {
         let production = production_only(&read(root.join(relative)));
         assert_eq!(
-            production.matches("ResidentOps::with_callbacks").count(),
+            production.matches("ResidentOps::with_callbacks(").count(),
             expected_with,
             "{relative} has an unexpected callback scope count"
+        );
+        assert_eq!(
+            production
+                .matches("ResidentOps::with_callbacks_with_current_heap(")
+                .count(),
+            expected_current_heap,
+            "{relative} has an unexpected exact-current heap callback scope count"
         );
         assert_eq!(
             production.matches("ResidentOps::bind_callbacks").count(),

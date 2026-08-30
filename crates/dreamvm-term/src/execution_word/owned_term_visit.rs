@@ -5,11 +5,14 @@ use std::sync::Arc;
 use erly_symbols::Atom;
 
 use crate::vm_identity::LocalIdentityMaterialization;
-use crate::{FunKind, MagicReferenceSaveError, Pid, Port, Ref};
+use crate::{FunKind, MagicPayload, MagicReferenceSaveError, Pid, Port, Ref};
 
 use super::fragment_lifecycle::{B5ExternalIdentityHandoff, OwnedTermStorage, SharedFragmentRoot};
 use super::persistent_map::PersistentMapPairRoot;
-use super::persistent_map_store::PersistentMapStore;
+use super::persistent_map_store::{
+    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapSnapshotImport,
+    PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
+};
 use super::structural_fragment::{FragmentBigIntSign, FragmentObjectShape, ResolvedFragmentRoot};
 use super::{DecodedFragmentStorageWord, FragmentStorageWord, OwnedTerm, PortableImmediate};
 
@@ -136,6 +139,333 @@ pub enum OwnedTermVisitFailure<VisitorError> {
     MagicReferenceSave(MagicReferenceSaveError),
 }
 
+/// One reduction-sized semantic event from an immutable owned term.
+///
+/// Unlike [`OwnedTermVisitEvent`], large scalar payloads are split into
+/// bounded chunks. Compound children and map associations are also advanced
+/// one edge at a time by [`OwnedTermVisitCursor`]. The event family remains
+/// serialization-complete while exposing no execution word, Fragment locus,
+/// manifest, RegionSet owner, or retained storage capability.
+#[doc(hidden)]
+pub enum OwnedTermBoundedVisitEvent {
+    /// Canonical signed i61 integer.
+    Small(i64),
+    /// Canonical atom identity.
+    Atom(Atom),
+    /// Empty list.
+    Nil,
+    /// Canonical finite float.
+    Float(f64),
+    /// Begin one signed-magnitude bignum.
+    BeginBigInt {
+        /// Magnitude sign.
+        sign: FragmentBigIntSign,
+        /// Exact little-endian limb count.
+        limb_count: usize,
+    },
+    /// One little-endian bignum limb.
+    BigIntLimb(u64),
+    /// Finish the current bignum.
+    EndBigInt,
+    /// Exact reference identity.
+    Reference(Ref),
+    /// Exact port identity.
+    Port(Port),
+    /// Exact process identity.
+    Pid(Pid),
+    /// Begin one canonical binary or partial bitstring.
+    BeginBinary {
+        /// Exact number of significant bits.
+        bit_len: u64,
+    },
+    /// One most-significant-bit-first scalar chunk.
+    BinaryChunk {
+        /// Chunk bits in the high bits of this word.
+        bits: u64,
+        /// Number of significant bits in `bits`.
+        width: u8,
+    },
+    /// Finish the current binary or partial bitstring.
+    EndBinary,
+    /// Begin one tuple container.
+    BeginTuple {
+        /// Exact field count.
+        arity: usize,
+    },
+    /// Begin one cons cell. Exactly two child values follow.
+    BeginCons,
+    /// Begin one map. Exactly two child values follow per association.
+    BeginMap {
+        /// Exact key/value pair count.
+        pair_count: usize,
+    },
+    /// Begin one fun environment.
+    BeginFun(OwnedTermFunHeader),
+    /// Begin one native-record value sequence.
+    BeginNativeRecord {
+        /// Defining module.
+        module: Atom,
+        /// Record name.
+        name: Atom,
+        /// Whether the record is exported.
+        is_exported: bool,
+        /// Exact definition-order field count.
+        field_count: usize,
+    },
+    /// One definition-order native-record field name.
+    NativeRecordField(Atom),
+    /// End the most recently begun compound container.
+    End,
+}
+
+/// Destination-owned consumer of one bounded semantic event.
+#[doc(hidden)]
+pub trait OwnedTermBoundedVisitor {
+    /// Consumer-specific failure.
+    type Error;
+
+    /// Consume one bounded event before the source advances.
+    fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error>;
+}
+
+/// Progress from one work-bounded owned-term projection continuation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum OwnedTermVisitCursorProgress {
+    /// More source work remains.
+    Pending {
+        /// Exact work units consumed during this continuation.
+        work_charged: usize,
+    },
+    /// The unchanged current task requires a larger host-only work stack.
+    NeedCapacity {
+        /// Exact work units consumed before capacity was requested.
+        work_charged: usize,
+        /// Required total work-stack capacity.
+        required: usize,
+    },
+    /// The balanced semantic stream is complete.
+    Ready {
+        /// Exact work units consumed during this continuation.
+        work_charged: usize,
+    },
+}
+
+/// Why a bounded owned-term projection could not continue.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum OwnedTermVisitCursorRejection<VisitorError> {
+    /// The caller supplied no work budget.
+    EmptyWorkBudget,
+    /// The destination rejected one event.
+    Visitor(VisitorError),
+    /// Host-only work storage could not grow.
+    Storage,
+    /// The retained immutable graph failed its sealed projection contract.
+    Projection,
+    /// A Rust resource has no portable BEAM representation.
+    Resource,
+    /// An internal-only term family reached an owned public value.
+    PrivateTerm,
+    /// A MagicRef could not publish its weak recovery association.
+    MagicReferenceSave(MagicReferenceSaveError),
+    /// A completed or failed cursor was resumed.
+    Terminal,
+}
+
+/// One terminal cursor rejection plus work already consumed.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct OwnedTermVisitCursorFailure<VisitorError> {
+    /// Typed rejection.
+    pub rejection: OwnedTermVisitCursorRejection<VisitorError>,
+    /// Exact work consumed before the rejection.
+    pub work_charged: usize,
+}
+
+/// Why host-only cursor capacity could not be prepared between resumptions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum OwnedTermVisitCursorCapacityRejection {
+    /// Requested capacity is below the live work-stack length.
+    CapacityShrink,
+    /// Host allocation failed.
+    Storage,
+    /// The cursor has already completed or failed.
+    Terminal,
+}
+
+/// One deferred, one-shot MagicRef recovery publication.
+///
+/// Bounded encoders retain this token until the complete destination frame is
+/// admitted. Publishing it earlier would make a later capacity or transport
+/// retry replay the recovery hook.
+#[doc(hidden)]
+pub struct DeferredMagicReferenceSave {
+    reference: Ref,
+    payload: MagicPayload,
+}
+
+/// Maximum irreversible MagicRef publications retained by one bounded encode.
+///
+/// The complete batch publishes only after destination admission. This hard
+/// cap keeps that final no-yield publication step a correctness bound.
+#[doc(hidden)]
+pub const MAX_DEFERRED_MAGIC_REFERENCE_SAVES: usize = 64;
+
+impl DeferredMagicReferenceSave {
+    /// Publish the weak recovery association exactly once.
+    pub fn publish(self) -> Result<(), MagicReferenceSaveError> {
+        self.payload.save_reference(&self.reference)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnedTermRolePathStep {
+    TupleField(usize),
+    ConsHead,
+    ConsTail,
+    MapKey(usize),
+    MapValue(usize),
+    FunEnv(usize),
+    NativeRecordField(usize),
+}
+
+/// Opaque root-relative semantic path retained during one owned-term visit.
+///
+/// The path contains semantic child ordinals only. It exposes no Fragment
+/// coordinate, execution word, root ID, or storage owner. A later consuming
+/// selection validates every step against the exact source graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct OwnedTermRolePath {
+    steps: Box<[OwnedTermRolePathStep]>,
+}
+
+/// Why a semantic role path could not be extended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum OwnedTermRolePathRejection {
+    /// Exact host-only path storage could not be allocated.
+    Storage,
+}
+
+impl OwnedTermRolePath {
+    /// Select the exact source root.
+    #[must_use]
+    pub fn root() -> Self {
+        Self {
+            steps: Box::new([]),
+        }
+    }
+
+    fn child(&self, step: OwnedTermRolePathStep) -> Result<Self, OwnedTermRolePathRejection> {
+        let required = self
+            .steps
+            .len()
+            .checked_add(1)
+            .ok_or(OwnedTermRolePathRejection::Storage)?;
+        let mut steps = Vec::new();
+        steps
+            .try_reserve_exact(required)
+            .map_err(|_| OwnedTermRolePathRejection::Storage)?;
+        if steps.capacity() != required {
+            return Err(OwnedTermRolePathRejection::Storage);
+        }
+        steps.extend(self.steps.iter().copied());
+        steps.push(step);
+        Ok(Self {
+            steps: steps.into_boxed_slice(),
+        })
+    }
+
+    /// Select one tuple field below this path.
+    pub fn tuple_field(&self, index: usize) -> Result<Self, OwnedTermRolePathRejection> {
+        self.child(OwnedTermRolePathStep::TupleField(index))
+    }
+
+    /// Select the head of one cons cell below this path.
+    pub fn cons_head(&self) -> Result<Self, OwnedTermRolePathRejection> {
+        self.child(OwnedTermRolePathStep::ConsHead)
+    }
+
+    /// Select the tail of one cons cell below this path.
+    pub fn cons_tail(&self) -> Result<Self, OwnedTermRolePathRejection> {
+        self.child(OwnedTermRolePathStep::ConsTail)
+    }
+
+    /// Select one canonical map key below this path.
+    pub fn map_key(&self, index: usize) -> Result<Self, OwnedTermRolePathRejection> {
+        self.child(OwnedTermRolePathStep::MapKey(index))
+    }
+
+    /// Select one canonical map value below this path.
+    pub fn map_value(&self, index: usize) -> Result<Self, OwnedTermRolePathRejection> {
+        self.child(OwnedTermRolePathStep::MapValue(index))
+    }
+
+    /// Select one fun environment value below this path.
+    pub fn fun_env(&self, index: usize) -> Result<Self, OwnedTermRolePathRejection> {
+        self.child(OwnedTermRolePathStep::FunEnv(index))
+    }
+
+    /// Select one native-record field value below this path.
+    pub fn native_record_field(&self, index: usize) -> Result<Self, OwnedTermRolePathRejection> {
+        self.child(OwnedTermRolePathStep::NativeRecordField(index))
+    }
+}
+
+/// Typed rejection from one exact-source semantic role selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum OwnedTermRoleSelectionRejection {
+    /// The ordered role batch was empty.
+    Empty,
+    /// Exact host-only result storage could not be allocated.
+    Storage,
+    /// A child ordinal did not match the source's semantic shape.
+    InvalidPath,
+    /// The path entered a retained persistent-map backing other than the
+    /// source Fragment.
+    CrossBacking,
+    /// The retained immutable source failed its sealed projection contract.
+    Projection,
+}
+
+/// Exact source and path batch recovered from a rejected role selection.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct OwnedTermRoleSelectionFailure {
+    /// Exact caller-supplied source.
+    pub source: OwnedTerm,
+    /// Exact caller-supplied ordered paths.
+    pub paths: Box<[OwnedTermRolePath]>,
+    /// Typed rejection.
+    pub rejection: OwnedTermRoleSelectionRejection,
+}
+
+/// Allocation-complete ordered same-backing role selection.
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "selected owned roles must be consumed or retired"]
+pub struct OwnedTermRoleSelection {
+    roles: Box<[OwnedTerm]>,
+}
+
+impl OwnedTermRoleSelection {
+    /// Exact role count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.roles.len()
+    }
+
+    /// Consume the roles in caller path order without allocation.
+    #[must_use]
+    pub fn into_roles(self) -> Vec<OwnedTerm> {
+        self.roles.into_vec()
+    }
+}
+
 enum PortableNode {
     Inline(PortableImmediate),
     Fragment {
@@ -148,6 +478,62 @@ enum PortableNode {
 enum VisitWork {
     Node(PortableNode),
     End,
+}
+
+enum BoundedVisitWork {
+    Node(PortableNode),
+    FragmentChildren {
+        owner: SharedFragmentRoot,
+        resolved: ResolvedFragmentRoot,
+        next: usize,
+        count: usize,
+    },
+    FragmentMapPairs {
+        owner: SharedFragmentRoot,
+        resolved: ResolvedFragmentRoot,
+        next: usize,
+        count: usize,
+    },
+    StoreMapPairs {
+        store: Arc<PersistentMapStore>,
+        checkpoint: PersistentMapSnapshotCheckpoint,
+    },
+    BigIntLimbs {
+        owner: SharedFragmentRoot,
+        resolved: ResolvedFragmentRoot,
+        next: usize,
+        count: usize,
+    },
+    BinaryChunks {
+        owner: SharedFragmentRoot,
+        resolved: ResolvedFragmentRoot,
+        next_bit: u64,
+        bit_len: u64,
+    },
+    NativeRecordFields {
+        owner: SharedFragmentRoot,
+        resolved: ResolvedFragmentRoot,
+        next: usize,
+        count: usize,
+    },
+    EndBigInt,
+    EndBinary,
+    End,
+}
+
+/// Opaque source-retaining cursor for one bounded semantic projection.
+///
+/// The cursor owns the sole caller-supplied [`OwnedTerm`] throughout every
+/// pending, capacity, ready, and failure outcome. Internal root clones are
+/// transient traversal edges only. [`Self::into_source`] returns the exact
+/// retained source after a terminal outcome.
+#[doc(hidden)]
+pub struct OwnedTermVisitCursor {
+    source: OwnedTerm,
+    work: Vec<BoundedVisitWork>,
+    deferred_magic: Option<Vec<DeferredMagicReferenceSave>>,
+    started: bool,
+    terminal: bool,
 }
 
 fn projection<VisitorError>(_: impl Sized) -> OwnedTermVisitFailure<VisitorError> {
@@ -217,6 +603,149 @@ fn map_pair_node<VisitorError>(
     })
 }
 
+enum SelectedOwnedTermRole {
+    Root,
+    Inline(PortableImmediate),
+    Fragment {
+        owner: SharedFragmentRoot,
+        resolved: ResolvedFragmentRoot,
+    },
+}
+
+fn role_projection_rejection<VisitorError>(
+    rejection: OwnedTermVisitFailure<VisitorError>,
+) -> OwnedTermRoleSelectionRejection {
+    match rejection {
+        OwnedTermVisitFailure::Storage => OwnedTermRoleSelectionRejection::Storage,
+        OwnedTermVisitFailure::Projection
+        | OwnedTermVisitFailure::Resource
+        | OwnedTermVisitFailure::PrivateTerm
+        | OwnedTermVisitFailure::MagicReferenceSave(_) => {
+            OwnedTermRoleSelectionRejection::Projection
+        }
+        OwnedTermVisitFailure::Visitor(_) => OwnedTermRoleSelectionRejection::Projection,
+    }
+}
+
+fn select_owned_term_role(
+    source: &OwnedTerm,
+    path: &OwnedTermRolePath,
+) -> Result<SelectedOwnedTermRole, OwnedTermRoleSelectionRejection> {
+    if path.steps.is_empty() {
+        return Ok(SelectedOwnedTermRole::Root);
+    }
+    let mut current = match &source.storage {
+        OwnedTermStorage::Inline(_) => return Err(OwnedTermRoleSelectionRejection::InvalidPath),
+        OwnedTermStorage::FragmentRoot(root) => PortableNode::Fragment {
+            owner: root.clone(),
+            resolved: root
+                .resolve()
+                .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?,
+        },
+    };
+
+    for step in path.steps.iter().copied() {
+        let PortableNode::Fragment { owner, resolved } = current else {
+            return Err(match current {
+                PortableNode::Store(_) => OwnedTermRoleSelectionRejection::CrossBacking,
+                PortableNode::Inline(_) | PortableNode::Fragment { .. } => {
+                    OwnedTermRoleSelectionRejection::InvalidPath
+                }
+            });
+        };
+        current = {
+            let (backing, projected) = owner
+                .projection()
+                .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?;
+            if projected != resolved {
+                return Err(OwnedTermRoleSelectionRejection::Projection);
+            }
+            let word = match step {
+                OwnedTermRolePathStep::TupleField(index) => {
+                    if resolved.shape() != FragmentObjectShape::Tuple {
+                        return Err(OwnedTermRoleSelectionRejection::InvalidPath);
+                    }
+                    backing
+                        .object_fields(resolved)
+                        .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?
+                        .get(index)
+                        .copied()
+                        .ok_or(OwnedTermRoleSelectionRejection::InvalidPath)?
+                }
+                OwnedTermRolePathStep::ConsHead | OwnedTermRolePathStep::ConsTail => {
+                    if resolved.shape() != FragmentObjectShape::Cons {
+                        return Err(OwnedTermRoleSelectionRejection::InvalidPath);
+                    }
+                    let fields = backing
+                        .object_fields(resolved)
+                        .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?;
+                    let [head, tail] = fields else {
+                        return Err(OwnedTermRoleSelectionRejection::Projection);
+                    };
+                    match step {
+                        OwnedTermRolePathStep::ConsHead => *head,
+                        OwnedTermRolePathStep::ConsTail => *tail,
+                        _ => unreachable!(),
+                    }
+                }
+                OwnedTermRolePathStep::MapKey(index) | OwnedTermRolePathStep::MapValue(index) => {
+                    if resolved.shape() != FragmentObjectShape::FlatMap {
+                        return Err(if resolved.shape() == FragmentObjectShape::HamtMap {
+                            OwnedTermRoleSelectionRejection::CrossBacking
+                        } else {
+                            OwnedTermRoleSelectionRejection::InvalidPath
+                        });
+                    }
+                    let map = backing
+                        .structural_map_projection(resolved)
+                        .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?;
+                    let (key, value) = map
+                        .pair(index)
+                        .ok_or(OwnedTermRoleSelectionRejection::InvalidPath)?;
+                    match step {
+                        OwnedTermRolePathStep::MapKey(_) => key,
+                        OwnedTermRolePathStep::MapValue(_) => value,
+                        _ => unreachable!(),
+                    }
+                }
+                OwnedTermRolePathStep::FunEnv(index) => {
+                    if resolved.shape() != FragmentObjectShape::Fun {
+                        return Err(OwnedTermRoleSelectionRejection::InvalidPath);
+                    }
+                    backing
+                        .fun_projection(resolved)
+                        .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?
+                        .env
+                        .get(index)
+                        .copied()
+                        .ok_or(OwnedTermRoleSelectionRejection::InvalidPath)?
+                }
+                OwnedTermRolePathStep::NativeRecordField(index) => {
+                    if resolved.shape() != FragmentObjectShape::NativeRecord {
+                        return Err(OwnedTermRoleSelectionRejection::InvalidPath);
+                    }
+                    backing
+                        .native_record_projection(resolved)
+                        .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?
+                        .values
+                        .get(index)
+                        .copied()
+                        .ok_or(OwnedTermRoleSelectionRejection::InvalidPath)?
+                }
+            };
+            node_from_word::<()>(&owner, backing, word).map_err(role_projection_rejection)?
+        };
+    }
+
+    match current {
+        PortableNode::Inline(value) => Ok(SelectedOwnedTermRole::Inline(value)),
+        PortableNode::Fragment { owner, resolved } => {
+            Ok(SelectedOwnedTermRole::Fragment { owner, resolved })
+        }
+        PortableNode::Store(_) => Err(OwnedTermRoleSelectionRejection::CrossBacking),
+    }
+}
+
 fn binary_bytes<VisitorError>(
     view: super::fragment_lifecycle::JoinedFragmentBinarySemanticView<'_>,
 ) -> Result<(Vec<u8>, u8), OwnedTermVisitFailure<VisitorError>> {
@@ -248,7 +777,961 @@ fn binary_bytes<VisitorError>(
     Ok((bytes, tail_bits))
 }
 
+impl OwnedTermVisitCursor {
+    /// Retain one owned source without projecting it or allocating work
+    /// storage.
+    #[must_use]
+    pub fn new(source: OwnedTerm) -> Self {
+        Self {
+            source,
+            work: Vec::new(),
+            deferred_magic: None,
+            started: false,
+            terminal: false,
+        }
+    }
+
+    /// Retain MagicRef recovery publications until the caller commits them.
+    #[must_use]
+    pub fn new_with_deferred_magic(source: OwnedTerm) -> Self {
+        Self {
+            source,
+            work: Vec::new(),
+            deferred_magic: Some(Vec::new()),
+            started: false,
+            terminal: false,
+        }
+    }
+
+    /// Grow the host-only work stack between source-read continuations.
+    ///
+    /// This method never projects or borrows the retained term graph.
+    pub fn reserve_work_capacity(
+        &mut self,
+        required: usize,
+    ) -> Result<(), OwnedTermVisitCursorCapacityRejection> {
+        if self.terminal {
+            return Err(OwnedTermVisitCursorCapacityRejection::Terminal);
+        }
+        if required < self.work.len() {
+            return Err(OwnedTermVisitCursorCapacityRejection::CapacityShrink);
+        }
+        if self.work.capacity() >= required {
+            return Ok(());
+        }
+        self.work
+            .try_reserve_exact(required - self.work.len())
+            .map_err(|_| OwnedTermVisitCursorCapacityRejection::Storage)
+    }
+
+    /// Recover the exact retained source after completion or rejection.
+    #[must_use]
+    pub fn into_source(self) -> OwnedTerm {
+        self.source
+    }
+
+    /// Recover the exact source and every unpublished MagicRef save token.
+    ///
+    /// The returned tokens have not called their hooks. The caller publishes
+    /// them only after all other fallible frame preparation and admission.
+    #[must_use]
+    pub fn into_source_and_deferred_magic(self) -> (OwnedTerm, Vec<DeferredMagicReferenceSave>) {
+        (self.source, self.deferred_magic.unwrap_or_default())
+    }
+
+    /// Advance one serialization-complete projection under a positive work
+    /// budget.
+    ///
+    /// Every emitted scalar chunk, compound edge, persistent-map cursor step,
+    /// and internal representation redirect charges one work unit. A capacity
+    /// outcome leaves the current task unchanged. A failure is terminal but
+    /// preserves the exact source for [`Self::into_source`].
+    pub fn resume<V: OwnedTermBoundedVisitor>(
+        &mut self,
+        visitor: &mut V,
+        work_budget: usize,
+    ) -> Result<OwnedTermVisitCursorProgress, OwnedTermVisitCursorFailure<V::Error>> {
+        macro_rules! fail {
+            ($rejection:expr, $charged:expr) => {{
+                self.terminal = true;
+                return Err(OwnedTermVisitCursorFailure {
+                    rejection: $rejection,
+                    work_charged: $charged,
+                });
+            }};
+        }
+        macro_rules! emit {
+            ($event:expr, $charged:ident) => {{
+                if let Err(error) = visitor.visit($event) {
+                    fail!(OwnedTermVisitCursorRejection::Visitor(error), $charged);
+                }
+                $charged += 1;
+            }};
+        }
+        macro_rules! require_slots {
+            ($required:expr, $restore:expr, $charged:expr) => {{
+                let required = $required;
+                if self.work.capacity() < required {
+                    self.work.push($restore);
+                    return Ok(OwnedTermVisitCursorProgress::NeedCapacity {
+                        work_charged: $charged,
+                        required,
+                    });
+                }
+            }};
+        }
+
+        if self.terminal {
+            return Err(OwnedTermVisitCursorFailure {
+                rejection: OwnedTermVisitCursorRejection::Terminal,
+                work_charged: 0,
+            });
+        }
+        if work_budget == 0 {
+            fail!(OwnedTermVisitCursorRejection::EmptyWorkBudget, 0);
+        }
+        if !self.started {
+            if self.work.capacity() < 1 {
+                return Ok(OwnedTermVisitCursorProgress::NeedCapacity {
+                    work_charged: 0,
+                    required: 1,
+                });
+            }
+            let first = match &self.source.storage {
+                OwnedTermStorage::Inline(value) => PortableNode::Inline(value.clone()),
+                OwnedTermStorage::FragmentRoot(root) => {
+                    let owner = root.clone();
+                    let resolved = match owner.resolve() {
+                        Ok(resolved) => resolved,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, 0),
+                    };
+                    PortableNode::Fragment { owner, resolved }
+                }
+            };
+            self.work.push(BoundedVisitWork::Node(first));
+            self.started = true;
+        }
+
+        let mut work_charged = 0;
+        while work_charged < work_budget {
+            let Some(task) = self.work.pop() else {
+                self.terminal = true;
+                return Ok(OwnedTermVisitCursorProgress::Ready { work_charged });
+            };
+            match task {
+                BoundedVisitWork::End => {
+                    emit!(OwnedTermBoundedVisitEvent::End, work_charged);
+                }
+                BoundedVisitWork::EndBigInt => {
+                    emit!(OwnedTermBoundedVisitEvent::EndBigInt, work_charged);
+                }
+                BoundedVisitWork::EndBinary => {
+                    emit!(OwnedTermBoundedVisitEvent::EndBinary, work_charged);
+                }
+                BoundedVisitWork::Node(PortableNode::Inline(value)) => {
+                    let event = if let Some(small) = value.as_small() {
+                        OwnedTermBoundedVisitEvent::Small(small)
+                    } else if let Some(atom) = value.as_atom() {
+                        OwnedTermBoundedVisitEvent::Atom(atom.clone())
+                    } else {
+                        debug_assert!(value.is_nil());
+                        OwnedTermBoundedVisitEvent::Nil
+                    };
+                    emit!(event, work_charged);
+                }
+                BoundedVisitWork::Node(PortableNode::Store(store)) => {
+                    let pair_count = store.len();
+                    let additional = 1 + usize::from(pair_count != 0);
+                    require_slots!(
+                        self.work.len() + additional,
+                        BoundedVisitWork::Node(PortableNode::Store(store.clone())),
+                        work_charged
+                    );
+                    self.work.push(BoundedVisitWork::End);
+                    if pair_count != 0 {
+                        self.work.push(BoundedVisitWork::StoreMapPairs {
+                            store,
+                            checkpoint: PersistentMapSnapshotCheckpoint::Initial,
+                        });
+                    }
+                    emit!(
+                        OwnedTermBoundedVisitEvent::BeginMap { pair_count },
+                        work_charged
+                    );
+                }
+                BoundedVisitWork::Node(PortableNode::Fragment { owner, resolved }) => {
+                    let (backing, _) = match owner.projection() {
+                        Ok(projection) => projection,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    match resolved.shape() {
+                        FragmentObjectShape::Tuple => {
+                            let count = match backing.object_fields(resolved) {
+                                Ok(fields) => fields.len(),
+                                Err(_) => {
+                                    fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
+                                }
+                            };
+                            let additional = 1 + usize::from(count != 0);
+                            require_slots!(
+                                self.work.len() + additional,
+                                BoundedVisitWork::Node(PortableNode::Fragment {
+                                    owner: owner.clone(),
+                                    resolved,
+                                }),
+                                work_charged
+                            );
+                            self.work.push(BoundedVisitWork::End);
+                            if count != 0 {
+                                self.work.push(BoundedVisitWork::FragmentChildren {
+                                    owner: owner.clone(),
+                                    resolved,
+                                    next: 0,
+                                    count,
+                                });
+                            }
+                            emit!(
+                                OwnedTermBoundedVisitEvent::BeginTuple { arity: count },
+                                work_charged
+                            );
+                        }
+                        FragmentObjectShape::Cons => {
+                            let valid = matches!(backing.object_fields(resolved), Ok([_, _]));
+                            if !valid {
+                                fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                            }
+                            require_slots!(
+                                self.work.len() + 2,
+                                BoundedVisitWork::Node(PortableNode::Fragment {
+                                    owner: owner.clone(),
+                                    resolved,
+                                }),
+                                work_charged
+                            );
+                            self.work.push(BoundedVisitWork::End);
+                            self.work.push(BoundedVisitWork::FragmentChildren {
+                                owner,
+                                resolved,
+                                next: 0,
+                                count: 2,
+                            });
+                            emit!(OwnedTermBoundedVisitEvent::BeginCons, work_charged);
+                        }
+                        FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+                            match backing.numeric_projection(resolved) {
+                                Ok(super::structural_fragment::FragmentNumericProjection::FloatBits(
+                                    bits,
+                                )) => emit!(
+                                    OwnedTermBoundedVisitEvent::Float(f64::from_bits(bits)),
+                                    work_charged
+                                ),
+                                Ok(super::structural_fragment::FragmentNumericProjection::BigInt {
+                                    sign,
+                                    limbs,
+                                }) => {
+                                    let count = limbs.len();
+                                    let additional = 1 + usize::from(count != 0);
+                                    require_slots!(
+                                        self.work.len() + additional,
+                                        BoundedVisitWork::Node(PortableNode::Fragment {
+                                            owner: owner.clone(),
+                                            resolved,
+                                        }),
+                                        work_charged
+                                    );
+                                    self.work.push(BoundedVisitWork::EndBigInt);
+                                    if count != 0 {
+                                        self.work.push(BoundedVisitWork::BigIntLimbs {
+                                            owner,
+                                            resolved,
+                                            next: 0,
+                                            count,
+                                        });
+                                    }
+                                    emit!(
+                                        OwnedTermBoundedVisitEvent::BeginBigInt {
+                                            sign,
+                                            limb_count: count,
+                                        },
+                                        work_charged
+                                    );
+                                }
+                                Err(_) => fail!(
+                                    OwnedTermVisitCursorRejection::Projection,
+                                    work_charged
+                                ),
+                            }
+                        }
+                        shape @ (FragmentObjectShape::Ref
+                        | FragmentObjectShape::Port
+                        | FragmentObjectShape::Pid) => {
+                            let identity = if let Some(external) = match owner
+                                .clone_external_identity_for_portable(resolved)
+                            {
+                                Ok(value) => value,
+                                Err(_) => {
+                                    fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
+                                }
+                            } {
+                                match external {
+                                    B5ExternalIdentityHandoff::Ref(value) => {
+                                        OwnedTermBoundedVisitEvent::Reference(value)
+                                    }
+                                    B5ExternalIdentityHandoff::Port(value) => {
+                                        OwnedTermBoundedVisitEvent::Port(value)
+                                    }
+                                    B5ExternalIdentityHandoff::Pid(value) => {
+                                        OwnedTermBoundedVisitEvent::Pid(value)
+                                    }
+                                }
+                            } else {
+                                match match backing.identity_projection(resolved) {
+                                    Ok(value) => value,
+                                    Err(_) => fail!(
+                                        OwnedTermVisitCursorRejection::Projection,
+                                        work_charged
+                                    ),
+                                }
+                                .materialize(owner.vm())
+                                {
+                                    LocalIdentityMaterialization::Ref(value) => {
+                                        OwnedTermBoundedVisitEvent::Reference(value)
+                                    }
+                                    LocalIdentityMaterialization::Port(value) => {
+                                        OwnedTermBoundedVisitEvent::Port(value)
+                                    }
+                                    LocalIdentityMaterialization::Pid(value) => {
+                                        OwnedTermBoundedVisitEvent::Pid(value)
+                                    }
+                                }
+                            };
+                            let correct = matches!(
+                                (&identity, shape),
+                                (
+                                    OwnedTermBoundedVisitEvent::Reference(_),
+                                    FragmentObjectShape::Ref
+                                ) | (
+                                    OwnedTermBoundedVisitEvent::Port(_),
+                                    FragmentObjectShape::Port
+                                ) | (OwnedTermBoundedVisitEvent::Pid(_), FragmentObjectShape::Pid)
+                            );
+                            if !correct {
+                                fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                            }
+                            emit!(identity, work_charged);
+                        }
+                        FragmentObjectShape::MagicRef => {
+                            let magic = match owner.joined_magic_projection(resolved) {
+                                Ok(value) => value,
+                                Err(_) => {
+                                    fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
+                                }
+                            };
+                            if let Some(deferred) = self.deferred_magic.as_mut() {
+                                if deferred.len() == MAX_DEFERRED_MAGIC_REFERENCE_SAVES {
+                                    fail!(OwnedTermVisitCursorRejection::Storage, work_charged);
+                                }
+                                if deferred.try_reserve(1).is_err() {
+                                    fail!(OwnedTermVisitCursorRejection::Storage, work_charged);
+                                }
+                                deferred.push(DeferredMagicReferenceSave {
+                                    reference: magic.identity.clone(),
+                                    payload: magic.payload.clone(),
+                                });
+                            } else if let Err(error) = magic.payload.save_reference(magic.identity)
+                            {
+                                fail!(
+                                    OwnedTermVisitCursorRejection::MagicReferenceSave(error),
+                                    work_charged
+                                );
+                            }
+                            emit!(
+                                OwnedTermBoundedVisitEvent::Reference(magic.identity.clone()),
+                                work_charged
+                            );
+                        }
+                        FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+                            let view = match owner.joined_binary_semantic_view(resolved) {
+                                Ok(view) => view,
+                                Err(_) => {
+                                    fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
+                                }
+                            };
+                            let bit_len = view.bit_len();
+                            let additional = 1 + usize::from(bit_len != 0);
+                            require_slots!(
+                                self.work.len() + additional,
+                                BoundedVisitWork::Node(PortableNode::Fragment {
+                                    owner: owner.clone(),
+                                    resolved,
+                                }),
+                                work_charged
+                            );
+                            self.work.push(BoundedVisitWork::EndBinary);
+                            if bit_len != 0 {
+                                self.work.push(BoundedVisitWork::BinaryChunks {
+                                    owner,
+                                    resolved,
+                                    next_bit: 0,
+                                    bit_len,
+                                });
+                            }
+                            emit!(
+                                OwnedTermBoundedVisitEvent::BeginBinary { bit_len },
+                                work_charged
+                            );
+                        }
+                        FragmentObjectShape::Fun => {
+                            let fun = match backing.fun_projection(resolved) {
+                                Ok(fun) => fun,
+                                Err(_) => {
+                                    fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
+                                }
+                            };
+                            let creator = match fun
+                                .creator
+                                .map(|payload| match payload.materialize(owner.vm()) {
+                                    LocalIdentityMaterialization::Pid(pid) => Ok(pid),
+                                    LocalIdentityMaterialization::Ref(_)
+                                    | LocalIdentityMaterialization::Port(_) => Err(()),
+                                })
+                                .transpose()
+                            {
+                                Ok(creator) => creator,
+                                Err(()) => {
+                                    fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
+                                }
+                            };
+                            let count = fun.env.len();
+                            let additional = 1 + usize::from(count != 0);
+                            require_slots!(
+                                self.work.len() + additional,
+                                BoundedVisitWork::Node(PortableNode::Fragment {
+                                    owner: owner.clone(),
+                                    resolved,
+                                }),
+                                work_charged
+                            );
+                            self.work.push(BoundedVisitWork::End);
+                            if count != 0 {
+                                self.work.push(BoundedVisitWork::FragmentChildren {
+                                    owner: owner.clone(),
+                                    resolved,
+                                    next: 0,
+                                    count,
+                                });
+                            }
+                            emit!(
+                                OwnedTermBoundedVisitEvent::BeginFun(OwnedTermFunHeader {
+                                    kind: fun.kind,
+                                    module: fun.module.atom().clone(),
+                                    function: fun.function.atom().clone(),
+                                    arity: fun.arity,
+                                    fun_label: fun.fun_label,
+                                    index: fun.index,
+                                    old_index: fun.old_index,
+                                    old_uniq: fun.old_uniq,
+                                    new_uniq: fun.new_uniq,
+                                    creator,
+                                    env_len: count,
+                                }),
+                                work_charged
+                            );
+                        }
+                        FragmentObjectShape::NativeRecord => {
+                            let record = match backing.native_record_projection(resolved) {
+                                Ok(record) => record,
+                                Err(_) => {
+                                    fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
+                                }
+                            };
+                            let count = record.field_count();
+                            let additional = 1 + usize::from(count != 0) * 2;
+                            require_slots!(
+                                self.work.len() + additional,
+                                BoundedVisitWork::Node(PortableNode::Fragment {
+                                    owner: owner.clone(),
+                                    resolved,
+                                }),
+                                work_charged
+                            );
+                            self.work.push(BoundedVisitWork::End);
+                            if count != 0 {
+                                self.work.push(BoundedVisitWork::FragmentChildren {
+                                    owner: owner.clone(),
+                                    resolved,
+                                    next: 0,
+                                    count,
+                                });
+                                self.work.push(BoundedVisitWork::NativeRecordFields {
+                                    owner: owner.clone(),
+                                    resolved,
+                                    next: 0,
+                                    count,
+                                });
+                            }
+                            emit!(
+                                OwnedTermBoundedVisitEvent::BeginNativeRecord {
+                                    module: record.module.atom().clone(),
+                                    name: record.name.atom().clone(),
+                                    is_exported: record.is_exported,
+                                    field_count: count,
+                                },
+                                work_charged
+                            );
+                        }
+                        FragmentObjectShape::FlatMap => {
+                            let count = match backing.structural_map_projection(resolved) {
+                                Ok(map) => map.pair_count(),
+                                Err(_) => {
+                                    fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
+                                }
+                            };
+                            let additional = 1 + usize::from(count != 0);
+                            require_slots!(
+                                self.work.len() + additional,
+                                BoundedVisitWork::Node(PortableNode::Fragment {
+                                    owner: owner.clone(),
+                                    resolved,
+                                }),
+                                work_charged
+                            );
+                            self.work.push(BoundedVisitWork::End);
+                            if count != 0 {
+                                self.work.push(BoundedVisitWork::FragmentMapPairs {
+                                    owner,
+                                    resolved,
+                                    next: 0,
+                                    count,
+                                });
+                            }
+                            emit!(
+                                OwnedTermBoundedVisitEvent::BeginMap { pair_count: count },
+                                work_charged
+                            );
+                        }
+                        FragmentObjectShape::HamtMap => {
+                            let store = match owner.clone_persistent_map_for_portable(resolved) {
+                                Ok(store) => store,
+                                Err(_) => {
+                                    fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
+                                }
+                            };
+                            if let Some(store) = store {
+                                require_slots!(
+                                    self.work.len() + 1,
+                                    BoundedVisitWork::Node(PortableNode::Fragment {
+                                        owner: owner.clone(),
+                                        resolved,
+                                    }),
+                                    work_charged
+                                );
+                                self.work
+                                    .push(BoundedVisitWork::Node(PortableNode::Store(store)));
+                                work_charged += 1;
+                            } else {
+                                let count = match backing.structural_map_projection(resolved) {
+                                    Ok(map) => map.pair_count(),
+                                    Err(_) => fail!(
+                                        OwnedTermVisitCursorRejection::Projection,
+                                        work_charged
+                                    ),
+                                };
+                                let additional = 1 + usize::from(count != 0);
+                                require_slots!(
+                                    self.work.len() + additional,
+                                    BoundedVisitWork::Node(PortableNode::Fragment {
+                                        owner: owner.clone(),
+                                        resolved,
+                                    }),
+                                    work_charged
+                                );
+                                self.work.push(BoundedVisitWork::End);
+                                if count != 0 {
+                                    self.work.push(BoundedVisitWork::FragmentMapPairs {
+                                        owner,
+                                        resolved,
+                                        next: 0,
+                                        count,
+                                    });
+                                }
+                                emit!(
+                                    OwnedTermBoundedVisitEvent::BeginMap { pair_count: count },
+                                    work_charged
+                                );
+                            }
+                        }
+                        FragmentObjectShape::Resource => {
+                            fail!(OwnedTermVisitCursorRejection::Resource, work_charged);
+                        }
+                    }
+                }
+                BoundedVisitWork::FragmentChildren {
+                    owner,
+                    resolved,
+                    next,
+                    count,
+                } => {
+                    if next >= count {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    }
+                    let has_more = next + 1 < count;
+                    let additional = 1 + usize::from(has_more);
+                    require_slots!(
+                        self.work.len() + additional,
+                        BoundedVisitWork::FragmentChildren {
+                            owner: owner.clone(),
+                            resolved,
+                            next,
+                            count,
+                        },
+                        work_charged
+                    );
+                    let (backing, _) = match owner.projection() {
+                        Ok(value) => value,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    let word = match resolved.shape() {
+                        FragmentObjectShape::Tuple | FragmentObjectShape::Cons => backing
+                            .object_fields(resolved)
+                            .ok()
+                            .and_then(|fields| fields.get(next).copied()),
+                        FragmentObjectShape::Fun => backing
+                            .fun_projection(resolved)
+                            .ok()
+                            .and_then(|fun| fun.env.get(next).copied()),
+                        FragmentObjectShape::NativeRecord => backing
+                            .native_record_projection(resolved)
+                            .ok()
+                            .and_then(|record| record.values.get(next).copied()),
+                        _ => None,
+                    };
+                    let Some(word) = word else {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    };
+                    let node = match node_from_word::<()>(&owner, backing, word) {
+                        Ok(node) => node,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    if has_more {
+                        self.work.push(BoundedVisitWork::FragmentChildren {
+                            owner,
+                            resolved,
+                            next: next + 1,
+                            count,
+                        });
+                    }
+                    self.work.push(BoundedVisitWork::Node(node));
+                    work_charged += 1;
+                }
+                BoundedVisitWork::FragmentMapPairs {
+                    owner,
+                    resolved,
+                    next,
+                    count,
+                } => {
+                    if next >= count {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    }
+                    let has_more = next + 1 < count;
+                    let additional = 2 + usize::from(has_more);
+                    require_slots!(
+                        self.work.len() + additional,
+                        BoundedVisitWork::FragmentMapPairs {
+                            owner: owner.clone(),
+                            resolved,
+                            next,
+                            count,
+                        },
+                        work_charged
+                    );
+                    let (backing, _) = match owner.projection() {
+                        Ok(value) => value,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    let Some((key, value)) = backing
+                        .structural_map_projection(resolved)
+                        .ok()
+                        .and_then(|map| map.pair(next))
+                    else {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    };
+                    let key = match node_from_word::<()>(&owner, backing, key) {
+                        Ok(node) => node,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    let value = match node_from_word::<()>(&owner, backing, value) {
+                        Ok(node) => node,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    if has_more {
+                        self.work.push(BoundedVisitWork::FragmentMapPairs {
+                            owner,
+                            resolved,
+                            next: next + 1,
+                            count,
+                        });
+                    }
+                    self.work.push(BoundedVisitWork::Node(value));
+                    self.work.push(BoundedVisitWork::Node(key));
+                    work_charged += 1;
+                }
+                BoundedVisitWork::StoreMapPairs { store, checkpoint } => {
+                    require_slots!(
+                        self.work.len() + 3,
+                        BoundedVisitWork::StoreMapPairs {
+                            store: store.clone(),
+                            checkpoint,
+                        },
+                        work_charged
+                    );
+                    let selection = match store.prepare_representation_snapshot_import(
+                        checkpoint,
+                        PersistentMapSnapshotDirection::Forward,
+                        PersistentMapSnapshotRole::Association,
+                    ) {
+                        Ok(selection) => selection,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    let PersistentMapSnapshotSelection::Selected {
+                        import,
+                        next_checkpoint,
+                        has_more,
+                    } = selection
+                    else {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    };
+                    let PersistentMapSnapshotImport::Association { key, value } = import else {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    };
+                    let key = match map_pair_node::<()>(key) {
+                        Ok(node) => node,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    let value = match map_pair_node::<()>(value) {
+                        Ok(node) => node,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    if has_more {
+                        self.work.push(BoundedVisitWork::StoreMapPairs {
+                            store,
+                            checkpoint: next_checkpoint,
+                        });
+                    }
+                    self.work.push(BoundedVisitWork::Node(value));
+                    self.work.push(BoundedVisitWork::Node(key));
+                    work_charged += 1;
+                }
+                BoundedVisitWork::BigIntLimbs {
+                    owner,
+                    resolved,
+                    next,
+                    count,
+                } => {
+                    if next >= count {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    }
+                    let (backing, _) = match owner.projection() {
+                        Ok(value) => value,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    let limb = match backing.numeric_projection(resolved) {
+                        Ok(super::structural_fragment::FragmentNumericProjection::BigInt {
+                            limbs,
+                            ..
+                        }) => limbs.get(next),
+                        _ => None,
+                    };
+                    let Some(limb) = limb else {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    };
+                    if next + 1 < count {
+                        self.work.push(BoundedVisitWork::BigIntLimbs {
+                            owner,
+                            resolved,
+                            next: next + 1,
+                            count,
+                        });
+                    }
+                    emit!(OwnedTermBoundedVisitEvent::BigIntLimb(limb), work_charged);
+                }
+                BoundedVisitWork::BinaryChunks {
+                    owner,
+                    resolved,
+                    next_bit,
+                    bit_len,
+                } => {
+                    if next_bit >= bit_len {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    }
+                    let view = match owner.joined_binary_semantic_view(resolved) {
+                        Ok(view) => view,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    if view.bit_len() != bit_len {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    }
+                    let Some((bits, width)) = view.chunk_bits(next_bit) else {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    };
+                    let next = match next_bit.checked_add(u64::from(width)) {
+                        Some(next) if next <= bit_len => next,
+                        _ => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    if next < bit_len {
+                        self.work.push(BoundedVisitWork::BinaryChunks {
+                            owner,
+                            resolved,
+                            next_bit: next,
+                            bit_len,
+                        });
+                    }
+                    emit!(
+                        OwnedTermBoundedVisitEvent::BinaryChunk { bits, width },
+                        work_charged
+                    );
+                }
+                BoundedVisitWork::NativeRecordFields {
+                    owner,
+                    resolved,
+                    next,
+                    count,
+                } => {
+                    if next >= count {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    }
+                    let (backing, _) = match owner.projection() {
+                        Ok(value) => value,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    let field = backing
+                        .native_record_projection(resolved)
+                        .ok()
+                        .and_then(|record| record.field_name(next))
+                        .map(|atom| atom.atom().clone());
+                    let Some(field) = field else {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    };
+                    if next + 1 < count {
+                        self.work.push(BoundedVisitWork::NativeRecordFields {
+                            owner,
+                            resolved,
+                            next: next + 1,
+                            count,
+                        });
+                    }
+                    emit!(
+                        OwnedTermBoundedVisitEvent::NativeRecordField(field),
+                        work_charged
+                    );
+                }
+            }
+            if self.work.is_empty() {
+                self.terminal = true;
+                return Ok(OwnedTermVisitCursorProgress::Ready { work_charged });
+            }
+        }
+        Ok(OwnedTermVisitCursorProgress::Pending { work_charged })
+    }
+}
+
 impl OwnedTerm {
+    /// Select one allocation-complete ordered role batch from this exact
+    /// immutable source.
+    ///
+    /// Every path is resolved only along its selected semantic edges. A
+    /// compound child retains the same Fragment backing, while an inline child
+    /// becomes a portable immediate. The exact source itself appears in the
+    /// result only for a root path. Persistent-map edges that would enter a
+    /// different backing reject before publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source and caller path batch on empty input, storage
+    /// failure, malformed projection, an invalid child ordinal, or a
+    /// cross-backing path.
+    pub fn select_same_backing_roles(
+        self,
+        paths: Box<[OwnedTermRolePath]>,
+    ) -> Result<OwnedTermRoleSelection, OwnedTermRoleSelectionFailure> {
+        fn reject(
+            source: OwnedTerm,
+            paths: Box<[OwnedTermRolePath]>,
+            rejection: OwnedTermRoleSelectionRejection,
+        ) -> OwnedTermRoleSelectionFailure {
+            OwnedTermRoleSelectionFailure {
+                source,
+                paths,
+                rejection,
+            }
+        }
+
+        if paths.is_empty() {
+            return Err(reject(self, paths, OwnedTermRoleSelectionRejection::Empty));
+        }
+        let role_count = paths.len();
+        let mut selected = Vec::new();
+        if selected.try_reserve_exact(role_count).is_err() || selected.capacity() != role_count {
+            return Err(reject(
+                self,
+                paths,
+                OwnedTermRoleSelectionRejection::Storage,
+            ));
+        }
+        for path in paths.iter() {
+            match select_owned_term_role(&self, path) {
+                Ok(role) => selected.push(role),
+                Err(rejection) => return Err(reject(self, paths, rejection)),
+            }
+        }
+
+        let mut roles = Vec::new();
+        if roles.try_reserve_exact(role_count).is_err() || roles.capacity() != role_count {
+            return Err(reject(
+                self,
+                paths,
+                OwnedTermRoleSelectionRejection::Storage,
+            ));
+        }
+        let root_count = selected
+            .iter()
+            .filter(|role| matches!(role, SelectedOwnedTermRole::Root))
+            .count();
+        let root_template = (root_count > 1).then(|| self.clone());
+        let mut source = Some(self);
+        let mut roots_remaining = root_count;
+        for role in selected {
+            let owned = match role {
+                SelectedOwnedTermRole::Root => {
+                    roots_remaining -= 1;
+                    if roots_remaining == 0 {
+                        source.take().expect("the exact source is moved once")
+                    } else {
+                        root_template
+                            .as_ref()
+                            .expect("multiple root roles retain one template")
+                            .clone()
+                    }
+                }
+                SelectedOwnedTermRole::Inline(value) => OwnedTerm {
+                    storage: OwnedTermStorage::Inline(value),
+                },
+                SelectedOwnedTermRole::Fragment { owner, resolved } => OwnedTerm {
+                    storage: OwnedTermStorage::FragmentRoot(
+                        owner
+                            .select_internal_root(resolved)
+                            .expect("a selected role was resolved from this exact backing"),
+                    ),
+                },
+            };
+            roles.push(owned);
+        }
+        drop(source);
+        Ok(OwnedTermRoleSelection {
+            roles: roles.into_boxed_slice(),
+        })
+    }
+
     /// Consume this immutable owner through one serialization-complete visitor.
     ///
     /// The visitor receives only semantic values and balanced container events.
@@ -606,5 +2089,82 @@ mod tests {
 
         let failure = OwnedTerm::portable_nil().visit_consuming(&mut Reject);
         assert!(matches!(failure, Err(OwnedTermVisitFailure::Visitor(19))));
+    }
+
+    #[derive(Default)]
+    struct BoundedImmediateVisitor {
+        values: Vec<i64>,
+    }
+
+    impl OwnedTermBoundedVisitor for BoundedImmediateVisitor {
+        type Error = &'static str;
+
+        fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
+            match event {
+                OwnedTermBoundedVisitEvent::Small(value) => self.values.push(value),
+                _ => return Err("unexpected bounded event"),
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bounded_cursor_requests_source_free_capacity_and_returns_exact_source() {
+        let source = OwnedTerm::portable_small(41).unwrap();
+        let mut cursor = OwnedTermVisitCursor::new(source);
+        let mut visitor = BoundedImmediateVisitor::default();
+
+        assert_eq!(
+            cursor.resume(&mut visitor, 1).unwrap(),
+            OwnedTermVisitCursorProgress::NeedCapacity {
+                work_charged: 0,
+                required: 1,
+            }
+        );
+        cursor.reserve_work_capacity(1).unwrap();
+        assert_eq!(
+            cursor.resume(&mut visitor, 1).unwrap(),
+            OwnedTermVisitCursorProgress::Ready { work_charged: 1 }
+        );
+        assert_eq!(visitor.values, vec![41]);
+
+        let recovered = cursor.into_source();
+        let mut recovered_visitor = ImmediateVisitor::default();
+        recovered
+            .visit_consuming(&mut recovered_visitor)
+            .unwrap_or_else(|_| panic!("the retained cursor source must remain visitable"));
+        assert_eq!(recovered_visitor.small, Some(41));
+    }
+
+    #[test]
+    fn bounded_cursor_preserves_source_after_destination_rejection() {
+        struct Reject;
+
+        impl OwnedTermBoundedVisitor for Reject {
+            type Error = u8;
+
+            fn visit(&mut self, _: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
+                Err(23)
+            }
+        }
+
+        let source = OwnedTerm::portable_atom(Atom::known("normal"));
+        let mut cursor = OwnedTermVisitCursor::new(source);
+        cursor.reserve_work_capacity(1).unwrap();
+        let failure = cursor.resume(&mut Reject, 1).unwrap_err();
+        assert!(matches!(
+            failure,
+            OwnedTermVisitCursorFailure {
+                rejection: OwnedTermVisitCursorRejection::Visitor(23),
+                work_charged: 0,
+            }
+        ));
+
+        let recovered = cursor.into_source();
+        let mut recovered_visitor = ImmediateVisitor::default();
+        recovered
+            .visit_consuming(&mut recovered_visitor)
+            .unwrap_or_else(|_| panic!("a rejected cursor must retain its exact source"));
+        assert_eq!(recovered_visitor.atom, Some(Atom::known("normal")));
     }
 }

@@ -193,6 +193,11 @@ The verification layers answer different questions:
   inventory and invoke the root-only admissions with a term facade that
   rejects every projection. This proves those entries reach
   `YieldingBifStart` without opening a resident term read.
+- Selected direct tests disable the test harness's VM-driving default features,
+  so the oracle parser and selected source guards run without unifying the
+  `unsafe-arena` and `term-heap-kernel-migration` authorities. Legacy direct
+  `Term` continuation and differential tests remain enabled in the full
+  default crate suite.
 - `cargo xtask gen-lists-oracle` regenerates the pure-BIF oracle after an OTP
   bump. Higher-order rows in that file are executed by the test-harness replay
   because adding the interpreter as this crate's dev dependency would create a

@@ -167,6 +167,9 @@ mod signals;
 mod table;
 
 pub use alias_registry::{AliasRegistry, AliasTarget, CompletionSender, SharedAliasRegistry};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use alias_registry::{SelectedChannelAliasReservation, reserve_selected_channel_alias};
 pub use dist_spawn_cleanup_limit::{
     DistributedSpawnCleanupLimit, DistributedSpawnCleanupLimitError,
 };
@@ -202,11 +205,19 @@ pub use inbox::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use inbox::{
-    OwnedSeqTraceToken, PreparedResidentInboxPublication, PreparedResidentSignalPublication,
-    PreparedSchedulerResidentInboxPostcommitPublication, PrevalidatedResidentInboxPublication,
-    PrevalidatedResidentSignalPublication, ResidentExitTraceRecipe, ResidentExitTraceRecipeFailure,
+    OwnedSeqTraceToken, PreparedResidentInboxPublication, PreparedResidentPortExitReason,
+    PreparedResidentSignalPublication, PreparedSchedulerResidentInboxPostcommitPublication,
+    PrevalidatedResidentCallTracePublication, PrevalidatedResidentInboxPublication,
+    PrevalidatedResidentSendTracePublication, PrevalidatedResidentSeqTraceReceivePublication,
+    PrevalidatedResidentSeqTraceSendPublication, PrevalidatedResidentSignalPublication,
+    ResidentCallTraceRecipe, ResidentCallTraceRecipeFailure, ResidentExceptionFromTraceRecipe,
+    ResidentExitTraceRecipe, ResidentExitTraceRecipeFailure,
     ResidentInboxPublicationCreditRejection, ResidentInboxPublicationInstallFailure,
     ResidentInboxPublicationPreparationError, ResidentInboxPublicationReservationRejection,
+    ResidentOwnedSendPayload, ResidentReceiveCandidate, ResidentReceiveCandidateRejection,
+    ResidentSendTraceOperation, ResidentSendTraceRecipe, ResidentSendTraceRecipeFailure,
+    ResidentSendTraceTarget, ResidentSeqTraceReceiveRecipe, ResidentSeqTraceReceiveRecipeFailure,
+    ResidentSeqTraceSendRecipe, ResidentSeqTraceSendRecipeFailure,
     ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
     ResidentSignalRecipeRejection, ResidentStagedMessage, ResidentStagedSignal,
     ResidentSystemTaskReplyRecipe, ResidentSystemTaskReplyRecipeFailure,
@@ -250,6 +261,9 @@ pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use process::PendingInternalSystemCodeCheck;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use process::PreparedPortMonitorOrigin;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub use process::PreparedSpawnParent;
@@ -345,6 +359,16 @@ pub use resident_ops::{
     VisitProcessByKeyMut as ResidentVisitProcessByKeyMut,
     VisitProcessMut as ResidentVisitProcessMut,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use resident_ops::{
+    PreparedResidentReceiveRemoval, ResidentOwnedSendSourcePreparationFailure,
+    ResidentReceiveRemovalPreparationFailure, ResidentSendSourcePreparationFailure,
+    ResidentSendSources,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use resident_ops::{ResidentNativeMailboxTakeFailure, ResidentNativeMailboxTermScope};
 #[doc(hidden)]
 pub use resident_owner::ResidentOwner;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -402,12 +426,16 @@ pub use table::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use table::{
-    PreparedResidentDeliveryRoute, PreparedResidentExitTraceFailure,
-    PreparedResidentSignalDelivery, PreparedResidentSystemTaskReplyFailure,
-    PreparedSelectedOwnerExit, SelectedExitTraceRequest, SelectedOwnerExitDetachRequest,
-    SelectedOwnerExitDetachedTerms, SelectedOwnerExitPrepareError,
+    PendingOwnedDistSend, PreparedOwnedDistSendAdmission, PreparedResidentCallTraceFailure,
+    PreparedResidentDeliveryRoute, PreparedResidentExitTraceFailure, PreparedResidentPortExit,
+    PreparedResidentPortExitCommit, PreparedResidentPortExitDelivery,
+    PreparedResidentSendTraceFailure, PreparedResidentSeqTraceReceiveFailure,
+    PreparedResidentSeqTraceSendFailure, PreparedResidentSignalDelivery,
+    PreparedResidentSystemTaskReplyFailure, PreparedSelectedOwnerExit, SelectedExitTraceRequest,
+    SelectedOwnerExitDetachRequest, SelectedOwnerExitDetachedTerms, SelectedOwnerExitPrepareError,
     SelectedOwnerExitReasonReplacementFailure, SelectedOwnerExitSupplementalRoles,
     SelectedRustHostAttachmentReason, SelectedRustHostCallbackReason, SelectedStartupCloseReason,
-    commit_prepared_resident_signal_delivery, commit_prepared_selected_owner_exit_lifecycle,
-    commit_selected_owner_exit, prepare_selected_owner_exit,
+    commit_prepared_resident_port_exit, commit_prepared_resident_signal_delivery,
+    commit_prepared_selected_owner_exit_lifecycle, commit_selected_owner_exit,
+    prepare_selected_owner_exit,
 };

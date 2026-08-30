@@ -1030,10 +1030,12 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
-        let module = prepared_fixture(&scheduler, "factorial").candidate;
+        let module = scheduler
+            .activate_portable_module(prepared_fixture(&scheduler, "factorial").candidate)
+            .expect("the fixture publishes one exact dispatch owner");
         let function = scheduler.env.atom_table.intern("fact").unwrap();
         let spawn = |scheduler: &mut Scheduler| {
-            scheduler.spawn_module_arc(
+            scheduler.spawn_activated_module(
                 Arc::clone(&module),
                 crate::EntryPoint {
                     function: function.clone(),

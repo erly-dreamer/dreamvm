@@ -175,7 +175,7 @@ fn message_gc_root_count(token: &MsgToken, off_heap: bool) -> usize {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[inline]
 fn message_gc_root_count(token: &ResidentInboxMsgToken) -> usize {
-    1 + usize::from(matches!(token, ResidentInboxMsgToken::Token(_)))
+    token.gc_root_count()
 }
 
 /// Scalar state of one live sequential-trace token stored beside a mailbox
@@ -321,6 +321,11 @@ impl ResidentSeqTraceMetadata {
         let _: &Option<dreamvm_term::Pid> = sender;
     }
 
+    /// Serial installed in the receiver's process-local trace counters.
+    pub(crate) const fn arriving_serial(&self) -> i64 {
+        self.serial_curr
+    }
+
     fn into_wire_parts(self, owner: dreamvm_term::Pid) -> (i64, i64, dreamvm_term::Pid, i64) {
         let ts_bits = if self.timestamp {
             0x08
@@ -341,6 +346,23 @@ impl ResidentSeqTraceMetadata {
             self.sender.unwrap_or(owner),
             self.serial_prev,
         )
+    }
+
+    fn into_receive_event_parts(self) -> (i64, i64, Option<dreamvm_term::Pid>, i64) {
+        let ts_bits = if self.timestamp {
+            0x08
+        } else if self.strict_monotonic_timestamp {
+            0x10
+        } else if self.monotonic_timestamp {
+            0x20
+        } else {
+            0
+        };
+        let flags = (if self.send { 0x01 } else { 0 })
+            | (if self.recv { 0x02 } else { 0 })
+            | (if self.print { 0x04 } else { 0 })
+            | ts_bits;
+        (flags, self.serial_curr, self.sender, self.serial_prev)
     }
 
     pub(crate) fn selected_introspect_parts(
@@ -427,6 +449,157 @@ impl OwnedSeqTraceToken {
         let (flags, serial, sender, last_count) = metadata.into_wire_parts(owner);
         (label, flags, serial, sender, last_count)
     }
+
+    /// Consume the exact local receive-event roles.
+    ///
+    /// Unlike the distribution wire form, a missing sender stays absent so
+    /// the destination builder can emit OTP's `undefined` atom.
+    #[doc(hidden)]
+    pub fn into_receive_event_parts(self) -> (OwnedTerm, i64, i64, Option<dreamvm_term::Pid>, i64) {
+        let Self { label, metadata } = self;
+        let (flags, serial, sender, last_count) = metadata.into_receive_event_parts();
+        (label, flags, serial, sender, last_count)
+    }
+
+    /// Consume the exact local SEND-event roles.
+    ///
+    /// A token prepared by the sender always carries that sender identity.
+    /// Absence is returned explicitly so the provider can fail closed rather
+    /// than inventing an ambient process owner.
+    #[doc(hidden)]
+    pub fn try_into_send_event_parts(
+        self,
+    ) -> Result<(OwnedTerm, i64, i64, dreamvm_term::Pid, i64), Self> {
+        if self.metadata.sender.is_none() {
+            return Err(self);
+        }
+        let Self { label, metadata } = self;
+        let (flags, serial, sender, last_count) = metadata.into_receive_event_parts();
+        Ok((
+            label,
+            flags,
+            serial,
+            sender.expect("the selected SEND token retained its sender"),
+            last_count,
+        ))
+    }
+}
+
+/// Destination-neutral selected user-send payload.
+///
+/// The message and optional live sequential token are immutable owned roots.
+/// A local mailbox, process alias, channel alias, or distribution terminal
+/// consumes this carrier exactly once. No destination-specific resident word
+/// or heap authority is retained here.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "an owned send payload must publish or retire"]
+pub struct ResidentOwnedSendPayload {
+    message: OwnedTerm,
+    token: Option<OwnedSeqTraceToken>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentOwnedSendPayload {
+    pub(crate) fn new(message: OwnedTerm, token: Option<OwnedSeqTraceToken>) -> Self {
+        Self { message, token }
+    }
+
+    /// Convert this destination-neutral source into one local user message.
+    #[doc(hidden)]
+    pub fn into_local_message(self, priority: bool) -> ResidentStagedMessage {
+        let mut roles = Vec::with_capacity(2);
+        self.into_local_message_with_storage(priority, roles)
+    }
+
+    /// Convert this source with destination-reserved role storage.
+    #[doc(hidden)]
+    pub fn into_local_message_with_storage(
+        self,
+        priority: bool,
+        mut roles: Vec<OwnedTerm>,
+    ) -> ResidentStagedMessage {
+        let Self { message, token } = self;
+        assert!(roles.is_empty());
+        assert!(roles.capacity() >= 1 + usize::from(token.is_some()));
+        roles.push(message);
+        let token = match token {
+            None => ResidentStagedSeqTrace::Reset,
+            Some(OwnedSeqTraceToken { label, metadata }) => {
+                roles.push(label);
+                ResidentStagedSeqTrace::Live(metadata)
+            }
+        };
+        ResidentStagedMessage::from_owned_source(roles, token, priority)
+            .expect("one destination-neutral send retains its declared roles")
+    }
+
+    /// Split the exact payload and optional distribution token.
+    #[doc(hidden)]
+    pub fn into_owned_parts(self) -> (OwnedTerm, Option<OwnedSeqTraceToken>) {
+        (self.message, self.token)
+    }
+
+    /// Bind this source to one process-alias signal recipe.
+    #[doc(hidden)]
+    pub fn into_alias_signal(
+        self,
+        alias: Ref,
+        priority: bool,
+    ) -> Result<ResidentSignalPublicationRecipe, Self> {
+        let root_count = 1 + usize::from(self.token.is_some());
+        let mut roots = Vec::new();
+        if roots.try_reserve_exact(root_count).is_err() {
+            return Err(self);
+        }
+        let Self { message, token } = self;
+        roots.push(message);
+        let token = match token {
+            None => ResidentStagedSeqTrace::Reset,
+            Some(OwnedSeqTraceToken { label, metadata }) => {
+                roots.push(label);
+                ResidentStagedSeqTrace::Live(metadata)
+            }
+        };
+        Ok(ResidentSignalPublicationRecipe {
+            roots: Some(ResidentSignalOwnedRoots::Batch(roots)),
+            kind: ResidentSignalRecipeKind::AliasMessage {
+                alias,
+                token,
+                priority,
+            },
+        })
+    }
+
+    /// Bind this source with destination-reserved role storage.
+    #[doc(hidden)]
+    pub fn into_alias_signal_with_storage(
+        self,
+        alias: Ref,
+        priority: bool,
+        mut roots: Vec<OwnedTerm>,
+    ) -> ResidentSignalPublicationRecipe {
+        assert!(roots.is_empty());
+        assert!(roots.capacity() >= 1 + usize::from(self.token.is_some()));
+        let Self { message, token } = self;
+        roots.push(message);
+        let token = match token {
+            None => ResidentStagedSeqTrace::Reset,
+            Some(OwnedSeqTraceToken { label, metadata }) => {
+                roots.push(label);
+                ResidentStagedSeqTrace::Live(metadata)
+            }
+        };
+        ResidentSignalPublicationRecipe {
+            roots: Some(ResidentSignalOwnedRoots::Batch(roots)),
+            kind: ResidentSignalRecipeKind::AliasMessage {
+                alias,
+                token,
+                priority,
+            },
+        }
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -494,6 +667,178 @@ pub enum ResidentInboxMsgToken {
     Undefined,
     Nil,
     Token(ResidentSeqTraceToken),
+    /// A delivered monitor `DOWN` and its ordinary sequential-trace state.
+    ///
+    /// The special carrier is boxed so the existing inline live-token variant
+    /// continues to determine [`InboxEntry`] size. Ordinary messages therefore
+    /// pay no per-entry storage cost for demonitor flush metadata.
+    MonitorDown(ResidentMonitorDownMessageBox),
+}
+
+/// Exact rootless identity of one selected receive candidate.
+///
+/// The token carries only the mailbox lane, physical slot, and the inbox's
+/// nonrepeating receive generation. It cannot expose the payload or live trace
+/// label and cannot remove an entry by itself. The active interpreter task is
+/// the sole long-lived owner; every inbox terminal revalidates the complete
+/// coordinate before changing a cursor or entry.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ResidentReceiveCandidate {
+    lane: ResidentReceiveLane,
+    index: usize,
+    generation: core::num::NonZeroU64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResidentReceiveLane {
+    Priority,
+    Ordinary,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentReceiveCandidate {
+    /// Rootless generation used to correlate one interpreter request.
+    #[must_use]
+    #[doc(hidden)]
+    pub const fn generation(&self) -> core::num::NonZeroU64 {
+        self.generation
+    }
+}
+
+/// Why an exact selected receive candidate no longer names the mailbox front.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentReceiveCandidateRejection {
+    /// The mailbox cursor, removal generation, or physical lane changed.
+    Stale,
+    /// The receive generation can no longer advance without reuse.
+    GenerationExhausted,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+struct ResidentMonitorDownMessage {
+    monitor_ref: Ref,
+    token: ResidentInboxMsgToken,
+}
+
+/// One-pointer cold carrier for a delivered monitor `DOWN` identity.
+///
+/// Construction reserves exact backing fallibly before the inbox reservation
+/// can consume publication authority. The wrapper is private so no generic
+/// mailbox-purpose tag or resident token capability escapes this module.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct ResidentMonitorDownMessageBox(Box<[ResidentMonitorDownMessage; 1]>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentMonitorDownMessageBox {
+    fn try_new(monitor_ref: Ref) -> Result<Self, std::collections::TryReserveError> {
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1)?;
+        storage.push(ResidentMonitorDownMessage {
+            monitor_ref,
+            token: ResidentInboxMsgToken::Undefined,
+        });
+        let storage = storage
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one prepared DOWN carrier retains one slot"));
+        Ok(Self(storage))
+    }
+
+    fn monitor_ref(&self) -> &Ref {
+        &self.0[0].monitor_ref
+    }
+
+    fn token(&self) -> &ResidentInboxMsgToken {
+        &self.0[0].token
+    }
+
+    fn token_mut(&mut self) -> &mut ResidentInboxMsgToken {
+        &mut self.0[0].token
+    }
+
+    fn install_token(mut self, token: ResidentInboxMsgToken) -> Self {
+        debug_assert!(matches!(self.0[0].token, ResidentInboxMsgToken::Undefined));
+        self.0[0].token = token;
+        self
+    }
+
+    fn into_token(mut self) -> ResidentInboxMsgToken {
+        std::mem::replace(&mut self.0[0].token, ResidentInboxMsgToken::Undefined)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentInboxMsgToken {
+    fn gc_root_count(&self) -> usize {
+        match self {
+            Self::Undefined | Self::Nil => 1,
+            Self::Token(_) => 2,
+            Self::MonitorDown(message) => message.token().gc_root_count(),
+        }
+    }
+
+    fn live_label(&self) -> Option<ExecutionWord> {
+        match self {
+            Self::Undefined | Self::Nil => None,
+            Self::Token(token) => Some(token.label),
+            Self::MonitorDown(message) => message.token().live_label(),
+        }
+    }
+
+    fn live_trace_parts(&self) -> Option<(ExecutionWord, ResidentSeqTraceMetadata)> {
+        match self {
+            Self::Undefined | Self::Nil => None,
+            Self::Token(token) => Some((token.label, ResidentSeqTraceMetadata::snapshot(token))),
+            Self::MonitorDown(message) => message.token().live_trace_parts(),
+        }
+    }
+
+    fn live_label_mut(&mut self) -> Option<&mut ExecutionWord> {
+        match self {
+            Self::Undefined | Self::Nil => None,
+            Self::Token(token) => {
+                token.metadata.retain_scalar_contract();
+                Some(&mut token.label)
+            }
+            Self::MonitorDown(message) => message.token_mut().live_label_mut(),
+        }
+    }
+
+    fn monitor_down_ref(&self) -> Option<&Ref> {
+        match self {
+            Self::MonitorDown(message) => Some(message.monitor_ref()),
+            Self::Undefined | Self::Nil | Self::Token(_) => None,
+        }
+    }
+
+    fn into_seq_trace_token(self) -> Self {
+        match self {
+            Self::MonitorDown(message) => message.into_token(),
+            token => token,
+        }
+    }
+}
+
+/// Rootless result of consuming one selected mailbox token.
+///
+/// The live label never leaves the inbox terminal in this shape. The caller's
+/// infallible commit closure moves that word directly into the receiver's
+/// active token slot and returns only the scalar snapshot needed to interpret
+/// the separately detached owned label.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub(crate) enum ResidentNativeReceiveTokenDisposition {
+    Preserve,
+    Reset,
+    Install(ResidentSeqTraceMetadata),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -515,9 +860,16 @@ pub(crate) enum ResidentMessageTokenIntent {
 #[doc(hidden)]
 #[must_use = "a staged resident message must stage, publish, or retire"]
 pub struct ResidentStagedMessage {
-    cohort: dreamvm_term::RegionSetDetachedMailboxCohort,
+    source: ResidentStagedMessageSource,
     token: ResidentStagedSeqTrace,
     priority: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+enum ResidentStagedMessageSource {
+    ExactCurrent(dreamvm_term::RegionSetDetachedMailboxCohort),
+    Owned(Vec<dreamvm_term::OwnedTerm>),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -550,10 +902,30 @@ impl ResidentStagedMessage {
             "one staged resident message couples its exact payload, label, and token metadata"
         );
         Self {
-            cohort,
+            source: ResidentStagedMessageSource::ExactCurrent(cohort),
             token,
             priority,
         }
+    }
+
+    /// Couple one immutable owned source to its exact mailbox token state.
+    ///
+    /// Roles are payload first and, for a live token, label second. The source
+    /// retains neither a sender word nor a Fragment coordinate.
+    pub(crate) fn from_owned_source(
+        source: Vec<dreamvm_term::OwnedTerm>,
+        token: ResidentStagedSeqTrace,
+        priority: bool,
+    ) -> Result<Self, Vec<dreamvm_term::OwnedTerm>> {
+        let expected = 1 + usize::from(matches!(token, ResidentStagedSeqTrace::Live(_)));
+        if source.len() != expected {
+            return Err(source);
+        }
+        Ok(Self {
+            source: ResidentStagedMessageSource::Owned(source),
+            token,
+            priority,
+        })
     }
 
     fn root_count(&self) -> usize {
@@ -592,6 +964,92 @@ pub struct ResidentSystemTaskReplyRecipe {
     result: bool,
 }
 
+/// Destination-built selected call-trace event.
+///
+/// The recipe contains only portable identity and scalar observations. The
+/// tracer scheduler builds `{trace, Tracee, call, {M, F, Arity}}` in the
+/// destination heap after reserving the exact inbox route. No source process
+/// word, execution coordinate, or detached term is retained.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a call-trace recipe must prepare, stage, or retire"]
+pub struct ResidentCallTraceRecipe {
+    tracee: dreamvm_term::Pid,
+    module: erly_symbols::Atom,
+    function: erly_symbols::Atom,
+    arity: u32,
+    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    kind: ResidentCallTraceRecipeKind,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentCallTraceRecipeKind {
+    Call,
+    ExceptionFrom {
+        class: dreamvm_error::Class,
+        value: OwnedTerm,
+    },
+}
+
+/// Destination-built selected `exception_from` event.
+///
+/// The arbitrary exception value stays an immutable named owner until the
+/// exact tracer scheduler installs `{trace, Tracee, exception_from, MFA,
+/// {Class, Value}}` in the destination heap. The recipe carries no source
+/// process word or executable authority.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "an exception-from recipe must prepare, stage, or retire"]
+pub struct ResidentExceptionFromTraceRecipe {
+    inner: ResidentCallTraceRecipe,
+}
+
+/// Portable target shape reported by one selected ordinary send event.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub enum ResidentSendTraceTarget {
+    Pid(dreamvm_term::Pid),
+    Alias(dreamvm_term::Ref),
+    Registered(erly_symbols::Atom),
+}
+
+/// OTP operation selected by the target-liveness observation made before one
+/// ordinary send event is published.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentSendTraceOperation {
+    Send,
+    SendToNonExistingProcess,
+}
+
+/// Destination-built ordinary selected send trace.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a send-trace recipe must prepare, stage, or retire"]
+pub struct ResidentSendTraceRecipe {
+    message: OwnedTerm,
+    tracee: dreamvm_term::Pid,
+    target: ResidentSendTraceTarget,
+    operation: ResidentSendTraceOperation,
+    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+}
+
+/// Destination-built selected sequential SEND event.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a sequential-trace send recipe must prepare, stage, or retire"]
+pub struct ResidentSeqTraceSendRecipe {
+    message: OwnedTerm,
+    label: OwnedTerm,
+    last_count: i64,
+    serial: i64,
+    sender: dreamvm_term::Pid,
+    receiver: ResidentSendTraceTarget,
+    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+}
+
 /// Destination-built process-exit trace message.
 ///
 /// The exact selected owner-exit reason remains an immutable named owner until
@@ -605,6 +1063,839 @@ pub struct ResidentExitTraceRecipe {
     reason: OwnedTerm,
     tracee: dreamvm_term::Pid,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+}
+
+/// Destination-built sequential-trace receive event.
+///
+/// The removed native mailbox message and arbitrary token label remain two
+/// immutable named owners until the tracer scheduler installs the canonical
+/// `{seq_trace, Label, {receive, {Lastcnt, Serial}, Sender, Receiver, Msg}}`
+/// event, optionally followed by its timestamp. The recipe never retains a
+/// resident word or mailbox token.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a sequential-trace receive recipe must prepare, stage, or retire"]
+pub struct ResidentSeqTraceReceiveRecipe {
+    message: OwnedTerm,
+    label: OwnedTerm,
+    last_count: i64,
+    serial: i64,
+    sender: Option<dreamvm_term::Pid>,
+    receiver: dreamvm_term::Pid,
+    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for ResidentSendTraceRecipe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResidentSendTraceRecipe")
+            .field("tracee", &self.tracee)
+            .field("target", &self.target)
+            .field("operation", &self.operation)
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for ResidentSeqTraceSendRecipe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResidentSeqTraceSendRecipe")
+            .field("last_count", &self.last_count)
+            .field("serial", &self.serial)
+            .field("sender", &self.sender)
+            .field("receiver", &self.receiver)
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentSendTracePlanPreparationFailure {
+    Retry(ResidentSendTraceRecipe),
+    Fatal(ResidentSendTraceRecipe),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentSeqTraceSendPlanPreparationFailure {
+    Retry(ResidentSeqTraceSendRecipe),
+    Fatal(ResidentSeqTraceSendRecipe),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSendTraceRecipe {
+    #[doc(hidden)]
+    pub fn new(
+        message: OwnedTerm,
+        tracee: dreamvm_term::Pid,
+        target: ResidentSendTraceTarget,
+        operation: ResidentSendTraceOperation,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            message,
+            tracee,
+            target,
+            operation,
+            timestamp,
+        }
+    }
+
+    fn into_prepared_parts(
+        self,
+    ) -> Result<
+        (
+            Vec<OwnedTerm>,
+            PreparedTermBuildPlan,
+            dreamvm_term::Pid,
+            ResidentSendTraceTarget,
+            ResidentSendTraceOperation,
+            dreamvm_trace::message::TraceTimestampSnapshot,
+        ),
+        ResidentSendTracePlanPreparationFailure,
+    > {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let tracee = self.tracee.clone();
+        let target = self.target.clone();
+        let operation = self.operation;
+        let timestamp = self.timestamp;
+        let plan_tracee = tracee.clone();
+        let plan_target = target.clone();
+        let plan = match PreparedTermBuildPlan::build(1, move |builder, roots| {
+            let trace = builder.atom(erly_symbols::Atom::known(match timestamp {
+                TraceTimestampSnapshot::None => "trace",
+                _ => "trace_ts",
+            }))?;
+            let tracee = builder.pid(plan_tracee)?;
+            let operation = builder.atom(erly_symbols::Atom::known(match operation {
+                ResidentSendTraceOperation::Send => "send",
+                ResidentSendTraceOperation::SendToNonExistingProcess => {
+                    "send_to_non_existing_process"
+                }
+            }))?;
+            let message = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let target = match plan_target {
+                ResidentSendTraceTarget::Pid(pid) => builder.pid(pid)?,
+                ResidentSendTraceTarget::Alias(alias) => builder.reference(alias)?,
+                ResidentSendTraceTarget::Registered(atom) => builder.atom(atom)?,
+            };
+            let event = match timestamp {
+                TraceTimestampSnapshot::None => {
+                    builder.tuple(&[trace, tracee, operation, message, target])?
+                }
+                TraceTimestampSnapshot::Now {
+                    mega_seconds,
+                    seconds,
+                    microseconds,
+                } => {
+                    let mega_seconds = builder.signed_integer(mega_seconds)?;
+                    let seconds = builder.signed_integer(seconds)?;
+                    let microseconds = builder.signed_integer(microseconds)?;
+                    let timestamp = builder.tuple(&[mega_seconds, seconds, microseconds])?;
+                    builder.tuple(&[trace, tracee, operation, message, target, timestamp])?
+                }
+                TraceTimestampSnapshot::Monotonic(time) => {
+                    let timestamp = builder.signed_integer(time)?;
+                    builder.tuple(&[trace, tracee, operation, message, target, timestamp])?
+                }
+                TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
+                    let time = builder.signed_integer(time)?;
+                    let unique = builder.signed_integer(unique)?;
+                    let timestamp = builder.tuple(&[time, unique])?;
+                    builder.tuple(&[trace, tracee, operation, message, target, timestamp])?
+                }
+            };
+            builder.select_result(event)
+        }) {
+            Ok(plan) => plan,
+            Err(RegionSetTermBuildRejection::Allocation) => {
+                return Err(ResidentSendTracePlanPreparationFailure::Retry(self));
+            }
+            Err(_) => return Err(ResidentSendTracePlanPreparationFailure::Fatal(self)),
+        };
+        let mut roots = Vec::new();
+        if roots.try_reserve_exact(1).is_err() {
+            return Err(ResidentSendTracePlanPreparationFailure::Retry(self));
+        }
+        roots.push(self.message);
+        Ok((
+            roots,
+            plan,
+            self.tracee,
+            self.target,
+            self.operation,
+            self.timestamp,
+        ))
+    }
+
+    fn from_prepared_parts(
+        roots: Vec<OwnedTerm>,
+        tracee: dreamvm_term::Pid,
+        target: ResidentSendTraceTarget,
+        operation: ResidentSendTraceOperation,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        let mut roots = roots.into_iter();
+        let message = roots
+            .next()
+            .expect("one send trace retains its message root");
+        debug_assert!(roots.next().is_none());
+        Self {
+            message,
+            tracee,
+            target,
+            operation,
+            timestamp,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSeqTraceSendRecipe {
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn new(
+        message: OwnedTerm,
+        label: OwnedTerm,
+        last_count: i64,
+        serial: i64,
+        sender: dreamvm_term::Pid,
+        receiver: ResidentSendTraceTarget,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            message,
+            label,
+            last_count,
+            serial,
+            sender,
+            receiver,
+            timestamp,
+        }
+    }
+
+    fn into_prepared_parts(
+        self,
+    ) -> Result<
+        (
+            Vec<OwnedTerm>,
+            PreparedTermBuildPlan,
+            i64,
+            i64,
+            dreamvm_term::Pid,
+            ResidentSendTraceTarget,
+            dreamvm_trace::message::TraceTimestampSnapshot,
+        ),
+        ResidentSeqTraceSendPlanPreparationFailure,
+    > {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let sender = self.sender.clone();
+        let receiver = self.receiver.clone();
+        let last_count = self.last_count;
+        let serial = self.serial;
+        let timestamp = self.timestamp;
+        let plan = match PreparedTermBuildPlan::build(2, move |builder, roots| {
+            let seq_trace = builder.atom(erly_symbols::Atom::known("seq_trace"))?;
+            let label = builder.existing(
+                roots
+                    .get(1)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let send = builder.atom(erly_symbols::Atom::known("send"))?;
+            let last_count = builder.signed_integer(last_count)?;
+            let serial = builder.signed_integer(serial)?;
+            let counters = builder.tuple(&[last_count, serial])?;
+            let sender = builder.pid(sender)?;
+            let receiver = match receiver {
+                ResidentSendTraceTarget::Pid(pid) => builder.pid(pid)?,
+                ResidentSendTraceTarget::Alias(alias) => builder.reference(alias)?,
+                ResidentSendTraceTarget::Registered(atom) => builder.atom(atom)?,
+            };
+            let message = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let info = builder.tuple(&[send, counters, sender, receiver, message])?;
+            let event = match timestamp {
+                TraceTimestampSnapshot::None => builder.tuple(&[seq_trace, label, info])?,
+                TraceTimestampSnapshot::Now {
+                    mega_seconds,
+                    seconds,
+                    microseconds,
+                } => {
+                    let mega_seconds = builder.signed_integer(mega_seconds)?;
+                    let seconds = builder.signed_integer(seconds)?;
+                    let microseconds = builder.signed_integer(microseconds)?;
+                    let timestamp = builder.tuple(&[mega_seconds, seconds, microseconds])?;
+                    builder.tuple(&[seq_trace, label, info, timestamp])?
+                }
+                TraceTimestampSnapshot::Monotonic(time) => {
+                    let timestamp = builder.signed_integer(time)?;
+                    builder.tuple(&[seq_trace, label, info, timestamp])?
+                }
+                TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
+                    let time = builder.signed_integer(time)?;
+                    let unique = builder.signed_integer(unique)?;
+                    let timestamp = builder.tuple(&[time, unique])?;
+                    builder.tuple(&[seq_trace, label, info, timestamp])?
+                }
+            };
+            builder.select_result(event)
+        }) {
+            Ok(plan) => plan,
+            Err(RegionSetTermBuildRejection::Allocation) => {
+                return Err(ResidentSeqTraceSendPlanPreparationFailure::Retry(self));
+            }
+            Err(_) => return Err(ResidentSeqTraceSendPlanPreparationFailure::Fatal(self)),
+        };
+        let mut roots = Vec::new();
+        if roots.try_reserve_exact(2).is_err() {
+            return Err(ResidentSeqTraceSendPlanPreparationFailure::Retry(self));
+        }
+        roots.push(self.message);
+        roots.push(self.label);
+        Ok((
+            roots,
+            plan,
+            self.last_count,
+            self.serial,
+            self.sender,
+            self.receiver,
+            self.timestamp,
+        ))
+    }
+
+    fn from_prepared_parts(
+        roots: Vec<OwnedTerm>,
+        last_count: i64,
+        serial: i64,
+        sender: dreamvm_term::Pid,
+        receiver: ResidentSendTraceTarget,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        let mut roots = roots.into_iter();
+        let message = roots
+            .next()
+            .expect("one seq SEND trace retains its message root");
+        let label = roots
+            .next()
+            .expect("one seq SEND trace retains its label root");
+        debug_assert!(roots.next().is_none());
+        Self {
+            message,
+            label,
+            last_count,
+            serial,
+            sender,
+            receiver,
+            timestamp,
+        }
+    }
+}
+
+/// Failure to seal one selected ordinary send-trace recipe.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentSendTraceRecipeFailure {
+    recipe: ResidentSendTraceRecipe,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSendTraceRecipeFailure {
+    /// Recover the exact unconsumed event recipe.
+    #[doc(hidden)]
+    pub fn into_recipe(self) -> ResidentSendTraceRecipe {
+        self.recipe
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentSendTracePublicationPreparationFailure {
+    Retry(ResidentSendTraceRecipe),
+    Fatal(ResidentSendTraceRecipe),
+}
+
+/// Failure to seal one selected sequential SEND recipe.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentSeqTraceSendRecipeFailure {
+    recipe: ResidentSeqTraceSendRecipe,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSeqTraceSendRecipeFailure {
+    /// Recover the exact unconsumed event recipe.
+    #[doc(hidden)]
+    pub fn into_recipe(self) -> ResidentSeqTraceSendRecipe {
+        self.recipe
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentSeqTraceSendPublicationPreparationFailure {
+    Retry(ResidentSeqTraceSendRecipe),
+    Fatal(ResidentSeqTraceSendRecipe),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for ResidentSeqTraceReceiveRecipe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResidentSeqTraceReceiveRecipe")
+            .field("last_count", &self.last_count)
+            .field("serial", &self.serial)
+            .field("sender", &self.sender)
+            .field("receiver", &self.receiver)
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failure to seal one selected sequential-trace receive recipe.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentSeqTraceReceiveRecipeFailure {
+    recipe: ResidentSeqTraceReceiveRecipe,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentSeqTraceReceivePlanPreparationFailure {
+    Retry(ResidentSeqTraceReceiveRecipe),
+    Fatal(ResidentSeqTraceReceiveRecipe),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentSeqTraceReceivePublicationPreparationFailure {
+    Retry(ResidentSeqTraceReceiveRecipe),
+    Fatal(ResidentSeqTraceReceiveRecipe),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSeqTraceReceiveRecipeFailure {
+    /// Recover the exact unconsumed event recipe.
+    #[doc(hidden)]
+    pub fn into_recipe(self) -> ResidentSeqTraceReceiveRecipe {
+        self.recipe
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSeqTraceReceiveRecipe {
+    /// Bind two selected roots to one destination-built receive event.
+    #[doc(hidden)]
+    pub fn new(
+        message: OwnedTerm,
+        label: OwnedTerm,
+        last_count: i64,
+        serial: i64,
+        sender: Option<dreamvm_term::Pid>,
+        receiver: dreamvm_term::Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            message,
+            label,
+            last_count,
+            serial,
+            sender,
+            receiver,
+            timestamp,
+        }
+    }
+
+    fn into_prepared_parts(
+        self,
+    ) -> Result<
+        (
+            Vec<OwnedTerm>,
+            PreparedTermBuildPlan,
+            i64,
+            i64,
+            Option<dreamvm_term::Pid>,
+            dreamvm_term::Pid,
+            dreamvm_trace::message::TraceTimestampSnapshot,
+        ),
+        ResidentSeqTraceReceivePlanPreparationFailure,
+    > {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let last_count = self.last_count;
+        let serial = self.serial;
+        let sender = self.sender.clone();
+        let receiver = self.receiver.clone();
+        let timestamp = self.timestamp;
+        let plan_sender = sender.clone();
+        let plan_receiver = receiver.clone();
+        let plan = match PreparedTermBuildPlan::build(2, move |builder, roots| {
+            let seq_trace = builder.atom(erly_symbols::Atom::known("seq_trace"))?;
+            let label = builder.existing(
+                roots
+                    .get(1)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let receive = builder.atom(erly_symbols::Atom::known("receive"))?;
+            let last_count = builder.signed_integer(last_count)?;
+            let serial = builder.signed_integer(serial)?;
+            let counters = builder.tuple(&[last_count, serial])?;
+            let sender = match plan_sender {
+                Some(sender) => builder.pid(sender)?,
+                None => builder.atom(erly_symbols::Atom::known("undefined"))?,
+            };
+            let receiver = builder.pid(plan_receiver)?;
+            let message = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let info = builder.tuple(&[receive, counters, sender, receiver, message])?;
+            let event = match timestamp {
+                TraceTimestampSnapshot::None => builder.tuple(&[seq_trace, label, info])?,
+                TraceTimestampSnapshot::Now {
+                    mega_seconds,
+                    seconds,
+                    microseconds,
+                } => {
+                    let mega_seconds = builder.signed_integer(mega_seconds)?;
+                    let seconds = builder.signed_integer(seconds)?;
+                    let microseconds = builder.signed_integer(microseconds)?;
+                    let timestamp = builder.tuple(&[mega_seconds, seconds, microseconds])?;
+                    builder.tuple(&[seq_trace, label, info, timestamp])?
+                }
+                TraceTimestampSnapshot::Monotonic(time) => {
+                    let timestamp = builder.signed_integer(time)?;
+                    builder.tuple(&[seq_trace, label, info, timestamp])?
+                }
+                TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
+                    let time = builder.signed_integer(time)?;
+                    let unique = builder.signed_integer(unique)?;
+                    let timestamp = builder.tuple(&[time, unique])?;
+                    builder.tuple(&[seq_trace, label, info, timestamp])?
+                }
+            };
+            builder.select_result(event)
+        }) {
+            Ok(plan) => plan,
+            Err(RegionSetTermBuildRejection::Allocation) => {
+                return Err(ResidentSeqTraceReceivePlanPreparationFailure::Retry(self));
+            }
+            Err(_) => {
+                return Err(ResidentSeqTraceReceivePlanPreparationFailure::Fatal(self));
+            }
+        };
+        let mut roots = Vec::new();
+        if roots.try_reserve_exact(2).is_err() {
+            return Err(ResidentSeqTraceReceivePlanPreparationFailure::Retry(self));
+        }
+        roots.push(self.message);
+        roots.push(self.label);
+        Ok((
+            roots,
+            plan,
+            self.last_count,
+            self.serial,
+            self.sender,
+            self.receiver,
+            self.timestamp,
+        ))
+    }
+
+    fn from_prepared_parts(
+        roots: Vec<OwnedTerm>,
+        last_count: i64,
+        serial: i64,
+        sender: Option<dreamvm_term::Pid>,
+        receiver: dreamvm_term::Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        let mut roots = roots.into_iter();
+        let message = roots
+            .next()
+            .expect("one receive trace retains its message root");
+        let label = roots
+            .next()
+            .expect("one receive trace retains its label root");
+        debug_assert!(roots.next().is_none());
+        Self {
+            message,
+            label,
+            last_count,
+            serial,
+            sender,
+            receiver,
+            timestamp,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for ResidentCallTraceRecipe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResidentCallTraceRecipe")
+            .field("tracee", &self.tracee)
+            .field("module", &self.module)
+            .field("function", &self.function)
+            .field("arity", &self.arity)
+            .field("timestamp", &self.timestamp)
+            .finish()
+    }
+}
+
+/// Failure to seal one selected call-trace recipe.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentCallTraceRecipeFailure {
+    recipe: ResidentCallTraceRecipe,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentCallTracePlanPreparationFailure {
+    Retry(ResidentCallTraceRecipe),
+    Fatal(ResidentCallTraceRecipe),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentCallTracePublicationPreparationFailure {
+    Retry(ResidentCallTraceRecipe),
+    Fatal(ResidentCallTraceRecipe),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentCallTraceRecipeFailure {
+    /// Recover the exact unconsumed event recipe.
+    #[doc(hidden)]
+    pub fn into_recipe(self) -> ResidentCallTraceRecipe {
+        self.recipe
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentCallTraceRecipe {
+    /// Freeze one selected arity-only call event.
+    #[doc(hidden)]
+    pub fn new(
+        tracee: dreamvm_term::Pid,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee,
+            module,
+            function,
+            arity,
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::Call,
+        }
+    }
+
+    fn into_prepared_parts(
+        self,
+    ) -> Result<
+        (
+            Vec<OwnedTerm>,
+            PreparedTermBuildPlan,
+            dreamvm_term::Pid,
+            erly_symbols::Atom,
+            erly_symbols::Atom,
+            u32,
+            dreamvm_trace::message::TraceTimestampSnapshot,
+            Option<dreamvm_error::Class>,
+        ),
+        ResidentCallTracePlanPreparationFailure,
+    > {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let tracee = self.tracee.clone();
+        let module = self.module.clone();
+        let function = self.function.clone();
+        let arity = self.arity;
+        let timestamp = self.timestamp;
+        let class = match &self.kind {
+            ResidentCallTraceRecipeKind::Call => None,
+            ResidentCallTraceRecipeKind::ExceptionFrom { class, .. } => Some(*class),
+        };
+        let plan_tracee = tracee.clone();
+        let plan_module = module.clone();
+        let plan_function = function.clone();
+        let root_count = usize::from(class.is_some());
+        let plan = match PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+            let tag = builder.atom(erly_symbols::Atom::known(
+                if matches!(timestamp, TraceTimestampSnapshot::None) {
+                    "trace"
+                } else {
+                    "trace_ts"
+                },
+            ))?;
+            let tracee = builder.pid(plan_tracee)?;
+            let operation = builder.atom(erly_symbols::Atom::known(if class.is_some() {
+                "exception_from"
+            } else {
+                "call"
+            }))?;
+            let module = builder.atom(plan_module)?;
+            let function = builder.atom(plan_function)?;
+            let arity = builder.unsigned_integer(u64::from(arity))?;
+            let mfa = builder.tuple(&[module, function, arity])?;
+            let payload = if let Some(class) = class {
+                let class = builder.atom(erly_symbols::Atom::known(class.as_str()))?;
+                let value = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                Some(builder.tuple(&[class, value])?)
+            } else {
+                if !roots.is_empty() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                None
+            };
+            let event = match timestamp {
+                TraceTimestampSnapshot::None => match payload {
+                    Some(payload) => builder.tuple(&[tag, tracee, operation, mfa, payload])?,
+                    None => builder.tuple(&[tag, tracee, operation, mfa])?,
+                },
+                TraceTimestampSnapshot::Now {
+                    mega_seconds,
+                    seconds,
+                    microseconds,
+                } => {
+                    let mega_seconds = builder.signed_integer(mega_seconds)?;
+                    let seconds = builder.signed_integer(seconds)?;
+                    let microseconds = builder.signed_integer(microseconds)?;
+                    let timestamp = builder.tuple(&[mega_seconds, seconds, microseconds])?;
+                    match payload {
+                        Some(payload) => {
+                            builder.tuple(&[tag, tracee, operation, mfa, payload, timestamp])?
+                        }
+                        None => builder.tuple(&[tag, tracee, operation, mfa, timestamp])?,
+                    }
+                }
+                TraceTimestampSnapshot::Monotonic(time) => {
+                    let timestamp = builder.signed_integer(time)?;
+                    match payload {
+                        Some(payload) => {
+                            builder.tuple(&[tag, tracee, operation, mfa, payload, timestamp])?
+                        }
+                        None => builder.tuple(&[tag, tracee, operation, mfa, timestamp])?,
+                    }
+                }
+                TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
+                    let time = builder.signed_integer(time)?;
+                    let unique = builder.signed_integer(unique)?;
+                    let timestamp = builder.tuple(&[time, unique])?;
+                    match payload {
+                        Some(payload) => {
+                            builder.tuple(&[tag, tracee, operation, mfa, payload, timestamp])?
+                        }
+                        None => builder.tuple(&[tag, tracee, operation, mfa, timestamp])?,
+                    }
+                }
+            };
+            builder.select_result(event)
+        }) {
+            Ok(plan) => plan,
+            Err(RegionSetTermBuildRejection::Allocation) => {
+                return Err(ResidentCallTracePlanPreparationFailure::Retry(self));
+            }
+            Err(_) => return Err(ResidentCallTracePlanPreparationFailure::Fatal(self)),
+        };
+        let mut roots = Vec::new();
+        if matches!(self.kind, ResidentCallTraceRecipeKind::ExceptionFrom { .. })
+            && roots.try_reserve_exact(1).is_err()
+        {
+            return Err(ResidentCallTracePlanPreparationFailure::Retry(self));
+        }
+        if let ResidentCallTraceRecipeKind::ExceptionFrom { value, .. } = self.kind {
+            roots.push(value);
+        }
+        Ok((
+            roots, plan, tracee, module, function, arity, timestamp, class,
+        ))
+    }
+
+    fn from_prepared_parts(
+        roots: Vec<OwnedTerm>,
+        tracee: dreamvm_term::Pid,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+        class: Option<dreamvm_error::Class>,
+    ) -> Self {
+        let kind = match class {
+            Some(class) => {
+                let mut roots = roots.into_iter();
+                let value = roots
+                    .next()
+                    .expect("one exception-from event retains its value root");
+                debug_assert!(roots.next().is_none());
+                ResidentCallTraceRecipeKind::ExceptionFrom { class, value }
+            }
+            None => {
+                debug_assert!(roots.is_empty());
+                ResidentCallTraceRecipeKind::Call
+            }
+        };
+        Self {
+            tracee,
+            module,
+            function,
+            arity,
+            timestamp,
+            kind,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentExceptionFromTraceRecipe {
+    /// Freeze one selected exception event and its exact reason owner.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn new(
+        tracee: dreamvm_term::Pid,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+        class: dreamvm_error::Class,
+        value: OwnedTerm,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            inner: ResidentCallTraceRecipe {
+                tracee,
+                module,
+                function,
+                arity,
+                timestamp,
+                kind: ResidentCallTraceRecipeKind::ExceptionFrom { class, value },
+            },
+        }
+    }
+
+    pub(crate) fn into_call_trace(self) -> ResidentCallTraceRecipe {
+        self.inner
+    }
+
+    pub(crate) fn from_call_trace(inner: ResidentCallTraceRecipe) -> Self {
+        debug_assert!(matches!(
+            inner.kind,
+            ResidentCallTraceRecipeKind::ExceptionFrom { .. }
+        ));
+        Self { inner }
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -889,6 +2180,7 @@ impl ResidentSystemTaskReplyRecipe {
 #[derive(Debug)]
 enum ResidentSignalOwnedRoots {
     Cohort(OwnedTermCohort),
+    Batch(Vec<OwnedTerm>),
     ExitReasonAndTrace { reason: OwnedTerm, label: OwnedTerm },
 }
 
@@ -1529,6 +2821,7 @@ impl ResidentSignalPublicationRecipe {
     fn root_count(&self) -> usize {
         self.roots.as_ref().map_or(0, |roots| match roots {
             ResidentSignalOwnedRoots::Cohort(cohort) => cohort.len(),
+            ResidentSignalOwnedRoots::Batch(roots) => roots.len(),
             ResidentSignalOwnedRoots::ExitReasonAndTrace { .. } => 2,
         })
     }
@@ -1603,6 +2896,9 @@ impl ResidentSignalPublicationRecipe {
                     } => {
                         drop(old_reason);
                         label
+                    }
+                    ResidentSignalOwnedRoots::Batch(_) => {
+                        unreachable!("an owner-exit recipe never owns an alias root batch")
                     }
                 };
                 self.roots = Some(ResidentSignalOwnedRoots::ExitReasonAndTrace {
@@ -2179,6 +3475,84 @@ pub struct PrevalidatedResidentSystemTaskReplyPublication {
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// Credit-validated destination build for one selected call trace.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prevalidated call trace must install or retire"]
+pub struct PrevalidatedResidentCallTracePublication {
+    reservation: InboxMessageInsertionReservation,
+    roots: Option<Vec<OwnedTerm>>,
+    plan: Option<PreparedTermBuildPlan>,
+    tracee: dreamvm_term::Pid,
+    module: erly_symbols::Atom,
+    function: erly_symbols::Atom,
+    arity: u32,
+    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    class: Option<dreamvm_error::Class>,
+    output: ExecutionWord,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Credit-validated destination build for one selected ordinary send trace.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prevalidated send trace must install or retire"]
+pub struct PrevalidatedResidentSendTracePublication {
+    reservation: InboxMessageInsertionReservation,
+    roots: Option<Vec<OwnedTerm>>,
+    plan: Option<PreparedTermBuildPlan>,
+    tracee: dreamvm_term::Pid,
+    target: ResidentSendTraceTarget,
+    operation: ResidentSendTraceOperation,
+    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    output: ExecutionWord,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Credit-validated destination build for one selected sequential SEND event.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prevalidated sequential SEND event must install or retire"]
+pub struct PrevalidatedResidentSeqTraceSendPublication {
+    reservation: InboxMessageInsertionReservation,
+    roots: Option<Vec<OwnedTerm>>,
+    plan: Option<PreparedTermBuildPlan>,
+    last_count: i64,
+    serial: i64,
+    sender: dreamvm_term::Pid,
+    receiver: ResidentSendTraceTarget,
+    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    output: ExecutionWord,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for PrevalidatedResidentSendTracePublication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PrevalidatedResidentSendTracePublication")
+            .field("tracee", &self.tracee)
+            .field("target", &self.target)
+            .field("operation", &self.operation)
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for PrevalidatedResidentSeqTraceSendPublication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PrevalidatedResidentSeqTraceSendPublication")
+            .field("last_count", &self.last_count)
+            .field("serial", &self.serial)
+            .field("sender", &self.sender)
+            .field("receiver", &self.receiver)
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Credit-validated destination build for one selected process-exit trace.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -2191,6 +3565,51 @@ pub struct PrevalidatedResidentExitTracePublication {
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     output: ExecutionWord,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Credit-validated destination build for one sequential-trace receive event.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prevalidated receive trace must install or retire"]
+pub struct PrevalidatedResidentSeqTraceReceivePublication {
+    reservation: InboxMessageInsertionReservation,
+    roots: Option<Vec<OwnedTerm>>,
+    plan: Option<PreparedTermBuildPlan>,
+    last_count: i64,
+    serial: i64,
+    sender: Option<dreamvm_term::Pid>,
+    receiver: dreamvm_term::Pid,
+    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    output: ExecutionWord,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for PrevalidatedResidentSeqTraceReceivePublication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PrevalidatedResidentSeqTraceReceivePublication")
+            .field("last_count", &self.last_count)
+            .field("serial", &self.serial)
+            .field("sender", &self.sender)
+            .field("receiver", &self.receiver)
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for PrevalidatedResidentCallTracePublication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PrevalidatedResidentCallTracePublication")
+            .field("tracee", &self.tracee)
+            .field("module", &self.module)
+            .field("function", &self.function)
+            .field("arity", &self.arity)
+            .field("timestamp", &self.timestamp)
+            .finish()
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2306,7 +3725,7 @@ impl ResidentIdentitySignalPublicationPreparationError {
 #[must_use = "a prepared resident mailbox publication must install or retire"]
 pub struct PreparedResidentInboxPublication {
     credit: ResidentInboxPublicationCredit,
-    cohort: dreamvm_term::RegionSetDetachedMailboxCohort,
+    source: ResidentStagedMessageSource,
     payload: ExecutionWord,
     token: ResidentInboxMsgToken,
     priority: bool,
@@ -2329,6 +3748,7 @@ struct ResidentInboxPublicationCredit {
 pub struct InboxMessageInsertionReservation {
     credit: ResidentInboxPublicationCredit,
     token: InboxMessageTokenPurpose,
+    monitor_down: Option<ResidentMonitorDownMessageBox>,
     priority: bool,
     root_count: usize,
 }
@@ -2340,7 +3760,7 @@ pub struct InboxMessageInsertionReservation {
 #[must_use = "a prevalidated resident message must install in its exact scheduler terminal"]
 pub struct PrevalidatedResidentInboxPublication {
     credit: ResidentInboxPublicationCredit,
-    cohort: dreamvm_term::RegionSetDetachedMailboxCohort,
+    source: ResidentStagedMessageSource,
     payload: ExecutionWord,
     token: ResidentInboxMsgToken,
     priority: bool,
@@ -2428,8 +3848,16 @@ pub enum PrevalidatedResidentStagedPublication {
     Identity(PrevalidatedResidentSignalPublication),
     /// Destination-built system-task reply message.
     SystemTaskReply(PrevalidatedResidentSystemTaskReplyPublication),
+    /// Destination-built selected call-trace message.
+    CallTrace(PrevalidatedResidentCallTracePublication),
+    /// Destination-built selected ordinary send-trace message.
+    SendTrace(PrevalidatedResidentSendTracePublication),
+    /// Destination-built selected sequential SEND event.
+    SeqTraceSend(PrevalidatedResidentSeqTraceSendPublication),
     /// Destination-built selected process-exit trace message.
     ExitTrace(PrevalidatedResidentExitTracePublication),
+    /// Destination-built sequential-trace receive event.
+    SeqTraceReceive(PrevalidatedResidentSeqTraceReceivePublication),
     /// Destination-prevalidated request retaining its exact false reply.
     SystemTaskRequest {
         publication: PrevalidatedResidentSignalPublication,
@@ -2483,6 +3911,27 @@ pub enum ResidentInboxPublicationInstallFailure<InventoryError> {
         /// Original destination-build recipe.
         recipe: ResidentSystemTaskReplyRecipe,
     },
+    /// No source entered transit; restore this exact call trace at front.
+    RetryCallTrace {
+        /// Exact temporary blocker.
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        /// Original destination-build recipe.
+        recipe: ResidentCallTraceRecipe,
+    },
+    /// No source entered transit; restore this exact send trace at front.
+    RetrySendTrace {
+        /// Exact temporary blocker.
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        /// Original destination-build recipe.
+        recipe: ResidentSendTraceRecipe,
+    },
+    /// No source entered transit; restore this exact seq SEND at front.
+    RetrySeqTraceSend {
+        /// Exact temporary blocker.
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        /// Original destination-build recipe.
+        recipe: ResidentSeqTraceSendRecipe,
+    },
     /// No source entered transit; restore this exact exit trace at front.
     RetryExitTrace {
         /// Exact temporary blocker.
@@ -2490,14 +3939,29 @@ pub enum ResidentInboxPublicationInstallFailure<InventoryError> {
         /// Original destination-build recipe.
         recipe: ResidentExitTraceRecipe,
     },
+    /// No source entered transit; restore this exact receive trace at front.
+    RetrySeqTraceReceive {
+        /// Exact temporary blocker.
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        /// Original destination-build recipe.
+        recipe: ResidentSeqTraceReceiveRecipe,
+    },
     /// The message source or term domain was permanently invalid.
     MessagePreparation,
     /// The signal source, arity, atom, or term domain was permanently invalid.
     SignalPreparation,
     /// The system-task reply source or term build was permanently invalid.
     SystemTaskReplyPreparation,
+    /// The call-trace term build was permanently invalid.
+    CallTracePreparation,
+    /// The ordinary send-trace source or term build was permanently invalid.
+    SendTracePreparation,
+    /// The sequential SEND source or term build was permanently invalid.
+    SeqTraceSendPreparation,
     /// The exit-trace source or term build was permanently invalid.
     ExitTracePreparation,
+    /// The receive-trace source or term build was permanently invalid.
+    SeqTraceReceivePreparation,
     /// The prepared source rejected after entering its one-way transit.
     Install(RegionSetFragmentInstallFailure),
 }
@@ -2505,7 +3969,7 @@ pub enum ResidentInboxPublicationInstallFailure<InventoryError> {
 #[cfg(feature = "term-heap-kernel-migration")]
 fn restore_prevalidated_message(
     credit: ResidentInboxPublicationCredit,
-    cohort: dreamvm_term::RegionSetDetachedMailboxCohort,
+    source: ResidentStagedMessageSource,
     token: ResidentInboxMsgToken,
     priority: bool,
 ) -> ResidentStagedMessage {
@@ -2514,9 +3978,12 @@ fn restore_prevalidated_message(
         ResidentInboxMsgToken::Undefined => ResidentStagedSeqTrace::Preserve,
         ResidentInboxMsgToken::Nil => ResidentStagedSeqTrace::Reset,
         ResidentInboxMsgToken::Token(token) => ResidentStagedSeqTrace::Live(token.metadata),
+        ResidentInboxMsgToken::MonitorDown(_) => {
+            unreachable!("a staged user message cannot carry monitor-DOWN metadata")
+        }
     };
     ResidentStagedMessage {
-        cohort,
+        source,
         token,
         priority,
     }
@@ -2541,13 +4008,13 @@ fn restore_prepared_message(
 ) -> ResidentStagedMessage {
     let PreparedResidentInboxPublication {
         credit,
-        cohort,
+        source,
         payload: _,
         token,
         priority,
         _thread_bound: _,
     } = publication;
-    restore_prevalidated_message(credit, cohort, token, priority)
+    restore_prevalidated_message(credit, source, token, priority)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2603,6 +4070,90 @@ fn restore_prevalidated_system_task_reply(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn restore_prevalidated_call_trace(
+    publication: PrevalidatedResidentCallTracePublication,
+) -> ResidentCallTraceRecipe {
+    let PrevalidatedResidentCallTracePublication {
+        reservation,
+        roots,
+        plan,
+        tracee,
+        module,
+        function,
+        arity,
+        timestamp,
+        class,
+        output: _,
+        _thread_bound: _,
+    } = publication;
+    drop(reservation);
+    drop(plan.expect("an uninstalled call trace retains its semantic plan"));
+    ResidentCallTraceRecipe::from_prepared_parts(
+        roots.expect("an uninstalled call-trace event retains its roots"),
+        tracee,
+        module,
+        function,
+        arity,
+        timestamp,
+        class,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn restore_prevalidated_send_trace(
+    publication: PrevalidatedResidentSendTracePublication,
+) -> ResidentSendTraceRecipe {
+    let PrevalidatedResidentSendTracePublication {
+        reservation,
+        roots,
+        plan,
+        tracee,
+        target,
+        operation,
+        timestamp,
+        output: _,
+        _thread_bound: _,
+    } = publication;
+    drop(reservation);
+    drop(plan.expect("an uninstalled send trace retains its semantic plan"));
+    ResidentSendTraceRecipe::from_prepared_parts(
+        roots.expect("an uninstalled send trace retains its message root"),
+        tracee,
+        target,
+        operation,
+        timestamp,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn restore_prevalidated_seq_trace_send(
+    publication: PrevalidatedResidentSeqTraceSendPublication,
+) -> ResidentSeqTraceSendRecipe {
+    let PrevalidatedResidentSeqTraceSendPublication {
+        reservation,
+        roots,
+        plan,
+        last_count,
+        serial,
+        sender,
+        receiver,
+        timestamp,
+        output: _,
+        _thread_bound: _,
+    } = publication;
+    drop(reservation);
+    drop(plan.expect("an uninstalled seq SEND retains its semantic plan"));
+    ResidentSeqTraceSendRecipe::from_prepared_parts(
+        roots.expect("an uninstalled seq SEND retains both selected roots"),
+        last_count,
+        serial,
+        sender,
+        receiver,
+        timestamp,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn restore_prevalidated_exit_trace(
     publication: PrevalidatedResidentExitTracePublication,
 ) -> ResidentExitTraceRecipe {
@@ -2625,6 +4176,34 @@ fn restore_prevalidated_exit_trace(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn restore_prevalidated_seq_trace_receive(
+    publication: PrevalidatedResidentSeqTraceReceivePublication,
+) -> ResidentSeqTraceReceiveRecipe {
+    let PrevalidatedResidentSeqTraceReceivePublication {
+        reservation,
+        roots,
+        plan,
+        last_count,
+        serial,
+        sender,
+        receiver,
+        timestamp,
+        output: _,
+        _thread_bound: _,
+    } = publication;
+    drop(reservation);
+    drop(plan.expect("an uninstalled receive trace retains its semantic plan"));
+    ResidentSeqTraceReceiveRecipe::from_prepared_parts(
+        roots.expect("an uninstalled receive trace retains both selected roots"),
+        last_count,
+        serial,
+        sender,
+        receiver,
+        timestamp,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 impl PrevalidatedResidentStagedPublication {
     /// Recover the exact uninstalled producer entry.
     #[doc(hidden)]
@@ -2633,14 +4212,14 @@ impl PrevalidatedResidentStagedPublication {
             Self::Message(publication) => {
                 let PrevalidatedResidentInboxPublication {
                     credit,
-                    cohort,
+                    source,
                     payload: _,
                     token,
                     priority,
                     _thread_bound: _,
                 } = publication;
                 StagedEntry::ResidentMessage(restore_prevalidated_message(
-                    credit, cohort, token, priority,
+                    credit, source, token, priority,
                 ))
             }
             Self::Signal(publication) => {
@@ -2668,9 +4247,21 @@ impl PrevalidatedResidentStagedPublication {
             Self::SystemTaskReply(publication) => StagedEntry::ResidentSystemTaskReply(
                 restore_prevalidated_system_task_reply(publication),
             ),
+            Self::CallTrace(publication) => {
+                StagedEntry::ResidentCallTrace(restore_prevalidated_call_trace(publication))
+            }
+            Self::SendTrace(publication) => {
+                StagedEntry::ResidentSendTrace(restore_prevalidated_send_trace(publication))
+            }
+            Self::SeqTraceSend(publication) => {
+                StagedEntry::ResidentSeqTraceSend(restore_prevalidated_seq_trace_send(publication))
+            }
             Self::ExitTrace(publication) => {
                 StagedEntry::ResidentExitTrace(restore_prevalidated_exit_trace(publication))
             }
+            Self::SeqTraceReceive(publication) => StagedEntry::ResidentSeqTraceReceive(
+                restore_prevalidated_seq_trace_receive(publication),
+            ),
             Self::SystemTaskRequest {
                 publication,
                 failure,
@@ -2713,6 +4304,7 @@ impl PrevalidatedResidentInboxPublication {
         self,
         heap: &mut ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
+        atoms: &dreamvm_atom_table::AtomTable,
         admit: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<Rootset<'roots>, InventoryError>,
@@ -2722,37 +4314,115 @@ impl PrevalidatedResidentInboxPublication {
     > {
         let Self {
             mut credit,
-            cohort,
+            source,
             mut payload,
             mut token,
             priority,
             _thread_bound: _,
         } = self;
-        let live_label = match &mut token {
-            ResidentInboxMsgToken::Token(token) => Some(&mut token.label),
-            ResidentInboxMsgToken::Undefined | ResidentInboxMsgToken::Nil => None,
+        let retirement_incident = match source {
+            ResidentStagedMessageSource::ExactCurrent(cohort) => {
+                let live_label = token.live_label_mut();
+                let installer = match heap.prepare_fragment_root_install(lease, admit) {
+                    Ok(installer) => installer,
+                    Err(ProcessRegionFragmentInstallPreparationFailure::Inventory(failure)) => {
+                        return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                            failure: ResidentInboxPublicationRetry::Inventory(failure),
+                            message: restore_prevalidated_message(
+                                credit,
+                                ResidentStagedMessageSource::ExactCurrent(cohort),
+                                token,
+                                priority,
+                            ),
+                        });
+                    }
+                    Err(
+                        ProcessRegionFragmentInstallPreparationFailure::RootScratchAllocationFailure,
+                    ) => {
+                        return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                            failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                            message: restore_prevalidated_message(
+                                credit,
+                                ResidentStagedMessageSource::ExactCurrent(cohort),
+                                token,
+                                priority,
+                            ),
+                        });
+                    }
+                    Err(ProcessRegionFragmentInstallPreparationFailure::TermDomain(_)) => {
+                        return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
+                    }
+                };
+                installer
+                    .install_prepared_mailbox_cohort(cohort, &mut payload, live_label)
+                    .map_err(ResidentInboxPublicationInstallFailure::Install)?
+                    .retirement_incident
+            }
+            ResidentStagedMessageSource::Owned(roles) => {
+                let mut roles = Some(roles);
+                let owner_nil = heap.nil();
+                let mut outputs = [owner_nil; 2];
+                let root_count = 1 + usize::from(token.live_label().is_some());
+                let installer = match heap.prepare_guarded_owned_term_import_batch_install(
+                    lease,
+                    &mut roles,
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    &mut outputs[..root_count],
+                    admit,
+                ) {
+                    Ok(installer) => installer,
+                    Err(
+                        ProcessRegionOwnedTermImportBatchInstallPreparationFailure::Inventory(
+                            failure,
+                        ),
+                    ) => {
+                        return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                            failure: ResidentInboxPublicationRetry::Inventory(failure),
+                            message: restore_prevalidated_message(
+                                credit,
+                                ResidentStagedMessageSource::Owned(
+                                    roles.expect("inventory rejection retains the owned source"),
+                                ),
+                                token,
+                                priority,
+                            ),
+                        });
+                    }
+                    Err(
+                        ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure,
+                    ) => {
+                        return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                            failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                            message: restore_prevalidated_message(
+                                credit,
+                                ResidentStagedMessageSource::Owned(
+                                    roles.expect("scratch rejection retains the owned source"),
+                                ),
+                                token,
+                                priority,
+                            ),
+                        });
+                    }
+                    Err(
+                        ProcessRegionOwnedTermImportBatchInstallPreparationFailure::TermDomain(_)
+                        | ProcessRegionOwnedTermImportBatchInstallPreparationFailure::OwnedTerm(_)
+                        | ProcessRegionOwnedTermImportBatchInstallPreparationFailure::OutputArity {
+                            ..
+                        },
+                    ) => {
+                        return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
+                    }
+                };
+                let commit = installer
+                    .install_import_batch()
+                    .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+                payload = outputs[0];
+                if let Some(label) = token.live_label_mut() {
+                    *label = outputs[1];
+                }
+                commit.retirement_incident
+            }
         };
-        let installer = match heap.prepare_fragment_root_install(lease, admit) {
-            Ok(installer) => installer,
-            Err(ProcessRegionFragmentInstallPreparationFailure::Inventory(failure)) => {
-                return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
-                    failure: ResidentInboxPublicationRetry::Inventory(failure),
-                    message: restore_prevalidated_message(credit, cohort, token, priority),
-                });
-            }
-            Err(ProcessRegionFragmentInstallPreparationFailure::RootScratchAllocationFailure) => {
-                return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
-                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
-                    message: restore_prevalidated_message(credit, cohort, token, priority),
-                });
-            }
-            Err(ProcessRegionFragmentInstallPreparationFailure::TermDomain(_)) => {
-                return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
-            }
-        };
-        let commit = installer
-            .install_prepared_mailbox_cohort(cohort, &mut payload, live_label)
-            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
@@ -2763,7 +4433,7 @@ impl PrevalidatedResidentInboxPublication {
                 },
                 priority,
             },
-            retirement_incident: commit.retirement_incident,
+            retirement_incident,
             _thread_bound: std::marker::PhantomData,
         })
     }
@@ -2844,11 +4514,129 @@ impl PrevalidatedResidentSystemTaskReplyPublication {
         let InboxMessageInsertionReservation {
             mut credit,
             token,
+            monitor_down,
             priority,
             root_count,
         } = reservation;
         debug_assert_eq!(root_count, 1);
         debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
+        assert!(
+            monitor_down.is_none(),
+            "a system-task reply cannot consume monitor-DOWN reservation authority"
+        );
+        credit.reservation.arm_postcommit();
+        Ok(SchedulerResidentInboxPostcommitPublication {
+            kind: SchedulerResidentInboxPostcommitKind::Message {
+                credit,
+                entry: InboxEntry::Message {
+                    term: output,
+                    token: ResidentInboxMsgToken::Undefined,
+                },
+                priority,
+            },
+            retirement_incident,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrevalidatedResidentCallTracePublication {
+    /// Build and install one call event under the tracer's complete inventory.
+    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
+        self,
+        heap: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        atoms: &dreamvm_atom_table::AtomTable,
+        admit: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        SchedulerResidentInboxPostcommitPublication,
+        ResidentInboxPublicationInstallFailure<InventoryError>,
+    > {
+        let Self {
+            reservation,
+            mut roots,
+            mut plan,
+            tracee,
+            module,
+            function,
+            arity,
+            timestamp,
+            class,
+            mut output,
+            _thread_bound: _,
+        } = self;
+        let installer = match heap.prepare_guarded_owned_term_term_build(
+            lease,
+            &mut roots,
+            &mut plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            admit,
+        ) {
+            Ok(installer) => installer,
+            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
+                drop(reservation);
+                return Err(ResidentInboxPublicationInstallFailure::RetryCallTrace {
+                    failure: ResidentInboxPublicationRetry::Inventory(failure),
+                    recipe: ResidentCallTraceRecipe::from_prepared_parts(
+                        roots
+                            .take()
+                            .expect("an uninstalled call-trace event retains its roots"),
+                        tracee,
+                        module,
+                        function,
+                        arity,
+                        timestamp,
+                        class,
+                    ),
+                });
+            }
+            Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
+            ) => {
+                drop(reservation);
+                return Err(ResidentInboxPublicationInstallFailure::RetryCallTrace {
+                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                    recipe: ResidentCallTraceRecipe::from_prepared_parts(
+                        roots
+                            .take()
+                            .expect("an uninstalled call-trace event retains its roots"),
+                        tracee,
+                        module,
+                        function,
+                        arity,
+                        timestamp,
+                        class,
+                    ),
+                });
+            }
+            Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(_)
+                | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
+            ) => {
+                return Err(ResidentInboxPublicationInstallFailure::CallTracePreparation);
+            }
+        };
+        let commit = installer
+            .install()
+            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+        built.publish_into(&mut output);
+        let InboxMessageInsertionReservation {
+            mut credit,
+            token,
+            monitor_down,
+            priority,
+            root_count,
+        } = reservation;
+        debug_assert_eq!(root_count, 1);
+        debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
+        assert!(
+            monitor_down.is_none(),
+            "a call trace cannot consume monitor-DOWN reservation authority"
+        );
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
@@ -2936,11 +4724,324 @@ impl PrevalidatedResidentExitTracePublication {
         let InboxMessageInsertionReservation {
             mut credit,
             token,
+            monitor_down,
             priority,
             root_count,
         } = reservation;
         debug_assert_eq!(root_count, 1);
         debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
+        assert!(
+            monitor_down.is_none(),
+            "an exit trace cannot consume monitor-DOWN reservation authority"
+        );
+        credit.reservation.arm_postcommit();
+        Ok(SchedulerResidentInboxPostcommitPublication {
+            kind: SchedulerResidentInboxPostcommitKind::Message {
+                credit,
+                entry: InboxEntry::Message {
+                    term: output,
+                    token: ResidentInboxMsgToken::Undefined,
+                },
+                priority,
+            },
+            retirement_incident,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrevalidatedResidentSendTracePublication {
+    /// Build and install one ordinary send event under the tracer inventory.
+    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
+        self,
+        heap: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        atoms: &dreamvm_atom_table::AtomTable,
+        admit: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        SchedulerResidentInboxPostcommitPublication,
+        ResidentInboxPublicationInstallFailure<InventoryError>,
+    > {
+        let Self {
+            reservation,
+            mut roots,
+            mut plan,
+            tracee,
+            target,
+            operation,
+            timestamp,
+            mut output,
+            _thread_bound: _,
+        } = self;
+        let restore = |roots: Vec<OwnedTerm>| {
+            ResidentSendTraceRecipe::from_prepared_parts(
+                roots,
+                tracee.clone(),
+                target.clone(),
+                operation,
+                timestamp,
+            )
+        };
+        let installer = match heap.prepare_guarded_owned_term_term_build(
+            lease,
+            &mut roots,
+            &mut plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            admit,
+        ) {
+            Ok(installer) => installer,
+            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
+                drop(reservation);
+                return Err(ResidentInboxPublicationInstallFailure::RetrySendTrace {
+                    failure: ResidentInboxPublicationRetry::Inventory(failure),
+                    recipe: restore(roots.expect("inventory rejection retains the send root")),
+                });
+            }
+            Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
+            ) => {
+                drop(reservation);
+                return Err(ResidentInboxPublicationInstallFailure::RetrySendTrace {
+                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                    recipe: restore(roots.expect("scratch rejection retains the send root")),
+                });
+            }
+            Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(_)
+                | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
+            ) => return Err(ResidentInboxPublicationInstallFailure::SendTracePreparation),
+        };
+        let commit = installer
+            .install()
+            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+        built.publish_into(&mut output);
+        let InboxMessageInsertionReservation {
+            mut credit,
+            token,
+            monitor_down,
+            priority,
+            root_count,
+        } = reservation;
+        debug_assert_eq!(root_count, 1);
+        debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
+        assert!(
+            monitor_down.is_none(),
+            "a send trace cannot use DOWN metadata"
+        );
+        credit.reservation.arm_postcommit();
+        Ok(SchedulerResidentInboxPostcommitPublication {
+            kind: SchedulerResidentInboxPostcommitKind::Message {
+                credit,
+                entry: InboxEntry::Message {
+                    term: output,
+                    token: ResidentInboxMsgToken::Undefined,
+                },
+                priority,
+            },
+            retirement_incident,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrevalidatedResidentSeqTraceSendPublication {
+    /// Build and install one sequential SEND under the tracer inventory.
+    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
+        self,
+        heap: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        atoms: &dreamvm_atom_table::AtomTable,
+        admit: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        SchedulerResidentInboxPostcommitPublication,
+        ResidentInboxPublicationInstallFailure<InventoryError>,
+    > {
+        let Self {
+            reservation,
+            mut roots,
+            mut plan,
+            last_count,
+            serial,
+            sender,
+            receiver,
+            timestamp,
+            mut output,
+            _thread_bound: _,
+        } = self;
+        let restore = |roots: Vec<OwnedTerm>| {
+            ResidentSeqTraceSendRecipe::from_prepared_parts(
+                roots,
+                last_count,
+                serial,
+                sender.clone(),
+                receiver.clone(),
+                timestamp,
+            )
+        };
+        let installer = match heap.prepare_guarded_owned_term_term_build(
+            lease,
+            &mut roots,
+            &mut plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            admit,
+        ) {
+            Ok(installer) => installer,
+            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
+                drop(reservation);
+                return Err(ResidentInboxPublicationInstallFailure::RetrySeqTraceSend {
+                    failure: ResidentInboxPublicationRetry::Inventory(failure),
+                    recipe: restore(roots.expect("inventory rejection retains seq SEND roots")),
+                });
+            }
+            Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
+            ) => {
+                drop(reservation);
+                return Err(ResidentInboxPublicationInstallFailure::RetrySeqTraceSend {
+                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                    recipe: restore(roots.expect("scratch rejection retains seq SEND roots")),
+                });
+            }
+            Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(_)
+                | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
+            ) => return Err(ResidentInboxPublicationInstallFailure::SeqTraceSendPreparation),
+        };
+        let commit = installer
+            .install()
+            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+        built.publish_into(&mut output);
+        let InboxMessageInsertionReservation {
+            mut credit,
+            token,
+            monitor_down,
+            priority,
+            root_count,
+        } = reservation;
+        debug_assert_eq!(root_count, 1);
+        debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
+        assert!(
+            monitor_down.is_none(),
+            "a seq SEND cannot use DOWN metadata"
+        );
+        credit.reservation.arm_postcommit();
+        Ok(SchedulerResidentInboxPostcommitPublication {
+            kind: SchedulerResidentInboxPostcommitKind::Message {
+                credit,
+                entry: InboxEntry::Message {
+                    term: output,
+                    token: ResidentInboxMsgToken::Undefined,
+                },
+                priority,
+            },
+            retirement_incident,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrevalidatedResidentSeqTraceReceivePublication {
+    /// Build and install one receive event under the tracer's complete inventory.
+    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
+        self,
+        heap: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        atoms: &dreamvm_atom_table::AtomTable,
+        admit: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        SchedulerResidentInboxPostcommitPublication,
+        ResidentInboxPublicationInstallFailure<InventoryError>,
+    > {
+        let Self {
+            reservation,
+            mut roots,
+            mut plan,
+            last_count,
+            serial,
+            sender,
+            receiver,
+            timestamp,
+            mut output,
+            _thread_bound: _,
+        } = self;
+        let restore = |roots: Vec<OwnedTerm>| {
+            ResidentSeqTraceReceiveRecipe::from_prepared_parts(
+                roots,
+                last_count,
+                serial,
+                sender.clone(),
+                receiver.clone(),
+                timestamp,
+            )
+        };
+        let installer = match heap.prepare_guarded_owned_term_term_build(
+            lease,
+            &mut roots,
+            &mut plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            admit,
+        ) {
+            Ok(installer) => installer,
+            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
+                drop(reservation);
+                return Err(
+                    ResidentInboxPublicationInstallFailure::RetrySeqTraceReceive {
+                        failure: ResidentInboxPublicationRetry::Inventory(failure),
+                        recipe: restore(
+                            roots.expect("inventory rejection retains both receive-trace roots"),
+                        ),
+                    },
+                );
+            }
+            Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
+            ) => {
+                drop(reservation);
+                return Err(
+                    ResidentInboxPublicationInstallFailure::RetrySeqTraceReceive {
+                        failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                        recipe: restore(
+                            roots.expect("scratch rejection retains both receive-trace roots"),
+                        ),
+                    },
+                );
+            }
+            Err(
+                ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(_)
+                | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
+            ) => {
+                return Err(ResidentInboxPublicationInstallFailure::SeqTraceReceivePreparation);
+            }
+        };
+        let commit = installer
+            .install()
+            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+        built.publish_into(&mut output);
+        let InboxMessageInsertionReservation {
+            mut credit,
+            token,
+            monitor_down,
+            priority,
+            root_count,
+        } = reservation;
+        debug_assert_eq!(root_count, 1);
+        debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
+        assert!(
+            monitor_down.is_none(),
+            "a receive trace cannot consume monitor-DOWN reservation authority"
+        );
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
@@ -3092,6 +5193,57 @@ impl PrevalidatedResidentSignalPublication {
                     };
                     let commit = installer
                         .install()
+                        .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+                    retirement_incident = commit.retirement_incident;
+                }
+                ResidentSignalOwnedRoots::Batch(roles) => {
+                    let mut roles = Some(roles);
+                    let installer = match heap.prepare_guarded_owned_term_import_batch_install(
+                        lease,
+                        &mut roles,
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                        &mut outputs[..root_count],
+                        admit,
+                    ) {
+                        Ok(installer) => installer,
+                        Err(
+                            ProcessRegionOwnedTermImportBatchInstallPreparationFailure::Inventory(
+                                failure,
+                            ),
+                        ) => {
+                            return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                                failure: ResidentInboxPublicationRetry::Inventory(failure),
+                                recipe: restore_prevalidated_signal(
+                                    credit,
+                                    roles.take().map(ResidentSignalOwnedRoots::Batch),
+                                    target,
+                                ),
+                            });
+                        }
+                        Err(
+                            ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure,
+                        ) => {
+                            return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                                failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                recipe: restore_prevalidated_signal(
+                                    credit,
+                                    roles.take().map(ResidentSignalOwnedRoots::Batch),
+                                    target,
+                                ),
+                            });
+                        }
+                        Err(
+                            ProcessRegionOwnedTermImportBatchInstallPreparationFailure::TermDomain(_)
+                            | ProcessRegionOwnedTermImportBatchInstallPreparationFailure::OwnedTerm(_)
+                            | ProcessRegionOwnedTermImportBatchInstallPreparationFailure::OutputArity {
+                                ..
+                            },
+                        ) => {
+                            return Err(ResidentInboxPublicationInstallFailure::SignalPreparation);
+                        }
+                    };
+                    let commit = installer
+                        .install_import_batch()
                         .map_err(ResidentInboxPublicationInstallFailure::Install)?;
                     retirement_incident = commit.retirement_incident;
                 }
@@ -3412,9 +5564,21 @@ pub enum StagedEntry {
     /// One destination-built system-task reply message.
     #[cfg(feature = "term-heap-kernel-migration")]
     ResidentSystemTaskReply(ResidentSystemTaskReplyRecipe),
+    /// One destination-built selected call-trace message.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResidentCallTrace(ResidentCallTraceRecipe),
+    /// One destination-built selected ordinary send-trace message.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResidentSendTrace(ResidentSendTraceRecipe),
+    /// One destination-built selected sequential SEND event.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResidentSeqTraceSend(ResidentSeqTraceSendRecipe),
     /// One destination-built selected process-exit trace message.
     #[cfg(feature = "term-heap-kernel-migration")]
     ResidentExitTrace(ResidentExitTraceRecipe),
+    /// One destination-built sequential-trace receive event.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResidentSeqTraceReceive(ResidentSeqTraceReceiveRecipe),
     /// One selected request and its allocation-complete false reply.
     ///
     /// The fallback remains paired with the admitted stable entry until the
@@ -3681,6 +5845,23 @@ impl PreparedExitSignals {
 }
 
 impl StagedEntry {
+    /// Whether this selected stable entry is one direct untrappable kill.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn is_high_priority_signal(&self) -> bool {
+        match self {
+            Self::Signal(signal) | Self::ResidentSystemTaskRequest { signal, .. } => {
+                signal.is_high_priority()
+            }
+            Self::ResidentMessage(_)
+            | Self::ResidentSystemTaskReply(_)
+            | Self::ResidentCallTrace(_)
+            | Self::ResidentSendTrace(_)
+            | Self::ResidentSeqTraceSend(_)
+            | Self::ResidentExitTrace(_)
+            | Self::ResidentSeqTraceReceive(_) => false,
+        }
+    }
+
     /// Rejoin a retryable request recipe with its durable false reply.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -3797,8 +5978,24 @@ impl StagedEntry {
                 let _: &ResidentSystemTaskReplyRecipe = recipe;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ResidentCallTrace(recipe) => {
+                let _: &ResidentCallTraceRecipe = recipe;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ResidentSendTrace(recipe) => {
+                let _: &ResidentSendTraceRecipe = recipe;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ResidentSeqTraceSend(recipe) => {
+                let _: &ResidentSeqTraceSendRecipe = recipe;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             Self::ResidentExitTrace(recipe) => {
                 let _: &ResidentExitTraceRecipe = recipe;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ResidentSeqTraceReceive(recipe) => {
+                let _: &ResidentSeqTraceReceiveRecipe = recipe;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::ResidentSystemTaskRequest { signal, failure } => {
@@ -4645,10 +6842,54 @@ pub struct PreparedResidentSignalBatch {
     batch: PreparedOwnedBatch<StagedEntry>,
 }
 
+/// One allocation-complete resident user-message entry awaiting its producer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentMessageBatch {
+    entry: Option<StagedEntry>,
+    batch: PreparedOwnedBatch<StagedEntry>,
+}
+
+/// Heap-independent reason retained while one selected port-exit publication
+/// reserves its stable destination.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum PreparedResidentPortExitReason<'reason> {
+    /// The fixed `normal` reason needs no resident root.
+    Normal,
+    /// Every other trappable reason owns one immutable source value.
+    Abnormal(&'reason OwnedTerm),
+}
+
 /// One allocation-complete system-task reply entry awaiting its producer.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct PreparedResidentSystemTaskReplyBatch {
+    entry: Option<StagedEntry>,
+    batch: PreparedOwnedBatch<StagedEntry>,
+}
+
+/// One allocation-complete call-trace entry awaiting its stable producer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentCallTraceBatch {
+    entry: Option<StagedEntry>,
+    batch: PreparedOwnedBatch<StagedEntry>,
+}
+
+/// One allocation-complete ordinary send-trace entry awaiting its producer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentSendTraceBatch {
+    entry: Option<StagedEntry>,
+    batch: PreparedOwnedBatch<StagedEntry>,
+}
+
+/// One allocation-complete sequential SEND entry awaiting its producer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentSeqTraceSendBatch {
     entry: Option<StagedEntry>,
     batch: PreparedOwnedBatch<StagedEntry>,
 }
@@ -4659,6 +6900,159 @@ pub struct PreparedResidentSystemTaskReplyBatch {
 pub struct PreparedResidentExitTraceBatch {
     entry: Option<StagedEntry>,
     batch: PreparedOwnedBatch<StagedEntry>,
+}
+
+/// One allocation-complete sequential-trace receive entry awaiting its producer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentSeqTraceReceiveBatch {
+    entry: Option<StagedEntry>,
+    batch: PreparedOwnedBatch<StagedEntry>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentMessageBatch {
+    /// Prepare one source-conserving resident user message.
+    #[doc(hidden)]
+    pub fn try_new(message: ResidentStagedMessage) -> Result<Self, ResidentStagedMessage> {
+        let batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => return Err(message),
+        };
+        Ok(Self {
+            entry: Some(StagedEntry::ResidentMessage(message)),
+            batch,
+        })
+    }
+
+    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+        let Some(entry) = self.entry.take() else {
+            return Err(self);
+        };
+        if let Err(entry) = self.batch.try_push_prepared(entry) {
+            self.entry = Some(entry);
+            return Err(self);
+        }
+        Ok(self.batch)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentCallTraceBatch {
+    /// Prepare one destination-built call trace without touching its tracer.
+    #[doc(hidden)]
+    pub fn try_new(
+        recipe: ResidentCallTraceRecipe,
+    ) -> Result<Self, ResidentCallTraceRecipeFailure> {
+        let batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => return Err(ResidentCallTraceRecipeFailure { recipe }),
+        };
+        Ok(Self {
+            entry: Some(StagedEntry::ResidentCallTrace(recipe)),
+            batch,
+        })
+    }
+
+    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+        let Some(entry) = self.entry.take() else {
+            return Err(self);
+        };
+        if let Err(entry) = self.batch.try_push_prepared(entry) {
+            self.entry = Some(entry);
+            return Err(self);
+        }
+        Ok(self.batch)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSendTraceBatch {
+    /// Prepare one destination-built ordinary send trace without touching its tracer.
+    #[doc(hidden)]
+    pub fn try_new(
+        recipe: ResidentSendTraceRecipe,
+    ) -> Result<Self, ResidentSendTraceRecipeFailure> {
+        let batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => return Err(ResidentSendTraceRecipeFailure { recipe }),
+        };
+        Ok(Self {
+            entry: Some(StagedEntry::ResidentSendTrace(recipe)),
+            batch,
+        })
+    }
+
+    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+        let Some(entry) = self.entry.take() else {
+            return Err(self);
+        };
+        if let Err(entry) = self.batch.try_push_prepared(entry) {
+            self.entry = Some(entry);
+            return Err(self);
+        }
+        Ok(self.batch)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSeqTraceSendBatch {
+    /// Prepare one destination-built sequential SEND without touching its tracer.
+    #[doc(hidden)]
+    pub fn try_new(
+        recipe: ResidentSeqTraceSendRecipe,
+    ) -> Result<Self, ResidentSeqTraceSendRecipeFailure> {
+        let batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => return Err(ResidentSeqTraceSendRecipeFailure { recipe }),
+        };
+        Ok(Self {
+            entry: Some(StagedEntry::ResidentSeqTraceSend(recipe)),
+            batch,
+        })
+    }
+
+    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+        let Some(entry) = self.entry.take() else {
+            return Err(self);
+        };
+        if let Err(entry) = self.batch.try_push_prepared(entry) {
+            self.entry = Some(entry);
+            return Err(self);
+        }
+        Ok(self.batch)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSeqTraceReceiveBatch {
+    /// Prepare one destination-built receive trace without touching its tracer.
+    #[doc(hidden)]
+    pub fn try_new(
+        recipe: ResidentSeqTraceReceiveRecipe,
+    ) -> Result<Self, ResidentSeqTraceReceiveRecipeFailure> {
+        let batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => {
+                return Err(ResidentSeqTraceReceiveRecipeFailure { recipe });
+            }
+        };
+        Ok(Self {
+            entry: Some(StagedEntry::ResidentSeqTraceReceive(recipe)),
+            batch,
+        })
+    }
+
+    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+        let Some(entry) = self.entry.take() else {
+            return Err(self);
+        };
+        if let Err(entry) = self.batch.try_push_prepared(entry) {
+            self.entry = Some(entry);
+            return Err(self);
+        }
+        Ok(self.batch)
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4760,6 +7154,58 @@ impl PreparedResidentSignalBatch {
         let batch = PreparedOwnedBatch::try_with_capacity(1)?;
         Ok(Self {
             entry: Some(entry),
+            batch,
+        })
+    }
+
+    /// Prepare one resident signal while recovering its exact owned roots on
+    /// capacity refusal.
+    pub(crate) fn try_recipe_recover(
+        recipe: ResidentSignalPublicationRecipe,
+    ) -> Result<Self, ResidentSignalPublicationRecipe> {
+        let batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => return Err(recipe),
+        };
+        Ok(Self {
+            entry: Some(StagedEntry::Signal(Box::new(
+                StagedSignal::from_resident_recipe(recipe),
+            ))),
+            batch,
+        })
+    }
+
+    /// Prebuild one port-exit entry while recovering the exact reason on every
+    /// fallible reservation rejection.
+    pub(crate) fn try_port_exit(
+        from: &dreamvm_term::Port,
+        reason: PreparedResidentPortExitReason<'_>,
+    ) -> Result<Self, ()> {
+        let batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => return Err(()),
+        };
+        let recipe = match reason {
+            PreparedResidentPortExitReason::Normal => {
+                ResidentSignalPublicationRecipe::normal_port_exit(from.clone())
+                    .expect("a normal port exit owns no term roles")
+            }
+            PreparedResidentPortExitReason::Abnormal(reason) => {
+                let mut storage = match OwnedTermCohort::reserve_exact_storage(1) {
+                    Ok(storage) => storage,
+                    Err(_) => return Err(()),
+                };
+                storage.push(reason.clone());
+                let roots = OwnedTermCohort::from_preallocated(storage)
+                    .expect("one exact owned reason always forms one cohort");
+                ResidentSignalPublicationRecipe::abnormal_port_exit(from.clone(), roots)
+                    .expect("an abnormal port exit owns exactly one term role")
+            }
+        };
+        Ok(Self {
+            entry: Some(StagedEntry::Signal(Box::new(
+                StagedSignal::from_resident_recipe(recipe),
+            ))),
             batch,
         })
     }
@@ -4988,6 +7434,14 @@ impl Drop for PreparedResidentSystemTaskReplyCommit<'_> {
 impl StagedSignal {
     fn is_resident_recipe(&self) -> bool {
         matches!(self.0, StagedSignalKind::Resident(_))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn is_high_priority(&self) -> bool {
+        matches!(
+            &self.0,
+            StagedSignalKind::Resident(recipe) if recipe.is_high_priority()
+        )
     }
 }
 
@@ -5372,7 +7826,11 @@ impl<'producer> GuardedResidentStagedDrain<'producer> {
             entry,
             StagedEntry::ResidentMessage(_)
                 | StagedEntry::ResidentSystemTaskReply(_)
+                | StagedEntry::ResidentCallTrace(_)
+                | StagedEntry::ResidentSendTrace(_)
+                | StagedEntry::ResidentSeqTraceSend(_)
                 | StagedEntry::ResidentExitTrace(_)
+                | StagedEntry::ResidentSeqTraceReceive(_)
         );
         Some(GuardedResidentStagedFront {
             drain: self,
@@ -5443,6 +7901,24 @@ impl InboxProducer {
     #[doc(hidden)]
     pub fn has_staged(&self) -> bool {
         self.staged_len.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether a staged direct kill must dominate an ordinary owner service.
+    ///
+    /// This scalar observation neither claims nor projects an entry. The
+    /// owning scheduler uses it only to decide whether the guarded stable
+    /// drain must run before a same-IP semantic Service barrier.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_staged_high_priority_signal(&self) -> bool {
+        if self.staged_signals.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(StagedEntry::is_high_priority_signal)
     }
 
     /// Compile-time ownership contract for the cross-scheduler staging owner.
@@ -5684,11 +8160,156 @@ impl InboxProducer {
         })
     }
 
+    /// Admit one allocation-complete resident user message with its wake.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn begin_prepared_resident_message_commit(
+        &self,
+        prepared: PreparedResidentMessageBatch,
+    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
+        let batch = match prepared.try_into_batch() {
+            Ok(batch) => batch,
+            Err(prepared) => {
+                drop(prepared);
+                return None;
+            }
+        };
+        let guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Relaxed) {
+            drop(guard);
+            drop(batch);
+            return None;
+        }
+        Some(PreparedResidentSystemTaskReplyCommit {
+            producer: self,
+            staged: Some(guard),
+            batch: Some(batch),
+        })
+    }
+
+    /// Admit one allocation-complete call trace with its paired wake.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn begin_prepared_call_trace_commit(
+        &self,
+        prepared: PreparedResidentCallTraceBatch,
+    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
+        let batch = match prepared.try_into_batch() {
+            Ok(batch) => batch,
+            Err(prepared) => {
+                drop(prepared);
+                return None;
+            }
+        };
+        let guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Relaxed) {
+            drop(guard);
+            drop(batch);
+            return None;
+        }
+        Some(PreparedResidentSystemTaskReplyCommit {
+            producer: self,
+            staged: Some(guard),
+            batch: Some(batch),
+        })
+    }
+
+    /// Admit one allocation-complete ordinary send trace with its paired wake.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn begin_prepared_send_trace_commit(
+        &self,
+        prepared: PreparedResidentSendTraceBatch,
+    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
+        let batch = match prepared.try_into_batch() {
+            Ok(batch) => batch,
+            Err(prepared) => {
+                drop(prepared);
+                return None;
+            }
+        };
+        let guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Relaxed) {
+            drop(guard);
+            drop(batch);
+            return None;
+        }
+        Some(PreparedResidentSystemTaskReplyCommit {
+            producer: self,
+            staged: Some(guard),
+            batch: Some(batch),
+        })
+    }
+
+    /// Admit one allocation-complete sequential SEND with its paired wake.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn begin_prepared_seq_trace_send_commit(
+        &self,
+        prepared: PreparedResidentSeqTraceSendBatch,
+    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
+        let batch = match prepared.try_into_batch() {
+            Ok(batch) => batch,
+            Err(prepared) => {
+                drop(prepared);
+                return None;
+            }
+        };
+        let guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Relaxed) {
+            drop(guard);
+            drop(batch);
+            return None;
+        }
+        Some(PreparedResidentSystemTaskReplyCommit {
+            producer: self,
+            staged: Some(guard),
+            batch: Some(batch),
+        })
+    }
+
     /// Admit one allocation-complete exit trace with its paired wake.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn begin_prepared_exit_trace_commit(
         &self,
         prepared: PreparedResidentExitTraceBatch,
+    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
+        let batch = match prepared.try_into_batch() {
+            Ok(batch) => batch,
+            Err(prepared) => {
+                drop(prepared);
+                return None;
+            }
+        };
+        let guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Relaxed) {
+            drop(guard);
+            drop(batch);
+            return None;
+        }
+        Some(PreparedResidentSystemTaskReplyCommit {
+            producer: self,
+            staged: Some(guard),
+            batch: Some(batch),
+        })
+    }
+
+    /// Admit one allocation-complete receive trace with its paired wake.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn begin_prepared_seq_trace_receive_commit(
+        &self,
+        prepared: PreparedResidentSeqTraceReceiveBatch,
     ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
         let batch = match prepared.try_into_batch() {
             Ok(batch) => batch,
@@ -6179,6 +8800,13 @@ impl Inbox {
         }
     }
 
+    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    pub(crate) fn native_receive_snapshot_for_test(
+        &self,
+    ) -> impl Copy + std::fmt::Debug + Eq + PartialEq + use<> {
+        self.publication_snapshot()
+    }
+
     /// Reserve the exact deque slot and packed counter transition for one
     /// unpublished resident message.
     ///
@@ -6196,6 +8824,42 @@ impl Inbox {
     pub fn reserve_message_insertion(
         &mut self,
         token: InboxMessageTokenPurpose,
+        priority: bool,
+        root_count: usize,
+    ) -> Result<InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection> {
+        self.reserve_message_insertion_with_monitor(token, None, priority, root_count)
+    }
+
+    /// Reserve one delivered monitor `DOWN` message with its exact reference.
+    ///
+    /// The private scalar carrier is allocated before publication authority is
+    /// consumed. A later demonitor flush can therefore identify and remove the
+    /// installed message without opening the resident term heap or allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns before changing the inbox when the cold identity carrier, deque
+    /// slot, publication reservation, or packed root counter cannot be
+    /// prepared.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn reserve_monitor_down_message_insertion(
+        &mut self,
+        monitor_ref: Ref,
+        token: InboxMessageTokenPurpose,
+        priority: bool,
+        root_count: usize,
+    ) -> Result<InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection> {
+        let monitor_down = ResidentMonitorDownMessageBox::try_new(monitor_ref)
+            .map_err(InboxMessageInsertionReservationRejection::Allocation)?;
+        self.reserve_message_insertion_with_monitor(token, Some(monitor_down), priority, root_count)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn reserve_message_insertion_with_monitor(
+        &mut self,
+        token: InboxMessageTokenPurpose,
+        monitor_down: Option<ResidentMonitorDownMessageBox>,
         priority: bool,
         root_count: usize,
     ) -> Result<InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection> {
@@ -6229,6 +8893,7 @@ impl Inbox {
                 final_state,
             },
             token,
+            monitor_down,
             priority,
             root_count,
         })
@@ -6293,6 +8958,12 @@ impl Inbox {
                 ResidentInboxMsgToken::Token(metadata.into_resident(roots[1]))
             }
         };
+        let token = match reservation.monitor_down {
+            Some(monitor_down) => {
+                ResidentInboxMsgToken::MonitorDown(monitor_down.install_token(token))
+            }
+            None => token,
+        };
         let entry = InboxEntry::Message { term, token };
         if reservation.priority {
             self.priority_messages.push_back(entry);
@@ -6343,7 +9014,7 @@ impl Inbox {
         };
         let reservation = reservation.seal(snapshot);
         let ResidentStagedMessage {
-            cohort,
+            source,
             token,
             priority,
         } = message;
@@ -6363,7 +9034,7 @@ impl Inbox {
                 after_counts: after.0,
                 final_state,
             },
-            cohort,
+            source,
             payload: placeholder,
             token,
             priority,
@@ -6489,6 +9160,264 @@ impl Inbox {
             tracee,
             timestamp,
             output,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_resident_call_trace_publication(
+        &mut self,
+        placeholder: ExecutionWord,
+        recipe: ResidentCallTraceRecipe,
+    ) -> Result<
+        PrevalidatedResidentCallTracePublication,
+        ResidentCallTracePublicationPreparationFailure,
+    > {
+        let output = placeholder;
+        let reservation =
+            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
+                Ok(reservation) => reservation,
+                Err(
+                    InboxMessageInsertionReservationRejection::Allocation(_)
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::Busy,
+                    ),
+                ) => {
+                    return Err(ResidentCallTracePublicationPreparationFailure::Retry(
+                        recipe,
+                    ));
+                }
+                Err(
+                    InboxMessageInsertionReservationRejection::RootArity
+                    | InboxMessageInsertionReservationRejection::CounterOverflow
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::EpochExhausted,
+                    ),
+                ) => {
+                    return Err(ResidentCallTracePublicationPreparationFailure::Fatal(
+                        recipe,
+                    ));
+                }
+            };
+        let (roots, plan, tracee, module, function, arity, timestamp, class) =
+            match recipe.into_prepared_parts() {
+                Ok(parts) => parts,
+                Err(ResidentCallTracePlanPreparationFailure::Retry(recipe)) => {
+                    drop(reservation);
+                    return Err(ResidentCallTracePublicationPreparationFailure::Retry(
+                        recipe,
+                    ));
+                }
+                Err(ResidentCallTracePlanPreparationFailure::Fatal(recipe)) => {
+                    drop(reservation);
+                    return Err(ResidentCallTracePublicationPreparationFailure::Fatal(
+                        recipe,
+                    ));
+                }
+            };
+        Ok(PrevalidatedResidentCallTracePublication {
+            reservation,
+            roots: Some(roots),
+            plan: Some(plan),
+            tracee,
+            module,
+            function,
+            arity,
+            timestamp,
+            class,
+            output,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_resident_seq_trace_receive_publication(
+        &mut self,
+        placeholder: ExecutionWord,
+        recipe: ResidentSeqTraceReceiveRecipe,
+    ) -> Result<
+        PrevalidatedResidentSeqTraceReceivePublication,
+        ResidentSeqTraceReceivePublicationPreparationFailure,
+    > {
+        let output = placeholder;
+        let reservation =
+            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
+                Ok(reservation) => reservation,
+                Err(
+                    InboxMessageInsertionReservationRejection::Allocation(_)
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::Busy,
+                    ),
+                ) => {
+                    return Err(ResidentSeqTraceReceivePublicationPreparationFailure::Retry(
+                        recipe,
+                    ));
+                }
+                Err(
+                    InboxMessageInsertionReservationRejection::RootArity
+                    | InboxMessageInsertionReservationRejection::CounterOverflow
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::EpochExhausted,
+                    ),
+                ) => {
+                    return Err(ResidentSeqTraceReceivePublicationPreparationFailure::Fatal(
+                        recipe,
+                    ));
+                }
+            };
+        let (roots, plan, last_count, serial, sender, receiver, timestamp) =
+            match recipe.into_prepared_parts() {
+                Ok(parts) => parts,
+                Err(ResidentSeqTraceReceivePlanPreparationFailure::Retry(recipe)) => {
+                    drop(reservation);
+                    return Err(ResidentSeqTraceReceivePublicationPreparationFailure::Retry(
+                        recipe,
+                    ));
+                }
+                Err(ResidentSeqTraceReceivePlanPreparationFailure::Fatal(recipe)) => {
+                    drop(reservation);
+                    return Err(ResidentSeqTraceReceivePublicationPreparationFailure::Fatal(
+                        recipe,
+                    ));
+                }
+            };
+        Ok(PrevalidatedResidentSeqTraceReceivePublication {
+            reservation,
+            roots: Some(roots),
+            plan: Some(plan),
+            last_count,
+            serial,
+            sender,
+            receiver,
+            timestamp,
+            output,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_resident_send_trace_publication(
+        &mut self,
+        placeholder: ExecutionWord,
+        recipe: ResidentSendTraceRecipe,
+    ) -> Result<
+        PrevalidatedResidentSendTracePublication,
+        ResidentSendTracePublicationPreparationFailure,
+    > {
+        let reservation =
+            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
+                Ok(reservation) => reservation,
+                Err(
+                    InboxMessageInsertionReservationRejection::Allocation(_)
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::Busy,
+                    ),
+                ) => {
+                    return Err(ResidentSendTracePublicationPreparationFailure::Retry(
+                        recipe,
+                    ));
+                }
+                Err(
+                    InboxMessageInsertionReservationRejection::RootArity
+                    | InboxMessageInsertionReservationRejection::CounterOverflow
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::EpochExhausted,
+                    ),
+                ) => {
+                    return Err(ResidentSendTracePublicationPreparationFailure::Fatal(
+                        recipe,
+                    ));
+                }
+            };
+        let (roots, plan, tracee, target, operation, timestamp) = match recipe.into_prepared_parts()
+        {
+            Ok(parts) => parts,
+            Err(ResidentSendTracePlanPreparationFailure::Retry(recipe)) => {
+                drop(reservation);
+                return Err(ResidentSendTracePublicationPreparationFailure::Retry(
+                    recipe,
+                ));
+            }
+            Err(ResidentSendTracePlanPreparationFailure::Fatal(recipe)) => {
+                drop(reservation);
+                return Err(ResidentSendTracePublicationPreparationFailure::Fatal(
+                    recipe,
+                ));
+            }
+        };
+        Ok(PrevalidatedResidentSendTracePublication {
+            reservation,
+            roots: Some(roots),
+            plan: Some(plan),
+            tracee,
+            target,
+            operation,
+            timestamp,
+            output: placeholder,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_resident_seq_trace_send_publication(
+        &mut self,
+        placeholder: ExecutionWord,
+        recipe: ResidentSeqTraceSendRecipe,
+    ) -> Result<
+        PrevalidatedResidentSeqTraceSendPublication,
+        ResidentSeqTraceSendPublicationPreparationFailure,
+    > {
+        let reservation =
+            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
+                Ok(reservation) => reservation,
+                Err(
+                    InboxMessageInsertionReservationRejection::Allocation(_)
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::Busy,
+                    ),
+                ) => {
+                    return Err(ResidentSeqTraceSendPublicationPreparationFailure::Retry(
+                        recipe,
+                    ));
+                }
+                Err(
+                    InboxMessageInsertionReservationRejection::RootArity
+                    | InboxMessageInsertionReservationRejection::CounterOverflow
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::EpochExhausted,
+                    ),
+                ) => {
+                    return Err(ResidentSeqTraceSendPublicationPreparationFailure::Fatal(
+                        recipe,
+                    ));
+                }
+            };
+        let (roots, plan, last_count, serial, sender, receiver, timestamp) =
+            match recipe.into_prepared_parts() {
+                Ok(parts) => parts,
+                Err(ResidentSeqTraceSendPlanPreparationFailure::Retry(recipe)) => {
+                    drop(reservation);
+                    return Err(ResidentSeqTraceSendPublicationPreparationFailure::Retry(
+                        recipe,
+                    ));
+                }
+                Err(ResidentSeqTraceSendPlanPreparationFailure::Fatal(recipe)) => {
+                    drop(reservation);
+                    return Err(ResidentSeqTraceSendPublicationPreparationFailure::Fatal(
+                        recipe,
+                    ));
+                }
+            };
+        Ok(PrevalidatedResidentSeqTraceSendPublication {
+            reservation,
+            roots: Some(roots),
+            plan: Some(plan),
+            last_count,
+            serial,
+            sender,
+            receiver,
+            timestamp,
+            output: placeholder,
             _thread_bound: std::marker::PhantomData,
         })
     }
@@ -6661,6 +9590,51 @@ impl Inbox {
                         )
                     }
                 }),
+            StagedEntry::ResidentCallTrace(recipe) => self
+                .prepare_resident_call_trace_publication(placeholder, recipe)
+                .map(PrevalidatedResidentStagedPublication::CallTrace)
+                .map_err(|failure| match failure {
+                    ResidentCallTracePublicationPreparationFailure::Retry(recipe) => {
+                        ResidentStagedPublicationPreparationFailure::Retry(
+                            StagedEntry::ResidentCallTrace(recipe),
+                        )
+                    }
+                    ResidentCallTracePublicationPreparationFailure::Fatal(recipe) => {
+                        ResidentStagedPublicationPreparationFailure::Fatal(
+                            StagedEntry::ResidentCallTrace(recipe),
+                        )
+                    }
+                }),
+            StagedEntry::ResidentSendTrace(recipe) => self
+                .prepare_resident_send_trace_publication(placeholder, recipe)
+                .map(PrevalidatedResidentStagedPublication::SendTrace)
+                .map_err(|failure| match failure {
+                    ResidentSendTracePublicationPreparationFailure::Retry(recipe) => {
+                        ResidentStagedPublicationPreparationFailure::Retry(
+                            StagedEntry::ResidentSendTrace(recipe),
+                        )
+                    }
+                    ResidentSendTracePublicationPreparationFailure::Fatal(recipe) => {
+                        ResidentStagedPublicationPreparationFailure::Fatal(
+                            StagedEntry::ResidentSendTrace(recipe),
+                        )
+                    }
+                }),
+            StagedEntry::ResidentSeqTraceSend(recipe) => self
+                .prepare_resident_seq_trace_send_publication(placeholder, recipe)
+                .map(PrevalidatedResidentStagedPublication::SeqTraceSend)
+                .map_err(|failure| match failure {
+                    ResidentSeqTraceSendPublicationPreparationFailure::Retry(recipe) => {
+                        ResidentStagedPublicationPreparationFailure::Retry(
+                            StagedEntry::ResidentSeqTraceSend(recipe),
+                        )
+                    }
+                    ResidentSeqTraceSendPublicationPreparationFailure::Fatal(recipe) => {
+                        ResidentStagedPublicationPreparationFailure::Fatal(
+                            StagedEntry::ResidentSeqTraceSend(recipe),
+                        )
+                    }
+                }),
             StagedEntry::ResidentExitTrace(recipe) => self
                 .prepare_resident_exit_trace_publication(placeholder, recipe)
                 .map(PrevalidatedResidentStagedPublication::ExitTrace)
@@ -6673,6 +9647,21 @@ impl Inbox {
                     ResidentExitTracePublicationPreparationFailure::Fatal(recipe) => {
                         ResidentStagedPublicationPreparationFailure::Fatal(
                             StagedEntry::ResidentExitTrace(recipe),
+                        )
+                    }
+                }),
+            StagedEntry::ResidentSeqTraceReceive(recipe) => self
+                .prepare_resident_seq_trace_receive_publication(placeholder, recipe)
+                .map(PrevalidatedResidentStagedPublication::SeqTraceReceive)
+                .map_err(|failure| match failure {
+                    ResidentSeqTraceReceivePublicationPreparationFailure::Retry(recipe) => {
+                        ResidentStagedPublicationPreparationFailure::Retry(
+                            StagedEntry::ResidentSeqTraceReceive(recipe),
+                        )
+                    }
+                    ResidentSeqTraceReceivePublicationPreparationFailure::Fatal(recipe) => {
+                        ResidentStagedPublicationPreparationFailure::Fatal(
+                            StagedEntry::ResidentSeqTraceReceive(recipe),
                         )
                     }
                 }),
@@ -6811,7 +9800,7 @@ impl Inbox {
         self.validate_resident_message_publication(&publication)?;
         let PreparedResidentInboxPublication {
             credit,
-            cohort,
+            source,
             payload,
             token,
             priority,
@@ -6819,7 +9808,7 @@ impl Inbox {
         } = publication;
         Ok(PrevalidatedResidentInboxPublication {
             credit,
-            cohort,
+            source,
             payload,
             token,
             priority,
@@ -7624,6 +10613,215 @@ impl Inbox {
         self.first_message_index_from(self.save_ptr).is_some()
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn receive_generation(
+        &self,
+    ) -> Result<core::num::NonZeroU64, ResidentReceiveCandidateRejection> {
+        self.removals
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new)
+            .ok_or(ResidentReceiveCandidateRejection::GenerationExhausted)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn bump_receive_generation(&mut self) -> Result<(), ResidentReceiveCandidateRejection> {
+        self.removals = self
+            .removals
+            .checked_add(1)
+            .ok_or(ResidentReceiveCandidateRejection::GenerationExhausted)?;
+        Ok(())
+    }
+
+    /// Install the exact selected receive candidate into an already-reserved
+    /// interpreter root slot.
+    ///
+    /// The mailbox retains its payload root. Copying the word into `target`
+    /// makes that register the second declared resident root while the returned
+    /// scalar candidate is active. No payload or label is returned to the
+    /// caller, and this operation never changes either selective cursor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_current_resident_receive_candidate(
+        &self,
+        target: &mut ExecutionWord,
+    ) -> Result<Option<ResidentReceiveCandidate>, ResidentReceiveCandidateRejection> {
+        let generation = self.receive_generation()?;
+        let (lane, index, entry) = if self.priority_save_ptr < self.priority_messages.len() {
+            let index = self.priority_save_ptr;
+            (
+                ResidentReceiveLane::Priority,
+                index,
+                self.priority_messages
+                    .get(index)
+                    .expect("the selected priority receive candidate remains in bounds"),
+            )
+        } else {
+            let Some(index) = self.first_message_index_from(self.save_ptr) else {
+                return Ok(None);
+            };
+            (
+                ResidentReceiveLane::Ordinary,
+                index,
+                self.entries
+                    .get(index)
+                    .expect("the selected ordinary receive candidate remains in bounds"),
+            )
+        };
+        let InboxEntry::Message { term, .. } = entry else {
+            unreachable!("a selected receive coordinate identifies one message")
+        };
+        *target = *term;
+        Ok(Some(ResidentReceiveCandidate {
+            lane,
+            index,
+            generation,
+        }))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_resident_receive_candidate(
+        &self,
+        candidate: &ResidentReceiveCandidate,
+    ) -> Result<&InboxEntry, ResidentReceiveCandidateRejection> {
+        if self.receive_generation()? != candidate.generation {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        let current = if self.priority_save_ptr < self.priority_messages.len() {
+            Some((ResidentReceiveLane::Priority, self.priority_save_ptr))
+        } else {
+            self.first_message_index_from(self.save_ptr)
+                .map(|index| (ResidentReceiveLane::Ordinary, index))
+        };
+        if current != Some((candidate.lane, candidate.index)) {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        let entry = match candidate.lane {
+            ResidentReceiveLane::Priority => self.priority_messages.get(candidate.index),
+            ResidentReceiveLane::Ordinary => self.entries.get(candidate.index),
+        }
+        .ok_or(ResidentReceiveCandidateRejection::Stale)?;
+        if !matches!(entry, InboxEntry::Message { .. }) {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        Ok(entry)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn current_resident_receive_candidate(
+        &self,
+        generation: core::num::NonZeroU64,
+    ) -> Result<ResidentReceiveCandidate, ResidentReceiveCandidateRejection> {
+        if self.receive_generation()? != generation {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        let (lane, index) = if self.priority_save_ptr < self.priority_messages.len() {
+            (ResidentReceiveLane::Priority, self.priority_save_ptr)
+        } else {
+            (
+                ResidentReceiveLane::Ordinary,
+                self.first_message_index_from(self.save_ptr)
+                    .ok_or(ResidentReceiveCandidateRejection::Stale)?,
+            )
+        };
+        let candidate = ResidentReceiveCandidate {
+            lane,
+            index,
+            generation,
+        };
+        self.validate_resident_receive_candidate(&candidate)?;
+        Ok(candidate)
+    }
+
+    /// Advance past one exact selected receive candidate without allocating.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn advance_resident_receive_candidate(
+        &mut self,
+        candidate: &ResidentReceiveCandidate,
+    ) -> Result<(), ResidentReceiveCandidateRejection> {
+        self.validate_resident_receive_candidate(candidate)?;
+        match candidate.lane {
+            ResidentReceiveLane::Priority => self.priority_save_ptr = candidate.index + 1,
+            ResidentReceiveLane::Ordinary => self.save_ptr = candidate.index + 1,
+        }
+        Ok(())
+    }
+
+    /// Lend the exact current payload and optional live label without removal.
+    ///
+    /// The callback is used only by the scheduler's complete running-root
+    /// transaction. It may form one same-backing owned cohort, but it cannot
+    /// retain a borrow of the inbox or mutate the candidate.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub(crate) fn with_resident_receive_candidate_words<R>(
+        &self,
+        candidate: &ResidentReceiveCandidate,
+        matched: ExecutionWord,
+        lend: impl FnOnce(ExecutionWord, Option<(ExecutionWord, ResidentSeqTraceMetadata)>) -> R,
+    ) -> Result<R, ResidentReceiveCandidateRejection> {
+        let entry = self.validate_resident_receive_candidate(candidate)?;
+        let InboxEntry::Message { term, token } = entry else {
+            unreachable!("a validated receive candidate remains a message")
+        };
+        if *term != matched {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        Ok(lend(*term, token.live_trace_parts()))
+    }
+
+    /// Commit one prevalidated selected receive removal.
+    ///
+    /// The scheduler calls this only after trace publication has settled. The
+    /// active task barrier excludes every competing mailbox mutation, so a
+    /// validation failure is a framework invariant rather than a retryable
+    /// state. Removal, cursor reset, packed accounting, and generation advance
+    /// are allocation-free.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_resident_receive_candidate(
+        &mut self,
+        candidate: ResidentReceiveCandidate,
+    ) -> ResidentInboxMsgToken {
+        self.validate_resident_receive_candidate(&candidate)
+            .expect("a prevalidated selected receive candidate remains exact through commit");
+        let removed = match candidate.lane {
+            ResidentReceiveLane::Priority => {
+                let removed = self
+                    .priority_messages
+                    .remove(candidate.index)
+                    .expect("the prevalidated priority candidate remains installed");
+                let InboxEntry::Message { token, .. } = &removed else {
+                    unreachable!("the prevalidated priority candidate remains a message")
+                };
+                self.remove_message_counts(1, message_gc_root_count(token));
+                removed
+            }
+            ResidentReceiveLane::Ordinary => self
+                .entries
+                .remove(candidate.index)
+                .expect("the prevalidated ordinary candidate remains installed"),
+        };
+        if let InboxEntry::Message { token, .. } = &removed
+            && matches!(candidate.lane, ResidentReceiveLane::Ordinary)
+        {
+            self.remove_message_counts(1, message_gc_root_count(token));
+        }
+        if matches!(candidate.lane, ResidentReceiveLane::Ordinary)
+            && candidate.index < self.signal_floor
+        {
+            self.signal_floor -= 1;
+        }
+        self.bump_receive_generation()
+            .expect("a prevalidated receive generation remains advanceable");
+        self.priority_save_ptr = 0;
+        self.save_ptr = 0;
+        let InboxEntry::Message { token, .. } = removed else {
+            unreachable!("the committed receive candidate remains a message")
+        };
+        token.into_seq_trace_token()
+    }
+
     /// The current selective-receive save-pointer position (a physical index
     /// into the entry deque). Primarily for testing / diagnostics.
     pub fn save_ptr(&self) -> usize {
@@ -7803,6 +11001,82 @@ impl Inbox {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.shrink_prio_prefix_on_remove(i);
         Some(token)
+    }
+
+    /// Detach and consume the current selected native mailbox message.
+    ///
+    /// `detach` receives only the current payload and optional live trace-label
+    /// words. The inbox stays byte-for-byte unchanged until that closure
+    /// succeeds. The infallible `install` terminal then consumes the resident
+    /// token before this method returns, so neither the token nor its label word
+    /// can escape the process layer. Only the detached result and rootless
+    /// scalar disposition cross the boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn try_take_current_resident_message<R, E>(
+        &mut self,
+        detach: impl FnOnce(ExecutionWord, Option<ExecutionWord>) -> Result<R, E>,
+        install: impl FnOnce(ResidentInboxMsgToken, &mut R) -> ResidentNativeReceiveTokenDisposition,
+    ) -> Result<Option<(R, ResidentNativeReceiveTokenDisposition)>, E> {
+        enum CurrentMessage {
+            Priority(usize),
+            Ordinary(usize),
+        }
+
+        let current = if self.priority_save_ptr < self.priority_messages.len() {
+            Some(CurrentMessage::Priority(self.priority_save_ptr))
+        } else {
+            self.first_message_index_from(self.save_ptr)
+                .map(CurrentMessage::Ordinary)
+        };
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let entry = match current {
+            CurrentMessage::Priority(index) => self
+                .priority_messages
+                .get(index)
+                .expect("the selected priority candidate remains in bounds"),
+            CurrentMessage::Ordinary(index) => self
+                .entries
+                .get(index)
+                .expect("the selected ordinary candidate remains in bounds"),
+        };
+        let InboxEntry::Message { term, token } = entry else {
+            unreachable!("a selected current-message index identifies one message")
+        };
+        let payload = *term;
+        let live_label = token.live_label();
+
+        let mut detached = detach(payload, live_label)?;
+        let removed = match current {
+            CurrentMessage::Priority(index) => {
+                let removed = self
+                    .priority_messages
+                    .remove(index)
+                    .expect("the detached priority candidate remains installed");
+                if let InboxEntry::Message { token, .. } = &removed {
+                    self.remove_message_counts(1, message_gc_root_count(token));
+                } else {
+                    unreachable!("the detached priority candidate remains a message")
+                }
+                self.bump_receive_generation()
+                    .expect("resident inbox receive generation exhausted");
+                removed
+            }
+            CurrentMessage::Ordinary(index) => self.remove_entry(index),
+        };
+        self.save_ptr = 0;
+        self.priority_save_ptr = 0;
+        let InboxEntry::Message {
+            term: removed_payload,
+            token,
+        } = removed
+        else {
+            unreachable!("the detached current candidate remains a message")
+        };
+        debug_assert_eq!(removed_payload, payload);
+        let disposition = install(token.into_seq_trace_token(), &mut detached);
+        Ok(Some((detached, disposition)))
     }
 
     /// Remove the current candidate message, discarding its token.
@@ -7993,9 +11267,8 @@ impl Inbox {
                 InboxEntry::Message { term, token } => {
                     visit(InboxRootKind::Message, term);
                     visited_roots += 1;
-                    if let ResidentInboxMsgToken::Token(token) = token {
-                        token.metadata.retain_scalar_contract();
-                        visit(InboxRootKind::SeqTraceLabel, &mut token.label);
+                    if let Some(label) = token.live_label_mut() {
+                        visit(InboxRootKind::SeqTraceLabel, label);
                         visited_roots += 1;
                     }
                 }
@@ -8033,6 +11306,69 @@ impl Inbox {
             InboxEntry::Message { term, .. } => Some(term),
             InboxEntry::Signal(_) => None,
         })
+    }
+
+    /// Whether a delivered selected monitor `DOWN` remains in either mailbox
+    /// lane for this exact reference.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn has_delivered_monitor_down(&self, monitor_ref: &Ref) -> bool {
+        self.priority_messages
+            .iter()
+            .chain(self.entries.iter())
+            .any(|entry| {
+                matches!(
+                    entry,
+                    InboxEntry::Message { token, .. }
+                        if token.monitor_down_ref() == Some(monitor_ref)
+                )
+            })
+    }
+
+    /// Remove the first delivered selected monitor `DOWN` for one exact ref.
+    ///
+    /// Priority messages are searched first because they precede the ordinary
+    /// lane in receive order. A successful removal rewinds both selective
+    /// receive cursors and updates the packed message/root counts, priority
+    /// population, signal floor, and removal generation without allocating.
+    /// A wrong ref returns `false` without changing any inbox byte.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn remove_delivered_monitor_down(&mut self, monitor_ref: &Ref) -> bool {
+        if let Some(index) = self.priority_messages.iter().position(|entry| {
+            matches!(
+                entry,
+                InboxEntry::Message { token, .. }
+                    if token.monitor_down_ref() == Some(monitor_ref)
+            )
+        }) {
+            let removed = self
+                .priority_messages
+                .remove(index)
+                .expect("the matching priority DOWN remains installed");
+            let InboxEntry::Message { token, .. } = removed else {
+                unreachable!("the matching priority DOWN remains a message")
+            };
+            self.remove_message_counts(1, message_gc_root_count(&token));
+            self.bump_receive_generation()
+                .expect("resident inbox receive generation exhausted");
+            self.priority_save_ptr = 0;
+            self.save_ptr = 0;
+            return true;
+        }
+
+        let Some(index) = self.entries.iter().position(|entry| {
+            matches!(
+                entry,
+                InboxEntry::Message { token, .. }
+                    if token.monitor_down_ref() == Some(monitor_ref)
+            )
+        }) else {
+            return false;
+        };
+        let removed = self.remove_entry(index);
+        debug_assert!(matches!(removed, InboxEntry::Message { .. }));
+        self.priority_save_ptr = 0;
+        self.save_ptr = 0;
+        true
     }
 
     /// Remove the first message (in arrival order) whose term satisfies `pred`,
@@ -8217,7 +11553,13 @@ impl Inbox {
         }
         // v0.8 A5: bump the removals counter so a live mailbox-await watermark
         // (a physical index this shift-adjust does NOT reach) knows to re-scan.
-        self.removals = self.removals.wrapping_add(1);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.bump_receive_generation()
+            .expect("resident inbox receive generation exhausted");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.removals = self.removals.wrapping_add(1);
+        }
         if i < self.save_ptr {
             self.save_ptr -= 1;
         }
@@ -8599,7 +11941,13 @@ impl Inbox {
             // Replacing one slot with multiple entries shifts every later
             // physical index. A native mailbox-await watermark lives outside
             // the inbox, so make it conservatively restart its next scan.
-            self.removals = self.removals.wrapping_add(1);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.bump_receive_generation()
+                .expect("resident inbox receive generation exhausted");
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                self.removals = self.removals.wrapping_add(1);
+            }
         }
         self.signal_floor = self.signal_floor.max(index) + count;
         if index < self.save_ptr {
@@ -10661,6 +14009,583 @@ mod migration_tests {
         });
     }
 
+    fn assert_call_trace_event(timestamp: dreamvm_trace::message::TraceTimestampSnapshot) {
+        use core::convert::Infallible;
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let (_term_owner, lease) = runtime_owner
+            .claim_term_domain_owner()
+            .expect("the fixture claims one term domain");
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease)
+            .expect("the matching lease builds one process heap");
+        let tracee = domain.mint_pid(33, 0).expect("fixture tracee");
+        let recipe = ResidentCallTraceRecipe::new(
+            tracee.clone(),
+            erly_symbols::Atom::known("trace_module"),
+            erly_symbols::Atom::known("trace_function"),
+            2,
+            timestamp,
+        );
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        producer
+            .begin_prepared_call_trace_commit(
+                PreparedResidentCallTraceBatch::try_new(recipe)
+                    .unwrap_or_else(|_| panic!("the fixed call batch preallocates")),
+            )
+            .expect("the open producer admits the call event")
+            .commit();
+
+        let placeholder = heap.with_term_scope(|scope| scope.nil());
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one call event is staged");
+        let ResidentStagedFrontPreparation::Prepared(mut guarded) =
+            inbox.prepare_selected_guarded_staged_publication(placeholder, front)
+        else {
+            panic!("the fresh destination prevalidates the call event")
+        };
+        let PrevalidatedResidentStagedPublication::CallTrace(publication) =
+            guarded.take_publication()
+        else {
+            panic!("the staged call event prepares one publication")
+        };
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        let postcommit = heap.with_term_scope(|mut scope| {
+            publication
+                .install_for_scheduler_terminal(&mut scope, &lease, &atoms, |_admission| {
+                    Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0))
+                })
+                .expect("the empty destination inventory installs the call event")
+        });
+        guarded.commit();
+        drop(drain);
+        assert!(
+            !inbox
+                .prepare_scheduler_resident_inbox_postcommit(postcommit)
+                .publish()
+        );
+
+        let mut message = None;
+        let roots = inbox.visit_roots_mut(|role, word| {
+            if role == InboxRootKind::Message {
+                assert!(message.replace(*word).is_none());
+            }
+        });
+        roots.retain();
+        let message = message.expect("the call event publishes one mailbox message");
+        heap.with_term_scope(|mut scope| {
+            scope
+                .with_term_ref(message, |event| {
+                    assert_eq!(
+                        event.tuple_arity().unwrap(),
+                        Some(
+                            if timestamp == dreamvm_trace::message::TraceTimestampSnapshot::None {
+                                4
+                            } else {
+                                5
+                            }
+                        )
+                    );
+                    event
+                        .with_tuple_element(0, |tag| {
+                            assert_eq!(
+                                tag.as_atom().unwrap().unwrap().as_str(),
+                                if timestamp == dreamvm_trace::message::TraceTimestampSnapshot::None
+                                {
+                                    "trace"
+                                } else {
+                                    "trace_ts"
+                                }
+                            );
+                        })
+                        .unwrap()
+                        .unwrap();
+                    event
+                        .with_tuple_element(1, |observed| {
+                            assert_eq!(
+                                observed.with_pid(Clone::clone).unwrap(),
+                                Some(tracee.clone())
+                            );
+                        })
+                        .unwrap()
+                        .unwrap();
+                    event
+                        .with_tuple_element(2, |kind| {
+                            assert_eq!(kind.as_atom().unwrap().unwrap().as_str(), "call");
+                        })
+                        .unwrap()
+                        .unwrap();
+                    event
+                        .with_tuple_element(3, |mfa| {
+                            assert_eq!(mfa.tuple_arity().unwrap(), Some(3));
+                            for (index, expected) in [(0, "trace_module"), (1, "trace_function")] {
+                                mfa.with_tuple_element(index, |value| {
+                                    assert_eq!(
+                                        value.as_atom().unwrap().unwrap().as_str(),
+                                        expected
+                                    );
+                                })
+                                .unwrap()
+                                .unwrap();
+                            }
+                            mfa.with_tuple_element(2, |value| {
+                                assert_eq!(value.as_small(), Some(2));
+                            })
+                            .unwrap()
+                            .unwrap();
+                        })
+                        .unwrap()
+                        .unwrap();
+                    if let dreamvm_trace::message::TraceTimestampSnapshot::StrictMonotonic {
+                        time,
+                        unique,
+                    } = timestamp
+                    {
+                        event
+                            .with_tuple_element(4, |observed| {
+                                assert_eq!(observed.tuple_arity().unwrap(), Some(2));
+                                for (index, expected) in [time, unique].into_iter().enumerate() {
+                                    observed
+                                        .with_tuple_element(index, |value| {
+                                            assert_eq!(value.as_small(), Some(expected));
+                                        })
+                                        .unwrap()
+                                        .unwrap();
+                                }
+                            })
+                            .unwrap()
+                            .unwrap();
+                    }
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn selected_call_trace_builds_rootless_arity_and_timestamp_shapes() {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        assert_call_trace_event(TraceTimestampSnapshot::None);
+        assert_call_trace_event(TraceTimestampSnapshot::StrictMonotonic { time: 5, unique: 6 });
+    }
+
+    #[test]
+    fn selected_call_trace_busy_retry_restores_every_scalar() {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let tracee = domain.mint_pid(34, 0).expect("fixture tracee");
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let recipe = ResidentCallTraceRecipe::new(
+            tracee.clone(),
+            erly_symbols::Atom::known("retry_module"),
+            erly_symbols::Atom::known("retry_function"),
+            3,
+            TraceTimestampSnapshot::Monotonic(41),
+        );
+        producer
+            .begin_prepared_call_trace_commit(
+                PreparedResidentCallTraceBatch::try_new(recipe)
+                    .unwrap_or_else(|_| panic!("the fixed call batch preallocates")),
+            )
+            .expect("the open producer admits the call event")
+            .commit();
+        let held = inbox
+            .publication_identity
+            .reserve()
+            .expect("hold the sole destination epoch");
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one call event is staged");
+        let ResidentStagedFrontPreparation::Retry(front) =
+            inbox.prepare_selected_guarded_staged_publication(nil_word(), front)
+        else {
+            panic!("a busy destination is retryable")
+        };
+        drop(front);
+        drop(drain);
+        drop(held);
+
+        let mut staged = inbox.take_staged();
+        assert_eq!(staged.len(), 1, "one exact recipe is restored");
+        let StagedEntry::ResidentCallTrace(recipe) =
+            staged.pop().expect("the retry restores the call recipe")
+        else {
+            panic!("the retry restores the call recipe")
+        };
+        let (roots, _plan, observed_tracee, module, function, arity, timestamp, class) = recipe
+            .into_prepared_parts()
+            .unwrap_or_else(|_| panic!("the restored recipe prepares again"));
+        assert!(roots.is_empty(), "one call event retains no owned value");
+        assert_eq!(class, None, "one call event retains no exception class");
+        assert_eq!(observed_tracee, tracee);
+        assert_eq!(module.as_str(), "retry_module");
+        assert_eq!(function.as_str(), "retry_function");
+        assert_eq!(arity, 3);
+        assert_eq!(timestamp, TraceTimestampSnapshot::Monotonic(41));
+    }
+
+    fn assert_seq_trace_receive_event(
+        sender_present: bool,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) {
+        use core::convert::Infallible;
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let (_term_owner, lease) = runtime_owner
+            .claim_term_domain_owner()
+            .expect("the fixture claims one term domain");
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease)
+            .expect("the matching lease builds one process heap");
+        let sender = domain.mint_pid(35, 0).expect("fixture sender");
+        let receiver = domain.mint_pid(36, 0).expect("fixture receiver");
+        let recipe = ResidentSeqTraceReceiveRecipe::new(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("receive_message")),
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("receive_label")),
+            17,
+            18,
+            sender_present.then(|| sender.clone()),
+            receiver.clone(),
+            timestamp,
+        );
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        producer
+            .begin_prepared_seq_trace_receive_commit(
+                PreparedResidentSeqTraceReceiveBatch::try_new(recipe)
+                    .unwrap_or_else(|_| panic!("the fixed receive batch preallocates")),
+            )
+            .expect("the open producer admits the receive event")
+            .commit();
+
+        let placeholder = heap.with_term_scope(|scope| scope.nil());
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one receive event is staged");
+        let ResidentStagedFrontPreparation::Prepared(mut guarded) =
+            inbox.prepare_selected_guarded_staged_publication(placeholder, front)
+        else {
+            panic!("the fresh destination prevalidates the receive event")
+        };
+        let PrevalidatedResidentStagedPublication::SeqTraceReceive(publication) =
+            guarded.take_publication()
+        else {
+            panic!("the staged receive event prepares one publication")
+        };
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        let postcommit = heap.with_term_scope(|mut scope| {
+            publication
+                .install_for_scheduler_terminal(&mut scope, &lease, &atoms, |_admission| {
+                    Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0))
+                })
+                .expect("the empty destination inventory installs the receive event")
+        });
+        guarded.commit();
+        drop(drain);
+        assert!(
+            !inbox
+                .prepare_scheduler_resident_inbox_postcommit(postcommit)
+                .publish()
+        );
+
+        let mut message = None;
+        let roots = inbox.visit_roots_mut(|role, word| {
+            if role == InboxRootKind::Message {
+                assert!(message.replace(*word).is_none());
+            }
+        });
+        roots.retain();
+        let message = message.expect("the receive event publishes one mailbox message");
+        heap.with_term_scope(|mut scope| {
+            scope
+                .with_term_ref(message, |event| {
+                    assert_eq!(
+                        event.tuple_arity().unwrap(),
+                        Some(if timestamp == dreamvm_trace::message::TraceTimestampSnapshot::None {
+                            3
+                        } else {
+                            4
+                        })
+                    );
+                    event
+                        .with_tuple_element(0, |tag| {
+                            assert_eq!(tag.as_atom().unwrap().unwrap().as_str(), "seq_trace");
+                        })
+                        .unwrap()
+                        .unwrap();
+                    event
+                        .with_tuple_element(1, |label| {
+                            assert_eq!(label.as_atom().unwrap().unwrap().as_str(), "receive_label");
+                        })
+                        .unwrap()
+                        .unwrap();
+                    event
+                        .with_tuple_element(2, |info| {
+                            assert_eq!(info.tuple_arity().unwrap(), Some(5));
+                            info.with_tuple_element(0, |kind| {
+                                assert_eq!(kind.as_atom().unwrap().unwrap().as_str(), "receive");
+                            })
+                            .unwrap()
+                            .unwrap();
+                            info.with_tuple_element(1, |counts| {
+                                assert_eq!(counts.tuple_arity().unwrap(), Some(2));
+                                for (index, expected) in [17, 18].into_iter().enumerate() {
+                                    counts
+                                        .with_tuple_element(index, |value| {
+                                            assert_eq!(value.as_small(), Some(expected));
+                                        })
+                                        .unwrap()
+                                        .unwrap();
+                                }
+                            })
+                            .unwrap()
+                            .unwrap();
+                            info.with_tuple_element(2, |observed| {
+                                if sender_present {
+                                    assert_eq!(
+                                        observed.with_pid(Clone::clone).unwrap(),
+                                        Some(sender.clone())
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        observed.as_atom().unwrap().unwrap().as_str(),
+                                        "undefined"
+                                    );
+                                }
+                            })
+                            .unwrap()
+                            .unwrap();
+                            info.with_tuple_element(3, |observed| {
+                                assert_eq!(
+                                    observed.with_pid(Clone::clone).unwrap(),
+                                    Some(receiver.clone())
+                                );
+                            })
+                            .unwrap()
+                            .unwrap();
+                            info.with_tuple_element(4, |observed| {
+                                assert_eq!(
+                                    observed.as_atom().unwrap().unwrap().as_str(),
+                                    "receive_message"
+                                );
+                            })
+                            .unwrap()
+                            .unwrap();
+                        })
+                        .unwrap()
+                        .unwrap();
+                    if timestamp != dreamvm_trace::message::TraceTimestampSnapshot::None {
+                        event
+                            .with_tuple_element(3, |observed| match timestamp {
+                                dreamvm_trace::message::TraceTimestampSnapshot::None => {
+                                    unreachable!()
+                                }
+                                dreamvm_trace::message::TraceTimestampSnapshot::Now {
+                                    mega_seconds,
+                                    seconds,
+                                    microseconds,
+                                } => {
+                                    assert_eq!(observed.tuple_arity().unwrap(), Some(3));
+                                    for (index, expected) in
+                                        [mega_seconds, seconds, microseconds].into_iter().enumerate()
+                                    {
+                                        observed
+                                            .with_tuple_element(index, |value| {
+                                                assert_eq!(value.as_small(), Some(expected));
+                                            })
+                                            .unwrap()
+                                            .unwrap();
+                                    }
+                                }
+                                dreamvm_trace::message::TraceTimestampSnapshot::Monotonic(value) => {
+                                    assert_eq!(observed.as_small(), Some(value));
+                                }
+                                dreamvm_trace::message::TraceTimestampSnapshot::StrictMonotonic {
+                                    time,
+                                    unique,
+                                } => {
+                                    assert_eq!(observed.tuple_arity().unwrap(), Some(2));
+                                    for (index, expected) in [time, unique].into_iter().enumerate() {
+                                        observed
+                                            .with_tuple_element(index, |value| {
+                                                assert_eq!(value.as_small(), Some(expected));
+                                            })
+                                            .unwrap()
+                                            .unwrap();
+                                    }
+                                }
+                            })
+                            .unwrap()
+                            .unwrap();
+                    }
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn selected_receive_trace_preserves_optional_sender_and_timestamp_shapes() {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        assert_seq_trace_receive_event(false, TraceTimestampSnapshot::None);
+        assert_seq_trace_receive_event(
+            true,
+            TraceTimestampSnapshot::Now {
+                mega_seconds: 1,
+                seconds: 2,
+                microseconds: 3,
+            },
+        );
+        assert_seq_trace_receive_event(true, TraceTimestampSnapshot::Monotonic(4));
+        assert_seq_trace_receive_event(
+            true,
+            TraceTimestampSnapshot::StrictMonotonic { time: 5, unique: 6 },
+        );
+    }
+
+    #[test]
+    fn selected_receive_trace_busy_retry_restores_both_roots_and_metadata() {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let sender = domain.mint_pid(37, 0).expect("fixture sender");
+        let receiver = domain.mint_pid(38, 0).expect("fixture receiver");
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let recipe = ResidentSeqTraceReceiveRecipe::new(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("retry_message")),
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("retry_label")),
+            27,
+            28,
+            Some(sender.clone()),
+            receiver.clone(),
+            TraceTimestampSnapshot::StrictMonotonic { time: 7, unique: 8 },
+        );
+        producer
+            .begin_prepared_seq_trace_receive_commit(
+                PreparedResidentSeqTraceReceiveBatch::try_new(recipe)
+                    .unwrap_or_else(|_| panic!("the fixed receive batch preallocates")),
+            )
+            .expect("the open producer admits the receive event")
+            .commit();
+        let held = inbox
+            .publication_identity
+            .reserve()
+            .expect("hold the sole destination epoch");
+        let mut drain = producer.begin_guarded_resident_drain();
+        let front = drain.claim_front().expect("one receive event is staged");
+        let ResidentStagedFrontPreparation::Retry(front) =
+            inbox.prepare_selected_guarded_staged_publication(nil_word(), front)
+        else {
+            panic!("a busy destination is retryable")
+        };
+        drop(front);
+        drop(drain);
+        drop(held);
+
+        let mut staged = inbox.take_staged();
+        assert_eq!(staged.len(), 1, "one exact recipe is restored");
+        let StagedEntry::ResidentSeqTraceReceive(recipe) =
+            staged.pop().expect("the retry restores the receive recipe")
+        else {
+            panic!("the retry restores the receive recipe")
+        };
+        let (roots, _plan, last_count, serial, observed_sender, observed_receiver, timestamp) =
+            recipe
+                .into_prepared_parts()
+                .unwrap_or_else(|_| panic!("the restored recipe prepares again"));
+        assert_eq!(
+            roots[0].as_portable_atom().unwrap().as_str(),
+            "retry_message"
+        );
+        assert_eq!(roots[1].as_portable_atom().unwrap().as_str(), "retry_label");
+        assert_eq!(last_count, 27);
+        assert_eq!(serial, 28);
+        assert_eq!(observed_sender, Some(sender));
+        assert_eq!(observed_receiver, receiver);
+        assert_eq!(
+            timestamp,
+            TraceTimestampSnapshot::StrictMonotonic { time: 7, unique: 8 }
+        );
+    }
+
+    #[test]
+    fn selected_receive_trace_structure_change_rejects_stale_credit_and_retries_exact_recipe() {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let sender = domain.mint_pid(39, 0).expect("fixture sender");
+        let receiver = domain.mint_pid(40, 0).expect("fixture receiver");
+        let mut inbox = Inbox::new();
+        let publication = inbox
+            .prepare_resident_seq_trace_receive_publication(
+                nil_word(),
+                ResidentSeqTraceReceiveRecipe::new(
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("changed_message")),
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("changed_label")),
+                    37,
+                    38,
+                    Some(sender.clone()),
+                    receiver.clone(),
+                    TraceTimestampSnapshot::Monotonic(9),
+                ),
+            )
+            .unwrap_or_else(|_| panic!("the first destination snapshot prevalidates"));
+        let PrevalidatedResidentSeqTraceReceivePublication {
+            reservation,
+            roots,
+            plan,
+            last_count,
+            serial,
+            sender: observed_sender,
+            receiver: observed_receiver,
+            timestamp,
+            output: _,
+            _thread_bound: _,
+        } = publication;
+        inbox.removals = inbox.removals.checked_add(1).expect("fixture mutation");
+        assert_eq!(
+            inbox
+                .cancel_message_insertion(reservation)
+                .expect_err("the stale destination snapshot cannot commit"),
+            ResidentInboxPublicationCreditRejection::StructureChanged
+        );
+        drop(plan.expect("the stale publication retains its build plan"));
+        let recipe = ResidentSeqTraceReceiveRecipe::from_prepared_parts(
+            roots.expect("the stale publication retains both owned roles"),
+            last_count,
+            serial,
+            observed_sender,
+            observed_receiver,
+            timestamp,
+        );
+
+        let retried = inbox
+            .prepare_resident_seq_trace_receive_publication(nil_word(), recipe)
+            .unwrap_or_else(|_| {
+                panic!("the exact recipe retries against the new destination snapshot")
+            });
+        let recipe = restore_prevalidated_seq_trace_receive(retried);
+        let (roots, _plan, last_count, serial, observed_sender, observed_receiver, timestamp) =
+            recipe
+                .into_prepared_parts()
+                .unwrap_or_else(|_| panic!("the recovered recipe prepares again"));
+        assert_eq!(
+            roots[0].as_portable_atom().unwrap().as_str(),
+            "changed_message"
+        );
+        assert_eq!(
+            roots[1].as_portable_atom().unwrap().as_str(),
+            "changed_label"
+        );
+        assert_eq!(last_count, 37);
+        assert_eq!(serial, 38);
+        assert_eq!(observed_sender, Some(sender));
+        assert_eq!(observed_receiver, receiver);
+        assert_eq!(timestamp, TraceTimestampSnapshot::Monotonic(9));
+    }
+
     #[test]
     fn exit_trace_busy_retry_restores_the_exact_fifo_front() {
         use dreamvm_trace::message::TraceTimestampSnapshot;
@@ -11379,6 +15304,164 @@ mod migration_tests {
             retirement_incident: false,
             _thread_bound: std::marker::PhantomData,
         }
+    }
+
+    fn monitor_ref(domain: &dreamvm_term::VmIdentityDomain, value: u32) -> Ref {
+        domain
+            .mint_ref([value, 0, 0])
+            .expect("fixture reference belongs to the domain")
+    }
+
+    fn publish_reserved_message(inbox: &mut Inbox, value: i64, priority: bool) {
+        let reservation = inbox
+            .reserve_message_insertion(InboxMessageTokenPurpose::Preserve, priority, 1)
+            .expect("the fixture reserves one ordinary message");
+        inbox.publish_reserved_messages(
+            reservation,
+            vec![
+                dreamvm_term::execution_word_proof()
+                    .small(value)
+                    .expect("fixture small"),
+            ]
+            .into_boxed_slice(),
+            None,
+        );
+    }
+
+    fn publish_monitor_down(
+        inbox: &mut Inbox,
+        monitor_ref: Ref,
+        value: i64,
+        priority: bool,
+        traced: bool,
+    ) {
+        let token = if traced {
+            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+                1, 2, false, false, false, false, false, false, None,
+            ))
+        } else {
+            InboxMessageTokenPurpose::Preserve
+        };
+        let root_count = if traced { 2 } else { 1 };
+        let reservation = inbox
+            .reserve_monitor_down_message_insertion(monitor_ref, token, priority, root_count)
+            .expect("the fixture reserves one monitor DOWN");
+        let proof = dreamvm_term::execution_word_proof();
+        let mut roots = Vec::with_capacity(root_count);
+        roots.push(proof.small(value).expect("fixture small"));
+        if traced {
+            roots.push(proof.small(value + 100).expect("fixture trace label"));
+        }
+        inbox.publish_reserved_messages(reservation, roots.into_boxed_slice(), None);
+    }
+
+    #[test]
+    fn selected_monitor_down_carrier_preserves_hot_entry_layout() {
+        assert_eq!(Inbox::resident_entry_layout(), (64, 8));
+        assert_eq!(std::mem::size_of::<ResidentInboxMsgToken>(), 56);
+        assert_eq!(std::mem::size_of::<ResidentMonitorDownMessageBox>(), 8);
+        assert_eq!(std::mem::size_of::<Ref>(), 40);
+    }
+
+    #[test]
+    fn selected_monitor_down_removal_preserves_wrong_ref_and_reconciles_ordinary_lane() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let target = monitor_ref(&domain, 41);
+        let wrong = monitor_ref(&domain, 42);
+        let from = domain.mint_pid(7, 0).expect("fixture pid");
+        let mut inbox = Inbox::new();
+        publish_reserved_message(&mut inbox, 10, false);
+        publish_monitor_down(&mut inbox, target.clone(), 20, false, true);
+        inbox.push_signal(Signal::Link { from });
+        publish_reserved_message(&mut inbox, 30, false);
+        inbox.signal_floor = 2;
+        inbox.save_ptr = inbox.entries.len();
+        inbox.priority_save_ptr = inbox.priority_messages.len();
+
+        assert!(inbox.has_delivered_monitor_down(&target));
+        let before = inbox.publication_snapshot();
+        assert!(!inbox.remove_delivered_monitor_down(&wrong));
+        assert_eq!(inbox.publication_snapshot(), before);
+        assert_eq!(inbox.resident_root_counts(), (3, 1));
+        assert_eq!(inbox.signal_floor, 2);
+
+        assert!(inbox.remove_delivered_monitor_down(&target));
+        assert!(!inbox.has_delivered_monitor_down(&target));
+        assert_eq!(inbox.resident_root_counts(), (2, 0));
+        assert_eq!(inbox.signal_floor, 1);
+        assert_eq!(inbox.removals, before.removals.wrapping_add(1));
+        assert_eq!(inbox.save_ptr, 0);
+        assert_eq!(inbox.priority_save_ptr, 0);
+
+        let proof = dreamvm_term::execution_word_proof();
+        let mut payloads = Vec::new();
+        let authority = inbox.visit_roots_mut(|role, word| {
+            if role == InboxRootKind::Message {
+                payloads.push(*word);
+            }
+        });
+        authority.retain();
+        assert_eq!(
+            payloads,
+            [10, 30].map(|value| proof.small(value).expect("fixture small"))
+        );
+    }
+
+    #[test]
+    fn selected_monitor_down_removal_is_priority_first_and_root_exact() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let target = monitor_ref(&domain, 51);
+        let mut inbox = Inbox::new();
+        publish_reserved_message(&mut inbox, 10, false);
+        publish_monitor_down(&mut inbox, target.clone(), 1, true, true);
+        publish_reserved_message(&mut inbox, 2, true);
+        inbox.save_ptr = inbox.entries.len();
+        inbox.priority_save_ptr = inbox.priority_messages.len();
+
+        assert_eq!(inbox.resident_root_counts(), (3, 1));
+        assert!(inbox.remove_delivered_monitor_down(&target));
+        assert_eq!(inbox.priority_messages.len(), 1);
+        assert_eq!(inbox.entries.len(), 1);
+        assert_eq!(inbox.resident_root_counts(), (2, 0));
+        assert_eq!(inbox.save_ptr, 0);
+        assert_eq!(inbox.priority_save_ptr, 0);
+        assert_eq!(inbox.removals, 1);
+
+        let proof = dreamvm_term::execution_word_proof();
+        let mut payloads = Vec::new();
+        let authority = inbox.visit_roots_mut(|role, word| {
+            if role == InboxRootKind::Message {
+                payloads.push(*word);
+            }
+        });
+        authority.retain();
+        assert_eq!(
+            payloads,
+            [2, 10].map(|value| proof.small(value).expect("fixture small"))
+        );
+    }
+
+    #[test]
+    fn selected_monitor_down_reservation_rejection_preserves_inbox() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let target = monitor_ref(&domain, 61);
+        let mut inbox = Inbox::new();
+        publish_reserved_message(&mut inbox, 10, false);
+        inbox.save_ptr = inbox.entries.len();
+        let before = inbox.publication_snapshot();
+
+        let rejection = inbox.reserve_monitor_down_message_insertion(
+            target,
+            InboxMessageTokenPurpose::Preserve,
+            false,
+            2,
+        );
+        assert!(matches!(
+            rejection,
+            Err(InboxMessageInsertionReservationRejection::RootArity)
+        ));
+        assert_eq!(inbox.publication_snapshot(), before);
+        assert_eq!(inbox.resident_root_counts(), (1, 0));
     }
 
     #[test]

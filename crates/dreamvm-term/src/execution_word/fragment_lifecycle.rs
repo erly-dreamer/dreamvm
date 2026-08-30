@@ -1652,14 +1652,32 @@ impl FragmentOwnerGeneration {
 pub struct RootId {
     domain: Weak<FragmentDomainState>,
     generation: FragmentOwnerGeneration,
-    ordinal: NonZeroU32,
+    selector: u64,
 }
 
 impl RootId {
+    const INTERNAL_SELECTOR_MASK: u64 = 1_u64 << 63;
+
+    fn declared_selector(ordinal: NonZeroU32) -> u64 {
+        Self::INTERNAL_SELECTOR_MASK | u64::from(ordinal.get())
+    }
+
+    fn declared_ordinal(&self) -> Option<NonZeroU32> {
+        (self.selector & Self::INTERNAL_SELECTOR_MASK != 0)
+            .then(|| NonZeroU32::new(self.selector as u32))
+            .flatten()
+    }
+
+    fn internal_location(&self) -> Option<super::FragmentRootLocation> {
+        (self.selector & Self::INTERNAL_SELECTOR_MASK == 0)
+            .then(|| super::FragmentRootLocation::from_same_backing_selector(self.selector))
+            .flatten()
+    }
+
     pub(super) fn same_identity(&self, other: &Self) -> bool {
         Weak::ptr_eq(&self.domain, &other.domain)
             && self.generation == other.generation
-            && self.ordinal == other.ordinal
+            && self.selector == other.selector
     }
 }
 
@@ -1725,7 +1743,7 @@ impl RootGroup {
         (ordinal <= self.roots.count()).then(|| RootId {
             domain: self.domain.clone(),
             generation: self.generation,
-            ordinal,
+            selector: RootId::declared_selector(ordinal),
         })
     }
 
@@ -1743,9 +1761,14 @@ impl RootGroup {
         if self.generation != root.generation {
             return Err(RootResolutionRejection::GenerationMismatch);
         }
-        self.roots
-            .location(root.ordinal)
-            .ok_or(RootResolutionRejection::UnknownRoot)
+        if let Some(ordinal) = root.declared_ordinal() {
+            self.roots
+                .location(ordinal)
+                .ok_or(RootResolutionRejection::UnknownRoot)
+        } else {
+            root.internal_location()
+                .ok_or(RootResolutionRejection::InvalidTarget)
+        }
     }
 }
 
@@ -4188,6 +4211,18 @@ impl OwnedTerm {
         mut resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
     ) -> Result<PreparedOwnedTermImportBatch, OwnedTermImportBatchPreparationRejection<ResolveError>>
     {
+        let prepared = Self::prepare_same_vm_process_import_batch_borrowed(&terms, |atom| {
+            OwnedTermCohortAtomResolver::resolve(&mut resolve_atom, atom)
+        })?;
+        drop(terms);
+        Ok(prepared)
+    }
+
+    pub(super) fn prepare_same_vm_process_import_batch_borrowed<ResolveError>(
+        terms: &[Self],
+        mut resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+    ) -> Result<PreparedOwnedTermImportBatch, OwnedTermImportBatchPreparationRejection<ResolveError>>
+    {
         struct SharedBuilder {
             fragment: SharedImmutableFragment,
             roots: Vec<ResolvedFragmentRoot>,
@@ -4206,7 +4241,7 @@ impl OwnedTerm {
         }
         let mut shared = Vec::<SharedBuilder>::new();
         for term in terms {
-            match term.storage {
+            match &term.storage {
                 OwnedTermStorage::Inline(value) => {
                     let inline = if let Some(small) = value.as_small() {
                         DetachedInlineTerm::Small(small)
@@ -4232,7 +4267,7 @@ impl OwnedTerm {
                     let resolved = root
                         .resolve()
                         .map_err(|_| OwnedTermImportBatchPreparationRejection::InvalidSharedRoot)?;
-                    let SharedFragmentRoot { fragment, root: _ } = root;
+                    let fragment = root.fragment.clone();
                     let source = shared.iter().position(|candidate| {
                         Arc::ptr_eq(&candidate.fragment.backing, &fragment.backing)
                     });
@@ -4465,8 +4500,13 @@ impl PreparedSharedModuleLiteralImport {
             let declared_root_count =
                 usize::try_from(fragment.backing.root_group.roots.count().get())
                     .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
-            let root_index = usize::try_from(root.ordinal.get() - 1)
-                .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+            let root_index = usize::try_from(
+                root.declared_ordinal()
+                    .ok_or(ModuleLiteralImportPreparationRejection::InvalidRoot)?
+                    .get()
+                    - 1,
+            )
+            .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
             let lineage = fragment
                 .backing
                 .module_literal_map_lineage()
@@ -4555,8 +4595,13 @@ impl PreparedSharedModuleLiteralImport {
             let declared_root_count =
                 usize::try_from(fragment.backing.root_group.roots.count().get())
                     .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
-            let root_index = usize::try_from(root.ordinal.get() - 1)
-                .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+            let root_index = usize::try_from(
+                root.declared_ordinal()
+                    .ok_or(ModuleLiteralImportPreparationRejection::InvalidRoot)?
+                    .get()
+                    - 1,
+            )
+            .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
             if root_index >= declared_root_count {
                 return Err(ModuleLiteralImportPreparationRejection::InvalidRoot);
             }
@@ -5196,6 +5241,28 @@ impl SharedFragmentRoot {
     )]
     pub(super) fn resolve(&self) -> Result<ResolvedFragmentRoot, RootResolutionRejection> {
         self.fragment.backing.resolve_root(&self.root)
+    }
+
+    pub(super) fn select_internal_root(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Self, RootResolutionRejection> {
+        let location = resolved.root_location();
+        if self
+            .fragment
+            .backing
+            .fragment_storage
+            .resolve_location(location)
+            != Some(resolved)
+        {
+            return Err(RootResolutionRejection::InvalidTarget);
+        }
+        let mut root = self.root.clone();
+        root.selector = location.same_backing_selector();
+        Ok(Self {
+            fragment: self.fragment.clone(),
+            root,
+        })
     }
 
     pub(super) fn module_literal_map_lineage(&self) -> Option<&ModuleLiteralMapLineage> {
@@ -9500,7 +9567,7 @@ mod tests {
         let (first, _) = sealed(&fragment_domain);
         let (second, _) = sealed(&fragment_domain);
         let mut first_root = first.backing.root_group.root_id(0).unwrap();
-        first_root.ordinal = NonZeroU32::new(u32::MAX).unwrap();
+        first_root.selector = RootId::declared_selector(NonZeroU32::new(u32::MAX).unwrap());
         assert_eq!(
             second.backing.resolve_root(&first_root),
             Err(RootResolutionRejection::GenerationMismatch)
@@ -9514,14 +9581,14 @@ mod tests {
             other.identity().fragment_generation()
         );
         let mut other_root = other.backing.root_group.root_id(0).unwrap();
-        other_root.ordinal = NonZeroU32::new(u32::MAX).unwrap();
+        other_root.selector = RootId::declared_selector(NonZeroU32::new(u32::MAX).unwrap());
         assert_eq!(
             first.backing.resolve_root(&other_root),
             Err(RootResolutionRejection::DomainMismatch)
         );
 
         let mut forged_ordinal = first.backing.root_group.root_id(0).unwrap();
-        forged_ordinal.ordinal = NonZeroU32::new(2).unwrap();
+        forged_ordinal.selector = RootId::declared_selector(NonZeroU32::new(2).unwrap());
         assert_eq!(
             first.backing.resolve_root(&forged_ordinal),
             Err(RootResolutionRejection::UnknownRoot)
@@ -9815,7 +9882,7 @@ mod tests {
             &boxed.root.domain,
             &shared.backing.root_group.domain
         ));
-        assert_eq!(boxed.root.ordinal.get(), 1);
+        assert_eq!(boxed.root.declared_ordinal().unwrap().get(), 1);
         assert_eq!(boxed.resolve().unwrap().compact_coordinate().unwrap(), 0);
         assert_eq!(boxed.resolve().unwrap().shape(), FragmentObjectShape::Tuple);
         let cons = roots.get(1).unwrap();
@@ -9825,7 +9892,7 @@ mod tests {
             &cons.root.domain,
             &shared.backing.root_group.domain
         ));
-        assert_eq!(cons.root.ordinal.get(), 2);
+        assert_eq!(cons.root.declared_ordinal().unwrap().get(), 2);
         assert_eq!(cons.resolve().unwrap().compact_coordinate().unwrap(), 1);
         assert_eq!(cons.resolve().unwrap().shape(), FragmentObjectShape::Cons);
 
@@ -9910,6 +9977,79 @@ mod tests {
         assert!(weak.upgrade().is_none());
         let after = fragment_domain.lifecycle_snapshot();
         assert_eq!(after.retirements, before.retirements + 1);
+        assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+    }
+
+    #[test]
+    fn owned_term_role_selection_keeps_exact_source_and_same_backing_children() {
+        use crate::OwnedTermRolePath;
+
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+        let (proof, _report, weak) = aliased_multi_root_structural_proof();
+        let sealed = fragment_domain
+            .begin_local(proof, fragment_domain.empty_local_manifest().unwrap())
+            .unwrap()
+            .seal()
+            .unwrap();
+        let cohort = sealed.into_owned_roots().unwrap();
+        let mut roots = cohort.into_terms();
+        let source = roots.next().unwrap();
+        let declared_child = roots.next().unwrap();
+        drop(roots);
+
+        let selection = source
+            .select_same_backing_roles(
+                vec![
+                    OwnedTermRolePath::root(),
+                    OwnedTermRolePath::root().tuple_field(0).unwrap(),
+                ]
+                .into_boxed_slice(),
+            )
+            .unwrap();
+        assert_eq!(selection.len(), 2);
+        let mut roles = selection.into_roles().into_iter();
+        let returned_source = roles.next().unwrap();
+        let selected_child = roles.next().unwrap();
+        assert!(roles.next().is_none());
+        assert!(returned_source.shares_fragment_backing_with(&selected_child));
+        let OwnedTermStorage::FragmentRoot(selected_root) = &selected_child.storage else {
+            panic!("a compound child must retain one same-backing root")
+        };
+        assert_eq!(
+            selected_root.resolve().unwrap(),
+            match &declared_child.storage {
+                OwnedTermStorage::FragmentRoot(root) => root.resolve().unwrap(),
+                OwnedTermStorage::Inline(_) => panic!("the declared child is compound"),
+            }
+        );
+
+        let expected_owner = returned_source.clone();
+        let failure = returned_source
+            .select_same_backing_roles(
+                vec![OwnedTermRolePath::root().tuple_field(9).unwrap()].into_boxed_slice(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            failure.rejection,
+            crate::OwnedTermRoleSelectionRejection::InvalidPath
+        );
+        assert_eq!(failure.paths.len(), 1);
+        assert!(failure.source.shares_fragment_backing_with(&expected_owner));
+        let (
+            OwnedTermStorage::FragmentRoot(recovered),
+            OwnedTermStorage::FragmentRoot(expected_root),
+        ) = (&failure.source.storage, &expected_owner.storage)
+        else {
+            panic!("the rejected source remains compound")
+        };
+        assert!(recovered.same_storage(expected_root));
+
+        drop(failure);
+        drop(expected_owner);
+        drop(selected_child);
+        drop(declared_child);
+        assert!(weak.upgrade().is_none());
         assert_eq!(manifest_domain.conservation().retired_manifests, 1);
     }
 

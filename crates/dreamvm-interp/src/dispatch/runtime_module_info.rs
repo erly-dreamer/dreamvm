@@ -6,11 +6,13 @@
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_code_server::ActivatedExecutionModule;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_ir::PortableModuleTermRef;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::ReprView;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 
 /// Compute the answer for `erlang:get_module_info/{1,2}` against a loaded
@@ -157,29 +159,4 @@ pub(crate) fn module_info_answer(
             None => Err(Exception::badarg_no_interner()),
         }
     }
-}
-
-/// CONSUME the prepared-code REFERENCE `erlang:prepare_loading/2` returned,
-/// yielding the validated image it names.
-///
-/// The handle is a reference (OTP: `-opaque prepared_code() :: reference()`), and
-/// the loader state lives in the supplied VM-owned registry -- the same shape
-/// as OTP's magic ref onto an `erts_alloc_loader_state` allocation. Passing the
-/// registry explicitly keeps the load correct after a yield or scheduler move.
-/// The load spends it exactly once.
-///
-/// Returns `(bytes, module_atom)` on success. `Err(())` if the term is not a
-/// reference or names no live entry (a double `finish_loading` on one handle);
-/// the caller maps that to `badarg`.
-pub(crate) fn extract_prepared_code_bytes(
-    registry: &dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry,
-    handle: &Term,
-) -> Result<(Vec<u8>, erly_symbols::Atom), ()> {
-    let ReprView::Ref(r) = handle.view() else {
-        return Err(());
-    };
-    registry
-        .take(r)
-        .map(|(module, beam)| (beam, module))
-        .ok_or(())
 }

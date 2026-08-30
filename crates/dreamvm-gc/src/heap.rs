@@ -389,6 +389,68 @@ pub enum ProcessDetachedTermBuildFailure {
     Detach(RegionSetDetachedTermDetachRejection),
 }
 
+/// Why one recoverable owned-role build could not publish an immutable result.
+///
+/// `Install` is prepublication and returns the exact original recipe. The
+/// remaining variants follow the sole resident-owner swap and are fatal
+/// settlement failures; retry would replay a committed heap transition.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ProcessRecoverableOwnedTermBuildFailure {
+    /// Destination installation rejected before publication.
+    Install {
+        /// Exact caller-owned roles in original order.
+        owned: Vec<OwnedTerm>,
+        /// Exact unconsumed enclosing semantic plan.
+        plan: PreparedTermBuildPlan,
+        /// Typed destination rejection from the cloned preparation.
+        failure: RegionSetFragmentInstallFailure,
+    },
+    /// The committed resident result could not detach.
+    Detach {
+        /// Exact detach rejection after resident installation committed.
+        failure: RegionSetDetachedTermDetachRejection,
+        /// Whether retirement reported a contained destructor panic.
+        retirement_incident: bool,
+    },
+    /// The detached unique result could not publish immutable ownership.
+    Publication {
+        /// Exact immutable-owner publication rejection.
+        failure: OwnedTermPublicationRejection,
+        /// Whether retirement reported a contained destructor panic.
+        retirement_incident: bool,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for ProcessRecoverableOwnedTermBuildFailure {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Install { owned, failure, .. } => formatter
+                .debug_struct("Install")
+                .field("owned_count", &owned.len())
+                .field("failure", failure)
+                .finish_non_exhaustive(),
+            Self::Detach {
+                failure,
+                retirement_incident,
+            } => formatter
+                .debug_struct("Detach")
+                .field("failure", failure)
+                .field("retirement_incident", retirement_incident)
+                .finish(),
+            Self::Publication {
+                failure,
+                retirement_incident,
+            } => formatter
+                .debug_struct("Publication")
+                .field("failure", failure)
+                .field("retirement_incident", retirement_incident)
+                .finish(),
+        }
+    }
+}
+
 /// Why one tuple child could not become an immutable owner.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
@@ -1726,7 +1788,7 @@ impl ProcessTermScope<'_> {
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<Rootset<'roots>, InventoryError>,
     ) -> Result<
-        ProcessRegionOwnedTermTermBuildInstaller<'heap, 'roots>,
+        ProcessRegionRecoverableOwnedTermTermBuildInstaller<'heap, 'roots>,
         ProcessRegionOwnedTermTermBuildPreparationFailure<InventoryError, ResolveError>,
     >
     where
@@ -1764,22 +1826,33 @@ impl ProcessTermScope<'_> {
             );
         }
 
-        let prepared = plan
+        let source_plan = plan
             .take()
-            .expect("a guarded message source retains its semantic plan until admission")
-            .prepare_same_vm_owned_term_term_build(
-                owned
-                    .take()
-                    .expect("a guarded message source remains owned until admission"),
-                resolve_atom,
-            )
-            .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::Build)?;
-        Ok(ProcessRegionOwnedTermTermBuildInstaller {
+            .expect("a guarded message source retains its semantic plan until admission");
+        let source_owned = owned
+            .take()
+            .expect("a guarded message source remains owned until admission");
+        let recoverable = match source_plan
+            .prepare_same_vm_owned_term_term_build_recoverable(source_owned, resolve_atom)
+        {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                *owned = Some(failure.owned);
+                *plan = Some(failure.plan);
+                return Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Build(
+                    failure.rejection,
+                ));
+            }
+        };
+        let (prepared, retry_owned, retry_plan) = recoverable.into_parts();
+        Ok(ProcessRegionRecoverableOwnedTermTermBuildInstaller {
             heap: self.heap,
             lease,
             roots,
             root_words: root_words.into_boxed_slice(),
             prepared,
+            retry_owned,
+            retry_plan,
             _thread_bound: core::marker::PhantomData,
         })
     }
@@ -2784,6 +2857,20 @@ pub struct ProcessRegionOwnedTermTermBuildInstaller<'heap, 'roots> {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// Recoverable prepared owned-role build under one complete root inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionRecoverableOwnedTermTermBuildInstaller<'heap, 'roots> {
+    heap: &'heap mut ProcessHeap,
+    lease: &'heap SchedulerTermLease,
+    roots: Rootset<'roots>,
+    root_words: Box<[ExecutionWord]>,
+    prepared: PreparedOwnedTermTermBuild,
+    retry_owned: Vec<OwnedTerm>,
+    retry_plan: PreparedTermBuildPlan,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
 /// Opaque destination-owned result of one committed direct term build.
 ///
 /// The value grants no execution-word projection. Its sole production
@@ -3287,6 +3374,123 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
             constructed_words,
             retirement_incident,
         })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
+    /// Commit one cloned destination preparation, detach its enclosing result,
+    /// and publish exact immutable ownership.
+    ///
+    /// The caller's original owned roles and semantic plan remain untouched
+    /// until the RegionSet swap succeeds. An install rejection therefore
+    /// returns that exact recipe. Once the swap commits, detach or immutable
+    /// publication failure is terminal and the recipe is retired rather than
+    /// offered for a replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Install` with the exact retry recipe before publication, or a
+    /// postcommit `Detach`/`Publication` failure requiring fatal containment.
+    pub fn build_owned(
+        self,
+    ) -> Result<(OwnedTerm, usize, usize, bool), ProcessRecoverableOwnedTermBuildFailure> {
+        let Self {
+            heap,
+            lease,
+            mut roots,
+            root_words,
+            prepared,
+            retry_owned,
+            retry_plan,
+            _thread_bound: _,
+        } = self;
+        let prior_bin_vheap_size = heap.bin_vheap_sz;
+        let prior_bin_old_vheap_size = heap.bin_old_vheap_sz;
+        let prior_min_bin_vheap_size = heap.min_bin_vheap_size;
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: heap.bin_vheap,
+            old_binary_words: heap.bin_old_vheap,
+        };
+        let RegionSetOwnedTermTermBuildCommit {
+            rewritten_existing_roots,
+            exported_root,
+            report,
+            constructed_objects,
+            constructed_words,
+            retirement_incident,
+        } = match heap
+            .region_set
+            .install_prepared_same_vm_owned_term_term_build(lease, root_words, prepared, base)
+        {
+            Ok(commit) => commit,
+            Err(failure) => {
+                return Err(ProcessRecoverableOwnedTermBuildFailure::Install {
+                    owned: retry_owned,
+                    plan: retry_plan,
+                    failure,
+                });
+            }
+        };
+        for (slot, word) in roots
+            .slots_mut()
+            .zip(rewritten_existing_roots.iter().copied())
+        {
+            **slot = word;
+        }
+        heap.bin_vheap = report.replacement_young_binary_words;
+        heap.bin_vheap_sz = prior_bin_vheap_size;
+        heap.bin_old_vheap = report.replacement_old_binary_words;
+        heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
+        heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        drop((retry_owned, retry_plan));
+        let detached = heap
+            .region_set
+            .detach_term(lease, exported_root)
+            .map_err(|failure| ProcessRecoverableOwnedTermBuildFailure::Detach {
+                failure,
+                retirement_incident,
+            })?;
+        let owned = detached.into_owned().map_err(|failure| {
+            ProcessRecoverableOwnedTermBuildFailure::Publication {
+                failure,
+                retirement_incident,
+            }
+        })?;
+        Ok((
+            owned,
+            constructed_objects,
+            constructed_words,
+            retirement_incident,
+        ))
+    }
+
+    /// Commit while deliberately retiring the retry recipe after publication.
+    ///
+    /// Existing process-owned recipe terminals use this compatibility shape.
+    /// New move-only send sources use [`Self::build_owned`] so installation
+    /// capacity failures can return the exact recipe.
+    pub fn install(self) -> Result<ProcessRegionTermBuildCommit, RegionSetFragmentInstallFailure> {
+        let Self {
+            heap,
+            lease,
+            roots,
+            root_words,
+            prepared,
+            retry_owned,
+            retry_plan,
+            _thread_bound: _,
+        } = self;
+        drop((retry_owned, retry_plan));
+        ProcessRegionOwnedTermTermBuildInstaller {
+            heap,
+            lease,
+            roots,
+            root_words,
+            prepared,
+            _thread_bound: core::marker::PhantomData,
+        }
+        .install()
     }
 }
 

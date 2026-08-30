@@ -3,6 +3,25 @@
 use std::fs;
 use std::path::Path;
 
+fn declaration_body<'a>(source: &'a str, declaration: &str) -> &'a str {
+    let start = source.find(declaration).expect("guarded declaration");
+    let open = start + source[start..].find('{').expect("declaration opens");
+    let mut depth = 0_usize;
+    for (offset, byte) in source[open..].bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..open + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("guarded declaration closes")
+}
+
 #[test]
 fn interpreter_has_no_synchronous_module_mutation_path() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -19,7 +38,6 @@ fn interpreter_has_no_synchronous_module_mutation_path() {
         ".ensure_loaded(",
         ".load_module(",
         ".lookup_current(",
-        ".admit_current_module(",
         ".delete_current(",
         ".stick_module(",
         ".unstick_module(",
@@ -45,6 +63,13 @@ fn interpreter_has_no_synchronous_module_mutation_path() {
     );
     assert!(production.contains(".current_module("));
     assert!(production.contains(".acquire_current_for_dispatch("));
+    assert_eq!(
+        production.matches(".admit_current_module(").count(),
+        1,
+        "only external-fun dispatch may acquire a callable generation"
+    );
+    let callable = declaration_body(production, "fn acquire_external_fun_generation(");
+    assert!(callable.contains(".admit_current_module(module.atom())"));
     assert!(runtime.contains(".current_module("));
     assert!(runtime.contains(".acquire_current_for_dispatch("));
     assert!(runtime.contains("RuntimeBifResult::ModuleNotLoaded"));
@@ -122,4 +147,158 @@ fn scheduler_code_service_owns_each_normalized_mutation() {
         );
     }
     assert!(scheduler.contains("PendingActivation::StickModule"));
+}
+
+#[test]
+fn selected_load_binary_completion_retains_one_destination_recipe() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest.join("src/code_service.rs"))
+        .expect("interpreter code-service source");
+
+    assert!(source.contains("type LoadBinaryPurgeCompletion = TrapCompletion;"));
+    assert!(source.contains("pub fn complete(&self, outcome: TrapCompletion, reductions: u32)"));
+
+    let selected = source
+        .split_once(
+            "#[cfg(feature = \"term-heap-kernel-migration\")]\nfn load_binary_trap_completion",
+        )
+        .expect("selected completion adapter")
+        .1;
+    let selected = declaration_body(selected, "(outcome: LoadBinaryPurgeCompletion)");
+    assert!(selected.contains("outcome"));
+    assert!(!selected.contains("OffHeapTerm"));
+    assert!(!selected.contains("Term::"));
+    assert!(!selected.contains("into_term"));
+    assert!(!selected.contains("into_exception"));
+
+    let marker = source
+        .split_once(
+            "#[cfg(feature = \"term-heap-kernel-migration\")]\nfn load_binary_purge_required_completion",
+        )
+        .expect("selected retry-marker adapter")
+        .1;
+    let marker = declaration_body(marker, "()");
+    assert!(marker.contains("dreamvm_error::resume::return_build"));
+    assert!(marker.contains("builder.atom(marker)?"));
+    assert!(marker.contains("builder.select_result(marker)"));
+    assert!(!marker.contains("Term::atom"));
+
+    assert_eq!(
+        source
+            .matches("load_binary_trap_completion(outcome)")
+            .count(),
+        2,
+        "both retained completion futures use the typed adapter"
+    );
+
+    let scheduler = fs::read_to_string(
+        manifest
+            .parent()
+            .expect("workspace crates directory")
+            .join("dreamvm-sched/src/code_service.rs"),
+    )
+    .expect("scheduler code-service source");
+    assert!(scheduler.contains(
+        "pub(super) type CodeServiceOutcome = Result<CodeServiceValue, CodeServiceFailure>;"
+    ));
+    assert!(scheduler.contains("pub(super) fn code_value_is_true("));
+    let selected_reply = scheduler
+        .split_once(
+            "#[cfg(feature = \"term-heap-kernel-migration\")]\npub(crate) struct CodeServiceReply",
+        )
+        .expect("selected reply remains cfg-distinct")
+        .1;
+    let selected_reply = declaration_body(selected_reply, "{");
+    assert!(selected_reply.contains("completion: TrapCompletion"));
+    assert!(!selected_reply.contains("Term"));
+    assert!(!selected_reply.contains("OffHeap"));
+
+    let completion = declaration_body(
+        scheduler
+            .split_once("fn selected_code_completion(")
+            .expect("scheduler selected completion adapter")
+            .1,
+        "outcome: CodeServiceOutcome",
+    );
+    assert!(completion.contains("dreamvm_error::resume::return_build"));
+    assert!(completion.contains("dreamvm_error::resume::raise_build"));
+    assert!(!completion.contains("OffHeapTerm"));
+    assert!(!completion.contains("Term::"));
+
+    for purpose in [
+        "Atom(Atom)",
+        "Charlist(Vec<u32>)",
+        "Tuple2Atoms {",
+        "AllAvailable(Vec<CodeAvailableEntry>)",
+        "ModuleStatuses(Vec<(Atom, Atom)>)",
+        "AtomList(Vec<Atom>)",
+        "ReleaseInstallCheck {",
+        "ErrorList(Vec<(Atom, Atom)>)",
+        "ModuleException {",
+        "NativeImports(Vec<NativeImportMfa>)",
+    ] {
+        assert!(
+            scheduler.contains(purpose),
+            "selected code-service DTO is missing {purpose}"
+        );
+    }
+    for builder_arm in [
+        "Self::Atom(atom) =>",
+        "Self::Charlist(codepoints) =>",
+        "Self::Tuple2Atoms { first, second } =>",
+        "Self::AllAvailable(entries) =>",
+        "Self::ModuleStatuses(statuses) =>",
+        "Self::AtomList(atoms) =>",
+        "Self::ReleaseInstallCheck { decision, vsn } =>",
+        "Self::ErrorList(errors) =>",
+        "Self::ModuleException { tag, modules } =>",
+        "Self::NativeImports(imports) =>",
+    ] {
+        assert!(
+            scheduler.contains(builder_arm),
+            "selected code-service DTO lacks a destination builder: {builder_arm}"
+        );
+    }
+    for forbidden in [
+        "Vec<CodeServiceValue>",
+        "Box<CodeServiceValue>",
+        "Result<OwnedTerm, OwnedException>",
+        "CodeServiceValue::Unsupported",
+    ] {
+        assert!(
+            !scheduler.contains(forbidden),
+            "selected code-service completion recovered a generic or legacy carrier: {forbidden}"
+        );
+    }
+    assert!(scheduler.contains("control.complete(reply.completion, reply.reductions);"));
+    assert!(scheduler.contains("reply.completion"));
+    assert!(scheduler.contains("charge_extra_reductions(reply.reductions)"));
+    assert!(scheduler.contains("code_service_exception(\"cancelled\")"));
+    assert!(scheduler.contains("code_service_exception(\"code query worker panicked\")"));
+    assert!(scheduler.contains("CodeServiceValue::NativeImports("));
+    assert!(scheduler.contains("CodeServiceValue::AllAvailable("));
+    assert!(source.contains("assert!(replaced.is_none(), \"load-binary completion is one-shot\")"));
+    assert!(source.contains(".completion\n                    .lock()"));
+    assert!(source.contains(".take()"));
+
+    let module_load = fs::read_to_string(
+        manifest
+            .parent()
+            .expect("workspace crates directory")
+            .join("dreamvm-sched/src/run_loop/module_load.rs"),
+    )
+    .expect("scheduler module-load source");
+    let publication = module_load
+        .split_once("match self.publish_pending_on_load(module.clone())")
+        .expect("autoload publication consumer")
+        .1
+        .split_once("dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed")
+        .expect("autoload publication consumer remains bounded")
+        .0;
+    assert!(publication.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n                            {\n                                crate::code_service::code_value_is_true(&result)"
+    ));
+    assert!(publication.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n                            {\n                                matches!("
+    ));
 }

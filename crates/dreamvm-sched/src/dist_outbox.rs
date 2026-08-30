@@ -8,9 +8,13 @@
 //!
 //! [`DistOutbox`] is that claim surface.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::PendingDistSend;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::PendingOwnedDistSend;
 use dreamvm_process::{
     PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistLinkExit,
-    PendingDistMonitor, PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSend,
+    PendingDistMonitor, PendingDistNameMonitorBind, PendingDistRelationshipNoproc,
     PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest,
     PendingDistUnlink, PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor,
 };
@@ -78,8 +82,15 @@ impl DistOutbox<'_> {
 
     /// Claim outbound sends parked by `erlang:send/2,3`, the `!` operator, a
     /// native host's `HostOp::Send`, and alias replies.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn take_sends(&mut self) -> Vec<PendingDistSend> {
         self.kernel.state_mut().take_pending_dist_sends()
+    }
+
+    /// Claim selected canonical owned distribution sends.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn take_sends(&mut self) -> Vec<PendingOwnedDistSend> {
+        self.kernel.state_mut().take_pending_owned_dist_sends()
     }
 
     /// Claim monitor requests parked by `erlang:monitor/2,3` against a remote

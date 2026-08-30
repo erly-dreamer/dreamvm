@@ -399,6 +399,30 @@ impl ResidentExceptionInstallMetadata {
         Self::bif_error_with_synthetic_frame(3)
     }
 
+    /// Prepare OTP `error:function_clause` with the failing argument list on
+    /// the live raise-site frame.
+    ///
+    /// The atomic transaction supplies the reason atom followed by one list of
+    /// the exact X-register arguments. The interpreter's ordinary frame walk
+    /// supplies the function identity and source location, so this schema does
+    /// not add a second synthetic frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed value-plus-arguments role schema conflicts
+    /// internally.
+    #[must_use]
+    pub fn function_clause_with_top_frame_args() -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::generic_error().with_reason_code(6),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(true, false, false, false, false, false)
+                .expect("a function-clause argument layout cannot conflict"),
+        }
+    }
+
     /// Prepare one selected stateless-BIF error with an exact synthetic frame.
     ///
     /// `reason_code` is the pinned OTP error-table index. Contained Rust
@@ -2040,6 +2064,26 @@ mod tests {
                 OwnedExceptionTermRole::TopFrameErrorInfo,
             ]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_function_clause_schema_keeps_args_on_the_live_frame() {
+        let metadata = ResidentExceptionInstallMetadata::function_clause_with_top_frame_args();
+        assert_eq!(metadata.term_count(), 2);
+        assert_eq!(
+            metadata.roles().collect::<Vec<_>>(),
+            [
+                OwnedExceptionTermRole::Value,
+                OwnedExceptionTermRole::TopFrameArgs,
+            ]
+        );
+
+        let nil = dreamvm_term::execution_word_proof().nil();
+        let resident = metadata.finish_installed([nil; RESIDENT_EXCEPTION_TERM_CAPACITY], nil);
+        assert_eq!(resident.class(), Class::Error);
+        assert_eq!(resident.flags().reason_code_index(), 6);
+        assert_eq!(resident.term_root_count(), 2);
     }
 
     #[test]

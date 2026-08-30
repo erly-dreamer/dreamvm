@@ -92,6 +92,29 @@ fail, evaluation suppresses that trace action instead of turning invalid source
 into an unconditional emission. Send and receive event patterns are emitted
 by the BIF trace layer and are outside this call evaluator.
 
+Under `term-heap-kernel-migration`, the first call-trace surface is deliberately
+narrow and complete. `ProcessBifCtx` must carry the current `VmRegistries`;
+constructed contexts retain `None` and fail closed. Every OTP-valid entry
+route, including local calls and tails, synthetic and cross-module calls,
+direct and higher-order funs, dynamic apply, intercepts, and native BIFs, runs
+one shared same-instruction preflight. Named targets must exist in the exact VM
+export catalog before a trace holder can be installed. The preflight snapshots
+one local, arity-only route and its exact registry generation, downcasts the
+immutable program to the selected ETS implementation, and drives its evaluator
+under the process reduction budget.
+
+The live program subset is one wildcard clause with no guards and an empty
+body. Other programs are rejected before publication. An emitting match
+freezes only the tracee, MFA, arity, and timestamp in a destination recipe.
+The scheduler must acknowledge tracer-mailbox publication at the same
+instruction before the interpreter pushes a return frame, changes the callee
+IP, invokes a native body, or enters BEAM code. A higher-order callback leaves
+its arguments and captures in the ordinary X-register roots and retains only a
+rootless entry coordinate while publication is pending. Native higher-order
+callbacks commit their sentinel and one-shot in-flight state inside the shared
+MFA funnel after autoload and trace preflight, so retry cannot invoke a body or
+emit an event twice.
+
 A traced function is reported however dispatch reached it. OTP has one
 breakpoint, on the callee's code entry, and a traced BIF export is re-dispatched
 through that entry rather than called directly. DREAM has no single export
@@ -100,13 +123,15 @@ ETS and ETS higher-order tables, the ordered intercept chain, the fun-apply a
 higher-order caller drives, or the `apply` opcode a run-time function name
 compiles to, and each is a separate arrival at the same callee.
 Every one of them runs the call-entry seam, so which internal table happens to
-own a function is not something a tracer can observe, and each entry has exactly
-one owner, so nothing is counted twice. The intercept chain is the one route
-whose seam fires after the body rather than before, because which arm claims an
-MFA is only decidable by running the chain. It still charges every class: a
-cursor opened after the body would misattribute, but a finished call carries both
-ends of its own interval, so the seam charges the interval directly, flushing the
-caller as of the call's start and resuming it at the return.
+own a function is not something a tracer can observe, and each entry has
+exactly one owner, so nothing is counted twice. The selected event preflight
+runs before the intercept chain. The legacy profiling seam is the one route
+whose interval accounting finishes after an intercept body, because which arm
+claims an MFA is only decidable by running the chain. It still charges every
+class: a cursor opened after the body would misattribute, but a finished call
+carries both ends of its own interval, so the seam charges the interval
+directly, flushing the caller as of the call's start and resuming it at the
+return.
 
 The `call` event itself does not have to wait for that seam. An arm whose body
 delivers something (a `send` event, a message, a port command) would otherwise
@@ -470,7 +495,10 @@ command, control, close, and info operations add 40 raw reductions; a
 successful connect adds 20. `open_port/2`, `port_get_data/1`, and
 `port_set_data/2` stay at the ordinary call baseline because their OTP bodies
 do not add a matching charge. Failed lookups, invalid requests, and a busy
-`nosuspend` command do not pay a successful operation's cost.
+`nosuspend` command do not pay a successful operation's cost. The selected
+interpreter feature also selects `dreamvm-port`'s matching protocol, so these
+intercepts use its destination-built trap completion and never link the default
+context-free registry into a selected term stack.
 
 Old-code frame scans also carry their own work charge. A
 `check_process_code` request pays for OTP's module lookup and each
@@ -531,6 +559,14 @@ blocking preparation off-thread, then owns staging, atomic publication,
 sequential `on_load`, cancellation, and the caller's proportional reduction
 charge. Invalid arguments remain on the synchronous compatibility dispatcher so
 their exact OTP exception class is decided in one place.
+
+Under `term-heap-kernel-migration`, both the ordinary reply channel and the
+retained `load_binary` purge handshake carry the same one-shot
+`TrapCompletion`. The scheduler captures only purpose-specific host data in its
+recipe. The interpreter stores that recipe unchanged until the exact parked
+resident builds the return or exception, including nested native-import and
+module-list results. No `Term` or `OffHeapTerm` conversion crosses the selected
+reply boundary.
 
 The release-install ERTS guard uses the same service. It submits the release
 root and target version, traps at the current call instruction, and retries
@@ -750,6 +786,34 @@ Failed preparation or installation becomes an ordinary resident
 `error:system_limit` exception rather than an interpreter panic or a partially
 written handler register file.
 
+Fresh opcode exceptions also enter that transaction before an exception holder
+is visible. A request names either an exact X prefix, one logical X or Y
+register, or one value qualified by the exact activated execution owner. The
+request carries only that purpose coordinate and a sealed reason plan. It does
+not copy an execution word into a scratch register or expose a module backing.
+Tagged reasons such as `case_clause`, `badmatch`, `badrecord`, and `try_clause`
+therefore preserve their exact source across resident and activated operands.
+`func_info` builds its failing X-register argument list inside the same
+resident exception transaction that installs `function_clause`; the live frame
+walk remains the sole owner of the function identity and source location.
+Compiler re-raise and `raw_raise` install their reason and supplied stacktrace
+directly in that resident holder. The former retains the caught class; the
+latter validates its lexical class without detaching it. An invalid
+`raw_raise` class writes the canonical `badarg` atom and advances normally, as
+OTP does. An invalid `wait_timeout` resets the receive save cursor, closes its
+lexical operand view, and then requests the resident `error:timeout_value`
+terminal. None of these selected paths rebuilds a legacy owning term.
+
+Selected call-entry exception tracing is ordered ahead of both caught handlers
+and uncaught process exit. Each return frame owns its pre-armed provider mark.
+Unwind counts and reserves the exact mark sequence before moving it, then
+detaches one immutable exception value under the same complete running root
+inventory. A caught handler is installed but cannot execute until the
+scheduler settles those marks. An uncaught terminal similarly retains its
+marks until every event is published or becomes inapplicable, before error
+reporting and owner close begin. No interpreter word, process owner, or replay
+authority crosses that boundary.
+
 Location data comes from the loaded module's line table. Re-raise operations
 preserve the supplied trace where OTP does. BIF failures must attach the
 observable MFA frame for the call site rather than exposing an internal helper.
@@ -766,6 +830,15 @@ remain loud during development.
 Selective receive advances a mailbox cursor without copying or removing skipped
 messages. `remove_message` commits the selected message and its sequence-trace
 token together. A wait parks only after the current scan has found no match.
+
+Under the selected heap, `loop_rec` reserves its destination before reading the
+mailbox, installs the exact candidate word in that register, and retains only a
+scalar candidate barrier. `loop_rec_end` advances that exact generation without
+removing it. `remove_message` yields a typed scheduler request at the same IP;
+the scheduler settles any receive trace before consuming the candidate, then
+the interpreter clears the barrier and advances past `remove_message` exactly
+once. Destination or detach capacity refusal leaves the cursor, token, timer,
+register, and instruction pointer unchanged.
 
 For `receive ... after T`, the interpreter is the execution authority for
 validating `T`: `infinity` and integer milliseconds through

@@ -11,9 +11,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use dreamvm_code_server::LoadedFilename;
-use dreamvm_error::OffHeapException;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::TrapCompletion;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::{Exception, OffHeapException};
 use dreamvm_process::TrapFuture;
-use dreamvm_term::{OffHeapTerm, Pid, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
+use dreamvm_term::{OffHeapTerm, Pid};
 use erly_symbols::Atom;
 
 /// Private result tag for an off-thread release-registry check.
@@ -44,10 +49,45 @@ const LOAD_BINARY_WAITING_EXISTING_PURGE: u8 = 4;
 const LOAD_BINARY_FINAL_DELIVERED: u8 = 5;
 const LOAD_BINARY_WAITING_EXISTING_PURGE_DEAD: u8 = 6;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type LoadBinaryPurgeCompletion = Result<OffHeapTerm, OffHeapException>;
+#[cfg(feature = "term-heap-kernel-migration")]
+type LoadBinaryPurgeCompletion = TrapCompletion;
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn load_binary_trap_completion(outcome: LoadBinaryPurgeCompletion) -> Result<Term, Exception> {
+    outcome
+        .map(OffHeapTerm::into_term)
+        .map_err(OffHeapException::into_exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn load_binary_trap_completion(outcome: LoadBinaryPurgeCompletion) -> TrapCompletion {
+    outcome
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn load_binary_purge_required_completion() -> Result<Term, Exception> {
+    Ok(Term::atom(
+        Atom::from_utf8(LOAD_BINARY_PURGE_REQUIRED_MARKER.as_bytes())
+            .expect("private load-binary marker is a valid atom"),
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn load_binary_purge_required_completion() -> TrapCompletion {
+    let marker = Atom::from_utf8(LOAD_BINARY_PURGE_REQUIRED_MARKER.as_bytes())
+        .expect("private load-binary marker is a valid atom");
+    TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
+        let marker = builder.atom(marker)?;
+        builder.select_result(marker)
+    }))
+}
+
 struct LoadBinaryPurgeInner {
     module: Atom,
     decision: AtomicU8,
-    completion: Mutex<Option<(Result<OffHeapTerm, OffHeapException>, u32)>>,
+    completion: Mutex<Option<(LoadBinaryPurgeCompletion, u32)>>,
     completion_notify: tokio::sync::Notify,
     client_notify: tokio::sync::Notify,
     service_notify: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -268,9 +308,7 @@ impl LoadBinaryPurgeClient {
                 notified.await;
             };
             dreamvm_error::extra_reductions::charge_extra_reductions(reductions);
-            outcome
-                .map(OffHeapTerm::into_term)
-                .map_err(OffHeapException::into_exception)
+            load_binary_trap_completion(outcome)
         })
     }
 
@@ -301,22 +339,18 @@ impl LoadBinaryPurgeClient {
                         .decision
                         .store(LOAD_BINARY_FINAL_DELIVERED, Ordering::Release);
                     dreamvm_error::extra_reductions::charge_extra_reductions(reductions);
-                    return outcome
-                        .map(OffHeapTerm::into_term)
-                        .map_err(OffHeapException::into_exception);
+                    return load_binary_trap_completion(outcome);
                 }
                 if inner.decision.load(Ordering::Acquire) == LOAD_BINARY_NEEDS_PURGE {
-                    return Ok(Term::atom(
-                        Atom::from_utf8(LOAD_BINARY_PURGE_REQUIRED_MARKER.as_bytes())
-                            .expect("private load-binary marker is a valid atom"),
-                    ));
+                    return load_binary_purge_required_completion();
                 }
                 notified.await;
             }
         })
     }
 
-    /// Whether the service-owned existing-purge future installed the terminal.
+    /// Whether the service-owned existing-purge future delivered its terminal
+    /// result or destination recipe to the scheduler.
     pub fn final_delivered(&self) -> bool {
         self.inner.decision.load(Ordering::Acquire) == LOAD_BINARY_FINAL_DELIVERED
     }
@@ -440,7 +474,21 @@ impl LoadBinaryPurgeService {
     /// Panics if the private completion mutex was poisoned by an earlier
     /// framework-invariant failure or if the one-shot completion was already
     /// published.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn complete(&self, outcome: Result<OffHeapTerm, OffHeapException>, reductions: u32) {
+        self.complete_inner(outcome, reductions);
+    }
+
+    /// Publish the selected operation's destination-scoped final recipe.
+    ///
+    /// The recipe retains only process-independent owners or host DTOs until
+    /// it installs through the exact destination resident.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn complete(&self, outcome: TrapCompletion, reductions: u32) {
+        self.complete_inner(outcome, reductions);
+    }
+
+    fn complete_inner(&self, outcome: LoadBinaryPurgeCompletion, reductions: u32) {
         let replaced = self
             .inner
             .completion
@@ -640,6 +688,111 @@ pub type CodeServiceHandle = Arc<dyn CodeService>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    use dreamvm_error::{
+        Class, ResumeContext, ResumeContextTerminal, ResumeDestination, ResumeFailure,
+    };
+    #[cfg(feature = "term-heap-kernel-migration")]
+    use dreamvm_term::PreparedTermBuildPlan;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[derive(Default)]
+    struct SelectedDestination {
+        built_returns: usize,
+        built_raises: usize,
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    impl ResumeDestination for SelectedDestination {
+        fn install_return_owned_term(
+            &mut self,
+            _value: dreamvm_term::OwnedTerm,
+        ) -> Result<(), ResumeFailure> {
+            unreachable!("code-service results build at the destination")
+        }
+
+        fn install_return_term(
+            &mut self,
+            _plan: PreparedTermBuildPlan,
+        ) -> Result<(), ResumeFailure> {
+            self.built_returns += 1;
+            Ok(())
+        }
+
+        fn install_raise_term(
+            &mut self,
+            _class: Class,
+            _plan: PreparedTermBuildPlan,
+        ) -> Result<(), ResumeFailure> {
+            self.built_raises += 1;
+            Ok(())
+        }
+
+        fn install_raise_owned_exception(
+            &mut self,
+            _exception: dreamvm_error::OwnedException,
+        ) -> Result<(), ResumeFailure> {
+            unreachable!("code-service failures build at the destination")
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_selected_return(completion: TrapCompletion, destination: &mut SelectedDestination) {
+        let TrapCompletion::Resume(recipe) = completion;
+        let mut context = ResumeContext::new(destination);
+        let disposition = recipe.resume(&mut context).expect("destination settlement");
+        assert!(disposition.returned());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_completion_and_retry_marker_settle_at_the_destination() {
+        let mut destination = SelectedDestination::default();
+        settle_selected_return(
+            load_binary_trap_completion(TrapCompletion::Resume(
+                dreamvm_error::resume::return_build(|builder| {
+                    let value = builder.small(17)?;
+                    builder.select_result(value)
+                }),
+            )),
+            &mut destination,
+        );
+        assert_eq!(destination.built_returns, 1);
+
+        settle_selected_return(load_binary_purge_required_completion(), &mut destination);
+        assert_eq!(destination.built_returns, 2);
+
+        let TrapCompletion::Resume(recipe) = load_binary_trap_completion(TrapCompletion::Resume(
+            dreamvm_error::resume::raise_build(Class::Error, |builder| {
+                let reason = builder.atom(Atom::known("badarg"))?;
+                builder.select_result(reason)
+            }),
+        ));
+        let mut context = ResumeContext::new(&mut destination);
+        let disposition = recipe.resume(&mut context).expect("exception settlement");
+        assert!(disposition.raised());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Raised);
+        assert_eq!(destination.built_raises, 1);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn selected_purge_control_moves_one_recipe_to_the_destination() {
+        let module = Atom::known("selected_purge_completion");
+        let (client, service) = load_binary_purge_control(module);
+        service.complete(
+            TrapCompletion::Resume(dreamvm_error::resume::return_build(|builder| {
+                let value = builder.small(23)?;
+                builder.select_result(value)
+            })),
+            5,
+        );
+
+        let mut destination = SelectedDestination::default();
+        settle_selected_return(client.completion_future().await, &mut destination);
+        assert_eq!(destination.built_returns, 1);
+    }
 
     #[test]
     fn aborted_existing_purge_cannot_publish_retry_to_a_dead_requester() {

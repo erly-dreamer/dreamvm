@@ -44,6 +44,10 @@ use crate::process_kernel::{
     BeamResidentRootAuthorities, TaskNativeOwnerAuthority, TasklessNativeOwnerAuthority,
     TasklessResidentRootAuthorities,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::process_kernel::{RustHostNativeOwnerAuthority, RustHostResidentRootAuthorities};
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::resident_store::RustHostResidentStoreRootAuthority;
 use crate::resident_store::{BeamResidentStoreRootAuthority, TasklessResidentStoreRootAuthority};
 use crate::task::{TaskDetachedRootAuthority, TaskGcRootParts};
 
@@ -58,6 +62,9 @@ pub(crate) enum RootLifecycle {
     Hibernate3,
     /// Process record with no interpreter task.
     Taskless,
+    /// Process record owned by one exact opaque Rust host attachment.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    RustHost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,6 +452,8 @@ struct TableZeroRoots<'scope> {
 enum StoreZeroRoots<'scope> {
     Beam(BeamResidentStoreRootAuthority<'scope>),
     Taskless(TasklessResidentStoreRootAuthority<'scope>),
+    #[cfg(feature = "term-heap-kernel-migration")]
+    RustHost(RustHostResidentStoreRootAuthority<'scope>),
 }
 
 impl StoreZeroRoots<'_> {
@@ -452,6 +461,8 @@ impl StoreZeroRoots<'_> {
         match self {
             Self::Beam(authority) => authority.retain(),
             Self::Taskless(authority) => authority.retain(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::RustHost(authority) => authority.retain(),
         }
     }
 }
@@ -534,6 +545,20 @@ impl<'scope> From<TasklessResidentRootAuthorities<'scope>> for TableZeroRoots<'s
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'scope> From<RustHostResidentRootAuthorities<'scope>> for TableZeroRoots<'scope> {
+    fn from(authorities: RustHostResidentRootAuthorities<'scope>) -> Self {
+        let RustHostResidentRootAuthorities { state, store } = authorities;
+        let (state_detached, outbound_distribution, timer_payloads) = state.into_parts();
+        Self {
+            store_detached: StoreZeroRoots::RustHost(store),
+            state_detached,
+            outbound_distribution,
+            timer_payloads,
+        }
+    }
+}
+
 impl TableZeroRoots<'_> {
     fn classify(&self, categories: &mut RootZeroCategorySet) {
         let Self {
@@ -597,6 +622,8 @@ struct ProcessZeroRoots {
 enum ExecutionZeroRoots<'roots> {
     Interpreter(InterpreterZeroRoots<'roots>),
     Taskless(TasklessNativeOwnerAuthority<'roots>),
+    #[cfg(feature = "term-heap-kernel-migration")]
+    RustHost(RustHostNativeOwnerAuthority<'roots>),
 }
 
 /// Typed zero-root proofs retained for the complete collector borrow.
@@ -716,6 +743,19 @@ impl RetainedZeroRoots<'_> {
                 categories.insert(RootCategory::SchedulerTaskBoundary);
                 categories.insert(RootCategory::NativeFiberResume);
                 categories.insert(RootCategory::OpaqueNativeExecutionOwner);
+                #[cfg(feature = "term-heap-kernel-migration")]
+                categories.insert(RootCategory::PendingExceptionClass);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            ExecutionZeroRoots::RustHost(native_owner) => {
+                let _: &RustHostNativeOwnerAuthority<'_> = native_owner;
+                native_owner.retain();
+                categories.insert(RootCategory::PublicCall);
+                categories.insert(RootCategory::NativeStatepoint);
+                categories.insert(RootCategory::SchedulerTaskBoundary);
+                categories.insert(RootCategory::NativeFiberResume);
+                categories.insert(RootCategory::OpaqueNativeExecutionOwner);
+                categories.insert(RootCategory::PendingExceptionClass);
             }
         }
 
@@ -744,6 +784,10 @@ enum ExecutionRoots<'roots> {
     },
     Taskless {
         native_owner: TasklessNativeOwnerAuthority<'roots>,
+    },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    RustHost {
+        native_owner: RustHostNativeOwnerAuthority<'roots>,
     },
 }
 
@@ -903,6 +947,19 @@ impl<'roots> RootScope<'roots> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn split_rust_host(
+        process: &'roots mut Process,
+        table: RustHostResidentRootAuthorities<'roots>,
+        native_owner: RustHostNativeOwnerAuthority<'roots>,
+    ) -> Self {
+        Self {
+            process: split_process(process),
+            execution: ExecutionRoots::RustHost { native_owner },
+            table: table.into(),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn split_taskless(
         process: &'roots mut Process,
         table: TasklessResidentRootAuthorities<'roots>,
@@ -926,6 +983,8 @@ impl<'roots> RootScope<'roots> {
             }
             ExecutionRoots::Hibernate3 { arity, .. } => (RootLifecycle::Hibernate3, *arity, 0),
             ExecutionRoots::Taskless { .. } => (RootLifecycle::Taskless, 0, 0),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            ExecutionRoots::RustHost { .. } => (RootLifecycle::RustHost, 0, 0),
         }
     }
 }
@@ -1007,6 +1066,15 @@ pub(crate) enum XRegisterTermBuildRootMapRejection {
     /// Exact ordinal scratch could not be allocated.
     Allocation,
     /// The term owner rejected the derived complete-inventory ordinals.
+    Map(TermBuildRootMapRejection),
+}
+
+/// Why one resident-exception source could not be mapped into the complete
+/// running inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum ResidentExceptionTermBuildRootMapRejection {
+    RegisterOutOfRange,
+    Allocation,
     Map(TermBuildRootMapRejection),
 }
 
@@ -1154,6 +1222,13 @@ impl RootCountPlan {
         plan
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn rust_host(process: &Process) -> Self {
+        let mut plan = Self::new(RootLifecycle::RustHost, 0, 0);
+        plan.count_process(process);
+        plan
+    }
+
     /// Derive the local build-root map for one exact X-register prefix.
     ///
     /// X registers are the first category in the category-major inventory, so
@@ -1185,6 +1260,78 @@ impl RootCountPlan {
             ordinals.into_boxed_slice(),
         )
         .map_err(XRegisterTermBuildRootMapRejection::Map)
+    }
+
+    /// Derive the exact build roots retained by one exception request.
+    ///
+    /// Logical Y registers are stored from the top of the physical Y stack,
+    /// while root enumeration visits the backing slice from bottom to top.
+    /// Translate that coordinate here, under the immutable complete plan, so
+    /// neither a raw word nor a physical stack index leaves the interpreter.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn resident_exception_term_build_root_map(
+        self,
+        selection: dreamvm_interp::ResidentExceptionRootSelection,
+    ) -> Result<TermBuildRootMap, ResidentExceptionTermBuildRootMapRejection> {
+        if let Some(count) = selection.x_prefix_count() {
+            return self.x_register_prefix_term_build_root_map(count).map_err(
+                |failure| match failure {
+                    XRegisterTermBuildRootMapRejection::PrefixOutOfRange { .. } => {
+                        ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange
+                    }
+                    XRegisterTermBuildRootMapRejection::Allocation => {
+                        ResidentExceptionTermBuildRootMapRejection::Allocation
+                    }
+                    XRegisterTermBuildRootMapRejection::Map(failure) => {
+                        ResidentExceptionTermBuildRootMapRejection::Map(failure)
+                    }
+                },
+            );
+        }
+        if let Some(register) = selection.register_coordinate() {
+            let ordinal = |register| {
+                let (category, local) = match register {
+                    dreamvm_ir::Register::X(index) => {
+                        let local = usize::from(index);
+                        if local >= self.x_extent {
+                            return Err(
+                                ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange,
+                            );
+                        }
+                        (RootCategory::XRegister, local)
+                    }
+                    dreamvm_ir::Register::Y(index) => {
+                        let logical = usize::from(index);
+                        if logical >= self.y_extent {
+                            return Err(
+                                ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange,
+                            );
+                        }
+                        (RootCategory::YStack, self.y_extent - 1 - logical)
+                    }
+                };
+                self.category_start(category)
+                    .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)?
+                    .checked_add(local)
+                    .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)
+            };
+            let ordinal = ordinal(register)?;
+            let mut ordinals = Vec::new();
+            ordinals
+                .try_reserve_exact(1)
+                .map_err(|_| ResidentExceptionTermBuildRootMapRejection::Allocation)?;
+            if ordinals.capacity() != 1 {
+                return Err(ResidentExceptionTermBuildRootMapRejection::Allocation);
+            }
+            ordinals.push(ordinal);
+            TermBuildRootMap::from_complete_inventory_ordinals(
+                self.capacity(),
+                ordinals.into_boxed_slice(),
+            )
+            .map_err(ResidentExceptionTermBuildRootMapRejection::Map)
+        } else {
+            Err(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange)
+        }
     }
 
     /// Derive the local build-root map for the complete exact Exception
@@ -1564,6 +1711,8 @@ impl RootCountPlan {
             RootLifecycle::Hibernate0 => 1,
             RootLifecycle::Hibernate3 => 2,
             RootLifecycle::Taskless => 3,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RootLifecycle::RustHost => 4,
         };
         if report.lifecycle != self.lifecycle {
             return Err(RootInventoryError {
@@ -1907,10 +2056,378 @@ pub(crate) struct RunningRootInventory<'roots> {
     plan: RootCountPlan,
 }
 
+/// Complete selected process inventory retained by one exact Rust host.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct RustHostRootInventory<'roots> {
+    scope: RootScope<'roots>,
+    plan: RootCountPlan,
+}
+
+/// Result of one Rust-host-owned destination-plan build.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RustHostOwnedBuildOutcome {
+    Ready {
+        source: dreamvm_term::OwnedTerm,
+        retirement_incident: bool,
+    },
+    Precommit {
+        owned: Vec<dreamvm_term::OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        failure: RustHostOwnedBuildPrecommitFailure,
+    },
+    Postcommit {
+        failure: RustHostOwnedBuildPostcommitFailure,
+        retirement_incident: bool,
+    },
+}
+
+/// Exact precommit refusal which still owns the original native recipe.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RustHostOwnedBuildPrecommitFailure {
+    TermDomain(dreamvm_term::TermDomainClockRejection),
+    Build(dreamvm_term::OwnedTermTermBuildPreparationRejection<dreamvm_atom_table::AtomTableError>),
+    Inventory(RootInventoryAdmissionError),
+    RootScratchAllocation,
+    Install(dreamvm_term::RegionSetFragmentInstallFailure),
+}
+
+/// Exact committed failure after the destination heap already changed.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RustHostOwnedBuildPostcommitFailure {
+    Detach(dreamvm_term::RegionSetDetachedTermDetachRejection),
+    Publication(dreamvm_term::OwnedTermPublicationRejection),
+}
+
+/// Exact selected send-source refusal under one RustHost inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct RustHostOwnedSendPreparationFailure {
+    pub(crate) source: dreamvm_term::OwnedTerm,
+    pub(crate) failure: dreamvm_process::ResidentSendSourcePreparationFailure,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'roots> RustHostRootInventory<'roots> {
+    pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
+        Self { scope, plan }
+    }
+
+    pub(crate) fn admit(
+        self,
+        admission: &mut ProcessRegionRootAdmission<'_>,
+    ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError> {
+        RootInventory::admit(self.scope, self.plan, admission)
+    }
+
+    /// Build and detach one native recipe without exposing a resident word.
+    pub(crate) fn build_owned_plan(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        owned: Vec<dreamvm_term::OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> RustHostOwnedBuildOutcome {
+        use dreamvm_gc::{
+            ProcessRecoverableOwnedTermBuildFailure,
+            ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure,
+        };
+
+        let mut owned = Some(owned);
+        let mut plan = Some(plan);
+        let mut retained_zero_roots = None;
+        let installer = heap_scope.prepare_guarded_owned_term_term_build(
+            term_lease,
+            &mut owned,
+            &mut plan,
+            |atom| atom_table.intern(atom.as_str()),
+            |admission| {
+                let inventory = self.admit(admission)?;
+                let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                retained_zero_roots = Some(zero_roots);
+                Ok(roots)
+            },
+        );
+        let installer = match installer {
+            Ok(installer) => installer,
+            Err(failure) => {
+                let failure = match failure {
+                    PreparationFailure::TermDomain(failure) => {
+                        RustHostOwnedBuildPrecommitFailure::TermDomain(failure)
+                    }
+                    PreparationFailure::Build(failure) => {
+                        RustHostOwnedBuildPrecommitFailure::Build(failure)
+                    }
+                    PreparationFailure::Inventory(failure) => {
+                        RustHostOwnedBuildPrecommitFailure::Inventory(failure)
+                    }
+                    PreparationFailure::RootScratchAllocationFailure => {
+                        RustHostOwnedBuildPrecommitFailure::RootScratchAllocation
+                    }
+                };
+                return RustHostOwnedBuildOutcome::Precommit {
+                    owned: owned
+                        .take()
+                        .expect("a rejected RustHost build retains its owned roles"),
+                    plan: plan
+                        .take()
+                        .expect("a rejected RustHost build retains its semantic plan"),
+                    failure,
+                };
+            }
+        };
+        let retained_zero_roots =
+            retained_zero_roots.expect("a prepared RustHost encoding admitted every process root");
+        let outcome = match installer.build_owned() {
+            Ok((source, _objects, _words, retirement_incident)) => {
+                RustHostOwnedBuildOutcome::Ready {
+                    source,
+                    retirement_incident,
+                }
+            }
+            Err(ProcessRecoverableOwnedTermBuildFailure::Install {
+                owned,
+                plan,
+                failure,
+            }) => RustHostOwnedBuildOutcome::Precommit {
+                owned,
+                plan,
+                failure: RustHostOwnedBuildPrecommitFailure::Install(failure),
+            },
+            Err(ProcessRecoverableOwnedTermBuildFailure::Detach {
+                failure,
+                retirement_incident,
+            }) => RustHostOwnedBuildOutcome::Postcommit {
+                failure: RustHostOwnedBuildPostcommitFailure::Detach(failure),
+                retirement_incident,
+            },
+            Err(ProcessRecoverableOwnedTermBuildFailure::Publication {
+                failure,
+                retirement_incident,
+            }) => RustHostOwnedBuildOutcome::Postcommit {
+                failure: RustHostOwnedBuildPostcommitFailure::Publication(failure),
+                retirement_incident,
+            },
+        };
+        drop(retained_zero_roots);
+        outcome
+    }
+
+    /// Snapshot one built payload and the sender's live sequential-trace role.
+    pub(crate) fn prepare_owned_send_sources(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        source: dreamvm_term::OwnedTerm,
+        ordinary_trace_count: usize,
+    ) -> Result<dreamvm_process::ResidentSendSources, RustHostOwnedSendPreparationFailure> {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::RustHost { native_owner } = execution else {
+            unreachable!("a RustHost send terminal requires its exact inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::rust_host(process),
+            "a RustHost send terminal retains its complete process root plan"
+        );
+        let result = term_context
+            .prepare_owned_resident_send_sources(process, term_lease, source, ordinary_trace_count)
+            .map_err(|failure| {
+                let (source, failure) = failure.into_parts();
+                RustHostOwnedSendPreparationFailure { source, failure }
+            });
+        drop((native_owner, table));
+        result
+    }
+}
+
+/// Why the complete running inventory could not prepare one receive removal.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningResidentReceivePreparationFailure {
+    /// The task-private candidate request no longer names its register root.
+    Candidate(dreamvm_interp::ResidentReceiveFailure),
+    /// The process-owned source could not prevalidate or detach its trace roles.
+    Source(dreamvm_process::ResidentReceiveRemovalPreparationFailure),
+}
+
+/// Why the complete running inventory could not detach one send cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningResidentSendPreparationFailure {
+    Request(dreamvm_interp::SelectedSendFailure),
+    Source(dreamvm_process::ResidentSendSourcePreparationFailure),
+}
+
+/// Why the complete running inventory could not qualify one native send.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct RunningResidentOwnedSendPreparationFailure {
+    pub(crate) source: dreamvm_term::OwnedTerm,
+    pub(crate) failure: dreamvm_process::ResidentSendSourcePreparationFailure,
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl<'roots> RunningRootInventory<'roots> {
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
         Self { scope, plan }
+    }
+
+    /// Prepare one exact selected receive without exposing a process word.
+    ///
+    /// This purpose terminal consumes the complete running holder scope. The
+    /// interpreter lends its task-private candidate and register root directly
+    /// to the process term context, which prevalidates the mailbox source and
+    /// detaches the message and optional live label as one cohort. Only the
+    /// rootless removal proof and owned trace inputs may leave the terminal.
+    pub(crate) fn prepare_exact_resident_receive_removal(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::ResidentReceiveRemovalRequest,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<
+        (
+            dreamvm_process::PreparedResidentReceiveRemoval,
+            Option<(dreamvm_term::OwnedTerm, dreamvm_process::OwnedSeqTraceToken)>,
+        ),
+        RunningResidentReceivePreparationFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a selected receive terminal requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a selected receive terminal retains its complete running root plan"
+        );
+
+        let result = interp
+            .with_resident_receive_removal_source(request, |candidate, matched| {
+                assert_eq!(
+                    candidate.generation(),
+                    request.generation(),
+                    "the task and scheduler retain one receive generation"
+                );
+                term_context.prepare_exact_resident_receive_removal(
+                    process,
+                    term_lease,
+                    request.generation(),
+                    matched,
+                    identity_domain,
+                )
+            })
+            .map_err(RunningResidentReceivePreparationFailure::Candidate)?
+            .map_err(RunningResidentReceivePreparationFailure::Source);
+
+        // Keep every zero-root authority live through source prevalidation and
+        // cohort detach. Neither authority can escape this purpose terminal.
+        drop((zero, table));
+        result
+    }
+
+    /// Detach one BEAM send source through the complete running inventory.
+    ///
+    /// The interpreter re-resolves the unchanged X1 root only inside this
+    /// purpose terminal. The process context repeats all payload, ordinary
+    /// trace, and sequential trace roles in one exact immutable cohort before
+    /// the token clock may commit.
+    pub(crate) fn prepare_exact_resident_send_sources(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::SelectedSendRequest,
+        ordinary_trace_count: usize,
+    ) -> Result<dreamvm_process::ResidentSendSources, RunningResidentSendPreparationFailure> {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a selected send terminal requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a selected send terminal retains its complete running root plan"
+        );
+        let message = interp
+            .selected_send_message_word(request)
+            .map_err(RunningResidentSendPreparationFailure::Request)?;
+        let result = term_context
+            .prepare_exact_resident_send_sources(process, term_lease, message, ordinary_trace_count)
+            .map_err(RunningResidentSendPreparationFailure::Source);
+        drop((zero, table));
+        result
+    }
+
+    /// Qualify one canonical native payload through the running owner.
+    ///
+    /// The payload already has immutable selected ownership. This terminal
+    /// retains the complete process and Task inventory only while it detaches
+    /// the sender's live sequential-trace label and snapshots the matching
+    /// token clock. Any refusal returns the exact application source.
+    pub(crate) fn prepare_owned_resident_send_sources(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        source: dreamvm_term::OwnedTerm,
+        ordinary_trace_count: usize,
+    ) -> Result<dreamvm_process::ResidentSendSources, RunningResidentOwnedSendPreparationFailure>
+    {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a selected native send requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a selected native send retains its complete running root plan"
+        );
+        let result = term_context
+            .prepare_owned_resident_send_sources(process, term_lease, source, ordinary_trace_count)
+            .map_err(|failure| {
+                let (source, failure) = failure.into_parts();
+                RunningResidentOwnedSendPreparationFailure { source, failure }
+            });
+        drop((zero, table));
+        result
     }
 
     /// Consume the stopped holders into one admitted exact inventory.
@@ -2105,6 +2622,8 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
             ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Taskless { native_owner } => ExecutionZeroRoots::Taskless(native_owner),
+        #[cfg(feature = "term-heap-kernel-migration")]
+        ExecutionRoots::RustHost { native_owner } => ExecutionZeroRoots::RustHost(native_owner),
     };
 
     let process = visit_process(process, sink);
@@ -2285,14 +2804,12 @@ fn visit_process<'roots>(
 
 #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
-    use std::sync::Arc;
 
     use dreamvm_error::{
         ApplyFunContinuation, ApplyFunExecution, DeferredMessageBuildStep, DeferredMessageBuilder,
         Exception, YieldingBifContinuation, YieldingBifStep,
     };
     use dreamvm_interp::{LatencyPolicy, PendingExceptionFrom, Process as InterpreterProcess};
-    use dreamvm_ir::{DreamModule, Instruction, Label, LabelOffsets};
     use dreamvm_process::{MsgToken, PendingApplyFun, SeqTraceToken, SpawnIntent, SpawnOpts};
     use dreamvm_term::{OffHeapTerm, Pid, Term};
     use proptest::prelude::*;
@@ -2399,17 +2916,9 @@ mod tests {
                     },
                 )
                 .expect("root fixture pending admission");
-            let module_name = kernel
-                .atom_table()
-                .intern("root_inventory_test")
-                .expect("test atom");
-            let module = Arc::new(DreamModule::with_defaults(
-                module_name,
-                vec![],
-                vec![Instruction::Return],
-                LabelOffsets::from_iter([(Label(1), 0)]),
-            ));
-            let task = Task::new(pid.clone(), InterpreterProcess::new(pid.clone()), module);
+            let module = crate::portable_return_test_module("root_inventory_test");
+            let activated = crate::activate_test_module_for_state(kernel.state(), module);
+            let task = Task::new(pid.clone(), InterpreterProcess::new(pid.clone()), activated);
             assert!(kernel.activate_pending_beam(&pid, task, |_| {}));
             Self { kernel, pid }
         }
@@ -2483,6 +2992,7 @@ mod tests {
                 })
                 .expect("root fixture Store stays coherent")
                 .expect("root fixture is runnable")
+                .value
         }
 
         fn running_prediction(&self, x_extent: usize, y_extent: usize) -> RootCountPlan {
@@ -2549,6 +3059,7 @@ mod tests {
                 })
                 .expect("root fixture Store stays coherent")
                 .expect("root fixture is runnable")
+                .value
         }
     }
 
@@ -2633,7 +3144,7 @@ mod tests {
 
     #[test]
     fn category_table_is_an_exact_ordinal_bijection() {
-        assert_eq!(RootCategory::COUNT, 30);
+        assert_eq!(RootCategory::COUNT, 45);
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(RootZeroCategorySet::current_contract().len(), 11);
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -3172,7 +3683,6 @@ mod tests {
             RootCategory::ProcessDictionaryKey,
             RootCategory::ProcessDictionaryValue,
             RootCategory::CaughtStacktrace,
-            RootCategory::CaughtCatchValue,
             RootCategory::Exception,
             RootCategory::PendingExceptionClass,
             RootCategory::PendingExceptionValue,
@@ -3187,6 +3697,10 @@ mod tests {
         ] {
             assert_eq!(counts.get(category), 1, "{category:?}");
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        assert_eq!(counts.get(RootCategory::CaughtCatchValue), 0);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_eq!(counts.get(RootCategory::CaughtCatchValue), 1);
         assert_eq!(counts.get(RootCategory::PendingApply), 0);
         assert_eq!(counts.total(), expected_filtered_extent(2, 1) * 2 + 14);
         for category in [
@@ -3798,7 +4312,8 @@ mod tests {
                     .expect("count contract matches enumeration")
             })
             .expect("root fixture Store stays coherent")
-            .expect("root fixture is runnable");
+            .expect("root fixture is runnable")
+            .value;
 
         harness.with_task_mut(|task| {
             assert!(matches!(
@@ -3901,7 +4416,8 @@ mod tests {
                 (running, hibernate)
             })
             .expect("root fixture Store stays coherent")
-            .expect("root fixture is runnable");
+            .expect("root fixture is runnable")
+            .value;
 
         assert_eq!(running.lifecycle(), RootLifecycle::Running);
         assert_eq!(hibernate.lifecycle(), RootLifecycle::Hibernate3);

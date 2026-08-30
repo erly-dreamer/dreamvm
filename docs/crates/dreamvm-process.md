@@ -618,6 +618,16 @@ message. A live sequential-trace token stores its label as a second
 states. There is no selected off-heap message arm, separate live-label flag, or
 parallel token queue.
 
+A delivered selected monitor `DOWN` also carries its exact canonical `Ref` in
+a private monitor-specific token carrier. Only the dedicated DOWN reservation
+can allocate and install that carrier. It is one boxed cold value, so the
+ordinary selected `InboxEntry` remains 64 bytes and gains no ref field or
+generic purpose tag. A selected demonitor `[flush]` searches the priority lane before
+the ordinary lane by this scalar identity, removes without allocating or
+opening the term heap, rewinds both receive cursors, and updates the packed
+message and root counts in the same terminal. A wrong ref leaves the complete
+inbox state unchanged.
+
 Scheduler-built native messages use the same branded publication epoch. The
 inbox reserves the exact queue capacity, payload and optional label root count,
 packed counters, and final FIFO state before the scheduler enters the heap.
@@ -665,6 +675,28 @@ reservation carries an `Arc`-backed `InboxPublicationBrand`, one checked
 nonwrapping epoch, and no inbox borrow, queue address, or payload. It can
 therefore cross complete `RootInventory` construction without lending mutable
 queue authority.
+
+Selected lexical port exit uses the same stable signal authority without
+reviving direct resident writes. `ProcessState::prepare_resident_port_exit`
+reserves the destination route, wake, staged entry, and optional one-reason
+cohort before the port table closes the source port. A missing or retrying
+target leaves the exact reason in the borrowed port-close source; only a fully
+reserved abnormal recipe clones it once for the linked owner. Successful
+publication reports a rootless self-drain duty when the linked owner is the
+lexical sender, and the current `ResidentOps` frame arms that duty before the
+next BEAM instruction. The prepared carrier owns no argument, process word, or
+port-table borrow.
+
+Selected port-monitor establishment reserves both relationship halves before
+either becomes visible. `PreparedPortMonitorOrigin` keeps the exact process
+mutable after reserving its reference-keyed origin map, while the port crate's
+borrowing target preparation keeps the exact port table mutable after
+reserving its monitor cohort. Both commits are allocation-free and retain only
+identity metadata, including the optional registered name that selects the
+by-name DOWN object, so a storage rejection leaves neither half installed.
+Selected demonitor preparation clones that identity-only origin for target and
+mailbox preflight, then withdraws the exact origin allocation-free only when
+the combined effect commits.
 
 Prevalidation compares the brand, active epoch, complete queue snapshot, and
 the exact final queue state computed during reservation. Its rollback holder
@@ -1091,7 +1123,10 @@ staged by a sibling cannot evade the flush and reappear on the observer's next
 receive. The mailbox match is OTP's `{_, Ref, _, _, _}`, not an atom-tag check,
 because `monitor/3` may replace `'DOWN'` with a custom `{tag, Tag}` value. This
 mirrors OTP's zero-time flush receive fetching its public signal queue before
-it decides that no matching message exists.
+it decides that no matching message exists. The selected resident mailbox does
+not reopen that tuple to repeat the comparison. Its DOWN publication records
+the same ref as the private scalar carrier described above, and the flush uses
+the exact-current `ResidentOps` terminal after staged ingress has been folded.
 
 Cross-scheduler relationship admission is serialized with target exit through
 the inbox producer. An operation admitted first is handled by exit cleanup in
@@ -1394,6 +1429,14 @@ assembly installs the VM's code-generation bump, and a successful
 mutation re-validates instead of running blind to the new pattern. Standalone
 tables carry no barrier, matching their lack of generated code.
 
+Selected arity-only call tracing uses a rootless destination recipe containing
+the tracee pid, module atom, function atom, arity, and frozen timestamp. It
+retains no source execution word, detached term, heap coordinate, or process
+owner. The tracer's resident inbox reserves its route, builds the canonical
+`{trace, Tracee, call, {M,F,A}}` or timestamped `trace_ts` tuple in the tracer
+heap, and restores every scalar unchanged when destination publication must
+retry.
+
 `ProcessBifRegistration` is the process-aware BIF inventory used by
 `#[bif(..., wants_process)]`. It gives a BIF the caller pid and one exclusive,
 call-scoped `ResidentOps` capability. That capability exposes semantic effects
@@ -1431,6 +1474,13 @@ no body or argument authority. The eliminated authority is the
 These are internal runtime capabilities. Application and ordinary BIF
 authoring APIs should hide them behind later scoped projection and completion
 adapters.
+
+The same live `ProcessTermContext` has doc-hidden constructors for rootless
+small integers and canonical atoms. Each delegates to the exact
+`ProcessTermScope` already withdrawn for the run slice. The result is an
+immediate execution word or a typed packing rejection; the API exposes no
+`RegionSetOwner`, owning term, or heap escape. Interpreter terminals use this
+surface only after any lexical term view has closed.
 
 The C3 storage switch keeps concrete `ResidentOps<'scope>` at layer 6.
 This crate now owns its exhaustive private semantic backend and the safe,
@@ -1478,6 +1528,18 @@ bind once with no current-resident cache or allocation. The latter callers end
 the bind before deadline inspection or wake and park mutation. Native residents
 remain parked and are exact-leased only for the drive; they never enter BEAM
 lanes.
+
+Selected BEAM receive uses a separate purpose terminal. The inbox exposes an
+opaque lane, index, and generation candidate while the matched word stays in
+the interpreter register inventory. Once `remove_message` is chosen, the
+scheduler's complete running root inventory lends the process heap and matched
+register together. The process validates the unchanged candidate, preallocates
+any cold sequence-trace state, and detaches the payload plus live label as one
+same-backing owned cohort. Only an allocation-complete removal proof and the
+owned trace roles leave that scope. Committing the proof removes the exact
+entry, resets both scan cursors, applies preserve, reset, or install token
+semantics, updates message and root counts, and takes the receive timer without
+allocation.
 
 Its owned `ProcessSummary` operation is the only cross-crate live per-process
 summary surface. Both off-VM query consumers bind that operation after routing

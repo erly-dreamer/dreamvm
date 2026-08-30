@@ -228,7 +228,16 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// `fun_term`, or `error:badarity` on an arity mismatch.
     #[inline]
     pub fn apply(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception> {
-        self.proc.apply_fun(fun_term, args, Some(&mut *self.ctx))
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.proc.apply_fun(fun_term, args, Some(&mut *self.ctx))
+        }
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.proc
+                .apply_inline_fun(fun_term, args, Some(&mut *self.ctx))
+        }
     }
 
     // --- cross-process tier ----------------------------------------------

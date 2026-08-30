@@ -4,6 +4,10 @@ use std::time::{Duration, Instant};
 
 use dreamvm_process::{DirectoryGeneration, ExitReason};
 use dreamvm_rust_process::{DriveOutcome, DriveRustProcess, ExitDisposition};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_rust_process::{
+    RustHostFatalExit, SelectedNativeReceiveTrace, SelectedRustProcessDriveStop,
+};
 use dreamvm_term::{Pid, Term, VmIdentityDomain};
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -12,6 +16,125 @@ type HostStoredExitReason = dreamvm_term::OwnedTerm;
 type HostStoredExitReason = Term;
 
 use crate::spawn_child::ChildDriveGate;
+
+/// Exact receive-trace work retained before a native callback may run.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingSelectedNativeReceiveSettlement {
+    Native(SelectedNativeReceiveTrace),
+    Recipe {
+        tracer: Pid,
+        recipe: dreamvm_process::ResidentSeqTraceReceiveRecipe,
+    },
+}
+
+/// One selected host terminal emitted after its receive event settles.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedHostDriveExit {
+    RustFatal(RustHostFatalExit),
+    OwnerExitReady,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedHostServiceWork<'host> {
+    Drive(&'host mut dyn DriveRustProcess),
+    Settle(PendingSelectedNativeReceiveSettlement),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedHostServiceOutcome {
+    Drive(Option<DriveOutcome>),
+    Settle(Result<(), PendingSelectedNativeReceiveSettlement>),
+}
+
+/// One exact Rust-host reply retained behind the ordered HostOp cutoff.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingSelectedRustHostSendState {
+    Unprepared {
+        target: dreamvm_messaging::runtime::ReplyTarget,
+        source: dreamvm_messaging::SelectedNodeReplySource,
+    },
+    Build {
+        preflight: crate::task::PendingResidentSendPreflight,
+        owned: Vec<dreamvm_term::OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    },
+    Owned {
+        preflight: crate::task::PendingResidentSendPreflight,
+        source: dreamvm_term::OwnedTerm,
+        retirement_incident: bool,
+    },
+    Prepared(crate::task::PendingResidentSend),
+}
+
+/// Contained owner for a pending Rust-host reply transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingSelectedRustHostSend {
+    state: Option<PendingSelectedRustHostSendState>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingSelectedRustHostSend {
+    pub(crate) fn unprepared(
+        target: dreamvm_messaging::runtime::ReplyTarget,
+        source: dreamvm_messaging::SelectedNodeReplySource,
+    ) -> Self {
+        Self {
+            state: Some(PendingSelectedRustHostSendState::Unprepared { target, source }),
+        }
+    }
+
+    pub(crate) fn from_state(state: PendingSelectedRustHostSendState) -> Self {
+        Self { state: Some(state) }
+    }
+
+    pub(crate) fn into_state(mut self) -> PendingSelectedRustHostSendState {
+        self.state
+            .take()
+            .expect("a pending RustHost send retains one exact state")
+    }
+
+    pub(crate) fn retire_with_incident(mut self) -> Option<HostPanic> {
+        let state = self.state.take();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match state {
+            Some(PendingSelectedRustHostSendState::Unprepared { source, .. }) => {
+                if let Some(incident) = source.retire_with_incident() {
+                    std::panic::resume_unwind(incident);
+                }
+            }
+            Some(PendingSelectedRustHostSendState::Prepared(pending)) => {
+                if let Some(incident) = pending.retire_with_incident() {
+                    std::panic::resume_unwind(incident);
+                }
+            }
+            other => drop(other),
+        }))
+        .err()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingSelectedRustHostSend {
+    fn drop(&mut self) {
+        let state = self.state.take();
+        let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match state {
+            Some(PendingSelectedRustHostSendState::Unprepared { source, .. }) => {
+                if let Some(incident) = source.retire_with_incident() {
+                    std::panic::resume_unwind(incident);
+                }
+            }
+            Some(PendingSelectedRustHostSendState::Prepared(pending)) => {
+                if let Some(incident) = pending.retire_with_incident() {
+                    std::panic::resume_unwind(incident);
+                }
+            }
+            other => drop(other),
+        }))
+        .err();
+        if let Some(incident) = incident {
+            retire_panic_contained(incident);
+        }
+    }
+}
 
 /// One contained destructor or callback panic payload from a host attachment.
 pub(crate) type HostPanic = Box<dyn std::any::Any + Send + 'static>;
@@ -243,6 +366,62 @@ struct HostAttachmentEntry {
     key: HostAttachmentKey,
     pid: Pid,
     phase: HostAttachmentPhase,
+    /// Receive event which must publish before this host enters user code.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_receive_trace: Option<PendingSelectedNativeReceiveSettlement>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_exit: bool,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_send: Option<PendingSelectedRustHostSend>,
+}
+
+/// Exact live Rust-host attachment retained across one resident root scope.
+///
+/// The attachment payload is deliberately opaque. Selected native values are
+/// public [`dreamvm_term::OwnedTerm`] owners, never resident execution words,
+/// so the complete process inventory needs only retain this exact keyed entry
+/// while it enumerates the resident heap and mailbox roots.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) struct RustHostAttachmentRootAuthority<'scope> {
+    entry: &'scope HostAttachmentEntry,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl RustHostAttachmentRootAuthority<'_> {
+    pub(crate) fn key(&self) -> HostAttachmentKey {
+        self.entry.key
+    }
+
+    pub(crate) fn retain(&self) {
+        let HostAttachmentEntry {
+            key: _,
+            pid: _,
+            phase,
+            pending_receive_trace,
+            pending_exit: _,
+            pending_send,
+        } = self.entry;
+        assert!(
+            matches!(phase, HostAttachmentPhase::Active(_)),
+            "a RustHost root scope retains one live active attachment"
+        );
+        let _: &Option<PendingSelectedNativeReceiveSettlement> = pending_receive_trace;
+        let _: &Option<PendingSelectedRustHostSend> = pending_send;
+    }
+
+    pub(crate) fn reborrow(&self) -> RustHostAttachmentRootAuthority<'_> {
+        RustHostAttachmentRootAuthority { entry: self.entry }
+    }
+
+    /// Whether this exact attachment still owes receive-trace publication.
+    ///
+    /// A native reply cannot enter sender-side encoding while the message
+    /// which resumed its host is still hidden behind the receive-trace gate.
+    /// Reading the bit through the keyed root authority avoids a second,
+    /// unqualified host lookup between owner validation and heap admission.
+    pub(crate) fn receive_trace_pending(&self) -> bool {
+        self.entry.pending_receive_trace.is_some()
+    }
 }
 
 /// Capacity-complete host state prepared before PendingSpawn publication.
@@ -528,6 +707,12 @@ impl HostAttachmentStore {
                     .expect("one prepared pending host owns its payload"),
                 gate: prepared.gate.clone(),
             },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_receive_trace: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_exit: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_send: None,
         });
     }
 
@@ -551,6 +736,12 @@ impl HostAttachmentStore {
                     .take()
                     .expect("a prepared active host retains its payload"),
             ),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_receive_trace: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_exit: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_send: None,
         });
         prepared.key
     }
@@ -595,6 +786,24 @@ impl HostAttachmentStore {
         self.entries.iter().any(|entry| {
             entry.key.resident == resident && entry.pid == *pid && entry.phase.host().is_some()
         })
+    }
+
+    /// Retain one exact active host entry for a purpose-specific root scope.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn exact_active_root_authority(
+        &self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+    ) -> Option<RustHostAttachmentRootAuthority<'_>> {
+        let key = self.key_for(pid, directory)?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| Self::entry_matches(entry, pid, key))?;
+        if !matches!(entry.phase, HostAttachmentPhase::Active(_)) {
+            return None;
+        }
+        Some(RustHostAttachmentRootAuthority { entry })
     }
 
     pub(crate) fn pids(&self) -> impl Iterator<Item = &Pid> {
@@ -771,6 +980,147 @@ impl HostAttachmentStore {
             key,
             phase,
         })
+    }
+
+    /// Whether one exact host still owes its pre-callback receive event.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn receive_trace_pending(&self, pid: &Pid) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.pid == *pid
+                && matches!(entry.phase, HostAttachmentPhase::Active(_))
+                && entry.pending_receive_trace.is_some()
+        })
+    }
+
+    /// Whether the ordered HostOp lane is blocked by one Rust-host send.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_send_pending(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.pending_send.is_some())
+    }
+
+    /// Identify the sole Rust-host reply blocking the ordered HostOp lane.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_send_identity(
+        &self,
+    ) -> Option<(Pid, DirectoryGeneration, HostAttachmentKey)> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.pending_send.is_some())?;
+        Some((
+            entry.pid.clone(),
+            entry.key.directory_generation(),
+            entry.key,
+        ))
+    }
+
+    /// Install one exact-generation reply before later HostOps may advance.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_selected_send(
+        &mut self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+        pending: PendingSelectedRustHostSend,
+    ) -> Result<(), PendingSelectedRustHostSend> {
+        if self.selected_send_pending() {
+            return Err(pending);
+        }
+        let Some(key) = self.key_for(pid, directory) else {
+            return Err(pending);
+        };
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| Self::entry_matches(entry, pid, key))
+        else {
+            return Err(pending);
+        };
+        if !matches!(entry.phase, HostAttachmentPhase::Active(_)) || entry.pending_send.is_some() {
+            return Err(pending);
+        }
+        entry.pending_send = Some(pending);
+        Ok(())
+    }
+
+    /// Withdraw the sole ordered Rust-host send for one settlement attempt.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn take_selected_send(
+        &mut self,
+    ) -> Option<(
+        Pid,
+        DirectoryGeneration,
+        HostAttachmentKey,
+        PendingSelectedRustHostSend,
+    )> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.pending_send.is_some())?;
+        Some((
+            entry.pid.clone(),
+            entry.key.directory_generation(),
+            entry.key,
+            entry
+                .pending_send
+                .take()
+                .expect("a selected send candidate retains its holder"),
+        ))
+    }
+
+    /// Restore one exact retry without accepting a later HostOp.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn restore_selected_send(
+        &mut self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+        key: HostAttachmentKey,
+        pending: PendingSelectedRustHostSend,
+    ) -> Result<(), PendingSelectedRustHostSend> {
+        if self.selected_send_pending() || !key.matches(&self.identity_domain, pid, directory) {
+            return Err(pending);
+        }
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| Self::entry_matches(entry, pid, key))
+        else {
+            return Err(pending);
+        };
+        if !matches!(entry.phase, HostAttachmentPhase::Active(_)) || entry.pending_send.is_some() {
+            return Err(pending);
+        }
+        entry.pending_send = Some(pending);
+        Ok(())
+    }
+
+    /// Arm one rootless terminal marker behind an unpublished receive event.
+    ///
+    /// The corresponding reason remains in the resident's inventoried
+    /// pending-owner-exit holder. This store retains no term or root authority.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn arm_exit_behind_receive_trace(
+        &mut self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+        key: HostAttachmentKey,
+    ) -> bool {
+        if !key.matches(&self.identity_domain, pid, directory) {
+            return false;
+        }
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| Self::entry_matches(entry, pid, key))
+        else {
+            return false;
+        };
+        if entry.pending_receive_trace.is_none() || entry.pending_exit {
+            return false;
+        }
+        entry.pending_exit = true;
+        true
     }
 
     /// Refresh a pre-callback proof to the exact terminal phase retained by
@@ -1128,6 +1478,7 @@ impl HostAttachmentStore {
     /// `ResidentOps` scope when it may. The attachment store keeps the exact
     /// keyed payloads and the insertion order; it holds no resident storage of
     /// its own and never recovers one.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn drive_with(
         &mut self,
         mut drive: impl FnMut(&Pid, &mut dyn DriveRustProcess) -> Option<DriveOutcome>,
@@ -1155,9 +1506,116 @@ impl HostAttachmentStore {
         }
         (progressed, fatal_exits)
     }
+
+    /// Drive selected hosts while settling each receive event first.
+    ///
+    /// A token-carrying mailbox removal arms `pending_receive_trace` and the
+    /// host retains the callback message. This method never calls that host
+    /// again in the same pass. A later pass first publishes the retained event
+    /// through `settle`; only a successful settlement permits a subsequent
+    /// pass to enter user code.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn drive_selected_with(
+        &mut self,
+        mut service: impl for<'host> FnMut(
+            &Pid,
+            SelectedHostServiceWork<'host>,
+        ) -> SelectedHostServiceOutcome,
+        mut observe: impl FnMut(&'static str, u32, Duration),
+    ) -> (bool, Vec<(Pid, SelectedHostDriveExit)>) {
+        let mut progressed = false;
+        let mut fatal_exits = Vec::new();
+        for entry in &mut self.entries {
+            let HostAttachmentPhase::Active(host) = &mut entry.phase else {
+                continue;
+            };
+            let host_pid = entry.pid.clone();
+            if let Some(trace) = entry.pending_receive_trace.take() {
+                let SelectedHostServiceOutcome::Settle(settled) =
+                    service(&host_pid, SelectedHostServiceWork::Settle(trace))
+                else {
+                    panic!("a selected settlement service returns a settlement outcome")
+                };
+                match settled {
+                    Ok(()) => {
+                        progressed = true;
+                        if std::mem::take(&mut entry.pending_exit) {
+                            fatal_exits.push((host_pid, SelectedHostDriveExit::OwnerExitReady));
+                        }
+                    }
+                    Err(trace) => entry.pending_receive_trace = Some(trace),
+                }
+                continue;
+            }
+            if entry.pending_send.is_some() {
+                continue;
+            }
+            dreamvm_resources::async_bif::set_current_pid(host_pid.clone());
+            let started = Instant::now();
+            let SelectedHostServiceOutcome::Drive(outcome) =
+                service(&host_pid, SelectedHostServiceWork::Drive(host.as_mut()))
+            else {
+                panic!("a selected host drive service returns a drive outcome")
+            };
+            dreamvm_resources::async_bif::clear_current_pid();
+            let Some(outcome) = outcome else {
+                continue;
+            };
+            let DriveOutcome {
+                messages,
+                receive_trace,
+                stop,
+            } = outcome;
+            observe(host.type_name(), messages, started.elapsed());
+            match stop {
+                SelectedRustProcessDriveStop::ReceiveTracePending => {
+                    let trace = receive_trace
+                        .expect("a selected trace boundary retains its exact event roots");
+                    assert!(
+                        host.has_pending_selected_message(),
+                        "a trace boundary retains the callback message"
+                    );
+                    entry.pending_receive_trace =
+                        Some(PendingSelectedNativeReceiveSettlement::Native(trace));
+                    progressed = true;
+                }
+                SelectedRustProcessDriveStop::MessageDispatched => {
+                    assert!(receive_trace.is_none());
+                    progressed = true;
+                }
+                SelectedRustProcessDriveStop::MailboxEmpty
+                | SelectedRustProcessDriveStop::Retry(_) => {
+                    assert!(receive_trace.is_none());
+                }
+                SelectedRustProcessDriveStop::Fatal(reason) => {
+                    assert!(receive_trace.is_none());
+                    fatal_exits.push((host_pid, SelectedHostDriveExit::RustFatal(reason)));
+                }
+            }
+        }
+        (progressed, fatal_exits)
+    }
+
+    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_pending_receive_recipe_for_test(
+        &mut self,
+        pid: &Pid,
+        tracer: Pid,
+        recipe: dreamvm_process::ResidentSeqTraceReceiveRecipe,
+    ) {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.pid == *pid)
+            .expect("the fixture host is installed");
+        assert!(matches!(entry.phase, HostAttachmentPhase::Active(_)));
+        assert!(entry.pending_receive_trace.is_none());
+        entry.pending_receive_trace =
+            Some(PendingSelectedNativeReceiveSettlement::Recipe { tracer, recipe });
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1618,5 +2076,301 @@ mod tests {
         fn identity_domain(&self) -> &VmIdentityDomain {
             &self.identity_domain
         }
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use dreamvm_process::{ResidentSeqTraceReceiveRecipe, SpawnOpts};
+    use dreamvm_rust_process::SelectedRustProcessDriveStop;
+    use dreamvm_term::OwnedTerm;
+    use dreamvm_trace::message::TraceTimestampSnapshot;
+
+    use super::*;
+
+    struct SelectedTestHost {
+        pid: Pid,
+        pending_message: Arc<AtomicBool>,
+        exits: Arc<AtomicUsize>,
+    }
+
+    impl DriveRustProcess for SelectedTestHost {
+        fn pid(&self) -> &Pid {
+            &self.pid
+        }
+
+        fn type_name(&self) -> &'static str {
+            "selected-test-host"
+        }
+
+        fn drive(&mut self, _residents: &mut dreamvm_process::ResidentOps<'_>) -> DriveOutcome {
+            panic!("the attachment test service owns selected host dispatch")
+        }
+
+        fn has_pending_selected_message(&self) -> bool {
+            self.pending_message.load(Ordering::SeqCst)
+        }
+
+        fn exit_owned(&mut self, _reason: OwnedTerm) -> ExitDisposition {
+            self.exits.fetch_add(1, Ordering::SeqCst);
+            ExitDisposition::Immediate
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    struct Fixture {
+        store: HostAttachmentStore,
+        pid: Pid,
+        key: HostAttachmentKey,
+        directory: DirectoryGeneration,
+        reply_ref: dreamvm_term::Ref,
+        tracer: Pid,
+        recipe: ResidentSeqTraceReceiveRecipe,
+        pending_message: Arc<AtomicBool>,
+        callbacks: Arc<AtomicUsize>,
+    }
+
+    fn fixture() -> Fixture {
+        let mut kernel = crate::ProcessKernel::new();
+        let pid = kernel.spawn_resident(SpawnOpts::default());
+        let tracer = kernel.spawn_resident(SpawnOpts::default());
+        let reply_ref = kernel.state().mint_ref();
+        let directory = kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            .expect("the resident has one directory generation");
+        let pending_message = Arc::new(AtomicBool::new(true));
+        let mut store = HostAttachmentStore::new(kernel.state().identity_domain().clone());
+        let prepared = store
+            .prepare_active(
+                Box::new(SelectedTestHost {
+                    pid: pid.clone(),
+                    pending_message: Arc::clone(&pending_message),
+                    exits: Arc::new(AtomicUsize::new(0)),
+                }),
+                directory,
+            )
+            .expect("the fixture attachment reserves");
+        let key = store.install_prepared_active(prepared);
+        let recipe = ResidentSeqTraceReceiveRecipe::new(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("callback_message")),
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("receive_label")),
+            3,
+            4,
+            None,
+            pid.clone(),
+            TraceTimestampSnapshot::None,
+        );
+        Fixture {
+            store,
+            pid,
+            key,
+            directory,
+            reply_ref,
+            tracer,
+            recipe,
+            pending_message,
+            callbacks: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn drive_outcome() -> DriveOutcome {
+        DriveOutcome {
+            messages: 1,
+            receive_trace: None,
+            stop: SelectedRustProcessDriveStop::MessageDispatched,
+        }
+    }
+
+    #[test]
+    fn pending_send_retry_blocks_callback_and_retains_the_exact_head() {
+        let Fixture {
+            mut store,
+            pid,
+            key,
+            directory,
+            reply_ref,
+            callbacks,
+            ..
+        } = fixture();
+        let reply = dreamvm_messaging::ReplyTo::from_selected_parts(
+            pid.clone(),
+            reply_ref,
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("reply_tag")),
+            false,
+        );
+        let (target, source) = reply
+            .into_unscoped_node_reply_source(17_i64)
+            .expect("the unscoped reply retains one semantic source");
+        store
+            .install_selected_send(
+                &pid,
+                directory,
+                PendingSelectedRustHostSend::unprepared(target, source),
+            )
+            .expect("the exact active attachment accepts one send head");
+
+        let (progressed, exits) = store.drive_selected_with(
+            |_pid, work| match work {
+                SelectedHostServiceWork::Drive(_) => {
+                    panic!("a pending send blocks the native callback")
+                }
+                SelectedHostServiceWork::Settle(_) => {
+                    panic!("the fixture has no receive event to settle")
+                }
+            },
+            |_, _, _| {},
+        );
+        assert!(!progressed);
+        assert!(exits.is_empty());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert!(store.selected_send_pending());
+        assert_eq!(
+            store.selected_send_identity(),
+            Some((pid.clone(), directory, key))
+        );
+
+        let (taken_pid, taken_directory, taken_key, pending) = store
+            .take_selected_send()
+            .expect("one settlement attempt withdraws the exact head");
+        assert_eq!(taken_pid, pid);
+        assert_eq!(taken_directory, directory);
+        assert_eq!(taken_key, key);
+        assert!(!store.selected_send_pending());
+        store
+            .restore_selected_send(&taken_pid, taken_directory, taken_key, pending)
+            .expect("a retry restores the exact head");
+        assert!(store.selected_send_pending());
+        assert_eq!(store.selected_send_identity(), Some((pid, directory, key)));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+
+        let (_, _, _, pending) = store
+            .take_selected_send()
+            .expect("test teardown withdraws the retained source");
+        if let Some(incident) = pending.retire_with_incident() {
+            retire_panic_contained(incident);
+        }
+    }
+
+    #[test]
+    fn receive_settlement_retry_blocks_callback_until_a_later_pass() {
+        let Fixture {
+            mut store,
+            pid,
+            tracer,
+            recipe,
+            pending_message,
+            callbacks,
+            ..
+        } = fixture();
+        store.install_pending_receive_recipe_for_test(&pid, tracer, recipe);
+
+        let (progressed, exits) = store.drive_selected_with(
+            |_pid, work| match work {
+                SelectedHostServiceWork::Settle(pending) => {
+                    SelectedHostServiceOutcome::Settle(Err(pending))
+                }
+                SelectedHostServiceWork::Drive(_) => panic!("retry cannot dispatch the callback"),
+            },
+            |_, _, _| {},
+        );
+        assert!(!progressed);
+        assert!(exits.is_empty());
+        assert!(store.receive_trace_pending(&pid));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+
+        let (progressed, exits) = store.drive_selected_with(
+            |_pid, work| match work {
+                SelectedHostServiceWork::Settle(_) => SelectedHostServiceOutcome::Settle(Ok(())),
+                SelectedHostServiceWork::Drive(_) => {
+                    panic!("the settlement pass cannot dispatch the callback")
+                }
+            },
+            |_, _, _| {},
+        );
+        assert!(progressed);
+        assert!(exits.is_empty());
+        assert!(!store.receive_trace_pending(&pid));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+
+        let callback_count = Arc::clone(&callbacks);
+        let pending = Arc::clone(&pending_message);
+        let (progressed, exits) = store.drive_selected_with(
+            move |_pid, work| match work {
+                SelectedHostServiceWork::Drive(_) => {
+                    assert!(pending.swap(false, Ordering::SeqCst));
+                    callback_count.fetch_add(1, Ordering::SeqCst);
+                    SelectedHostServiceOutcome::Drive(Some(drive_outcome()))
+                }
+                SelectedHostServiceWork::Settle(_) => {
+                    panic!("the settled host cannot repeat its receive event")
+                }
+            },
+            |_, _, _| {},
+        );
+        assert!(progressed);
+        assert!(exits.is_empty());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+        assert!(!pending_message.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn exact_root_authority_observes_the_receive_trace_gate() {
+        let Fixture {
+            mut store,
+            pid,
+            directory,
+            tracer,
+            recipe,
+            ..
+        } = fixture();
+        let authority = store
+            .exact_active_root_authority(&pid, directory)
+            .expect("the exact active attachment lends its root authority");
+        assert!(!authority.receive_trace_pending());
+        drop(authority);
+
+        store.install_pending_receive_recipe_for_test(&pid, tracer, recipe);
+        let authority = store
+            .exact_active_root_authority(&pid, directory)
+            .expect("the trace-gated attachment remains the exact active owner");
+        assert!(authority.receive_trace_pending());
+    }
+
+    #[test]
+    fn trace_blocked_exit_becomes_ready_without_dispatching_callback() {
+        let Fixture {
+            mut store,
+            pid,
+            key,
+            directory,
+            tracer,
+            recipe,
+            callbacks,
+            ..
+        } = fixture();
+        store.install_pending_receive_recipe_for_test(&pid, tracer, recipe);
+        assert!(store.arm_exit_behind_receive_trace(&pid, directory, key));
+
+        let (progressed, exits) = store.drive_selected_with(
+            |_pid, work| match work {
+                SelectedHostServiceWork::Settle(_) => SelectedHostServiceOutcome::Settle(Ok(())),
+                SelectedHostServiceWork::Drive(_) => {
+                    panic!("an exit-ready settlement cannot dispatch the callback")
+                }
+            },
+            |_, _, _| {},
+        );
+        assert!(progressed);
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(exits.len(), 1);
+        assert!(matches!(exits[0].1, SelectedHostDriveExit::OwnerExitReady));
     }
 }

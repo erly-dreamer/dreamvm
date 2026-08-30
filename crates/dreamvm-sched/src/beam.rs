@@ -108,9 +108,12 @@ use dreamvm_ets::EtsRegistry;
 use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::PendingDistSend;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::PendingOwnedDistSend;
 use dreamvm_process::{
-    DistMonitorTarget, ExitReason, NameRegError, PendingDistSend, ProcessStatus, RegName,
-    ResidentOps,
+    DistMonitorTarget, ExitReason, NameRegError, ProcessStatus, RegName, ResidentOps,
 };
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
@@ -804,6 +807,7 @@ pub struct ProcessCapacityWait {
 }
 
 impl ProcessCapacityWait {
+    /// The exact process-capacity generation observed by the rejected work.
     #[must_use]
     pub const fn epoch(self) -> u64 {
         self.epoch
@@ -1193,13 +1197,16 @@ impl Drop for Scheduler {
             retain_first_panic(empty, &mut first_panic);
         }
 
-        // Code admission closes only after every execution owner above has
-        // reached its exact terminal. A close panic cannot prevent typed route
-        // settlement below.
-        let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.env.begin_vm_shutdown();
-        }));
-        retain_first_panic(close, &mut first_panic);
+        // Scheduler-local teardown does not seal a surviving sibling's shared
+        // code or term admission. The exact last owner closes only after its
+        // own execution graph has reached terminal. A close panic cannot
+        // prevent typed route settlement below.
+        if self.env.release_scheduler_owner() {
+            let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.env.begin_vm_shutdown();
+            }));
+            retain_first_panic(close, &mut first_panic);
+        }
 
         for mut effect in effects {
             effect.phase = dreamvm_interp::OnLoadCoordinatorPhase::FailedTerminal;
@@ -1929,6 +1936,7 @@ impl Scheduler {
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
             _identity_runtime_owner: identity_runtime_owner,
         };
+        sched.env.retain_scheduler_owner();
         sched.register_socket_delivery_waker();
         sched
     }
@@ -4348,8 +4356,15 @@ impl Scheduler {
     /// A read, not a claim: the auto-connect step reads the targets a turn is
     /// about to route so a send to a cold node brings its connection up in the
     /// same cycle, and the routing step still claims the same records.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn pending_dist_sends(&self) -> &[PendingDistSend] {
         self.kernel.state().pending_dist_sends()
+    }
+
+    /// Observe selected canonical owned distribution sends before claim.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn pending_dist_sends(&self) -> &[PendingOwnedDistSend] {
+        self.kernel.state().pending_owned_dist_sends()
     }
 
     /// Whether the exact VM-local channel alias is still live.
@@ -6636,6 +6651,18 @@ mod tests {
         dreamvm_term::OffHeapTerm::detach(&term)
     }
 
+    fn spawn_portable_test_module(
+        scheduler: &mut Scheduler,
+        module: DreamModule,
+        entry: EntryPoint,
+        opts: SpawnOpts,
+    ) -> DreamPid {
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate the test module through the joined authority");
+        scheduler.spawn_activated_module(module, entry, opts)
+    }
+
     // -----------------------------------------------------------------------
     // Test helpers
     // -----------------------------------------------------------------------
@@ -6722,54 +6749,6 @@ mod tests {
         );
 
         (module, func_idx)
-    }
-
-    /// Activate one portable test module in the scheduler's exact VM without
-    /// publishing it to callable or dispatch state.
-    fn activate_test_module(
-        scheduler: &mut Scheduler,
-        module: DreamModule,
-    ) -> Arc<ActivatedExecutionModule> {
-        let module = Arc::new(module);
-        #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
-        {
-            return scheduler
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .activate_default_direct(module)
-                .expect("test module activates in the scheduler VM");
-        }
-        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
-        {
-            let info = module.loaded_info();
-            let mut claim = scheduler
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .reserve_module_activation(module, info, None)
-                .expect("test module activation reserves its exact owner");
-            claim
-                .prepare_activation(scheduler.kernel.state().term_domain_lease())
-                .expect("test module activation prepares its exact image");
-            let candidate = claim
-                .into_prepared()
-                .expect("prepared test activation retains its exact candidate");
-            return scheduler
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .complete_activated_direct(candidate)
-                .unwrap_or_else(|rejection| {
-                    panic!(
-                        "test module activation must complete: {}",
-                        rejection.error()
-                    )
-                });
-        }
     }
 
     /// Build a trivial "return a constant" module.
@@ -7069,7 +7048,7 @@ mod tests {
     }
 
     #[test]
-    fn portable_registration_replaces_dispatch_without_a_code_server_mirror() {
+    fn portable_activation_rejects_a_third_unpurged_generation_without_mutation() {
         let atom_table = AtomTable::default();
         let (first, _) = trivial_module(&atom_table, "joined_register_limit", 1);
         let (second, _) = trivial_module(&atom_table, "joined_register_limit", 2);
@@ -7087,21 +7066,32 @@ mod tests {
             .expect("second generation joins both authorities");
         let third = scheduler
             .activate_portable_module(Arc::new(third))
-            .expect("a third portable owner replaces the current dispatch owner");
+            .expect_err("a third portable owner requires the old generation to be purged");
+        #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+        assert!(matches!(
+            third,
+            PortableModuleBatchActivationError::Staging {
+                source: StageModuleError::NotPurged { .. }
+            }
+        ));
+        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+        assert!(matches!(
+            third,
+            PortableModuleBatchActivationError::BatchReservation {
+                source: ModuleActivationBatchReservationFailure::Rejected(ref failures)
+            } if matches!(failures.as_slice(), [StageModuleError::NotPurged { .. }])
+        ));
 
         let dispatch = scheduler
             .acquire_current_dispatch_module(&name)
-            .expect("third generation is the sole current dispatch owner");
-        assert!(Arc::ptr_eq(&dispatch, &third));
-        assert!(!Arc::ptr_eq(&dispatch, &second));
+            .expect("second generation remains the sole current dispatch owner");
+        let callable = scheduler
+            .code_server()
+            .acquire_current_for_dispatch(name.atom())
+            .expect("second generation remains callable current");
+        assert!(Arc::ptr_eq(&dispatch, &second));
+        assert!(Arc::ptr_eq(&callable, &second));
         assert!(!Arc::ptr_eq(&dispatch, &first));
-        assert!(
-            scheduler
-                .code_server()
-                .acquire_current_for_dispatch(name.atom())
-                .is_none(),
-            "portable scheduler seeds do not create a parallel CodeServer current generation"
-        );
     }
 
     #[test]
@@ -7482,11 +7472,15 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn spawn_enqueues_runnable_task() {
+    fn direct_spawn_joins_activation_before_enqueuing_a_runnable_task() {
         let atom_table = AtomTable::default();
         let (module, func_idx) = trivial_module(&atom_table, "trivial", 42);
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
+        let module_name = sched
+            .atom_table()
+            .intern("trivial")
+            .expect("test module atom");
         let pid = sched.spawn(
             module,
             EntryPoint {
@@ -7498,6 +7492,14 @@ mod tests {
 
         assert_eq!(sched.process_count(), 1, "one task must be enqueued");
         assert!(sched.test_contains_resident(&pid), "pid must be resident");
+        let dispatch = sched
+            .acquire_current_dispatch_module(&module_name)
+            .expect("direct spawn publishes one dispatch owner");
+        let callable = sched
+            .code_server()
+            .acquire_current_for_dispatch(module_name.atom())
+            .expect("direct spawn publishes one callable owner");
+        assert!(Arc::ptr_eq(&dispatch, &callable));
     }
 
     #[test]
@@ -7670,14 +7672,16 @@ mod tests {
     fn process_exit_scrubs_static_placement_before_key_reuse() {
         let atom_table = AtomTable::default();
         let (module, function) = trivial_module(&atom_table, "placed_exit", 42);
-        let module = Arc::new(module);
         let set = SchedulerSet::build(make_scheduler_with_atom_table(atom_table), 2);
         let mut schedulers = set.into_schedulers();
         let mut scheduler = schedulers.remove(0);
         let home = scheduler.scheduler_id().get() as usize - 1;
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate placement fixture module");
 
         let placed = loop {
-            let pid = scheduler.spawn_module_arc(
+            let pid = scheduler.spawn_activated_module(
                 Arc::clone(&module),
                 EntryPoint {
                     function: function.clone(),
@@ -7905,7 +7909,8 @@ mod tests {
         let atom_table = AtomTable::default();
         let (module, func_idx) = trivial_module(&atom_table, "thread_move", 42);
         let mut scheduler = make_scheduler_with_atom_table(atom_table);
-        scheduler.spawn(
+        spawn_portable_test_module(
+            &mut scheduler,
             module,
             EntryPoint {
                 function: func_idx,
@@ -7942,7 +7947,8 @@ mod tests {
         let (module, func_idx) = trivial_module(&atom_table, "trivial", 1);
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let pid = sched.spawn(
+        let pid = spawn_portable_test_module(
+            &mut sched,
             module,
             EntryPoint {
                 function: func_idx,
@@ -8018,7 +8024,8 @@ mod tests {
 
         // Concurrent activity: a worker that runs and exits. Driving it calls
         // run_one, which expires the due timer.
-        sched.spawn(
+        spawn_portable_test_module(
+            &mut sched,
             worker_module,
             EntryPoint {
                 function: worker_fn,
@@ -8074,7 +8081,8 @@ mod tests {
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        let pid_a = sched.spawn(
+        let pid_a = spawn_portable_test_module(
+            &mut sched,
             module_a,
             EntryPoint {
                 function: func_a,
@@ -8082,7 +8090,8 @@ mod tests {
             },
             SpawnOpts::default(),
         );
-        let pid_b = sched.spawn(
+        let pid_b = spawn_portable_test_module(
+            &mut sched,
             module_b,
             EntryPoint {
                 function: func_b,
@@ -8134,7 +8143,8 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         // Spawn normal first, then high -- high must still run first.
-        let pid_normal = sched.spawn(
+        let pid_normal = spawn_portable_test_module(
+            &mut sched,
             module_normal,
             EntryPoint {
                 function: func_normal,
@@ -8142,7 +8152,8 @@ mod tests {
             },
             SpawnOpts::default(),
         );
-        let pid_high = sched.spawn(
+        let pid_high = spawn_portable_test_module(
+            &mut sched,
             module_high,
             EntryPoint {
                 function: func_high,
@@ -8192,7 +8203,8 @@ mod tests {
         let (module, func_idx) = trivial_module(&atom_table, "budget_test", 0);
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        sched.spawn(
+        spawn_portable_test_module(
+            &mut sched,
             module,
             EntryPoint {
                 function: func_idx,
@@ -8243,7 +8255,8 @@ mod tests {
         let (module, loop_fn) = timestamp_loop_module(&atom_table, "overshooter");
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let pid = sched.spawn(
+        let pid = spawn_portable_test_module(
+            &mut sched,
             module,
             EntryPoint {
                 function: loop_fn,
@@ -8300,7 +8313,8 @@ mod tests {
         let mut heavy = make_scheduler_with_atom_table(atom_table_b);
         let heavy_metrics = heavy.vm_registries().runtime_metrics.clone();
 
-        light.spawn(
+        spawn_portable_test_module(
+            &mut light,
             light_module,
             EntryPoint {
                 function: light_fn,
@@ -8316,7 +8330,8 @@ mod tests {
         );
         assert_eq!(heavy_metrics.reductions_total(), 0, "VM B starts isolated");
 
-        heavy.spawn(
+        spawn_portable_test_module(
+            &mut heavy,
             heavy_module,
             EntryPoint {
                 function: heavy_fn,
@@ -8366,7 +8381,8 @@ mod tests {
 
         // Spawn the spinner FIRST so it is dequeued first. If it ran to
         // completion (no preemption) the worker would never run.
-        let spinner = sched.spawn(
+        let spinner = spawn_portable_test_module(
+            &mut sched,
             loop_mod,
             EntryPoint {
                 function: loop_fn,
@@ -8374,7 +8390,8 @@ mod tests {
             },
             SpawnOpts::default(),
         );
-        let worker = sched.spawn(
+        let worker = spawn_portable_test_module(
+            &mut sched,
             done_mod,
             EntryPoint {
                 function: done_fn,
@@ -8427,7 +8444,8 @@ mod tests {
         let (loop_mod, loop_fn) = infinite_loop_module(&atom_table, "spinner");
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let spinner = sched.spawn(
+        let spinner = spawn_portable_test_module(
+            &mut sched,
             loop_mod,
             EntryPoint {
                 function: loop_fn,
@@ -8460,7 +8478,8 @@ mod tests {
         let (module, func_idx) = yield_once_module(&atom_table);
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let pid = sched.spawn(
+        let pid = spawn_portable_test_module(
+            &mut sched,
             module,
             EntryPoint {
                 function: func_idx,
@@ -8600,7 +8619,8 @@ mod tests {
         let (module, func_idx) = exit_normal_module(&atom_table);
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let pid = sched.spawn(
+        let pid = spawn_portable_test_module(
+            &mut sched,
             module,
             EntryPoint {
                 function: func_idx,
@@ -8626,7 +8646,8 @@ mod tests {
         let (module, func_idx) = exit_normal_module(&atom_table);
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let pid = sched.spawn(
+        let pid = spawn_portable_test_module(
+            &mut sched,
             module,
             EntryPoint {
                 function: func_idx,
@@ -8664,7 +8685,8 @@ mod tests {
         let (mod_b, fn_b) = infinite_loop_module(&atom_table, "spinner_b");
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let spinner_a = sched.spawn(
+        let spinner_a = spawn_portable_test_module(
+            &mut sched,
             mod_a,
             EntryPoint {
                 function: fn_a,
@@ -8672,7 +8694,8 @@ mod tests {
             },
             SpawnOpts::default(),
         );
-        let spinner_b = sched.spawn(
+        let spinner_b = spawn_portable_test_module(
+            &mut sched,
             mod_b,
             EntryPoint {
                 function: fn_b,
@@ -13105,7 +13128,8 @@ mod tests {
         // Switch to Embedded mode: autoload must be skipped.
         sched.set_boot_mode(BootMode::Embedded);
 
-        let pid = sched.spawn(
+        let pid = spawn_portable_test_module(
+            &mut sched,
             caller_mod,
             EntryPoint {
                 function: caller_fn,
@@ -13191,17 +13215,19 @@ mod tests {
 
         // Build a trivial module for the two observers.
         let (observer_module, _obs_fn_idx) = trivial_module(&atom_table, "observer_mod", 1);
-        let observer_module = Arc::new(observer_module);
-
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        // Register the child module so drain_spawn_intents can resolve it.
-        let child_module = activate_test_module(&mut sched, child_module);
-        sched.register_module(child_module);
+        // Publish the child module so drain_spawn_intents can resolve it.
+        sched
+            .activate_portable_module(Arc::new(child_module))
+            .expect("activate pending child module");
+        let observer_module = sched
+            .activate_portable_module(Arc::new(observer_module))
+            .expect("activate observer module");
 
         // Spawn observer_a and observer_b via the normal path so they are in
         // the run queue immediately.
-        let observer_a = sched.spawn_module_arc(
+        let observer_a = sched.spawn_activated_module(
             Arc::clone(&observer_module),
             EntryPoint {
                 function: sched.env.atom_table.intern("run").unwrap(),
@@ -13209,7 +13235,7 @@ mod tests {
             },
             SpawnOpts::default(),
         );
-        let observer_b = sched.spawn_module_arc(
+        let observer_b = sched.spawn_activated_module(
             Arc::clone(&observer_module),
             EntryPoint {
                 function: sched.env.atom_table.intern("run").unwrap(),
@@ -13272,7 +13298,8 @@ mod tests {
         // Direct low-level spawns do not register their module in the shared
         // code table. Keep one such task resident so the fallback lookup is
         // exercised when the child names a different, unavailable module.
-        let resident = sched.spawn(
+        let resident = spawn_portable_test_module(
+            &mut sched,
             resident_module,
             EntryPoint {
                 function: resident_run.clone(),
@@ -13356,11 +13383,8 @@ mod tests {
 
         // A module for the "driver" slots -- exits immediately (trivial_module).
         let (driver_module, _) = trivial_module(&atom_table, "driver_mod", 0);
-        let driver_module = Arc::new(driver_module);
-
         // A module for B / driver2 -- same shape, distinct name for clarity.
         let (observer_module, _) = trivial_module(&atom_table, "observer_mod", 1);
-        let observer_module = Arc::new(observer_module);
 
         // A module for the children.
         let child_mod_name = "child_mod";
@@ -13369,12 +13393,19 @@ mod tests {
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        // Register child module so drain_spawn_intents can resolve it.
-        let child_module = activate_test_module(&mut sched, child_module);
-        sched.register_module(child_module);
+        // Publish each execution module through the joined activation owner.
+        sched
+            .activate_portable_module(Arc::new(child_module))
+            .expect("activate pending child module");
+        let driver_module = sched
+            .activate_portable_module(Arc::new(driver_module))
+            .expect("activate driver module");
+        let observer_module = sched
+            .activate_portable_module(Arc::new(observer_module))
+            .expect("activate observer module");
 
         // Enqueue `driver` and B via the normal path.
-        let driver = sched.spawn_module_arc(
+        let driver = sched.spawn_activated_module(
             Arc::clone(&driver_module),
             EntryPoint {
                 function: sched.env.atom_table.intern("run").unwrap(),
@@ -13382,7 +13413,7 @@ mod tests {
             },
             SpawnOpts::default(),
         );
-        let b = sched.spawn_module_arc(
+        let b = sched.spawn_activated_module(
             Arc::clone(&observer_module),
             EntryPoint {
                 function: sched.env.atom_table.intern("run").unwrap(),
@@ -13451,8 +13482,9 @@ mod tests {
         let (d_child_module, d_fn_idx) =
             trivial_module(&sched.env.atom_table.clone(), d_mod_name, 3);
         let d_mod_name_idx = sched.env.atom_table.intern(d_mod_name).unwrap();
-        let d_child_module = activate_test_module(&mut sched, d_child_module);
-        sched.register_module(d_child_module);
+        sched
+            .activate_portable_module(Arc::new(d_child_module))
+            .expect("activate second pending child module");
 
         let mut d_child_pids: Vec<DreamPid> = Vec::with_capacity(10);
         for _ in 0..10 {
@@ -13470,7 +13502,7 @@ mod tests {
         }
 
         // driver2 is enqueued AFTER B; it will be pushed back by the D batch.
-        let driver2 = sched.spawn_module_arc(
+        let driver2 = sched.spawn_activated_module(
             driver_module,
             EntryPoint {
                 function: sched.env.atom_table.intern("run").unwrap(),

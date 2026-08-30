@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_error::MailboxAwait;
-use dreamvm_fiber::{Desire, FiberFuture, Resume, TimerDeadline};
+#[cfg(not(feature = "beam"))]
+use dreamvm_fiber::{Desire, TimerDeadline};
+use dreamvm_fiber::{FiberFuture, Resume};
 #[cfg(feature = "beam")]
 use dreamvm_node_substrate::{
     BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, LargestProcessMemoryAggregation,
@@ -40,9 +42,10 @@ use dreamvm_process::{
 };
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef, MsgToken,
-    NameRegError, PendingWorkDefaultsStore, PendingWorkLimits, ProcessLimit, ProcessServices,
-    ProcessState, ProcessStatus, RegName, ResidentCloseClaim, ResidentMessageAdmission,
-    ResidentOwner, ResidentRetirement, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
+    NameRegError, PendingWorkDefaultsStore, PendingWorkLimits, PreparedReceiveTrace, ProcessLimit,
+    ProcessServices, ProcessState, ProcessStatus, RegName, ResidentCloseClaim,
+    ResidentMessageAdmission, ResidentOwner, ResidentRetirement, SignalDispatch,
+    SpawnDefaultsStore, SpawnOpts,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
@@ -70,6 +73,8 @@ use erly_symbols::Pid as ErlPid;
 use futures_util::task::noop_waker_ref;
 
 use crate::SpawnChildRequest;
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use crate::host_attachment::RustHostAttachmentRootAuthority;
 use crate::host_attachment::{
     CommittedActiveHostAttachment, CommittedPendingHostAttachment, DetachedHostAttachment,
     HostAttachmentKey, HostAttachmentStore, HostTerminalSelection, PreparedActiveHostAttachment,
@@ -80,6 +85,8 @@ use crate::resident_store::ActiveBeamResidentScope;
 use crate::resident_store::PendingResidentKind;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::resident_store::PendingResidentServiceObservation;
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use crate::resident_store::RustHostResidentStoreRootAuthority;
 use crate::resident_store::{
     ActiveExecution, CurrentResidentProjection, FiberAttachmentGeneration, FiberAttachmentKey,
     InitialMembership, PeerDisposition, PreparedPendingResident, ResidentBody, ResidentExecution,
@@ -101,6 +108,161 @@ use crate::{LatencyPolicy, Task};
 /// lane so a producer which outruns the VM waits instead of growing memory or
 /// extending one scheduler pass without limit.
 pub(crate) const EXTERNAL_INGRESS_BOUND: usize = 1024;
+
+/// Outcome of one selected prepublication materialization attempt.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningResidentMaterialization<Request, Failure> {
+    Installed,
+    Retry(Request),
+    Fatal(Failure),
+}
+
+/// Outcome of one selected send preparation or publication attempt.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningResidentSendSettlement {
+    Installed(crate::task::PendingResidentSendOutcome),
+    Retry(crate::task::PendingResidentSend),
+    Fatal(dreamvm_interp::SelectedSendFailure),
+}
+
+/// Source-free Rust-host send preflight outcome.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RustHostResidentSendPreflightOutcome {
+    Ready(crate::task::PendingResidentSendPreflight),
+    Retry(dreamvm_messaging::runtime::ReplyTarget),
+    Fatal(dreamvm_interp::SelectedSendFailure),
+}
+
+/// Result of one task-independent Rust-host send settlement pass.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RustHostResidentSendSettlement {
+    Installed,
+    Retry(crate::task::PendingResidentSend),
+    Fatal {
+        failure: dreamvm_interp::SelectedSendFailure,
+        retirement_incident: bool,
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
+}
+
+/// Result of one exact Rust-host source-build pass before common settlement.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RustHostSendSourceSettlement {
+    Ready(crate::task::PendingResidentSend),
+    Retry(crate::host_attachment::PendingSelectedRustHostSend),
+    Fatal {
+        failure: dreamvm_interp::SelectedSendFailure,
+        retirement_incident: bool,
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum EitherRustHostSource {
+    Build {
+        owned: Vec<dreamvm_term::OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    },
+    Owned {
+        source: dreamvm_term::OwnedTerm,
+        retirement_incident: bool,
+    },
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl EitherRustHostSource {
+    fn with_preflight(
+        self,
+        preflight: crate::task::PendingResidentSendPreflight,
+    ) -> crate::host_attachment::PendingSelectedRustHostSendState {
+        match self {
+            Self::Build { owned, plan } => {
+                crate::host_attachment::PendingSelectedRustHostSendState::Build {
+                    preflight,
+                    owned,
+                    plan,
+                }
+            }
+            Self::Owned {
+                source,
+                retirement_incident,
+            } => crate::host_attachment::PendingSelectedRustHostSendState::Owned {
+                preflight,
+                source,
+                retirement_incident,
+            },
+        }
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum RustHostSourceBuildPass {
+    Ready(crate::task::PendingResidentSend),
+    Retry(crate::host_attachment::PendingSelectedRustHostSendState),
+    Fatal {
+        failure: dreamvm_interp::SelectedSendFailure,
+        retirement_incident: bool,
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum RunningNativeEncodeBuild {
+    Ready {
+        source: dreamvm_term::OwnedTerm,
+        retirement_incident: bool,
+    },
+    Retry(crate::task::PendingNativeResidentSendSource),
+    Fatal,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl RunningNativeEncodeBuild {
+    fn retry(
+        owned: &mut Option<Vec<dreamvm_term::OwnedTerm>>,
+        plan: &mut Option<dreamvm_term::PreparedTermBuildPlan>,
+    ) -> Self {
+        Self::Retry(crate::task::PendingNativeResidentSendSource::Build {
+            owned: owned
+                .take()
+                .expect("a prepublication native build retains its owned roles"),
+            plan: plan
+                .take()
+                .expect("a prepublication native build retains its semantic plan"),
+        })
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn retire_selected_send_values<T>(value: T) -> Option<crate::host_attachment::HostPanic> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))).err()
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct PreparedSelectedSendDestination {
+    destination: crate::task::PendingResidentSendDestination,
+    trace_target: dreamvm_process::ResidentSendTraceTarget,
+    operation: dreamvm_process::ResidentSendTraceOperation,
+}
+
+/// Result of settling one rootless selected `exception_from` event.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningResidentExceptionFromSettlement {
+    /// The event published or became inapplicable. A contained incident, when
+    /// present, must remain attached to the later owner-exit terminal.
+    Settled(Option<crate::host_attachment::HostPanic>),
+    /// Route or destination capacity rejected before publication.
+    Retry(crate::task::PendingResidentExceptionFromEvent),
+}
+
+/// Result of advancing one ordered selected `exception_from` sequence.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningResidentExceptionFromSequenceSettlement {
+    /// One bounded event was settled and the sequence is complete.
+    Complete(crate::task::CompletedResidentExceptionFromSequence),
+    /// The exact current event remains unpublished for a later Service slot.
+    Retry(crate::task::PendingResidentExceptionFromSequence),
+}
 
 /// Stack-only L7 callback context for one exact resident lease.
 ///
@@ -616,6 +778,60 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
     },
 }
 
+/// Scheduler disposition of one selected lexical port call.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningSelectedPortSettlement {
+    /// The synchronous terminal is installed and execution may continue.
+    Continue,
+    /// A visible table effect committed, but retirement of its displaced
+    /// source raised a contained host incident.
+    PostpublicationIncident(PreparedRunningProcessBifContainment),
+    /// One host write retained a destination-scoped completion future.
+    Trap {
+        request: dreamvm_interp::ArmedResidentPortSettlementRequest,
+        future: dreamvm_error::TrapFuture,
+    },
+    /// The pending trap, lexical continuation, and lower port effect have
+    /// already committed in their one borrowed settlement frame.
+    TrapInstalled,
+}
+
+/// Armed retirement for a decoded port request until one terminal or trap
+/// consumes its lexical coordinates.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PendingSelectedPortRequest(Option<dreamvm_interp::ResidentPortSettlementRequest>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingSelectedPortRequest {
+    fn new(request: dreamvm_interp::ResidentPortSettlementRequest) -> Self {
+        Self(Some(request))
+    }
+
+    fn take(&mut self) -> dreamvm_interp::ResidentPortSettlementRequest {
+        self.0
+            .take()
+            .expect("one selected port terminal consumes its request once")
+    }
+
+    fn as_ref(&self) -> &dreamvm_interp::ResidentPortSettlementRequest {
+        self.0
+            .as_ref()
+            .expect("one selected port request remains armed until publication")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingSelectedPortRequest {
+    fn drop(&mut self) {
+        let Some(request) = self.0.take() else {
+            return;
+        };
+        if let Err(payload) = request.retire() {
+            crate::host_attachment::retire_panic_contained(payload);
+        }
+    }
+}
+
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_introspect_list<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
@@ -647,6 +863,158 @@ fn selected_introspect_bool<'build>(
     } else {
         "false"
     }))
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_port_charlist<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    value: &str,
+) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for byte in value.bytes().rev() {
+        let byte = builder.small(i64::from(byte))?;
+        list = builder.cons(byte, list)?;
+    }
+    Ok(list)
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_port_info_term_plan(
+    snapshot: Option<dreamvm_port::ResidentPortInfoSnapshot>,
+    item: Option<dreamvm_port::ResidentPortInfoItem>,
+    registered_name: Option<dreamvm_term::AtomIndex>,
+    monitored_by: Vec<DreamPid>,
+) -> Result<PreparedTermBuildPlan, dreamvm_interp::ResidentStatelessBifFailure> {
+    use dreamvm_interp::ResidentStatelessBifFailure;
+    use dreamvm_port::ResidentPortInfoItem;
+
+    PreparedTermBuildPlan::build(0, move |builder, roots| {
+        if !roots.is_empty() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let Some(snapshot) = snapshot.as_ref() else {
+            let undefined = builder.atom(erly_symbols::Atom::known("undefined"))?;
+            return builder.select_result(undefined);
+        };
+
+        let build_value = |builder: &mut dreamvm_term::TermBuilder<'_>, item| {
+            Ok(match item {
+                ResidentPortInfoItem::Connected => builder.pid(snapshot.owner.clone())?,
+                ResidentPortInfoItem::Id => builder.small(snapshot.id.id() as i64)?,
+                ResidentPortInfoItem::Name => selected_port_charlist(
+                    builder,
+                    snapshot
+                        .name
+                        .as_deref()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?,
+                ResidentPortInfoItem::OsPid => match snapshot.os_pid {
+                    Some(pid) => builder.small(i64::from(pid))?,
+                    None => builder.atom(erly_symbols::Atom::known("undefined"))?,
+                },
+                ResidentPortInfoItem::RegisteredName => match registered_name.as_ref() {
+                    Some(name) => builder.atom(name.atom().clone())?,
+                    None => builder.nil()?,
+                },
+                ResidentPortInfoItem::Links => {
+                    let values = if snapshot.owner_linked {
+                        [Some(builder.pid(snapshot.owner.clone())?)]
+                    } else {
+                        [None]
+                    };
+                    let mut list = builder.nil()?;
+                    if let Some(owner) = values[0] {
+                        list = builder.cons(owner, list)?;
+                    }
+                    list
+                }
+                ResidentPortInfoItem::Monitors => builder.nil()?,
+                ResidentPortInfoItem::MonitoredBy => {
+                    let mut values = Vec::new();
+                    values
+                        .try_reserve_exact(monitored_by.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    for observer in &monitored_by {
+                        values.push(builder.pid(observer.clone())?);
+                    }
+                    selected_introspect_list(builder, &values)?
+                }
+                ResidentPortInfoItem::Input => builder.small(snapshot.input_bytes as i64)?,
+                ResidentPortInfoItem::Output => builder.small(snapshot.output_bytes as i64)?,
+                ResidentPortInfoItem::Memory => {
+                    let name_len = snapshot.name.as_ref().map_or(0, String::len);
+                    builder.small(48_i64.saturating_add(name_len as i64))?
+                }
+                ResidentPortInfoItem::QueueSize => builder.small(snapshot.queue_bytes as i64)?,
+                ResidentPortInfoItem::Parallelism => {
+                    builder.atom(erly_symbols::Atom::known("false"))?
+                }
+                ResidentPortInfoItem::Locking => {
+                    builder.atom(erly_symbols::Atom::known("port_level"))?
+                }
+            })
+        };
+
+        if let Some(item) = item {
+            let value = build_value(builder, item)?;
+            if matches!(item, ResidentPortInfoItem::RegisteredName) && registered_name.is_none() {
+                return builder.select_result(value);
+            }
+            let key = builder.atom(erly_symbols::Atom::known(match item {
+                ResidentPortInfoItem::Connected => "connected",
+                ResidentPortInfoItem::Id => "id",
+                ResidentPortInfoItem::Name => "name",
+                ResidentPortInfoItem::OsPid => "os_pid",
+                ResidentPortInfoItem::RegisteredName => "registered_name",
+                ResidentPortInfoItem::Links => "links",
+                ResidentPortInfoItem::Monitors => "monitors",
+                ResidentPortInfoItem::MonitoredBy => "monitored_by",
+                ResidentPortInfoItem::Input => "input",
+                ResidentPortInfoItem::Output => "output",
+                ResidentPortInfoItem::Memory => "memory",
+                ResidentPortInfoItem::QueueSize => "queue_size",
+                ResidentPortInfoItem::Parallelism => "parallelism",
+                ResidentPortInfoItem::Locking => "locking",
+            }))?;
+            let pair = builder.tuple(&[key, value])?;
+            return builder.select_result(pair);
+        }
+
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(8)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if let Some(name) = registered_name.as_ref() {
+            let key = builder.atom(erly_symbols::Atom::known("registered_name"))?;
+            let name = builder.atom(name.atom().clone())?;
+            pairs.push(builder.tuple(&[key, name])?);
+        }
+        for item in [
+            ResidentPortInfoItem::Name,
+            ResidentPortInfoItem::Links,
+            ResidentPortInfoItem::Id,
+            ResidentPortInfoItem::Connected,
+            ResidentPortInfoItem::Input,
+            ResidentPortInfoItem::Output,
+            ResidentPortInfoItem::OsPid,
+        ] {
+            let key = builder.atom(erly_symbols::Atom::known(match item {
+                ResidentPortInfoItem::Name => "name",
+                ResidentPortInfoItem::Links => "links",
+                ResidentPortInfoItem::Id => "id",
+                ResidentPortInfoItem::Connected => "connected",
+                ResidentPortInfoItem::Input => "input",
+                ResidentPortInfoItem::Output => "output",
+                ResidentPortInfoItem::OsPid => "os_pid",
+                _ => unreachable!("the default selected port-info cohort is fixed"),
+            }))?;
+            let value = build_value(builder, item)?;
+            pairs.push(builder.tuple(&[key, value])?);
+        }
+        let list = selected_introspect_list(builder, &pairs)?;
+        builder.select_result(list)
+    })
+    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -1347,7 +1715,7 @@ impl ResidentCallbackContext<'_, '_> {
                 access_native_timer: Self::access_native_timer,
                 deliver_port_badsig: Self::deliver_port_badsig,
                 cancel_receive_timer_ref: Self::cancel_receive_timer_ref,
-                trace_message_enqueued: Self::trace_message_enqueued,
+                prepare_receive_trace: Self::prepare_receive_trace,
                 take_pending_self_gc: Self::take_pending_self_gc,
                 take_pending_self_system_task: Self::take_pending_self_system_task,
                 take_pending_self_signal_drain: Self::take_pending_self_signal_drain,
@@ -1375,7 +1743,39 @@ impl ResidentCallbackContext<'_, '_> {
                 |context| context.state.record_selective_receive_removal(),
             );
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            callbacks = callbacks.with_native_mailbox_take(Self::take_native_mailbox_message);
+        }
         callbacks
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn take_native_mailbox_message(
+        context: &mut Self,
+        pid: &DreamPid,
+        heap: dreamvm_process::ResidentNativeMailboxTermScope<'_>,
+    ) -> Result<
+        Option<(
+            dreamvm_term::OwnedTerm,
+            Option<dreamvm_process::OwnedSeqTraceToken>,
+        )>,
+        dreamvm_process::ResidentNativeMailboxTakeFailure,
+    > {
+        let Self {
+            state,
+            residents,
+            current_disposition: _,
+        } = context;
+        let identity_domain = state.identity_domain().clone();
+        let term_lease = state.term_domain_lease();
+        let ResidentAccess::Current(resident) = residents else {
+            return Ok(None);
+        };
+        if resident.process().pid != *pid {
+            return Ok(None);
+        }
+        heap.take(resident.process_mut(), term_lease, &identity_domain)
     }
 
     fn visit_process(
@@ -3734,6 +4134,13 @@ impl ResidentCallbackContext<'_, '_> {
         });
     }
 
+    fn prepare_receive_trace(&mut self, target: &DreamPid) -> Option<PreparedReceiveTrace> {
+        let hook = self.state.receive_trace_hook()?;
+        let target =
+            self.read_process(target, |process| process.map(|process| process.pid.clone()))?;
+        Some(PreparedReceiveTrace::new(hook, target))
+    }
+
     fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
         self.state.cancel_receive_timer_ref(timer_ref);
     }
@@ -5275,6 +5682,10 @@ pub(crate) fn commit_selected_introspect_completion(
 enum SelectedMailboxPayload {
     Owned(OwnedTerm),
     Build(PreparedTermBuildPlan),
+    BuildOwned {
+        plan: PreparedTermBuildPlan,
+        owned: Vec<OwnedTerm>,
+    },
 }
 
 /// Move-only completion of one installed selected stable-producer front.
@@ -5339,7 +5750,7 @@ fn install_and_publish_running_resident_inbox<'roots>(
     let mut retained_zero_roots = None;
     let postcommit = match publication {
         PrevalidatedResidentStagedPublication::Message(publication) => publication
-            .install_for_scheduler_terminal(heap_scope, term_lease, |admission| {
+            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
                 let inventory = inventory.admit(admission)?;
                 let (roots, zero_roots) = inventory.into_process_region_install_parts();
                 retained_zero_roots = Some(zero_roots);
@@ -5366,7 +5777,21 @@ fn install_and_publish_running_resident_inbox<'roots>(
                 retained_zero_roots = Some(zero_roots);
                 Ok(roots)
             }),
+        PrevalidatedResidentStagedPublication::CallTrace(publication) => publication
+            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
+                let inventory = inventory.admit(admission)?;
+                let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                retained_zero_roots = Some(zero_roots);
+                Ok(roots)
+            }),
         PrevalidatedResidentStagedPublication::ExitTrace(publication) => publication
+            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
+                let inventory = inventory.admit(admission)?;
+                let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                retained_zero_roots = Some(zero_roots);
+                Ok(roots)
+            }),
+        PrevalidatedResidentStagedPublication::SeqTraceReceive(publication) => publication
             .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
                 let inventory = inventory.admit(admission)?;
                 let (roots, zero_roots) = inventory.into_process_region_install_parts();
@@ -5405,13 +5830,21 @@ fn recover_running_resident_inbox_front(
         ResidentInboxPublicationInstallFailure::RetrySystemTaskReply { recipe, .. } => {
             Ok(StagedEntry::ResidentSystemTaskReply(recipe))
         }
+        ResidentInboxPublicationInstallFailure::RetryCallTrace { recipe, .. } => {
+            Ok(StagedEntry::ResidentCallTrace(recipe))
+        }
         ResidentInboxPublicationInstallFailure::RetryExitTrace { recipe, .. } => {
             Ok(StagedEntry::ResidentExitTrace(recipe))
+        }
+        ResidentInboxPublicationInstallFailure::RetrySeqTraceReceive { recipe, .. } => {
+            Ok(StagedEntry::ResidentSeqTraceReceive(recipe))
         }
         ResidentInboxPublicationInstallFailure::MessagePreparation
         | ResidentInboxPublicationInstallFailure::SignalPreparation
         | ResidentInboxPublicationInstallFailure::SystemTaskReplyPreparation
+        | ResidentInboxPublicationInstallFailure::CallTracePreparation
         | ResidentInboxPublicationInstallFailure::ExitTracePreparation
+        | ResidentInboxPublicationInstallFailure::SeqTraceReceivePreparation
         | ResidentInboxPublicationInstallFailure::Install(_) => Err(()),
     }
 }
@@ -5510,6 +5943,55 @@ fn install_selected_built_mailbox_message<'roots>(
         .expect("a prepared native-message build admitted its destination inventory");
     let commit = prepared
         .build()
+        .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
+    let (built, _objects, _words, retirement_incident) = commit.into_parts();
+    built.publish_into(&mut output[0]);
+    drop(retained_zero_roots);
+    Ok(retirement_incident)
+}
+
+/// Import owned source roles and build one mailbox value in a single install.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn install_selected_owned_built_mailbox_message<'roots>(
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &SchedulerTermLease,
+    inventory: RunningRootInventory<'roots>,
+    atom_table: &AtomTable,
+    owned: Vec<OwnedTerm>,
+    plan: PreparedTermBuildPlan,
+    output: &mut [ExecutionWord],
+) -> Result<bool, ResidentMailboxPublicationFailure> {
+    use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+
+    let mut retained_zero_roots = None;
+    let prepared = heap_scope.prepare_same_vm_owned_term_term_build(
+        term_lease,
+        owned,
+        plan,
+        |atom| atom_table.intern(atom.as_str()),
+        |admission| {
+            let inventory = inventory.admit(admission)?;
+            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+            retained_zero_roots = Some(zero_roots);
+            Ok(roots)
+        },
+    );
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(PreparationFailure::Inventory(_)) => {
+            return Err(ResidentMailboxPublicationFailure::RootInventory);
+        }
+        Err(PreparationFailure::Build(_)) => {
+            return Err(ResidentMailboxPublicationFailure::ImportPreparation);
+        }
+        Err(
+            PreparationFailure::TermDomain(_) | PreparationFailure::RootScratchAllocationFailure,
+        ) => return Err(ResidentMailboxPublicationFailure::HeapInstall),
+    };
+    let retained_zero_roots =
+        retained_zero_roots.expect("an owned message build admitted its destination inventory");
+    let commit = prepared
+        .install()
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
     built.publish_into(&mut output[0]);
@@ -5687,6 +6169,27 @@ impl PendingSelectedResidentTerminal {
                 retry_not_before_ms,
                 ..
             } => *retry_not_before_ms,
+        }
+    }
+
+    pub(crate) fn set_retry_not_before_ms(&mut self, deadline: u64) {
+        match self {
+            Self::Prepare {
+                retry_not_before_ms,
+                ..
+            }
+            | Self::DeferredOverride {
+                retry_not_before_ms,
+                ..
+            }
+            | Self::LivePanic {
+                retry_not_before_ms,
+                ..
+            }
+            | Self::PreparedContainment {
+                retry_not_before_ms,
+                ..
+            } => *retry_not_before_ms = deadline,
         }
     }
 }
@@ -8115,6 +8618,45 @@ impl TasklessNativeOwnerAuthority<'_> {
     }
 }
 
+/// Exact opaque Rust-host owner retained beside one complete process root set.
+///
+/// The attachment proof binds the active host key and directory generation.
+/// The fiber-registry borrow proves that no stackful native owner shares this
+/// resident while the process heap and mailbox are admitted.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) struct RustHostNativeOwnerAuthority<'owner> {
+    attachment: RustHostAttachmentRootAuthority<'owner>,
+    fibers: &'owner NativeFiberRegistry,
+    pid: &'owner DreamPid,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl RustHostNativeOwnerAuthority<'_> {
+    pub(crate) fn retain(&self) {
+        self.attachment.retain();
+        assert!(
+            !self.fibers.contains(self.pid),
+            "one RustHost root scope excludes a stackful fiber owner"
+        );
+    }
+
+    pub(crate) fn reborrow(&self) -> RustHostNativeOwnerAuthority<'_> {
+        RustHostNativeOwnerAuthority {
+            attachment: self.attachment.reborrow(),
+            fibers: self.fibers,
+            pid: self.pid,
+        }
+    }
+
+    pub(crate) fn attachment_key(&self) -> HostAttachmentKey {
+        self.attachment.key()
+    }
+
+    pub(crate) fn receive_trace_pending(&self) -> bool {
+        self.attachment.receive_trace_pending()
+    }
+}
+
 /// Proof that a scheduler task is the process's only execution owner.
 ///
 /// [`TaskGcRootParts`](crate::task::TaskGcRootParts) proves that the scheduler
@@ -8143,6 +8685,13 @@ pub(crate) enum TasklessGcBlock {
     NotTaskless,
 }
 
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RustHostGcBlock {
+    MissingAttachment,
+    NativeFiber,
+}
+
 #[cfg(feature = "beam")]
 pub(crate) struct BeamResidentRootAuthorities<'scope> {
     pub(crate) state: ProcessStateRootAuthorities,
@@ -8153,6 +8702,12 @@ pub(crate) struct BeamResidentRootAuthorities<'scope> {
 pub(crate) struct TasklessResidentRootAuthorities<'scope> {
     pub(crate) state: ProcessStateRootAuthorities,
     pub(crate) store: TasklessResidentStoreRootAuthority<'scope>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) struct RustHostResidentRootAuthorities<'scope> {
+    pub(crate) state: ProcessStateRootAuthorities,
+    pub(crate) store: RustHostResidentStoreRootAuthority<'scope>,
 }
 
 /// Task and resident authority for one exact Store-dequeued BEAM slot.
@@ -8213,6 +8768,15 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
 
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
+    /// Whether this exact active slot has committed its resident terminal.
+    ///
+    /// The task remains borrowed until the outer lease finishes the prepared
+    /// close. Scheduler-private terminal effects may therefore be detached
+    /// from that task after selection, but before the lease consumes it.
+    pub(crate) fn has_selected_terminal(&self) -> bool {
+        self.terminal.is_some()
+    }
+
     /// Resume one selected CPU continuation while its process remains
     /// withdrawn under this exact active resident lease.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -8291,6 +8855,50 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn has_pending_resident_service(&self) -> bool {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.has_pending_service(),
+            ResidentAccess::Unleased(_) => {
+                unreachable!("an active BEAM scope cannot be unleased")
+            }
+        }
+    }
+
+    /// Current allocation retry attempt for this Task's semantic Service.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn lexical_semantic_service_attempt(&self) -> Option<u8> {
+        match &self.context.residents {
+            ResidentAccess::Current(resident) => resident.lexical_semantic_service_attempt(),
+            ResidentAccess::Unleased(_) => {
+                unreachable!("an active BEAM scope cannot be unleased")
+            }
+        }
+    }
+
+    /// Current allocation retry attempt for this Task's receive removal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn receive_removal_service_attempt(&self) -> Option<u8> {
+        match &self.context.residents {
+            ResidentAccess::Current(resident) => resident.receive_removal_service_attempt(),
+            ResidentAccess::Unleased(_) => {
+                unreachable!("an active BEAM scope cannot be unleased")
+            }
+        }
+    }
+
+    /// Retire the semantic Service cutoff after the instruction settles.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn complete_lexical_semantic_service(&mut self) -> bool {
+        match &mut self.context.residents {
+            ResidentAccess::Current(resident) => resident.complete_lexical_semantic_service(),
+            ResidentAccess::Unleased(_) => {
+                unreachable!("an active BEAM scope cannot be unleased")
+            }
+        }
+    }
+
+    /// Retire the receive-removal cutoff after exact commit or contained abort.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn complete_receive_removal_service(&mut self) -> bool {
+        match &mut self.context.residents {
+            ResidentAccess::Current(resident) => resident.complete_receive_removal_service(),
             ResidentAccess::Unleased(_) => {
                 unreachable!("an active BEAM scope cannot be unleased")
             }
@@ -8696,6 +9304,1868 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         .map_err(|_| RunningOwnedTermDetachFailure::RootInventory)?
     }
 
+    /// Detach and install one exact selected `trace_pattern` source.
+    ///
+    /// The request retains only its generation and X1 role. Every retry
+    /// re-resolves X1 from the still-uncommitted call before withdrawing the
+    /// complete running root inventory. A root-inventory refusal returns the
+    /// request intact; every terminal path clears the interpreter holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_selected_trace_pattern_source(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_interp::SelectedTracePatternSourceRequest,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::SelectedTracePatternSourceRequest,
+        dreamvm_interp::SelectedTracePatternSourceFailure,
+    > {
+        use dreamvm_interp::SelectedTracePatternSourceFailure as Failure;
+
+        let source_word = match task.interp.selected_trace_pattern_source_word(&request) {
+            Ok(word) => word,
+            Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+        };
+        let source = match self.detach_running_owned_term(task, heap_scope, source_word) {
+            Ok(source) => source,
+            Err(RunningOwnedTermDetachFailure::RootInventory) => {
+                return RunningResidentMaterialization::Retry(request);
+            }
+            Err(RunningOwnedTermDetachFailure::Detach(_)) => {
+                let failure = task
+                    .interp
+                    .abort_selected_trace_pattern_source(&request)
+                    .err()
+                    .unwrap_or(Failure::Detach);
+                return RunningResidentMaterialization::Fatal(failure);
+            }
+        };
+        match task
+            .interp
+            .install_selected_trace_pattern_source(request, source)
+        {
+            Ok(()) => RunningResidentMaterialization::Installed,
+            Err((failure, source)) => {
+                drop(source);
+                RunningResidentMaterialization::Fatal(failure)
+            }
+        }
+    }
+
+    /// Settle one selected `exception_from` event without reopening its source.
+    ///
+    /// The call-entry mark freezes the provider generation before the traced
+    /// body starts. Conversion to a process recipe and destination preparation
+    /// are both prepublication work. A capacity refusal retains only the
+    /// rootless generation and tracer plus the destination-neutral owned
+    /// recipe. The provider generation is checked again immediately before
+    /// publication; a replacement or dead tracer retires this exact event and
+    /// advances the caller's monotonic mark cursor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn settle_running_exception_from_event(
+        &mut self,
+        tracee: &DreamPid,
+        class: dreamvm_error::Class,
+        pending: crate::task::PendingResidentExceptionFromEvent,
+    ) -> RunningResidentExceptionFromSettlement {
+        use crate::task::PendingResidentExceptionFromEvent;
+
+        let Some(vm) = self.vm_registries.as_deref() else {
+            let mut first: Option<crate::host_attachment::HostPanic> = Some(Box::new(
+                "selected exception-from settlement lacks its explicit VM registry authority",
+            ));
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pending))),
+                &mut first,
+            );
+            return RunningResidentExceptionFromSettlement::Settled(first);
+        };
+        let (expected_generation, tracer, recipe) = match pending {
+            PendingResidentExceptionFromEvent::Unprepared { mark, value } => {
+                match dreamvm_bif_erlang::trace::prepare_selected_exception_from_event(
+                    vm,
+                    tracee.clone(),
+                    class,
+                    value,
+                    mark,
+                ) {
+                    Ok(event) => event.into_parts(),
+                    Err(source) => {
+                        let retirement =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                                .err();
+                        return RunningResidentExceptionFromSettlement::Settled(retirement);
+                    }
+                }
+            }
+            PendingResidentExceptionFromEvent::Prepared {
+                expected_generation,
+                tracer,
+                recipe,
+            } => (expected_generation, tracer, recipe),
+        };
+        let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                let retirement =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(recipe))).err();
+                return RunningResidentExceptionFromSettlement::Settled(retirement);
+            }
+            Err(()) => {
+                return RunningResidentExceptionFromSettlement::Retry(
+                    PendingResidentExceptionFromEvent::Prepared {
+                        expected_generation,
+                        tracer,
+                        recipe,
+                    },
+                );
+            }
+        };
+        let delivery = match route.prepare_exception_from_trace(recipe) {
+            Ok(delivery) => delivery,
+            Err(recipe) => {
+                return RunningResidentExceptionFromSettlement::Retry(
+                    PendingResidentExceptionFromEvent::Prepared {
+                        expected_generation,
+                        tracer,
+                        recipe,
+                    },
+                );
+            }
+        };
+        if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm) != expected_generation {
+            let retirement =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery))).err();
+            return RunningResidentExceptionFromSettlement::Settled(retirement);
+        }
+        RunningResidentExceptionFromSettlement::Settled(
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery)
+                .err(),
+        )
+    }
+
+    /// Advance at most one event from an ordered selected exception sequence.
+    ///
+    /// A capacity refusal restores the exact current event. A committed, dead,
+    /// or generation-stale event advances the sequence once. Publication
+    /// incidents are retained chronologically for the later owner terminal;
+    /// they do not replay an already durable trace event.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn settle_running_exception_from_sequence(
+        &mut self,
+        mut pending: crate::task::PendingResidentExceptionFromSequence,
+    ) -> RunningResidentExceptionFromSequenceSettlement {
+        let Some(event) = pending.take_event() else {
+            return RunningResidentExceptionFromSequenceSettlement::Complete(pending.finish());
+        };
+        match self.settle_running_exception_from_event(pending.tracee(), pending.class(), event) {
+            RunningResidentExceptionFromSettlement::Settled(incident) => {
+                if let Some(incident) = incident {
+                    pending.retain_incident(incident);
+                }
+                match pending.take_event() {
+                    Some(next) => {
+                        pending.restore_event(next);
+                        RunningResidentExceptionFromSequenceSettlement::Retry(pending)
+                    }
+                    None => {
+                        RunningResidentExceptionFromSequenceSettlement::Complete(pending.finish())
+                    }
+                }
+            }
+            RunningResidentExceptionFromSettlement::Retry(event) => {
+                pending.restore_event(event);
+                RunningResidentExceptionFromSequenceSettlement::Retry(pending)
+            }
+        }
+    }
+
+    /// Publish one selected call event before retrying the call instruction.
+    ///
+    /// The interpreter retains only a rootless destination recipe. A route or
+    /// batch-capacity refusal restores that exact recipe and request, while a
+    /// committed or dead-tracer outcome acknowledges the same-IP boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn publish_running_selected_call_trace(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        request: dreamvm_interp::SelectedCallTraceEmissionRequest,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::SelectedCallTraceEmissionRequest,
+        dreamvm_interp::SelectedCallTraceEmissionFailure,
+    > {
+        use dreamvm_interp::SelectedCallTraceEmissionFailure as Failure;
+
+        let current_provider_generation = match self.vm_registries.as_deref() {
+            Some(vm) => dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm),
+            None => return RunningResidentMaterialization::Fatal(Failure::ProgramGeneration),
+        };
+        let (tracer, recipe) = match task
+            .interp
+            .take_selected_call_trace_emission(&request, current_provider_generation)
+        {
+            Ok(parts) => parts,
+            Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+        };
+        let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                drop(recipe);
+                return match task.interp.complete_selected_call_trace_emission(request) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                };
+            }
+            Err(()) => {
+                return match task
+                    .interp
+                    .restore_selected_call_trace_emission(&request, tracer, recipe)
+                {
+                    Ok(()) => RunningResidentMaterialization::Retry(request),
+                    Err((failure, recipe)) => {
+                        drop(recipe);
+                        RunningResidentMaterialization::Fatal(failure)
+                    }
+                };
+            }
+        };
+        let delivery = match route.prepare_call_trace(recipe) {
+            Ok(delivery) => delivery,
+            Err(failure) => {
+                return match task.interp.restore_selected_call_trace_emission(
+                    &request,
+                    tracer,
+                    failure.into_recipe(),
+                ) {
+                    Ok(()) => RunningResidentMaterialization::Retry(request),
+                    Err((failure, recipe)) => {
+                        drop(recipe);
+                        RunningResidentMaterialization::Fatal(failure)
+                    }
+                };
+            }
+        };
+        if let Err(incident) =
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery)
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            let failure = task
+                .interp
+                .abort_selected_call_trace_emission(&request)
+                .err()
+                .unwrap_or(Failure::Publication);
+            return RunningResidentMaterialization::Fatal(failure);
+        }
+        match task.interp.complete_selected_call_trace_emission(request) {
+            Ok(()) => RunningResidentMaterialization::Installed,
+            Err(failure) => RunningResidentMaterialization::Fatal(failure),
+        }
+    }
+
+    /// Build one destination-neutral native encoding under the sender owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn build_running_native_send_source(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        source: crate::task::PendingNativeResidentSendSource,
+    ) -> RunningNativeEncodeBuild {
+        use crate::task::PendingNativeResidentSendSource;
+        use dreamvm_gc::{
+            ProcessRecoverableOwnedTermBuildFailure,
+            ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure,
+        };
+
+        let PendingNativeResidentSendSource::Build { owned, plan } = (match source {
+            PendingNativeResidentSendSource::Encode(recipe) => {
+                let (owned, plan) = recipe.into_parts();
+                PendingNativeResidentSendSource::Build { owned, plan }
+            }
+            PendingNativeResidentSendSource::Owned(source) => {
+                return RunningNativeEncodeBuild::Ready {
+                    source,
+                    retirement_incident: false,
+                };
+            }
+            source @ PendingNativeResidentSendSource::Build { .. } => source,
+        }) else {
+            unreachable!("one native send source normalizes to its build recipe")
+        };
+        let mut owned = Some(owned);
+        let mut plan = Some(plan);
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let atom_table = self.context.state.arc_atom_table();
+        let attempt = self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, inventory| {
+                let mut retained_zero_roots = None;
+                let installer = heap_scope.prepare_guarded_owned_term_term_build(
+                    term_lease,
+                    &mut owned,
+                    &mut plan,
+                    |atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        retained_zero_roots = Some(zero_roots);
+                        Ok(roots)
+                    },
+                );
+                let installer = match installer {
+                    Ok(installer) => installer,
+                    Err(
+                        PreparationFailure::Inventory(_)
+                        | PreparationFailure::RootScratchAllocationFailure,
+                    ) => return RunningNativeEncodeBuild::retry(&mut owned, &mut plan),
+                    Err(PreparationFailure::TermDomain(_) | PreparationFailure::Build(_)) => {
+                        return RunningNativeEncodeBuild::Fatal;
+                    }
+                };
+                let retained_zero_roots = retained_zero_roots
+                    .expect("a prepared native encoding admitted every running root");
+                let result = match installer.build_owned() {
+                    Ok((source, _objects, _words, retirement_incident)) => {
+                        RunningNativeEncodeBuild::Ready {
+                            source,
+                            retirement_incident,
+                        }
+                    }
+                    Err(ProcessRecoverableOwnedTermBuildFailure::Install {
+                        owned,
+                        plan,
+                        failure: _,
+                    }) => RunningNativeEncodeBuild::Retry(PendingNativeResidentSendSource::Build {
+                        owned,
+                        plan,
+                    }),
+                    Err(
+                        ProcessRecoverableOwnedTermBuildFailure::Detach { .. }
+                        | ProcessRecoverableOwnedTermBuildFailure::Publication { .. },
+                    ) => RunningNativeEncodeBuild::Fatal,
+                };
+                drop(retained_zero_roots);
+                result
+            },
+        );
+        match attempt {
+            Ok(attempt) => attempt,
+            Err(_) => RunningNativeEncodeBuild::retry(&mut owned, &mut plan),
+        }
+    }
+
+    /// Resolve and reserve one selected send destination before source build.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_send_destination(
+        &mut self,
+        sender: &DreamPid,
+        target: crate::task::PendingResidentSendTarget,
+    ) -> Result<PreparedSelectedSendDestination, crate::task::PendingResidentSendTarget> {
+        use crate::task::{
+            PendingResidentSendDestination as Destination, PendingResidentSendTarget,
+        };
+        use dreamvm_process::{DistSendTarget, ResidentSendTraceOperation as Operation};
+
+        let trace_target = target.trace_target();
+        let destination = match &target {
+            PendingResidentSendTarget::Pid(pid) => {
+                if pid
+                    .local_parts(self.context.state.identity_domain())
+                    .is_some()
+                {
+                    match self.context.state.prepare_resident_delivery_route(pid) {
+                        Ok(Some(route)) => {
+                            let mut roots = Vec::new();
+                            if roots.try_reserve_exact(2).is_err() {
+                                return Err(target);
+                            }
+                            Destination::LocalPid {
+                                target: pid.clone(),
+                                route,
+                                roots,
+                            }
+                        }
+                        Ok(None) => Destination::Dead,
+                        Err(()) => return Err(target),
+                    }
+                } else {
+                    let admission = match self
+                        .context
+                        .state
+                        .prepare_owned_dist_send(DistSendTarget::Pid(pid.clone()), sender.clone())
+                    {
+                        Ok(admission) => admission,
+                        Err(()) => return Err(target),
+                    };
+                    Destination::Remote { admission }
+                }
+            }
+            PendingResidentSendTarget::Alias(alias) => {
+                if alias
+                    .local_parts(self.context.state.identity_domain())
+                    .is_none()
+                {
+                    let admission = match self.context.state.prepare_owned_dist_send(
+                        DistSendTarget::AliasRef {
+                            alias: alias.clone(),
+                            priority: false,
+                        },
+                        sender.clone(),
+                    ) {
+                        Ok(admission) => admission,
+                        Err(()) => return Err(target),
+                    };
+                    Destination::Remote { admission }
+                } else if let Some(owner) = self.context.state.resolve_alias(alias) {
+                    match self.context.state.prepare_resident_delivery_route(&owner) {
+                        Ok(Some(route)) => {
+                            let mut roots = Vec::new();
+                            if roots.try_reserve_exact(2).is_err() {
+                                return Err(target);
+                            }
+                            Destination::LocalAlias {
+                                alias: alias.clone(),
+                                route,
+                                priority: false,
+                                roots,
+                            }
+                        }
+                        Ok(None) => Destination::Dead,
+                        Err(()) => return Err(target),
+                    }
+                } else {
+                    match self.context.state.reserve_selected_channel_alias(alias) {
+                        Ok(Some(reservation)) => Destination::ChannelAlias { reservation },
+                        Ok(None) => Destination::Dead,
+                        Err(()) => return Err(target),
+                    }
+                }
+            }
+        };
+        let operation = if matches!(destination, Destination::Dead) {
+            Operation::SendToNonExistingProcess
+        } else {
+            Operation::Send
+        };
+        Ok(PreparedSelectedSendDestination {
+            destination,
+            trace_target,
+            operation,
+        })
+    }
+
+    /// Freeze one Rust-host reply destination and trace-provider snapshot.
+    ///
+    /// The returned token owns no term source. The host must retain it while
+    /// its exact RustHost inventory builds and detaches the encoding, then
+    /// pair it with the resulting [`dreamvm_process::ResidentSendSources`]
+    /// through [`crate::task::PendingResidentSend::rust_host_prepared`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_rust_host_selected_send_preflight(
+        &mut self,
+        target: dreamvm_messaging::runtime::ReplyTarget,
+    ) -> RustHostResidentSendPreflightOutcome {
+        use crate::task::{PendingResidentSendCompletion, PendingResidentSendPreflight};
+        use dreamvm_interp::SelectedSendFailure as Failure;
+
+        let Some(vm) = self.vm_registries.as_deref() else {
+            return RustHostResidentSendPreflightOutcome::Fatal(Failure::ProgramGeneration);
+        };
+        let provider_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
+        let sender = self.process().pid.clone();
+        let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+            vm,
+            &sender,
+            self.process().flags.tracer.as_ref(),
+            self.process().flags.effective_trace_flags(),
+            dreamvm_trace::registry::SelectedMessageTraceClass::Send,
+        );
+        if routes.iter().any(|route| route.program.is_some()) {
+            return RustHostResidentSendPreflightOutcome::Fatal(Failure::UnsupportedPattern);
+        }
+        if routes
+            .iter()
+            .any(|route| route.generation != provider_generation)
+        {
+            return RustHostResidentSendPreflightOutcome::Fatal(Failure::ProgramGeneration);
+        }
+        let mut ordinary = Vec::new();
+        if ordinary.try_reserve_exact(routes.len()).is_err() {
+            return RustHostResidentSendPreflightOutcome::Retry(target);
+        }
+        let prepared = match self.prepare_selected_send_destination(&sender, target.into()) {
+            Ok(prepared) => prepared,
+            Err(target) => return RustHostResidentSendPreflightOutcome::Retry(target.into()),
+        };
+        RustHostResidentSendPreflightOutcome::Ready(PendingResidentSendPreflight {
+            completion: PendingResidentSendCompletion::RustHost,
+            destination: prepared.destination,
+            trace_target: prepared.trace_target,
+            operation: prepared.operation,
+            provider_generation,
+            routes,
+            ordinary,
+        })
+    }
+
+    /// Settle one selected BEAM or native send in OTP publication order.
+    ///
+    /// Target liveness is frozen before source detach. Every ordinary trace,
+    /// sequential trace, and payload destination batch must then prepare
+    /// successfully before the first publication. The final uninterrupted
+    /// pass commits ordinary trace, sequential SEND, and payload in that
+    /// order, so retry can neither replay an event nor expose the message
+    /// before its traces.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn settle_running_selected_send(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        pending: crate::task::PendingResidentSend,
+    ) -> RunningResidentSendSettlement {
+        use crate::task::{
+            PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSendPayload,
+            PendingResidentSeqTraceSend,
+        };
+        use dreamvm_interp::SelectedSendFailure as Failure;
+        use dreamvm_process::{ResidentSendTraceOperation, ResidentSendTraceTarget};
+
+        let vm = match self.vm_registries.as_deref() {
+            Some(vm) => vm,
+            None => return RunningResidentSendSettlement::Fatal(Failure::ProgramGeneration),
+        };
+        let current_provider_generation =
+            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
+
+        let pending = match pending {
+            PendingResidentSend::BeamUnprepared { request } => {
+                let (target, routes) = match task
+                    .interp
+                    .selected_send_snapshot(&request, current_provider_generation)
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(failure) => return RunningResidentSendSettlement::Fatal(failure),
+                };
+                let sender = self.process().pid.clone();
+                let mut ordinary = Vec::new();
+                if ordinary.try_reserve_exact(routes.len()).is_err() {
+                    return RunningResidentSendSettlement::Retry(
+                        PendingResidentSend::BeamUnprepared { request },
+                    );
+                }
+                let PreparedSelectedSendDestination {
+                    destination,
+                    trace_target,
+                    operation,
+                } = match self.prepare_selected_send_destination(
+                    &sender,
+                    crate::task::PendingResidentSendTarget::Pid(target),
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(_) => {
+                        return RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::BeamUnprepared { request },
+                        );
+                    }
+                };
+                PendingResidentSend::BeamPreparing {
+                    request,
+                    destination,
+                    trace_target,
+                    operation,
+                    routes,
+                    ordinary,
+                }
+            }
+            PendingResidentSend::BeamPreparing {
+                request,
+                destination,
+                trace_target,
+                operation,
+                routes,
+                mut ordinary,
+            } => {
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+                let sources = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.prepare_exact_resident_send_sources(
+                            &term_context,
+                            term_lease,
+                            &request,
+                            routes.len(),
+                        )
+                    },
+                );
+                let sources = match sources {
+                    Ok(Ok(sources)) => sources,
+                    Ok(Err(
+                        crate::root_inventory::RunningResidentSendPreparationFailure::Request(
+                            failure,
+                        ),
+                    )) => return RunningResidentSendSettlement::Fatal(failure),
+                    Ok(Err(
+                        crate::root_inventory::RunningResidentSendPreparationFailure::Source(
+                            dreamvm_process::ResidentSendSourcePreparationFailure::Storage,
+                        ),
+                    ))
+                    | Err(_) => {
+                        return RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::BeamPreparing {
+                                request,
+                                destination,
+                                trace_target,
+                                operation,
+                                routes,
+                                ordinary,
+                            },
+                        );
+                    }
+                    Ok(Err(
+                        crate::root_inventory::RunningResidentSendPreparationFailure::Source(_),
+                    )) => {
+                        let failure = task
+                            .interp
+                            .abort_selected_send(&request)
+                            .err()
+                            .unwrap_or(Failure::Detach);
+                        return RunningResidentSendSettlement::Fatal(failure);
+                    }
+                };
+                let (payload_message, ordinary_messages, seq_trace_event) = sources.into_parts();
+                if ordinary_messages.len() != routes.len() {
+                    drop((payload_message, ordinary_messages, seq_trace_event));
+                    let failure = task
+                        .interp
+                        .abort_selected_send(&request)
+                        .err()
+                        .unwrap_or(Failure::Detach);
+                    return RunningResidentSendSettlement::Fatal(failure);
+                }
+                let sender = self.process().pid.clone();
+                for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
+                    let prepared =
+                        dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
+                            route,
+                            ordinary_message,
+                            &sender,
+                            trace_target.clone(),
+                            operation,
+                        );
+                    let (tracer, recipe) = match prepared {
+                        Ok(prepared) => prepared,
+                        Err((_route, rejected_message)) => {
+                            drop((rejected_message, payload_message, seq_trace_event, ordinary));
+                            let failure = task
+                                .interp
+                                .abort_selected_send(&request)
+                                .err()
+                                .unwrap_or(Failure::UnsupportedPattern);
+                            return RunningResidentSendSettlement::Fatal(failure);
+                        }
+                    };
+                    ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
+                }
+                let seq_trace = match seq_trace_event {
+                    None => None,
+                    Some((seq_message, token)) => {
+                        match dreamvm_bif_erlang::seq_trace::prepare_selected_send_event(
+                            vm,
+                            trace_target.clone(),
+                            seq_message,
+                            token,
+                        ) {
+                            Ok(Some((tracer, recipe))) => {
+                                Some(PendingResidentSeqTraceSend::Recipe { tracer, recipe })
+                            }
+                            Ok(None) => None,
+                            Err((message_source, token_source)) => {
+                                drop((message_source, token_source, payload_message, ordinary));
+                                let failure = task
+                                    .interp
+                                    .abort_selected_send(&request)
+                                    .err()
+                                    .unwrap_or(Failure::Detach);
+                                return RunningResidentSendSettlement::Fatal(failure);
+                            }
+                        }
+                    }
+                };
+                let payload = destination.bind_payload(payload_message);
+                PendingResidentSend::Prepared {
+                    completion: crate::task::PendingResidentSendCompletion::Beam(request),
+                    provider_generation: current_provider_generation,
+                    ordinary,
+                    seq_trace,
+                    payload,
+                }
+            }
+            PendingResidentSend::NativeUnprepared { target, source } => {
+                let sender = self.process().pid.clone();
+                let (flags, tracer) = (
+                    self.process().flags.effective_trace_flags(),
+                    self.process().flags.tracer.clone(),
+                );
+                let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+                    vm,
+                    &sender,
+                    tracer.as_ref(),
+                    flags,
+                    dreamvm_trace::registry::SelectedMessageTraceClass::Send,
+                );
+                if routes.iter().any(|route| route.program.is_some()) {
+                    return RunningResidentSendSettlement::Fatal(Failure::UnsupportedPattern);
+                }
+                if routes
+                    .iter()
+                    .any(|route| route.generation != current_provider_generation)
+                {
+                    return RunningResidentSendSettlement::Fatal(Failure::ProgramGeneration);
+                }
+                let mut ordinary = Vec::new();
+                if ordinary.try_reserve_exact(routes.len()).is_err() {
+                    return RunningResidentSendSettlement::Retry(
+                        PendingResidentSend::NativeUnprepared { target, source },
+                    );
+                }
+                let PreparedSelectedSendDestination {
+                    destination,
+                    trace_target,
+                    operation,
+                } = match self.prepare_selected_send_destination(&sender, target) {
+                    Ok(prepared) => prepared,
+                    Err(target) => {
+                        return RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::NativeUnprepared { target, source },
+                        );
+                    }
+                };
+                PendingResidentSend::NativePreparing {
+                    destination,
+                    trace_target,
+                    operation,
+                    provider_generation: current_provider_generation,
+                    routes,
+                    ordinary,
+                    source,
+                }
+            }
+            preparing @ PendingResidentSend::NativePreparing { .. } => preparing,
+            prepared @ PendingResidentSend::SourcesPrepared { .. } => prepared,
+            prepared @ PendingResidentSend::Prepared { .. } => prepared,
+        };
+
+        let pending = match pending {
+            PendingResidentSend::SourcesPrepared {
+                preflight,
+                sources,
+                retirement_incident,
+            } => {
+                let crate::task::PendingResidentSendPreflight {
+                    completion,
+                    destination,
+                    trace_target,
+                    operation,
+                    provider_generation,
+                    routes,
+                    mut ordinary,
+                } = preflight;
+                if retirement_incident {
+                    drop(sources);
+                    return RunningResidentSendSettlement::Fatal(Failure::Publication);
+                }
+                if provider_generation != current_provider_generation {
+                    drop(sources);
+                    return RunningResidentSendSettlement::Fatal(Failure::ProgramGeneration);
+                }
+                let (payload_message, ordinary_messages, seq_trace_event) = sources.into_parts();
+                if ordinary_messages.len() != routes.len() {
+                    drop((payload_message, ordinary_messages, seq_trace_event));
+                    return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                }
+                let sender = self.process().pid.clone();
+                for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
+                    let (tracer, recipe) =
+                        match dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
+                            route,
+                            ordinary_message,
+                            &sender,
+                            trace_target.clone(),
+                            operation,
+                        ) {
+                            Ok(prepared) => prepared,
+                            Err((_route, rejected_message)) => {
+                                drop((
+                                    rejected_message,
+                                    payload_message,
+                                    seq_trace_event,
+                                    ordinary,
+                                ));
+                                return RunningResidentSendSettlement::Fatal(
+                                    Failure::UnsupportedPattern,
+                                );
+                            }
+                        };
+                    ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
+                }
+                let seq_trace = match seq_trace_event {
+                    None => None,
+                    Some((seq_message, token)) => {
+                        match dreamvm_bif_erlang::seq_trace::prepare_selected_send_event(
+                            vm,
+                            trace_target,
+                            seq_message,
+                            token,
+                        ) {
+                            Ok(Some((tracer, recipe))) => {
+                                Some(PendingResidentSeqTraceSend::Recipe { tracer, recipe })
+                            }
+                            Ok(None) => None,
+                            Err((message_source, token_source)) => {
+                                drop((message_source, token_source, payload_message, ordinary));
+                                return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                            }
+                        }
+                    }
+                };
+                PendingResidentSend::Prepared {
+                    completion,
+                    provider_generation,
+                    ordinary,
+                    seq_trace,
+                    payload: destination.bind_payload(payload_message),
+                }
+            }
+            PendingResidentSend::NativePreparing {
+                destination,
+                trace_target,
+                operation,
+                provider_generation,
+                routes,
+                mut ordinary,
+                source,
+            } => {
+                if provider_generation != current_provider_generation {
+                    return RunningResidentSendSettlement::Fatal(Failure::ProgramGeneration);
+                }
+                let source = match self.build_running_native_send_source(task, heap_scope, source) {
+                    RunningNativeEncodeBuild::Ready {
+                        source,
+                        retirement_incident: false,
+                    } => source,
+                    RunningNativeEncodeBuild::Ready {
+                        source,
+                        retirement_incident: true,
+                    } => {
+                        drop(source);
+                        return RunningResidentSendSettlement::Fatal(Failure::Publication);
+                    }
+                    RunningNativeEncodeBuild::Retry(source) => {
+                        return RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::NativePreparing {
+                                destination,
+                                trace_target,
+                                operation,
+                                provider_generation,
+                                routes,
+                                ordinary,
+                                source,
+                            },
+                        );
+                    }
+                    RunningNativeEncodeBuild::Fatal => {
+                        return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                    }
+                };
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+                let sources = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.prepare_owned_resident_send_sources(
+                            &term_context,
+                            term_lease,
+                            source,
+                            routes.len(),
+                        )
+                    },
+                );
+                let sources = match sources {
+                    Ok(Ok(sources)) => sources,
+                    Ok(Err(failure)) => {
+                        let retry =
+                            crate::task::PendingNativeResidentSendSource::Owned(failure.source);
+                        return match failure.failure {
+                            dreamvm_process::ResidentSendSourcePreparationFailure::Storage
+                            | dreamvm_process::ResidentSendSourcePreparationFailure::Detach(_) => {
+                                RunningResidentSendSettlement::Retry(
+                                    PendingResidentSend::NativePreparing {
+                                        destination,
+                                        trace_target,
+                                        operation,
+                                        provider_generation,
+                                        routes,
+                                        ordinary,
+                                        source: retry,
+                                    },
+                                )
+                            }
+                            dreamvm_process::ResidentSendSourcePreparationFailure::Cohort(_) => {
+                                RunningResidentSendSettlement::Fatal(Failure::Detach)
+                            }
+                        };
+                    }
+                    Err(_) => {
+                        return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                    }
+                };
+                let (payload_message, ordinary_messages, seq_trace_event) = sources.into_parts();
+                if ordinary_messages.len() != routes.len() {
+                    drop((payload_message, ordinary_messages, seq_trace_event));
+                    return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                }
+                let sender = self.process().pid.clone();
+                for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
+                    let (tracer, recipe) =
+                        match dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
+                            route,
+                            ordinary_message,
+                            &sender,
+                            trace_target.clone(),
+                            operation,
+                        ) {
+                            Ok(prepared) => prepared,
+                            Err((_route, rejected_message)) => {
+                                drop((
+                                    rejected_message,
+                                    payload_message,
+                                    seq_trace_event,
+                                    ordinary,
+                                ));
+                                return RunningResidentSendSettlement::Fatal(
+                                    Failure::UnsupportedPattern,
+                                );
+                            }
+                        };
+                    ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
+                }
+                let seq_trace = match seq_trace_event {
+                    None => None,
+                    Some((seq_message, token)) => {
+                        match dreamvm_bif_erlang::seq_trace::prepare_selected_send_event(
+                            vm,
+                            trace_target.clone(),
+                            seq_message,
+                            token,
+                        ) {
+                            Ok(Some((tracer, recipe))) => {
+                                Some(PendingResidentSeqTraceSend::Recipe { tracer, recipe })
+                            }
+                            Ok(None) => None,
+                            Err((message_source, token_source)) => {
+                                drop((message_source, token_source, payload_message, ordinary));
+                                return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                            }
+                        }
+                    }
+                };
+                let payload = destination.bind_payload(payload_message);
+                PendingResidentSend::Prepared {
+                    completion: crate::task::PendingResidentSendCompletion::NativeFiber,
+                    provider_generation,
+                    ordinary,
+                    seq_trace,
+                    payload,
+                }
+            }
+            prepared @ PendingResidentSend::Prepared { .. } => prepared,
+            _ => unreachable!("one native send normalizes before destination settlement"),
+        };
+
+        let PendingResidentSend::Prepared {
+            completion,
+            provider_generation,
+            mut ordinary,
+            mut seq_trace,
+            mut payload,
+        } = pending
+        else {
+            unreachable!("one selected send is prepared before destination settlement")
+        };
+        if provider_generation != current_provider_generation {
+            return RunningResidentSendSettlement::Fatal(Failure::ProgramGeneration);
+        }
+        if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
+            && let Err(failure) = task
+                .interp
+                .validate_selected_send_provider(request, current_provider_generation)
+        {
+            return RunningResidentSendSettlement::Fatal(failure);
+        }
+
+        for index in 0..ordinary.len() {
+            let state = std::mem::replace(
+                &mut ordinary[index],
+                PendingResidentOrdinarySendTrace::Dropped,
+            );
+            let PendingResidentOrdinarySendTrace::Recipe { tracer, recipe } = state else {
+                ordinary[index] = state;
+                continue;
+            };
+            let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+                Ok(Some(route)) => route,
+                Ok(None) => continue,
+                Err(()) => {
+                    ordinary[index] = PendingResidentOrdinarySendTrace::Recipe { tracer, recipe };
+                    return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                        completion,
+                        provider_generation,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    });
+                }
+            };
+            match route.prepare_send_trace(recipe) {
+                Ok(delivery) => ordinary[index] = PendingResidentOrdinarySendTrace::Ready(delivery),
+                Err(failure) => {
+                    ordinary[index] = PendingResidentOrdinarySendTrace::Recipe {
+                        tracer,
+                        recipe: failure.into_recipe(),
+                    };
+                    return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                        completion,
+                        provider_generation,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    });
+                }
+            }
+        }
+
+        if let Some(state) = seq_trace.take() {
+            match state {
+                PendingResidentSeqTraceSend::Recipe { tracer, recipe } => {
+                    let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+                        Ok(Some(route)) => Some(route),
+                        Ok(None) => None,
+                        Err(()) => {
+                            seq_trace =
+                                Some(PendingResidentSeqTraceSend::Recipe { tracer, recipe });
+                            return RunningResidentSendSettlement::Retry(
+                                PendingResidentSend::Prepared {
+                                    completion,
+                                    provider_generation,
+                                    ordinary,
+                                    seq_trace,
+                                    payload,
+                                },
+                            );
+                        }
+                    };
+                    if let Some(route) = route {
+                        match route.prepare_seq_trace_send(recipe) {
+                            Ok(delivery) => {
+                                seq_trace = Some(PendingResidentSeqTraceSend::Ready(delivery));
+                            }
+                            Err(failure) => {
+                                seq_trace = Some(PendingResidentSeqTraceSend::Recipe {
+                                    tracer,
+                                    recipe: failure.into_recipe(),
+                                });
+                                return RunningResidentSendSettlement::Retry(
+                                    PendingResidentSend::Prepared {
+                                        completion,
+                                        provider_generation,
+                                        ordinary,
+                                        seq_trace,
+                                        payload,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                ready @ PendingResidentSeqTraceSend::Ready(_) => seq_trace = Some(ready),
+                PendingResidentSeqTraceSend::Dropped => {}
+            }
+        }
+
+        let payload_state = std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped);
+        match payload_state {
+            PendingResidentSendPayload::LocalMessage { route, message } => {
+                match route.prepare_user_message_recover(message) {
+                    Ok(delivery) => payload = PendingResidentSendPayload::Ready(delivery),
+                    Err((route, message)) => {
+                        payload = PendingResidentSendPayload::LocalMessage { route, message };
+                        return RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::Prepared {
+                                completion,
+                                provider_generation,
+                                ordinary,
+                                seq_trace,
+                                payload,
+                            },
+                        );
+                    }
+                }
+            }
+            PendingResidentSendPayload::AliasSignal { route, recipe } => {
+                match route.prepare_signal_recipe_recover(recipe) {
+                    Ok(delivery) => payload = PendingResidentSendPayload::Ready(delivery),
+                    Err((route, recipe)) => {
+                        payload = PendingResidentSendPayload::AliasSignal { route, recipe };
+                        return RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::Prepared {
+                                completion,
+                                provider_generation,
+                                ordinary,
+                                seq_trace,
+                                payload,
+                            },
+                        );
+                    }
+                }
+            }
+            channel @ PendingResidentSendPayload::ChannelAlias { .. }
+            | channel @ PendingResidentSendPayload::Remote { .. } => payload = channel,
+            ready @ PendingResidentSendPayload::Ready(_) => payload = ready,
+            PendingResidentSendPayload::Dropped => {}
+        }
+
+        self.finish_prepared_selected_send(
+            task,
+            completion,
+            provider_generation,
+            ordinary,
+            seq_trace,
+            payload,
+        )
+    }
+
+    /// Settle one Rust-host-owned send without projecting a running Task.
+    ///
+    /// Source construction has already occurred under the exact RustHost
+    /// inventory. This terminal consumes only the source-free destination
+    /// preflight and owned send roles, then preserves OTP's ordinary trace,
+    /// sequential SEND, and payload publication order.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn settle_rust_host_selected_send(
+        &mut self,
+        pending: crate::task::PendingResidentSend,
+    ) -> RustHostResidentSendSettlement {
+        use crate::task::{
+            PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSendCompletion,
+            PendingResidentSendPayload, PendingResidentSeqTraceSend,
+        };
+        use dreamvm_interp::SelectedSendFailure as Failure;
+
+        let fatal =
+            |failure, retirement_incident, incident| RustHostResidentSendSettlement::Fatal {
+                failure,
+                retirement_incident,
+                incident,
+            };
+        let Some(vm) = self.vm_registries.as_deref() else {
+            return fatal(Failure::ProgramGeneration, false, None);
+        };
+        let current_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
+
+        let pending = match pending {
+            PendingResidentSend::SourcesPrepared {
+                preflight,
+                sources,
+                retirement_incident,
+            } => {
+                let crate::task::PendingResidentSendPreflight {
+                    completion,
+                    destination,
+                    trace_target,
+                    operation,
+                    provider_generation,
+                    routes,
+                    mut ordinary,
+                } = preflight;
+                if !matches!(completion, PendingResidentSendCompletion::RustHost) {
+                    let incident = retire_selected_send_values(sources);
+                    return fatal(
+                        Failure::StaleRequest,
+                        retirement_incident || incident.is_some(),
+                        incident,
+                    );
+                }
+                if retirement_incident {
+                    let incident = retire_selected_send_values(sources);
+                    return fatal(Failure::Publication, true, incident);
+                }
+                if provider_generation != current_generation {
+                    let incident = retire_selected_send_values(sources);
+                    return fatal(Failure::ProgramGeneration, incident.is_some(), incident);
+                }
+                let (payload_source, ordinary_sources, seq_source) = sources.into_parts();
+                if ordinary_sources.len() != routes.len() {
+                    let incident =
+                        retire_selected_send_values((payload_source, ordinary_sources, seq_source));
+                    return fatal(Failure::Detach, incident.is_some(), incident);
+                }
+                let sender = self.process().pid.clone();
+                for (route, message) in routes.into_iter().zip(ordinary_sources) {
+                    let (tracer, recipe) =
+                        match dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
+                            route,
+                            message,
+                            &sender,
+                            trace_target.clone(),
+                            operation,
+                        ) {
+                            Ok(prepared) => prepared,
+                            Err((_route, message)) => {
+                                let incident = retire_selected_send_values((
+                                    message,
+                                    payload_source,
+                                    seq_source,
+                                    ordinary,
+                                ));
+                                return fatal(
+                                    Failure::UnsupportedPattern,
+                                    incident.is_some(),
+                                    incident,
+                                );
+                            }
+                        };
+                    ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
+                }
+                let seq_trace = match seq_source {
+                    None => None,
+                    Some((message, token)) => {
+                        match dreamvm_bif_erlang::seq_trace::prepare_selected_send_event(
+                            vm,
+                            trace_target,
+                            message,
+                            token,
+                        ) {
+                            Ok(Some((tracer, recipe))) => {
+                                Some(PendingResidentSeqTraceSend::Recipe { tracer, recipe })
+                            }
+                            Ok(None) => None,
+                            Err((message, token)) => {
+                                let incident = retire_selected_send_values((
+                                    message,
+                                    token,
+                                    payload_source,
+                                    ordinary,
+                                ));
+                                return fatal(Failure::Detach, incident.is_some(), incident);
+                            }
+                        }
+                    }
+                };
+                PendingResidentSend::Prepared {
+                    completion,
+                    provider_generation,
+                    ordinary,
+                    seq_trace,
+                    payload: destination.bind_payload(payload_source),
+                }
+            }
+            prepared @ PendingResidentSend::Prepared { .. } => prepared,
+            other => {
+                let incident = other.retire_with_incident();
+                return fatal(Failure::StaleRequest, incident.is_some(), incident);
+            }
+        };
+
+        let PendingResidentSend::Prepared {
+            completion,
+            provider_generation,
+            mut ordinary,
+            mut seq_trace,
+            mut payload,
+        } = pending
+        else {
+            unreachable!("one RustHost send normalizes to prepared publication")
+        };
+        if !matches!(completion, PendingResidentSendCompletion::RustHost) {
+            let incident = PendingResidentSend::Prepared {
+                completion,
+                provider_generation,
+                ordinary,
+                seq_trace,
+                payload,
+            }
+            .retire_with_incident();
+            return fatal(Failure::StaleRequest, incident.is_some(), incident);
+        }
+        if provider_generation != current_generation {
+            let incident = PendingResidentSend::Prepared {
+                completion,
+                provider_generation,
+                ordinary,
+                seq_trace,
+                payload,
+            }
+            .retire_with_incident();
+            return fatal(Failure::ProgramGeneration, incident.is_some(), incident);
+        }
+
+        for index in 0..ordinary.len() {
+            let state = std::mem::replace(
+                &mut ordinary[index],
+                PendingResidentOrdinarySendTrace::Dropped,
+            );
+            let PendingResidentOrdinarySendTrace::Recipe { tracer, recipe } = state else {
+                ordinary[index] = state;
+                continue;
+            };
+            let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+                Ok(Some(route)) => route,
+                Ok(None) => continue,
+                Err(()) => {
+                    ordinary[index] = PendingResidentOrdinarySendTrace::Recipe { tracer, recipe };
+                    return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                        completion,
+                        provider_generation,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    });
+                }
+            };
+            match route.prepare_send_trace(recipe) {
+                Ok(delivery) => ordinary[index] = PendingResidentOrdinarySendTrace::Ready(delivery),
+                Err(failure) => {
+                    ordinary[index] = PendingResidentOrdinarySendTrace::Recipe {
+                        tracer,
+                        recipe: failure.into_recipe(),
+                    };
+                    return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                        completion,
+                        provider_generation,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    });
+                }
+            }
+        }
+
+        if let Some(state) = seq_trace.take() {
+            match state {
+                PendingResidentSeqTraceSend::Recipe { tracer, recipe } => {
+                    let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+                        Ok(Some(route)) => Some(route),
+                        Ok(None) => None,
+                        Err(()) => {
+                            seq_trace =
+                                Some(PendingResidentSeqTraceSend::Recipe { tracer, recipe });
+                            return RustHostResidentSendSettlement::Retry(
+                                PendingResidentSend::Prepared {
+                                    completion,
+                                    provider_generation,
+                                    ordinary,
+                                    seq_trace,
+                                    payload,
+                                },
+                            );
+                        }
+                    };
+                    if let Some(route) = route {
+                        match route.prepare_seq_trace_send(recipe) {
+                            Ok(delivery) => {
+                                seq_trace = Some(PendingResidentSeqTraceSend::Ready(delivery));
+                            }
+                            Err(failure) => {
+                                seq_trace = Some(PendingResidentSeqTraceSend::Recipe {
+                                    tracer,
+                                    recipe: failure.into_recipe(),
+                                });
+                                return RustHostResidentSendSettlement::Retry(
+                                    PendingResidentSend::Prepared {
+                                        completion,
+                                        provider_generation,
+                                        ordinary,
+                                        seq_trace,
+                                        payload,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                ready @ PendingResidentSeqTraceSend::Ready(_) => seq_trace = Some(ready),
+                PendingResidentSeqTraceSend::Dropped => {}
+            }
+        }
+
+        let payload_state = std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped);
+        match payload_state {
+            PendingResidentSendPayload::LocalMessage { route, message } => {
+                match route.prepare_user_message_recover(message) {
+                    Ok(delivery) => payload = PendingResidentSendPayload::Ready(delivery),
+                    Err((route, message)) => {
+                        payload = PendingResidentSendPayload::LocalMessage { route, message };
+                        return RustHostResidentSendSettlement::Retry(
+                            PendingResidentSend::Prepared {
+                                completion,
+                                provider_generation,
+                                ordinary,
+                                seq_trace,
+                                payload,
+                            },
+                        );
+                    }
+                }
+            }
+            PendingResidentSendPayload::AliasSignal { route, recipe } => {
+                match route.prepare_signal_recipe_recover(recipe) {
+                    Ok(delivery) => payload = PendingResidentSendPayload::Ready(delivery),
+                    Err((route, recipe)) => {
+                        payload = PendingResidentSendPayload::AliasSignal { route, recipe };
+                        return RustHostResidentSendSettlement::Retry(
+                            PendingResidentSend::Prepared {
+                                completion,
+                                provider_generation,
+                                ordinary,
+                                seq_trace,
+                                payload,
+                            },
+                        );
+                    }
+                }
+            }
+            retained @ PendingResidentSendPayload::ChannelAlias { .. }
+            | retained @ PendingResidentSendPayload::Remote { .. }
+            | retained @ PendingResidentSendPayload::Ready(_) => payload = retained,
+            PendingResidentSendPayload::Dropped => {}
+        }
+
+        let Some(vm) = self.vm_registries.as_deref() else {
+            let incident = PendingResidentSend::Prepared {
+                completion,
+                provider_generation,
+                ordinary,
+                seq_trace,
+                payload,
+            }
+            .retire_with_incident();
+            return fatal(Failure::ProgramGeneration, incident.is_some(), incident);
+        };
+        if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm) != provider_generation {
+            let incident = PendingResidentSend::Prepared {
+                completion,
+                provider_generation,
+                ordinary,
+                seq_trace,
+                payload,
+            }
+            .retire_with_incident();
+            return fatal(Failure::ProgramGeneration, incident.is_some(), incident);
+        }
+        let mut ordinary = ordinary.into_iter();
+        while let Some(event) = ordinary.next() {
+            let delivery = match event {
+                PendingResidentOrdinarySendTrace::Ready(delivery) => delivery,
+                PendingResidentOrdinarySendTrace::Dropped => continue,
+                PendingResidentOrdinarySendTrace::Recipe { .. } => {
+                    unreachable!("every RustHost ordinary trace prepares before commit")
+                }
+            };
+            if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                &mut self.context,
+                delivery,
+            ) {
+                if let Some(later) = retire_selected_send_values((ordinary, seq_trace, payload)) {
+                    crate::host_attachment::retire_panic_contained(later);
+                }
+                return fatal(Failure::Publication, true, Some(incident));
+            }
+        }
+        if let Some(event) = seq_trace {
+            let delivery = match event {
+                PendingResidentSeqTraceSend::Ready(delivery) => Some(delivery),
+                PendingResidentSeqTraceSend::Dropped => None,
+                PendingResidentSeqTraceSend::Recipe { .. } => {
+                    unreachable!("the RustHost sequential trace prepares before commit")
+                }
+            };
+            if let Some(delivery) = delivery
+                && let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut self.context,
+                    delivery,
+                )
+            {
+                if let Some(later) = retire_selected_send_values(payload) {
+                    crate::host_attachment::retire_panic_contained(later);
+                }
+                return fatal(Failure::Publication, true, Some(incident));
+            }
+        }
+        match payload {
+            PendingResidentSendPayload::Ready(delivery) => {
+                if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut self.context,
+                    delivery,
+                ) {
+                    return fatal(Failure::Publication, true, Some(incident));
+                }
+            }
+            PendingResidentSendPayload::ChannelAlias {
+                reservation,
+                payload,
+            } => {
+                let (message, token) = payload.into_owned_parts();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(token);
+                    if let Some(sender) = reservation.commit() {
+                        sender.send_owned(message);
+                    }
+                }));
+                if let Err(incident) = result {
+                    return fatal(Failure::Publication, true, Some(incident));
+                }
+            }
+            PendingResidentSendPayload::Remote { admission, payload } => self
+                .context
+                .state
+                .commit_owned_dist_send(admission, payload),
+            PendingResidentSendPayload::Dropped => {}
+            PendingResidentSendPayload::LocalMessage { .. }
+            | PendingResidentSendPayload::AliasSignal { .. } => {
+                unreachable!("the RustHost local payload prepares before commit")
+            }
+        }
+        RustHostResidentSendSettlement::Installed
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_prepared_selected_send(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        completion: crate::task::PendingResidentSendCompletion,
+        expected_provider_generation: u64,
+        ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
+        seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
+        payload: crate::task::PendingResidentSendPayload,
+    ) -> RunningResidentSendSettlement {
+        use crate::task::{
+            PendingResidentOrdinarySendTrace, PendingResidentSendPayload,
+            PendingResidentSeqTraceSend,
+        };
+        use dreamvm_interp::SelectedSendFailure as Failure;
+
+        let provider_generation = match self.vm_registries.as_deref() {
+            Some(vm) => dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm),
+            None => {
+                let failure = Self::abort_selected_send_completion(
+                    task,
+                    &completion,
+                    Failure::ProgramGeneration,
+                );
+                return RunningResidentSendSettlement::Fatal(failure);
+            }
+        };
+        if provider_generation != expected_provider_generation {
+            let failure =
+                Self::abort_selected_send_completion(task, &completion, Failure::ProgramGeneration);
+            return RunningResidentSendSettlement::Fatal(failure);
+        }
+        if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
+            && let Err(failure) = task
+                .interp
+                .validate_selected_send_provider(request, provider_generation)
+        {
+            let failure = Self::abort_selected_send_completion(task, &completion, failure);
+            return RunningResidentSendSettlement::Fatal(failure);
+        }
+
+        for event in ordinary {
+            let delivery = match event {
+                PendingResidentOrdinarySendTrace::Ready(delivery) => delivery,
+                PendingResidentOrdinarySendTrace::Dropped => continue,
+                PendingResidentOrdinarySendTrace::Recipe { .. } => {
+                    unreachable!("all ordinary send traces prepare before publication")
+                }
+            };
+            if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                &mut self.context,
+                delivery,
+            ) {
+                crate::host_attachment::retire_panic_contained(incident);
+                let failure =
+                    Self::abort_selected_send_completion(task, &completion, Failure::Publication);
+                return RunningResidentSendSettlement::Fatal(failure);
+            }
+        }
+        if let Some(event) = seq_trace {
+            let delivery = match event {
+                PendingResidentSeqTraceSend::Ready(delivery) => Some(delivery),
+                PendingResidentSeqTraceSend::Dropped => None,
+                PendingResidentSeqTraceSend::Recipe { .. } => {
+                    unreachable!("the sequential send trace prepares before publication")
+                }
+            };
+            if let Some(delivery) = delivery
+                && let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut self.context,
+                    delivery,
+                )
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+                let failure =
+                    Self::abort_selected_send_completion(task, &completion, Failure::Publication);
+                return RunningResidentSendSettlement::Fatal(failure);
+            }
+        }
+        match payload {
+            PendingResidentSendPayload::Ready(delivery) => {
+                if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut self.context,
+                    delivery,
+                ) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    let failure = Self::abort_selected_send_completion(
+                        task,
+                        &completion,
+                        Failure::Publication,
+                    );
+                    return RunningResidentSendSettlement::Fatal(failure);
+                }
+            }
+            PendingResidentSendPayload::ChannelAlias {
+                reservation,
+                payload,
+            } => {
+                let (message, token) = payload.into_owned_parts();
+                drop(token);
+                if let Some(sender) = reservation.commit() {
+                    sender.send_owned(message);
+                }
+            }
+            PendingResidentSendPayload::Remote { admission, payload } => {
+                self.context
+                    .state
+                    .commit_owned_dist_send(admission, payload);
+            }
+            PendingResidentSendPayload::Dropped => {}
+            PendingResidentSendPayload::LocalMessage { .. }
+            | PendingResidentSendPayload::AliasSignal { .. } => {
+                unreachable!("the selected local payload prepares before publication")
+            }
+        }
+        match completion {
+            crate::task::PendingResidentSendCompletion::Beam(request) => {
+                match task.interp.complete_selected_send(request) {
+                    Ok(()) => RunningResidentSendSettlement::Installed(
+                        crate::task::PendingResidentSendOutcome::BeamContinue,
+                    ),
+                    Err(failure) => RunningResidentSendSettlement::Fatal(failure),
+                }
+            }
+            crate::task::PendingResidentSendCompletion::NativeFiber => {
+                RunningResidentSendSettlement::Installed(
+                    crate::task::PendingResidentSendOutcome::NativeFiberWait,
+                )
+            }
+            crate::task::PendingResidentSendCompletion::RustHost => {
+                RunningResidentSendSettlement::Installed(
+                    crate::task::PendingResidentSendOutcome::RustHostComplete,
+                )
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn abort_selected_send_completion(
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        completion: &crate::task::PendingResidentSendCompletion,
+        failure: dreamvm_interp::SelectedSendFailure,
+    ) -> dreamvm_interp::SelectedSendFailure {
+        match completion {
+            crate::task::PendingResidentSendCompletion::Beam(request) => task
+                .interp
+                .abort_selected_send(request)
+                .err()
+                .unwrap_or(failure),
+            crate::task::PendingResidentSendCompletion::NativeFiber => failure,
+            crate::task::PendingResidentSendCompletion::RustHost => failure,
+        }
+    }
+
+    /// Settle one exact selected BEAM `remove_message` transaction.
+    ///
+    /// Candidate projection has already installed the matched word in the
+    /// interpreter register root. This method prevalidates the unchanged
+    /// mailbox coordinate, detaches message and live label once under the
+    /// complete running inventory, publishes the receive event, and only then
+    /// commits the allocation-free mailbox/token/timer transition. A route or
+    /// destination-capacity refusal retains only the owned recipe and rootless
+    /// removal proof; it never reopens the source heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn settle_running_resident_receive_removal(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        pending: crate::task::PendingResidentReceiveRemoval,
+    ) -> RunningResidentMaterialization<
+        crate::task::PendingResidentReceiveRemoval,
+        dreamvm_interp::ResidentReceiveFailure,
+    > {
+        use crate::task::PendingResidentReceiveRemoval;
+        use dreamvm_interp::ResidentReceiveFailure as Failure;
+
+        let pid = self.process().pid.clone();
+        let (request, removal, trace) = match pending {
+            PendingResidentReceiveRemoval::Unprepared { request } => {
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+                let identity_domain = self.identity_domain().clone();
+                let detached = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.prepare_exact_resident_receive_removal(
+                            &term_context,
+                            term_lease,
+                            &request,
+                            &identity_domain,
+                        )
+                    },
+                );
+                let (removal, detached_trace) = match detached {
+                    Ok(Ok(detached)) => detached,
+                    Ok(Err(
+                        crate::root_inventory::RunningResidentReceivePreparationFailure::Candidate(
+                            failure,
+                        ),
+                    )) => return RunningResidentMaterialization::Fatal(failure),
+                    Ok(Err(
+                        crate::root_inventory::RunningResidentReceivePreparationFailure::Source(
+                            dreamvm_process::ResidentReceiveRemovalPreparationFailure::StaleCandidate,
+                        ),
+                    )) => {
+                        return RunningResidentMaterialization::Fatal(Failure::MailboxChanged);
+                    }
+                    Ok(Err(
+                        crate::root_inventory::RunningResidentReceivePreparationFailure::Source(
+                            dreamvm_process::ResidentReceiveRemovalPreparationFailure::ColdState(_),
+                        ),
+                    )) => {
+                        return RunningResidentMaterialization::Retry(
+                            PendingResidentReceiveRemoval::Unprepared { request },
+                        );
+                    }
+                    Ok(Err(
+                        crate::root_inventory::RunningResidentReceivePreparationFailure::Source(
+                            dreamvm_process::ResidentReceiveRemovalPreparationFailure::Detach(_),
+                        ),
+                    ))
+                    | Err(_) => {
+                        task.interp.abort_resident_receive_candidate();
+                        return RunningResidentMaterialization::Fatal(Failure::TraceDetach);
+                    }
+                };
+                let trace = match detached_trace {
+                    None => None,
+                    Some((message, token)) => {
+                        let vm = self
+                            .vm_registries
+                            .expect("an active selected BEAM receive retains exact VM registries");
+                        dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event(
+                            vm, &pid, message, token,
+                        )
+                        .map(|(tracer, recipe)| {
+                            crate::task::PendingResidentReceiveTrace::new(tracer, recipe)
+                        })
+                    }
+                };
+                (request, removal, trace)
+            }
+            PendingResidentReceiveRemoval::Prepared {
+                request,
+                removal,
+                trace,
+            } => (request, removal, trace),
+        };
+
+        let mut publication_incident = None;
+        if let Some(trace) = trace {
+            let (tracer, recipe) = trace.into_parts();
+            let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+                Ok(Some(route)) => Some(route),
+                Ok(None) => {
+                    publication_incident =
+                        crate::task::PendingResidentReceiveTrace::new(tracer, recipe)
+                            .retire_with_incident();
+                    None
+                }
+                Err(()) => {
+                    return RunningResidentMaterialization::Retry(
+                        PendingResidentReceiveRemoval::Prepared {
+                            request,
+                            removal,
+                            trace: Some(crate::task::PendingResidentReceiveTrace::new(
+                                tracer, recipe,
+                            )),
+                        },
+                    );
+                }
+            };
+            if let Some(route) = route {
+                let delivery = match route.prepare_seq_trace_receive(recipe) {
+                    Ok(delivery) => delivery,
+                    Err(failure) => {
+                        return RunningResidentMaterialization::Retry(
+                            PendingResidentReceiveRemoval::Prepared {
+                                request,
+                                removal,
+                                trace: Some(crate::task::PendingResidentReceiveTrace::new(
+                                    tracer,
+                                    failure.into_recipe(),
+                                )),
+                            },
+                        );
+                    }
+                };
+                publication_incident = dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut self.context,
+                    delivery,
+                )
+                .err();
+            }
+        }
+
+        self.with_resident_ops(heap_scope, |residents| {
+            if let Some(timer) = residents.commit_exact_current_receive_removal(&pid, removal) {
+                residents.cancel_receive_timer_ref(&timer);
+            }
+        });
+        task.interp.finish_resident_receive_removal(request);
+        if let Some(incident) = publication_incident {
+            crate::host_attachment::retire_panic_contained(incident);
+            return RunningResidentMaterialization::Fatal(Failure::TracePublication);
+        }
+        RunningResidentMaterialization::Installed
+    }
+
     /// Build one scalar-only scheduler terminal and detach it before any
     /// process-exit publication.
     ///
@@ -8770,17 +11240,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::OperandMaterializationRequest,
-    ) -> Result<(), dreamvm_interp::OperandMaterializationFailure> {
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::OperandMaterializationRequest,
+        dreamvm_interp::OperandMaterializationFailure,
+    > {
         use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as PreparationFailure;
         use dreamvm_interp::OperandMaterializationFailure;
 
         let transaction = (|| {
             let prepared_target = task.interp.prepare_resident_operand_target(&request)?;
-            let mut literals = Vec::new();
-            literals
-                .try_reserve_exact(1)
-                .map_err(|_| OperandMaterializationFailure::RootInventory)?;
-            literals.push(request.activated_value());
 
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
@@ -8791,6 +11259,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 y_extent,
                 root_plan,
                 |term_lease, inventory| {
+                    let literals =
+                        request
+                            .prepare_literal_batch(term_lease)
+                            .map_err(|rejection| {
+                                match rejection {
+                            dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
+                                OperandMaterializationFailure::RootInventory
+                            }
+                            _ => OperandMaterializationFailure::ActivatedLiteralUnavailable,
+                        }
+                            })?;
                     let mut retained_zero_roots = None;
                     let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
                         term_lease,
@@ -8810,10 +11289,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Err(PreparationFailure::Literal(_)) => {
                             return Err(OperandMaterializationFailure::ActivatedLiteralUnavailable);
                         }
-                        Err(
-                            PreparationFailure::TermDomain(_)
-                            | PreparationFailure::RootScratchAllocationFailure,
-                        ) => return Err(OperandMaterializationFailure::HeapInstall),
+                        Err(PreparationFailure::RootScratchAllocationFailure) => {
+                            return Err(OperandMaterializationFailure::RootInventory);
+                        }
+                        Err(PreparationFailure::TermDomain(_)) => {
+                            return Err(OperandMaterializationFailure::HeapInstall);
+                        }
                     };
                     let retained_zero_roots = retained_zero_roots
                         .expect("a prepared operand transaction admitted its root inventory");
@@ -8829,19 +11310,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Ok::<_, OperandMaterializationFailure>((prepared_target, built))
         })();
 
-        return match transaction {
+        match transaction {
             Ok((prepared_target, built)) => {
                 drop(request);
                 task.interp
                     .resident_operand_result_partition(prepared_target)
                     .publish(built);
-                Ok(())
+                RunningResidentMaterialization::Installed
+            }
+            Err(OperandMaterializationFailure::RootInventory) => {
+                RunningResidentMaterialization::Retry(request)
             }
             Err(failure) => match task.interp.abort_resident_operand(request) {
-                Ok(()) => Err(failure),
-                Err(abort_failure) => Err(abort_failure),
+                Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
             },
-        };
+        }
     }
 
     /// Install and compare one exact resident `select_val` cohort.
@@ -8856,14 +11340,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        mut request: dreamvm_interp::SelectValMaterializationRequest,
-    ) -> Result<(), dreamvm_interp::SelectValMaterializationFailure> {
+        request: dreamvm_interp::SelectValMaterializationRequest,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::SelectValMaterializationRequest,
+        dreamvm_interp::SelectValMaterializationFailure,
+    > {
         use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as PreparationFailure;
         use dreamvm_interp::SelectValMaterializationFailure;
 
         let transaction = (|| {
             let prepared_target = task.interp.prepare_resident_select_val_target(&request)?;
-            let literals = request.take_activated_values();
 
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
@@ -8875,6 +11361,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     y_extent,
                     root_plan,
                     |term_lease, inventory| {
+                        let literals = request.prepare_literal_batch(term_lease).map_err(
+                            |rejection| match rejection {
+                                dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
+                                    SelectValMaterializationFailure::RootInventory
+                                }
+                                _ => SelectValMaterializationFailure::ActivatedLiteralUnavailable,
+                            },
+                        )?;
                         let mut retained_zero_roots = None;
                         let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
                             term_lease,
@@ -8897,10 +11391,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     SelectValMaterializationFailure::ActivatedLiteralUnavailable,
                                 );
                             }
-                            Err(
-                                PreparationFailure::TermDomain(_)
-                                | PreparationFailure::RootScratchAllocationFailure,
-                            ) => return Err(SelectValMaterializationFailure::HeapInstall),
+                            Err(PreparationFailure::RootScratchAllocationFailure) => {
+                                return Err(SelectValMaterializationFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::TermDomain(_)) => {
+                                return Err(SelectValMaterializationFailure::HeapInstall);
+                            }
                         };
                         let retained_zero_roots = retained_zero_roots
                             .expect("a select_val transaction admitted its root inventory");
@@ -8927,17 +11423,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 {
                     Ok(()) => {
                         drop(request);
-                        Ok(())
+                        RunningResidentMaterialization::Installed
                     }
                     Err(failure) => match task.interp.abort_resident_select_val(request) {
-                        Ok(()) => Err(failure),
-                        Err(abort_failure) => Err(abort_failure),
+                        Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                        Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
                     },
                 }
             }
+            Err(SelectValMaterializationFailure::RootInventory) => {
+                RunningResidentMaterialization::Retry(request)
+            }
             Err(failure) => match task.interp.abort_resident_select_val(request) {
-                Ok(()) => Err(failure),
-                Err(abort_failure) => Err(abort_failure),
+                Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
             },
         }
     }
@@ -8948,16 +11447,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        mut request: dreamvm_interp::PutRecordMaterializationRequest,
-    ) -> Result<(), dreamvm_interp::PutRecordMaterializationFailure> {
+        request: dreamvm_interp::PutRecordMaterializationRequest,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::PutRecordMaterializationRequest,
+        dreamvm_interp::PutRecordMaterializationFailure,
+    > {
         use dreamvm_gc::ProcessRegionModuleLiteralTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::PutRecordMaterializationFailure;
 
         let transaction = (|| {
             let prepared_target = task.interp.prepare_resident_put_record_target(&request)?;
             let input_count = request.existing_input_count();
-            let literals = request.take_activated_values();
-            let plan = request.take_plan();
+            let plan = request.prepare_plan()?;
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
@@ -8972,6 +11473,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     y_extent,
                     root_plan,
                     |term_lease, inventory| {
+                        let literals = request.prepare_literal_batch(term_lease).map_err(
+                            |rejection| match rejection {
+                                dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
+                                    PutRecordMaterializationFailure::RootInventory
+                                }
+                                _ => PutRecordMaterializationFailure::HeapInstall,
+                            },
+                        )?;
                         let mut retained_zero_roots = None;
                         let prepared = heap_scope.prepare_same_vm_native_record_term_build(
                             term_lease,
@@ -8992,11 +11501,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Err(PreparationFailure::Inventory(_)) => {
                                 return Err(PutRecordMaterializationFailure::RootInventory);
                             }
-                            Err(
-                                PreparationFailure::Build(_)
-                                | PreparationFailure::TermDomain(_)
-                                | PreparationFailure::RootScratchAllocationFailure,
-                            ) => return Err(PutRecordMaterializationFailure::HeapInstall),
+                            Err(PreparationFailure::Build(_)) => {
+                                return Err(PutRecordMaterializationFailure::BuildPlan);
+                            }
+                            Err(PreparationFailure::RootScratchAllocationFailure) => {
+                                return Err(PutRecordMaterializationFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::TermDomain(_)) => {
+                                return Err(PutRecordMaterializationFailure::HeapInstall);
+                            }
                         };
                         let retained_zero_roots = retained_zero_roots
                             .expect("a put_record build admitted its complete inventory");
@@ -9020,15 +11533,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .resident_put_record_result_partition(prepared_target)
                     .publish(built);
                 if exception {
-                    task.interp.finish_resident_put_record_exception(request)
+                    match task.interp.finish_resident_put_record_exception(request) {
+                        Ok(()) => RunningResidentMaterialization::Installed,
+                        Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                    }
                 } else {
                     drop(request);
-                    Ok(())
+                    RunningResidentMaterialization::Installed
                 }
             }
+            Err(
+                PutRecordMaterializationFailure::RootInventory
+                | PutRecordMaterializationFailure::BuildPlan,
+            ) => RunningResidentMaterialization::Retry(request),
             Err(failure) => match task.interp.abort_resident_put_record(request) {
-                Ok(()) => Err(failure),
-                Err(abort_failure) => Err(abort_failure),
+                Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
             },
         }
     }
@@ -9045,14 +11565,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::ModuleInfoMaterializationRequest,
-    ) -> Result<(), dreamvm_interp::ModuleInfoMaterializationFailure> {
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::ModuleInfoMaterializationRequest,
+        dreamvm_interp::ModuleInfoMaterializationFailure,
+    > {
         use dreamvm_gc::ProcessRegionModuleLiteralTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::ModuleInfoMaterializationFailure;
 
-        let (request, literals, plan) = request.into_term_build_parts();
         let atom_table = self.context.state.arc_atom_table();
         let transaction = (|| {
             let prepared_target = task.interp.prepare_resident_module_info_target(&request)?;
+            let plan = request.prepare_plan()?;
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
@@ -9062,6 +11585,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 y_extent,
                 root_plan,
                 |term_lease, inventory| {
+                    let literals =
+                        request
+                            .prepare_literal_batch(term_lease)
+                            .map_err(|rejection| {
+                                match rejection {
+                            dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
+                                ModuleInfoMaterializationFailure::RootInventory
+                            }
+                            _ => ModuleInfoMaterializationFailure::HeapInstall,
+                        }
+                            })?;
                     let mut retained_zero_roots = None;
                     let prepared = heap_scope.prepare_same_vm_module_literal_term_build(
                         term_lease,
@@ -9080,11 +11614,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Err(PreparationFailure::Inventory(_)) => {
                             return Err(ModuleInfoMaterializationFailure::RootInventory);
                         }
-                        Err(
-                            PreparationFailure::Build(_)
-                            | PreparationFailure::TermDomain(_)
-                            | PreparationFailure::RootScratchAllocationFailure,
-                        ) => return Err(ModuleInfoMaterializationFailure::HeapInstall),
+                        Err(PreparationFailure::Build(_)) => {
+                            return Err(ModuleInfoMaterializationFailure::BuildPlan);
+                        }
+                        Err(PreparationFailure::RootScratchAllocationFailure) => {
+                            return Err(ModuleInfoMaterializationFailure::RootInventory);
+                        }
+                        Err(PreparationFailure::TermDomain(_)) => {
+                            return Err(ModuleInfoMaterializationFailure::HeapInstall);
+                        }
                     };
                     let retained_zero_roots = retained_zero_roots
                         .expect("a prepared module-info transaction admitted its inventory");
@@ -9107,11 +11645,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task.interp
                     .resident_module_info_result_partition(prepared_target)
                     .publish(built);
-                Ok(())
+                RunningResidentMaterialization::Installed
             }
+            Err(
+                ModuleInfoMaterializationFailure::RootInventory
+                | ModuleInfoMaterializationFailure::BuildPlan
+                | ModuleInfoMaterializationFailure::HolderAllocation,
+            ) => RunningResidentMaterialization::Retry(request),
             Err(failure) => match task.interp.abort_resident_module_info(request) {
-                Ok(()) => Err(failure),
-                Err(abort_failure) => Err(abort_failure),
+                Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
             },
         }
     }
@@ -9223,7 +11766,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
     ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_interp::ResidentStatelessBifFailure> {
-        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_gc::{
+            ProcessRegionModuleLiteralTermBuildPreparationFailure as LiteralPreparationFailure,
+            ProcessRegionTermBuildPreparationFailure as PreparationFailure,
+        };
         use dreamvm_interp::ResidentStatelessBifFailure;
 
         let atom_table = self.context.state.arc_atom_table();
@@ -9268,6 +11814,351 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let (built, _objects, _words, _retirement_incident) = commit.into_parts();
                 drop(retained_zero_roots);
                 Ok::<_, ResidentStatelessBifFailure>(built)
+            },
+        )
+        .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
+    }
+
+    /// Import one immutable selected port-data source and publish it only as
+    /// the direct call's private destination build.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn build_running_selected_port_owned_data(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        source: dreamvm_term::OwnedTerm,
+    ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::ResidentStatelessBifFailure;
+
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let value = builder.existing(
+                roots
+                    .first()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            builder.select_result(value)
+        })
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let mut owned = Vec::new();
+        if owned.try_reserve_exact(1).is_err() {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+            {
+                crate::host_attachment::retire_panic_contained(payload);
+            }
+            return Err(ResidentStatelessBifFailure::TerminalInstall);
+        }
+        owned.push(source);
+
+        let atom_table = self.context.state.arc_atom_table();
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, inventory| {
+                let mut retained_zero_roots = None;
+                let prepared = heap_scope.prepare_same_vm_owned_term_term_build(
+                    term_lease,
+                    owned,
+                    plan,
+                    |atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        retained_zero_roots = Some(zero_roots);
+                        Ok(roots)
+                    },
+                );
+                let prepared = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(PreparationFailure::Inventory(_)) => {
+                        return Err(ResidentStatelessBifFailure::RootInventory);
+                    }
+                    Err(
+                        PreparationFailure::Build(_)
+                        | PreparationFailure::TermDomain(_)
+                        | PreparationFailure::RootScratchAllocationFailure,
+                    ) => return Err(ResidentStatelessBifFailure::TerminalInstall),
+                };
+                let retained_zero_roots = retained_zero_roots
+                    .expect("selected port data admits its complete running inventory");
+                let commit = prepared
+                    .install()
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                if let Some(payload) = retirement_incident {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                drop(retained_zero_roots);
+                Ok(built)
+            },
+        )
+        .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
+    }
+
+    /// Detach, decode, invoke, and build one selected `port_control/3`
+    /// transaction under the running slot's single root inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn build_running_selected_port_control(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::ResidentPortSettlementRequest,
+        port_table: &dreamvm_port::PortTable,
+        port: dreamvm_term::Port,
+        operation: u32,
+        data_argument: usize,
+    ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::ResidentStatelessBifFailure;
+        use dreamvm_port::{ResidentPortCallError, ResidentPortControlError};
+
+        let atom_table = self.context.state.arc_atom_table();
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, inventory| {
+                let source = task.interp.detach_direct_port_argument(
+                    request,
+                    heap_scope,
+                    term_lease,
+                    data_argument,
+                )?;
+                let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    dreamvm_port::decode_owned_port_iodata(source)
+                }));
+                let data = match decoded {
+                    Ok(Ok(data)) => data,
+                    Ok(Err(ResidentPortCallError::Badarg | ResidentPortCallError::Notsup)) => {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    }
+                    Ok(Err(ResidentPortCallError::SystemLimit)) => {
+                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    }
+                    Err(payload) => {
+                        crate::host_attachment::retire_panic_contained(payload);
+                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    }
+                };
+                let output =
+                    dreamvm_port::port_control_identity(&port, operation, data, port_table)
+                        .map_err(|failure| match failure {
+                            ResidentPortControlError::Badarg => {
+                                ResidentStatelessBifFailure::Dispatch
+                            }
+                            ResidentPortControlError::SystemLimit => {
+                                ResidentStatelessBifFailure::TerminalInstall
+                            }
+                        })?;
+                let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                    if !roots.is_empty() {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let value = builder.binary(OwnedBinaryBytes::from_vec(output))?;
+                    builder.select_result(value)
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+
+                let mut retained_zero_roots = None;
+                let prepared = heap_scope.prepare_term_build_with_pins(
+                    term_lease,
+                    plan,
+                    Vec::new(),
+                    |atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        retained_zero_roots = Some(zero_roots);
+                        Ok(roots)
+                    },
+                );
+                let prepared = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(PreparationFailure::Inventory(_)) => {
+                        return Err(ResidentStatelessBifFailure::RootInventory);
+                    }
+                    Err(
+                        PreparationFailure::TermDomain(_)
+                        | PreparationFailure::Pins(_)
+                        | PreparationFailure::Plan(_)
+                        | PreparationFailure::RootScratchAllocationFailure,
+                    ) => return Err(ResidentStatelessBifFailure::TerminalInstall),
+                };
+                let retained_zero_roots = retained_zero_roots
+                    .expect("selected port control admits its one running inventory");
+                let commit = prepared
+                    .build()
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                if let Some(payload) = retirement_incident {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                drop(retained_zero_roots);
+                Ok(built)
+            },
+        )
+        .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
+    }
+
+    /// Detach and decode one selected port command after the lexical resident
+    /// read has ended, while retaining the running process's sole inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn decode_running_selected_port_command(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::ResidentPortSettlementRequest,
+        data_argument: usize,
+        options_argument: Option<usize>,
+    ) -> Result<
+        (Vec<u8>, dreamvm_port::ResidentPortCommandPolicy),
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+        use dreamvm_port::ResidentPortCallError;
+
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, _inventory| {
+                let data_source = task.interp.detach_direct_port_argument(
+                    request,
+                    heap_scope,
+                    term_lease,
+                    data_argument,
+                )?;
+                let options_source = options_argument
+                    .map(|argument| {
+                        task.interp
+                            .detach_direct_port_argument(request, heap_scope, term_lease, argument)
+                    })
+                    .transpose()?;
+
+                let decode = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let data = dreamvm_port::decode_owned_port_iodata(data_source)?;
+                    let policy = match options_source {
+                        Some(source) => dreamvm_port::decode_owned_port_command_policy(source)?,
+                        None => dreamvm_port::ResidentPortCommandPolicy::default(),
+                    };
+                    Ok::<_, ResidentPortCallError>((data, policy))
+                }));
+                match decode {
+                    Ok(Ok(decoded)) => Ok(decoded),
+                    Ok(Err(ResidentPortCallError::Badarg | ResidentPortCallError::Notsup)) => {
+                        Err(ResidentStatelessBifFailure::Dispatch)
+                    }
+                    Ok(Err(ResidentPortCallError::SystemLimit)) => {
+                        Err(ResidentStatelessBifFailure::TerminalInstall)
+                    }
+                    Err(payload) => {
+                        crate::host_attachment::retire_panic_contained(payload);
+                        Err(ResidentStatelessBifFailure::TerminalInstall)
+                    }
+                }
+            },
+        )
+        .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
+    }
+
+    /// Detach the owned roles needed by one selected port-targeted send.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn decode_running_selected_port_send(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::ResidentPortSettlementRequest,
+        operation: &dreamvm_port::ResidentPortBang,
+        message_argument: usize,
+        options_argument: Option<usize>,
+        return_role: dreamvm_port::ResidentPortReturnRole,
+    ) -> Result<
+        (
+            Option<Vec<u8>>,
+            Option<dreamvm_port::SelectedPortWriteReturn>,
+        ),
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+        use dreamvm_port::ResidentPortCallError;
+
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, _inventory| {
+                let options = options_argument
+                    .map(|argument| {
+                        task.interp
+                            .detach_direct_port_argument(request, heap_scope, term_lease, argument)
+                    })
+                    .transpose()?;
+                let data = if matches!(operation, dreamvm_port::ResidentPortBang::Command { .. }) {
+                    Some(task.interp.detach_direct_port_tuple_path(
+                        request,
+                        heap_scope,
+                        term_lease,
+                        message_argument,
+                        &[1, 1],
+                    )?)
+                } else {
+                    None
+                };
+                let return_source = match return_role {
+                    dreamvm_port::ResidentPortReturnRole::Argument(index) => {
+                        Some(dreamvm_port::SelectedPortWriteReturn::Owned(
+                            task.interp.detach_direct_port_argument(
+                                request,
+                                heap_scope,
+                                term_lease,
+                                usize::from(index),
+                            )?,
+                        ))
+                    }
+                    dreamvm_port::ResidentPortReturnRole::Atom => {
+                        Some(dreamvm_port::SelectedPortWriteReturn::Atom(
+                            erly_symbols::Atom::known("ok"),
+                        ))
+                    }
+                    dreamvm_port::ResidentPortReturnRole::True
+                    | dreamvm_port::ResidentPortReturnRole::False => None,
+                };
+                let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(options) = options {
+                        dreamvm_port::validate_owned_port_send_options(options)?;
+                    }
+                    let data = data
+                        .map(dreamvm_port::decode_owned_port_iodata)
+                        .transpose()?;
+                    Ok::<_, ResidentPortCallError>((data, return_source))
+                }));
+                match decoded {
+                    Ok(Ok(decoded)) => Ok(decoded),
+                    Ok(Err(ResidentPortCallError::Badarg | ResidentPortCallError::Notsup)) => {
+                        Err(ResidentStatelessBifFailure::Dispatch)
+                    }
+                    Ok(Err(ResidentPortCallError::SystemLimit)) => {
+                        Err(ResidentStatelessBifFailure::TerminalInstall)
+                    }
+                    Err(payload) => {
+                        crate::host_attachment::retire_panic_contained(payload);
+                        Err(ResidentStatelessBifFailure::TerminalInstall)
+                    }
+                }
             },
         )
         .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
@@ -9426,8 +12317,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         table: &dreamvm_bif_erlang::BifTable,
-        mut request: dreamvm_interp::ResidentStatelessBifRequest,
-    ) -> Result<(), dreamvm_interp::ResidentStatelessBifFailure> {
+        request: dreamvm_interp::ResidentStatelessBifRequest,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::ResidentStatelessBifRequest,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
         use dreamvm_error::{RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentExceptionInstallMetadata};
         use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as LiteralPreparationFailure;
         use dreamvm_interp::{
@@ -9435,11 +12329,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentStatelessBifStagedTerminal,
         };
 
+        let mut region_published = false;
         let transaction = (|| {
             let target = task.interp.prepare_resident_stateless_bif(&request)?;
-            let literal_slots = request.literal_slots().to_vec();
-            let literals = request.take_activated_values();
-            if !literals.is_empty() {
+            let literal_slots = request.literal_slots();
+            if !literal_slots.is_empty() {
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
@@ -9450,6 +12344,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         y_extent,
                         root_plan,
                         |term_lease, inventory| {
+                            let literals = request.prepare_literal_batch(term_lease).map_err(
+                                |rejection| match rejection {
+                                    dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
+                                        ResidentStatelessBifFailure::RootInventory
+                                    }
+                                    _ => ResidentStatelessBifFailure::LiteralInstall,
+                                },
+                            )?;
                             let mut retained_zero_roots = None;
                             let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
                                 term_lease,
@@ -9467,10 +12369,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 Err(LiteralPreparationFailure::Inventory(_)) => {
                                     return Err(ResidentStatelessBifFailure::RootInventory);
                                 }
+                                Err(LiteralPreparationFailure::RootScratchAllocationFailure) => {
+                                    return Err(ResidentStatelessBifFailure::RootInventory);
+                                }
                                 Err(
                                     LiteralPreparationFailure::Literal(_)
-                                    | LiteralPreparationFailure::TermDomain(_)
-                                    | LiteralPreparationFailure::RootScratchAllocationFailure,
+                                    | LiteralPreparationFailure::TermDomain(_),
                                 ) => return Err(ResidentStatelessBifFailure::LiteralInstall),
                             };
                             let retained_zero_roots = retained_zero_roots.expect(
@@ -9487,9 +12391,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
                 task.interp.publish_resident_stateless_bif_literals(
                     target,
-                    &literal_slots,
+                    literal_slots,
                     built,
                 )?;
+                region_published = true;
             }
 
             let invocation = task
@@ -9670,10 +12575,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })();
 
         match transaction {
-            Ok(()) => Ok(()),
+            Ok(()) => RunningResidentMaterialization::Installed,
+            Err(ResidentStatelessBifFailure::RootInventory) if !region_published => {
+                RunningResidentMaterialization::Retry(request)
+            }
             Err(failure) => match task.interp.abort_resident_stateless_bif(request) {
-                Ok(()) => Err(failure),
-                Err(abort_failure) => Err(abort_failure),
+                Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
             },
         }
     }
@@ -9934,6 +12842,1985 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
         }
+    }
+
+    /// Invoke and settle one selected lexical port call while its originating
+    /// BEAM slot remains withdrawn.
+    ///
+    /// The interpreter has already decoded the call and reserved the result
+    /// destination. This frame runs the host-only body once, builds any
+    /// destination value under the sole running inventory, and publishes the
+    /// terminal without replaying the lexical instruction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn settle_running_direct_port_call(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &mut dreamvm_port::PortTable,
+        handle: &tokio::runtime::Handle,
+        request: dreamvm_interp::ResidentPortSettlementRequest,
+    ) -> Result<RunningSelectedPortSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::{ResidentPortCallRecipe, ResidentStatelessBifFailure};
+        use dreamvm_port::{
+            ResidentPortBuildPlan, ResidentPortCall, ResidentPortCallError,
+            ResidentPortSettlementPlan,
+        };
+
+        let (request, recipe) = request.into_recipe();
+        let mut pending_request = PendingSelectedPortRequest::new(request);
+        let settlement = match recipe {
+            ResidentPortCallRecipe::Immediate(settlement) => settlement,
+            ResidentPortCallRecipe::Ready(call) if matches!(&call, ResidentPortCall::Ports) => {
+                dreamvm_port::invoke_resident_port_call(call, port_table, handle).map_err(
+                    |error| match error {
+                        ResidentPortCallError::Badarg | ResidentPortCallError::Notsup => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                        ResidentPortCallError::SystemLimit => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                    },
+                )?
+            }
+            ResidentPortCallRecipe::OpenOwned {
+                name_argument,
+                options_argument,
+            } => {
+                use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+
+                let atom_table = self.context.state.arc_atom_table();
+                let owner = self.process().pid.clone();
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let (prepared_open, built) = self
+                    .with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            let name = task.interp.detach_direct_port_argument(
+                                pending_request.as_ref(),
+                                heap_scope,
+                                term_lease,
+                                name_argument,
+                            )?;
+                            let options = task.interp.detach_direct_port_argument(
+                                pending_request.as_ref(),
+                                heap_scope,
+                                term_lease,
+                                options_argument,
+                            )?;
+                            let target =
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    dreamvm_port::decode_owned_port_open(name, options)
+                                })) {
+                                    Ok(Ok(target)) => target,
+                                    Ok(Err(
+                                        ResidentPortCallError::Badarg
+                                        | ResidentPortCallError::Notsup,
+                                    )) => return Err(ResidentStatelessBifFailure::Dispatch),
+                                    Ok(Err(ResidentPortCallError::SystemLimit)) => {
+                                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                                    }
+                                    Err(payload) => {
+                                        crate::host_attachment::retire_panic_contained(payload);
+                                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                                    }
+                                };
+                            let prepared_open = port_table
+                                .prepare_selected_port_open(target, owner)
+                                .map_err(|error| match error {
+                                    dreamvm_port::ResidentPortOpenError::Badarg => {
+                                        ResidentStatelessBifFailure::Dispatch
+                                    }
+                                    dreamvm_port::ResidentPortOpenError::SystemLimit => {
+                                        ResidentStatelessBifFailure::TerminalInstall
+                                    }
+                                })?;
+                            let result_port = prepared_open.port().clone();
+                            let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                                if !roots.is_empty() {
+                                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                                }
+                                let value = builder.port(result_port)?;
+                                builder.select_result(value)
+                            })
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                            let mut retained_zero_roots = None;
+                            let prepared = heap_scope.prepare_term_build_with_pins(
+                                term_lease,
+                                plan,
+                                Vec::new(),
+                                |atom| atom_table.intern(atom.as_str()),
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero_roots) =
+                                        inventory.into_process_region_install_parts();
+                                    retained_zero_roots = Some(zero_roots);
+                                    Ok(roots)
+                                },
+                            );
+                            let prepared = match prepared {
+                                Ok(prepared) => prepared,
+                                Err(PreparationFailure::Inventory(_)) => {
+                                    return Err(ResidentStatelessBifFailure::RootInventory);
+                                }
+                                Err(
+                                    PreparationFailure::TermDomain(_)
+                                    | PreparationFailure::Pins(_)
+                                    | PreparationFailure::Plan(_)
+                                    | PreparationFailure::RootScratchAllocationFailure,
+                                ) => {
+                                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                                }
+                            };
+                            let retained_zero_roots = retained_zero_roots
+                                .expect("selected port open admits its complete running inventory");
+                            let commit = prepared
+                                .build()
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                            let (built, _objects, _words, retirement_incident) =
+                                commit.into_parts();
+                            if let Some(payload) = retirement_incident {
+                                crate::host_attachment::retire_panic_contained(payload);
+                            }
+                            drop(retained_zero_roots);
+                            Ok((prepared_open, built))
+                        },
+                    )
+                    .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                let request = pending_request.take();
+                let armed = match task.interp.arm_direct_port_call(request) {
+                    Ok(armed) => armed,
+                    Err((failure, request)) => {
+                        if let Err(payload) = request.retire() {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(failure);
+                    }
+                };
+                let prepared_open = match prepared_open.prepare_host(handle) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        if let Err(payload) = task.interp.abort_direct_port_call(armed) {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(match error {
+                            dreamvm_port::ResidentPortOpenError::Badarg => {
+                                ResidentStatelessBifFailure::Dispatch
+                            }
+                            dreamvm_port::ResidentPortOpenError::SystemLimit => {
+                                ResidentStatelessBifFailure::TerminalInstall
+                            }
+                        });
+                    }
+                };
+                task.interp.finish_direct_port_return_build(armed, built);
+                prepared_open.commit();
+                return Ok(RunningSelectedPortSettlement::Continue);
+            }
+            ResidentPortCallRecipe::CommandOwned {
+                target,
+                data_argument,
+                options_argument,
+            } => {
+                let port = match target {
+                    dreamvm_interp::ResidentPortTarget::Port(port) => port,
+                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                        let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        };
+                        port
+                    }
+                };
+                let (data, policy) = self.decode_running_selected_port_command(
+                    task,
+                    heap_scope,
+                    pending_request.as_ref(),
+                    data_argument,
+                    options_argument,
+                )?;
+
+                // Both possible synchronous terminals are allocation-complete
+                // before the lower table is borrowed. The asynchronous branch
+                // already owns its destination-scoped completion recipe.
+                let true_atom = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern("true")
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let false_atom = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern("false")
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let true_word = task
+                    .interp
+                    .prepare_direct_port_atom_return(heap_scope, &true_atom)?;
+                let false_word = task
+                    .interp
+                    .prepare_direct_port_atom_return(heap_scope, &false_atom)?;
+
+                if let Some(prepared) = port_table.prepare_ram_file_command(&port, &data).map_err(
+                    |error| match error {
+                        dreamvm_port::ResidentPortCommandError::Badarg
+                        | dreamvm_port::ResidentPortCommandError::Notsup => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                        dreamvm_port::ResidentPortCommandError::SystemLimit => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                    },
+                )? {
+                    if policy.force {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    }
+                    let request = pending_request.take();
+                    let armed = match task.interp.arm_direct_port_call(request) {
+                        Ok(armed) => armed,
+                        Err((failure, request)) => {
+                            if let Err(payload) = request.retire() {
+                                crate::host_attachment::retire_panic_contained(payload);
+                            }
+                            return Err(failure);
+                        }
+                    };
+                    task.interp.finish_direct_port_return_word(armed, true_word);
+                    prepared.commit();
+                    return Ok(RunningSelectedPortSettlement::Continue);
+                }
+
+                match port_table
+                    .prepare_port_command_owned(&port, data, policy)
+                    .map_err(|error| match error {
+                        dreamvm_port::ResidentPortCommandError::Badarg
+                        | dreamvm_port::ResidentPortCommandError::Notsup => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                        dreamvm_port::ResidentPortCommandError::SystemLimit => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                    })? {
+                    dreamvm_port::SelectedPortCommandPreparation::Busy => {
+                        let request = pending_request.take();
+                        let armed = match task.interp.arm_direct_port_call(request) {
+                            Ok(armed) => armed,
+                            Err((failure, request)) => {
+                                if let Err(payload) = request.retire() {
+                                    crate::host_attachment::retire_panic_contained(payload);
+                                }
+                                return Err(failure);
+                            }
+                        };
+                        task.interp
+                            .finish_direct_port_return_word(armed, false_word);
+                        return Ok(RunningSelectedPortSettlement::Continue);
+                    }
+                    dreamvm_port::SelectedPortCommandPreparation::Prepared(mut prepared) => {
+                        let future = prepared.take_trap();
+                        let request = pending_request.take();
+                        let armed = match task.interp.arm_direct_port_call(request) {
+                            Ok(armed) => armed,
+                            Err((failure, request)) => {
+                                if let Err(payload) = request.retire() {
+                                    crate::host_attachment::retire_panic_contained(payload);
+                                }
+                                return Err(failure);
+                            }
+                        };
+                        let caller = self.process().pid.clone();
+                        if !self.install_pending_trap(&caller, future) {
+                            let retired = task.interp.abort_direct_port_call(armed);
+                            if let Err(payload) = retired {
+                                crate::host_attachment::retire_panic_contained(payload);
+                            }
+                            return Err(ResidentStatelessBifFailure::TerminalInstall);
+                        }
+                        task.interp.finish_direct_port_trap(armed);
+                        prepared.commit();
+                        return Ok(RunningSelectedPortSettlement::TrapInstalled);
+                    }
+                }
+            }
+            ResidentPortCallRecipe::SendMessage {
+                target,
+                sender: _,
+                operation,
+                message_argument,
+                options_argument,
+                return_role,
+            } if matches!(&operation, dreamvm_port::ResidentPortBang::Command { .. }) => {
+                let port = match target {
+                    dreamvm_interp::ResidentPortTarget::Port(port) => port,
+                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                        let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        };
+                        port
+                    }
+                };
+                let dreamvm_port::ResidentPortBang::Command { connected } = &operation else {
+                    unreachable!("the selected send command arm is shape-guarded")
+                };
+                let owner = port_table
+                    .owner_snapshot(&port)
+                    .map_err(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                        dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalRef => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                    })?;
+                let Some(owner) = owner else {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                };
+                let (data, mut return_source) = self.decode_running_selected_port_send(
+                    task,
+                    heap_scope,
+                    pending_request.as_ref(),
+                    &operation,
+                    message_argument,
+                    options_argument,
+                    return_role,
+                )?;
+                let data = data.expect("one decoded command retains its iodata bytes");
+                let terminal_word = match return_role {
+                    dreamvm_port::ResidentPortReturnRole::Argument(index) => {
+                        task.interp.prepare_direct_port_argument_return(
+                            pending_request.as_ref(),
+                            usize::from(index),
+                        )?
+                    }
+                    dreamvm_port::ResidentPortReturnRole::Atom => {
+                        let ok = self
+                            .context
+                            .state
+                            .arc_atom_table()
+                            .intern("ok")
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        task.interp
+                            .prepare_direct_port_atom_return(heap_scope, &ok)?
+                    }
+                    dreamvm_port::ResidentPortReturnRole::True
+                    | dreamvm_port::ResidentPortReturnRole::False => {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    }
+                };
+                if &owner != connected {
+                    let request = pending_request.take();
+                    return self.settle_running_selected_port_badsig_effect(
+                        task,
+                        request,
+                        port,
+                        owner,
+                        terminal_word,
+                        return_source,
+                    );
+                }
+                let mut containment =
+                    self.prepare_running_process_bif_postpublication_containment()?;
+                if let Some(prepared) = port_table.prepare_ram_file_command(&port, &data).map_err(
+                    |error| match error {
+                        dreamvm_port::ResidentPortCommandError::Badarg
+                        | dreamvm_port::ResidentPortCommandError::Notsup => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                        dreamvm_port::ResidentPortCommandError::SystemLimit => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                    },
+                )? {
+                    let request = pending_request.take();
+                    let armed = match task.interp.arm_direct_port_call(request) {
+                        Ok(armed) => armed,
+                        Err((failure, request)) => {
+                            if let Err(payload) = request.retire() {
+                                crate::host_attachment::retire_panic_contained(payload);
+                            }
+                            return Err(failure);
+                        }
+                    };
+                    task.interp
+                        .finish_direct_port_return_word(armed, terminal_word);
+                    prepared.commit();
+                    if let Some(source) = return_source.take() {
+                        retain_first_panic(
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+                            &mut containment.terminal.holder_drop_panic,
+                        );
+                    }
+                    if containment.terminal.holder_drop_panic.is_some() {
+                        return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
+                            containment,
+                        ));
+                    }
+                    return Ok(RunningSelectedPortSettlement::Continue);
+                }
+
+                let mut prepared = match port_table
+                    .prepare_port_command_owned(
+                        &port,
+                        data,
+                        dreamvm_port::ResidentPortCommandPolicy::default(),
+                    )
+                    .map_err(|error| match error {
+                        dreamvm_port::ResidentPortCommandError::Badarg
+                        | dreamvm_port::ResidentPortCommandError::Notsup => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                        dreamvm_port::ResidentPortCommandError::SystemLimit => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                    })? {
+                    dreamvm_port::SelectedPortCommandPreparation::Prepared(prepared) => prepared,
+                    dreamvm_port::SelectedPortCommandPreparation::Busy => {
+                        unreachable!("a port send never requests nosuspend")
+                    }
+                };
+                let future = prepared.take_return_trap(
+                    return_source
+                        .take()
+                        .expect("one selected send retains its exact trap return"),
+                );
+                let request = pending_request.take();
+                let armed = match task.interp.arm_direct_port_call(request) {
+                    Ok(armed) => armed,
+                    Err((failure, request)) => {
+                        if let Err(payload) = request.retire() {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(failure);
+                    }
+                };
+                let caller = self.process().pid.clone();
+                if !self.install_pending_trap(&caller, future) {
+                    let retired = task.interp.abort_direct_port_call(armed);
+                    if let Err(payload) = retired {
+                        crate::host_attachment::retire_panic_contained(payload);
+                    }
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                }
+                task.interp.finish_direct_port_trap(armed);
+                prepared.commit();
+                return Ok(RunningSelectedPortSettlement::TrapInstalled);
+            }
+            ResidentPortCallRecipe::SendMessage {
+                target,
+                sender: _,
+                operation: operation @ dreamvm_port::ResidentPortBang::Close { ref connected },
+                message_argument,
+                options_argument,
+                return_role,
+            } => {
+                let port = match target {
+                    dreamvm_interp::ResidentPortTarget::Port(port) => port,
+                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                        let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        };
+                        port
+                    }
+                };
+                let owner = port_table
+                    .owner_snapshot(&port)
+                    .map_err(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                        dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalRef => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                    })?
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let (_data, mut return_source) = self.decode_running_selected_port_send(
+                    task,
+                    heap_scope,
+                    pending_request.as_ref(),
+                    &operation,
+                    message_argument,
+                    options_argument,
+                    return_role,
+                )?;
+                let terminal_word = match return_role {
+                    dreamvm_port::ResidentPortReturnRole::Argument(index) => {
+                        task.interp.prepare_direct_port_argument_return(
+                            pending_request.as_ref(),
+                            usize::from(index),
+                        )?
+                    }
+                    dreamvm_port::ResidentPortReturnRole::Atom => {
+                        let ok = self
+                            .context
+                            .state
+                            .arc_atom_table()
+                            .intern("ok")
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        task.interp
+                            .prepare_direct_port_atom_return(heap_scope, &ok)?
+                    }
+                    dreamvm_port::ResidentPortReturnRole::True
+                    | dreamvm_port::ResidentPortReturnRole::False => {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    }
+                };
+                if &owner != connected {
+                    let request = pending_request.take();
+                    return self.settle_running_selected_port_badsig_effect(
+                        task,
+                        request,
+                        port,
+                        owner,
+                        terminal_word,
+                        return_source,
+                    );
+                }
+                let mut containment =
+                    self.prepare_running_process_bif_postpublication_containment()?;
+                let prepared = port_table
+                    .prepare_port_bang_close(&port, connected)
+                    .map_err(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                        dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalRef => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                    })?
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let normal =
+                    dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
+                let request = pending_request.take();
+                let armed = match task.interp.arm_direct_port_call(request) {
+                    Ok(armed) => armed,
+                    Err((failure, request)) => {
+                        if let Err(payload) = request.retire() {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(failure);
+                    }
+                };
+                task.interp
+                    .finish_direct_port_return_word(armed, terminal_word);
+                let closed = prepared.commit(handle, &normal);
+                let _ = self.services.unregister_port(&port);
+                let (_port, _owner, port_data) = closed.into_parts();
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data))),
+                    &mut containment.terminal.holder_drop_panic,
+                );
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(normal))),
+                    &mut containment.terminal.holder_drop_panic,
+                );
+                if let Some(source) = return_source.take() {
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+                        &mut containment.terminal.holder_drop_panic,
+                    );
+                }
+                if containment.terminal.holder_drop_panic.is_some() {
+                    return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
+                        containment,
+                    ));
+                }
+                return Ok(RunningSelectedPortSettlement::Continue);
+            }
+            ResidentPortCallRecipe::SendMessage {
+                target,
+                sender: _,
+                operation:
+                    operation @ dreamvm_port::ResidentPortBang::Connect {
+                        ref connected,
+                        ref new_owner,
+                    },
+                message_argument,
+                options_argument,
+                return_role,
+            } => {
+                let port = match target {
+                    dreamvm_interp::ResidentPortTarget::Port(port) => port,
+                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                        let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        };
+                        port
+                    }
+                };
+                let owner = port_table
+                    .owner_snapshot(&port)
+                    .map_err(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                        dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalRef => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                    })?
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let (_data, mut return_source) = self.decode_running_selected_port_send(
+                    task,
+                    heap_scope,
+                    pending_request.as_ref(),
+                    &operation,
+                    message_argument,
+                    options_argument,
+                    return_role,
+                )?;
+                let terminal_word = match return_role {
+                    dreamvm_port::ResidentPortReturnRole::Argument(index) => {
+                        task.interp.prepare_direct_port_argument_return(
+                            pending_request.as_ref(),
+                            usize::from(index),
+                        )?
+                    }
+                    dreamvm_port::ResidentPortReturnRole::Atom => {
+                        let ok = self
+                            .context
+                            .state
+                            .arc_atom_table()
+                            .intern("ok")
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        task.interp
+                            .prepare_direct_port_atom_return(heap_scope, &ok)?
+                    }
+                    dreamvm_port::ResidentPortReturnRole::True
+                    | dreamvm_port::ResidentPortReturnRole::False => {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    }
+                };
+                if &owner != connected {
+                    let request = pending_request.take();
+                    return self.settle_running_selected_port_badsig_effect(
+                        task,
+                        request,
+                        port,
+                        owner,
+                        terminal_word,
+                        return_source,
+                    );
+                }
+                let mut containment =
+                    self.prepare_running_process_bif_postpublication_containment()?;
+                let prepared = port_table
+                    .prepare_port_bang_connect(&port, connected, new_owner.clone())
+                    .map_err(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                        dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalRef => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                    })?
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let request = pending_request.take();
+                let armed = match task.interp.arm_direct_port_call(request) {
+                    Ok(armed) => armed,
+                    Err((failure, request)) => {
+                        if let Err(payload) = request.retire() {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(failure);
+                    }
+                };
+                task.interp
+                    .finish_direct_port_return_word(armed, terminal_word);
+                prepared.commit();
+                if let Some(source) = return_source.take() {
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+                        &mut containment.terminal.holder_drop_panic,
+                    );
+                }
+                if containment.terminal.holder_drop_panic.is_some() {
+                    return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
+                        containment,
+                    ));
+                }
+                return Ok(RunningSelectedPortSettlement::Continue);
+            }
+            ResidentPortCallRecipe::SendMessage {
+                target,
+                sender: _,
+                operation: operation @ dreamvm_port::ResidentPortBang::BadSignal,
+                message_argument,
+                options_argument,
+                return_role,
+            } => {
+                let port = match target {
+                    dreamvm_interp::ResidentPortTarget::Port(port) => port,
+                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                        let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        };
+                        port
+                    }
+                };
+                let owner = port_table
+                    .owner_snapshot(&port)
+                    .map_err(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                        dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalRef => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                    })?
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let (_data, return_source) = self.decode_running_selected_port_send(
+                    task,
+                    heap_scope,
+                    pending_request.as_ref(),
+                    &operation,
+                    message_argument,
+                    options_argument,
+                    return_role,
+                )?;
+                let terminal_word = match return_role {
+                    dreamvm_port::ResidentPortReturnRole::Argument(index) => {
+                        task.interp.prepare_direct_port_argument_return(
+                            pending_request.as_ref(),
+                            usize::from(index),
+                        )?
+                    }
+                    dreamvm_port::ResidentPortReturnRole::Atom => {
+                        let ok = self
+                            .context
+                            .state
+                            .arc_atom_table()
+                            .intern("ok")
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        task.interp
+                            .prepare_direct_port_atom_return(heap_scope, &ok)?
+                    }
+                    dreamvm_port::ResidentPortReturnRole::True
+                    | dreamvm_port::ResidentPortReturnRole::False => {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    }
+                };
+                let request = pending_request.take();
+                return self.settle_running_selected_port_badsig_effect(
+                    task,
+                    request,
+                    port,
+                    owner,
+                    terminal_word,
+                    return_source,
+                );
+            }
+            ResidentPortCallRecipe::ControlOwned {
+                target,
+                operation,
+                data_argument,
+            } => {
+                let port = match target {
+                    dreamvm_interp::ResidentPortTarget::Port(port) => port,
+                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                        let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        };
+                        port
+                    }
+                };
+                let built = self.build_running_selected_port_control(
+                    task,
+                    heap_scope,
+                    pending_request.as_ref(),
+                    port_table,
+                    port,
+                    operation,
+                    data_argument,
+                )?;
+                let request = pending_request.take();
+                let armed = match task.interp.arm_direct_port_call(request) {
+                    Ok(armed) => armed,
+                    Err((failure, request)) => {
+                        if let Err(payload) = request.retire() {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(failure);
+                    }
+                };
+                task.interp.finish_direct_port_return_build(armed, built);
+                return Ok(RunningSelectedPortSettlement::Continue);
+            }
+            ResidentPortCallRecipe::Info { target, item } => {
+                let (port, registered_name) = match target {
+                    dreamvm_interp::ResidentPortTarget::Port(port) => {
+                        let registered_name = self.services.name_of_port(&port);
+                        (port, registered_name)
+                    }
+                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                        let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        };
+                        (port, Some(name))
+                    }
+                };
+                dreamvm_port::invoke_resident_port_call(
+                    ResidentPortCall::Info {
+                        port,
+                        item,
+                        registered_name,
+                    },
+                    port_table,
+                    handle,
+                )
+                .map_err(|error| match error {
+                    ResidentPortCallError::Badarg | ResidentPortCallError::Notsup => {
+                        ResidentStatelessBifFailure::Dispatch
+                    }
+                    ResidentPortCallError::SystemLimit => {
+                        ResidentStatelessBifFailure::TerminalInstall
+                    }
+                })?
+            }
+            ResidentPortCallRecipe::GetData { target } => {
+                let port = match target {
+                    dreamvm_interp::ResidentPortTarget::Port(port) => port,
+                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                        let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        };
+                        port
+                    }
+                };
+                dreamvm_port::invoke_resident_port_call(
+                    ResidentPortCall::GetData { port },
+                    port_table,
+                    handle,
+                )
+                .map_err(|error| match error {
+                    ResidentPortCallError::Badarg | ResidentPortCallError::Notsup => {
+                        ResidentStatelessBifFailure::Dispatch
+                    }
+                    ResidentPortCallError::SystemLimit => {
+                        ResidentStatelessBifFailure::TerminalInstall
+                    }
+                })?
+            }
+            ResidentPortCallRecipe::Close { target } => {
+                let port = match target {
+                    dreamvm_interp::ResidentPortTarget::Port(port) => port,
+                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                        let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        };
+                        port
+                    }
+                };
+                let request = pending_request.take();
+                return self.settle_running_selected_port_exit_effect(
+                    task,
+                    heap_scope,
+                    port_table,
+                    handle,
+                    request,
+                    port,
+                    dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+                    false,
+                );
+            }
+            ResidentPortCallRecipe::Connect { target, new_owner } => {
+                let port = match target {
+                    dreamvm_interp::ResidentPortTarget::Port(port) => port,
+                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                        let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        };
+                        port
+                    }
+                };
+                let atom = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern("true")
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let word = task
+                    .interp
+                    .prepare_direct_port_atom_return(heap_scope, &atom)?;
+                let prepared = port_table
+                    .prepare_port_connect(&port, new_owner)
+                    .map_err(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                        dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalRef => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                    })?
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let request = pending_request.take();
+                let armed = match task.interp.arm_direct_port_call(request) {
+                    Ok(armed) => armed,
+                    Err((failure, request)) => {
+                        if let Err(payload) = request.retire() {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(failure);
+                    }
+                };
+                task.interp.finish_direct_port_return_word(armed, word);
+                prepared.commit();
+                return Ok(RunningSelectedPortSettlement::Continue);
+            }
+            ResidentPortCallRecipe::SetData {
+                target,
+                source_argument,
+            } => {
+                let port = match target {
+                    dreamvm_interp::ResidentPortTarget::Port(port) => port,
+                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                        let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        };
+                        port
+                    }
+                };
+                let source_word = task.interp.prepare_direct_port_argument_return(
+                    pending_request.as_ref(),
+                    source_argument,
+                )?;
+                let source = self
+                    .detach_running_owned_term(task, heap_scope, source_word)
+                    .map_err(|failure| match failure {
+                        RunningOwnedTermDetachFailure::RootInventory => {
+                            ResidentStatelessBifFailure::RootInventory
+                        }
+                        RunningOwnedTermDetachFailure::Detach(_) => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                    })?;
+                let atom = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern("true")
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let word = task
+                    .interp
+                    .prepare_direct_port_atom_return(heap_scope, &atom)?;
+                let mut containment =
+                    self.prepare_running_process_bif_postpublication_containment()?;
+                let prepared = match port_table.prepare_port_data_owned(&port, source) {
+                    Ok(dreamvm_port::SelectedPortDataPreparation::Prepared(prepared)) => prepared,
+                    Ok(dreamvm_port::SelectedPortDataPreparation::Missing(source)) => {
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                        {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    }
+                    Err((error, source)) => {
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                        {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(match error {
+                            dreamvm_port::PortIdentityError::Storage => {
+                                ResidentStatelessBifFailure::TerminalInstall
+                            }
+                            dreamvm_port::PortIdentityError::NonLocalPid
+                            | dreamvm_port::PortIdentityError::NonLocalPort
+                            | dreamvm_port::PortIdentityError::NonLocalRef => {
+                                ResidentStatelessBifFailure::Dispatch
+                            }
+                        });
+                    }
+                };
+                let request = pending_request.take();
+                let armed = match task.interp.arm_direct_port_call(request) {
+                    Ok(armed) => armed,
+                    Err((failure, request)) => {
+                        let source = prepared.into_source();
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                        {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        if let Err(payload) = request.retire() {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(failure);
+                    }
+                };
+                task.interp.finish_direct_port_return_word(armed, word);
+                let retirement = prepared.commit().retire();
+                retain_first_panic(retirement, &mut containment.terminal.holder_drop_panic);
+                if containment.terminal.holder_drop_panic.is_some() {
+                    return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
+                        containment,
+                    ));
+                }
+                return Ok(RunningSelectedPortSettlement::Continue);
+            }
+            ResidentPortCallRecipe::Exit {
+                port,
+                reason_argument,
+            } => {
+                let reason_word = task.interp.prepare_direct_port_argument_return(
+                    pending_request.as_ref(),
+                    reason_argument,
+                )?;
+                let reason = self
+                    .detach_running_owned_term(task, heap_scope, reason_word)
+                    .map_err(|failure| match failure {
+                        RunningOwnedTermDetachFailure::RootInventory => {
+                            ResidentStatelessBifFailure::RootInventory
+                        }
+                        RunningOwnedTermDetachFailure::Detach(_) => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                    })?;
+                let atom = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern("true")
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let word = task
+                    .interp
+                    .prepare_direct_port_atom_return(heap_scope, &atom)?;
+                let mut containment =
+                    self.prepare_running_process_bif_postpublication_containment()?;
+                let prepared =
+                    match dreamvm_port::prepare_port_exit_owned(port.clone(), reason, port_table) {
+                        Ok(prepared) => prepared,
+                        Err(rejection) => {
+                            let (error, source) = rejection.into_parts();
+                            if let Err(payload) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    drop(source)
+                                }))
+                            {
+                                crate::host_attachment::retire_panic_contained(payload);
+                            }
+                            return Err(match error {
+                                dreamvm_port::PortIdentityError::Storage => {
+                                    ResidentStatelessBifFailure::TerminalInstall
+                                }
+                                dreamvm_port::PortIdentityError::NonLocalPid
+                                | dreamvm_port::PortIdentityError::NonLocalPort
+                                | dreamvm_port::PortIdentityError::NonLocalRef => {
+                                    ResidentStatelessBifFailure::Dispatch
+                                }
+                            });
+                        }
+                    };
+                let (prepared, delivery) = match prepared {
+                    dreamvm_port::SelectedPortExitPreparation::Missing(source) => {
+                        let request = pending_request.take();
+                        let armed =
+                            match task.interp.arm_direct_port_call(request) {
+                                Ok(armed) => armed,
+                                Err((failure, request)) => {
+                                    if let Err(payload) = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| drop(source)),
+                                    ) {
+                                        crate::host_attachment::retire_panic_contained(payload);
+                                    }
+                                    if let Err(payload) = request.retire() {
+                                        crate::host_attachment::retire_panic_contained(payload);
+                                    }
+                                    return Err(failure);
+                                }
+                            };
+                        task.interp.finish_direct_port_return_word(armed, word);
+                        retain_first_panic(
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+                            &mut containment.terminal.holder_drop_panic,
+                        );
+                        if containment.terminal.holder_drop_panic.is_some() {
+                            return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
+                                containment,
+                            ));
+                        }
+                        return Ok(RunningSelectedPortSettlement::Continue);
+                    }
+                    dreamvm_port::SelectedPortExitPreparation::Live(prepared) => {
+                        let caller = self.process().pid.clone();
+                        let delivery = match prepared.prepare_link_exit() {
+                            None => Ok(None),
+                            Some(dreamvm_port::PreparedPortLinkExit::Normal { owner, from }) => {
+                                match self.context.state.prepare_resident_port_exit(
+                                    owner,
+                                    &caller,
+                                    from,
+                                    dreamvm_process::PreparedResidentPortExitReason::Normal,
+                                ) {
+                                    dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
+                                        Ok(Some(delivery))
+                                    }
+                                    dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
+                                    dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
+                                }
+                            }
+                            Some(dreamvm_port::PreparedPortLinkExit::Abnormal {
+                                owner,
+                                from,
+                                reason,
+                            }) => match self.context.state.prepare_resident_port_exit(
+                                owner,
+                                &caller,
+                                from,
+                                dreamvm_process::PreparedResidentPortExitReason::Abnormal(reason),
+                            ) {
+                                dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
+                                    Ok(Some(delivery))
+                                }
+                                dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
+                                dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
+                            },
+                        };
+                        let delivery =
+                            match delivery {
+                                Ok(delivery) => delivery,
+                                Err(()) => {
+                                    if let Err(payload) = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| drop(prepared)),
+                                    ) {
+                                        crate::host_attachment::retire_panic_contained(payload);
+                                    }
+                                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                                }
+                            };
+                        (prepared, delivery)
+                    }
+                };
+                let request = pending_request.take();
+                let armed = match task.interp.arm_direct_port_call(request) {
+                    Ok(armed) => armed,
+                    Err((failure, request)) => {
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(prepared)
+                            }))
+                        {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        if let Err(payload) = request.retire() {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(failure);
+                    }
+                };
+                task.interp.finish_direct_port_return_word(armed, word);
+                let committed = prepared.commit(handle);
+                let _ = self.services.unregister_port(&port);
+                if let Some(delivery) = delivery {
+                    let publication = dreamvm_process::commit_prepared_resident_port_exit(
+                        &mut self.context,
+                        delivery,
+                    );
+                    match publication {
+                        Ok(commit) if commit.must_drain_self() => {
+                            self.context.residents.request_self_signal_drain();
+                        }
+                        Ok(_) => {}
+                        Err(payload) => retain_first_panic(
+                            Err(payload),
+                            &mut containment.terminal.holder_drop_panic,
+                        ),
+                    }
+                }
+                let (closed, reason, replaced_reason) = committed.into_parts();
+                let (_closed_port, _owner, port_data) = closed.into_parts();
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data))),
+                    &mut containment.terminal.holder_drop_panic,
+                );
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))),
+                    &mut containment.terminal.holder_drop_panic,
+                );
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(replaced_reason)
+                    })),
+                    &mut containment.terminal.holder_drop_panic,
+                );
+                if containment.terminal.holder_drop_panic.is_some() {
+                    return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
+                        containment,
+                    ));
+                }
+                return Ok(RunningSelectedPortSettlement::Continue);
+            }
+            ResidentPortCallRecipe::Monitor { target } => {
+                let caller = self.process().pid.clone();
+                let monitor_ref = self.services.mint_ref();
+                let terminal_plan = PreparedTermBuildPlan::build(0, {
+                    let monitor_ref = monitor_ref.clone();
+                    move |builder, roots| {
+                        if !roots.is_empty() {
+                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                        }
+                        let reference = builder.reference(monitor_ref)?;
+                        builder.select_result(reference)
+                    }
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let built = self.build_running_resident_stateless_term(
+                    task,
+                    heap_scope,
+                    terminal_plan,
+                    Vec::new(),
+                )?;
+                let (port, registered_name, object) = match target {
+                    dreamvm_interp::ResidentPortTarget::Port(port) => (
+                        Some(port.clone()),
+                        None,
+                        dreamvm_port::PortDownObject::Handle(port),
+                    ),
+                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                        let port = match self.services.whereis_name(&name) {
+                            Some(RegName::Port(port)) => Some(port),
+                            _ => None,
+                        };
+                        (
+                            port,
+                            Some(name.clone()),
+                            dreamvm_port::PortDownObject::Name(name),
+                        )
+                    }
+                };
+                let target = match port {
+                    Some(port) => port_table
+                        .prepare_port_monitor(&port, &caller, &monitor_ref)
+                        .map_err(|error| match error {
+                            dreamvm_port::PortIdentityError::Storage => {
+                                ResidentStatelessBifFailure::TerminalInstall
+                            }
+                            dreamvm_port::PortIdentityError::NonLocalPid
+                            | dreamvm_port::PortIdentityError::NonLocalPort
+                            | dreamvm_port::PortIdentityError::NonLocalRef => {
+                                ResidentStatelessBifFailure::Dispatch
+                            }
+                        })?
+                        .map(|prepared| (port, prepared)),
+                    None => None,
+                };
+                if let Some((port, target)) = target {
+                    let origin = self
+                        .process_mut()
+                        .prepare_port_monitor_origin(monitor_ref.clone())
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                    let request = pending_request.take();
+                    let armed = match task.interp.arm_direct_port_call(request) {
+                        Ok(armed) => armed,
+                        Err((failure, request)) => {
+                            if let Err(payload) = request.retire() {
+                                crate::host_attachment::retire_panic_contained(payload);
+                            }
+                            return Err(failure);
+                        }
+                    };
+                    task.interp.finish_direct_port_return_build(armed, built);
+                    target.commit(dreamvm_port::PortMonitor {
+                        mref: monitor_ref,
+                        observer: caller,
+                        name: registered_name.clone(),
+                    });
+                    origin.commit(dreamvm_process::PortMonitorOut {
+                        port,
+                        name: registered_name,
+                    });
+                } else {
+                    let pending = port_table
+                        .prepare_port_monitor_noproc(caller, monitor_ref, object)
+                        .map_err(|error| match error {
+                            dreamvm_port::PortIdentityError::Storage => {
+                                ResidentStatelessBifFailure::TerminalInstall
+                            }
+                            dreamvm_port::PortIdentityError::NonLocalPid
+                            | dreamvm_port::PortIdentityError::NonLocalPort
+                            | dreamvm_port::PortIdentityError::NonLocalRef => {
+                                ResidentStatelessBifFailure::Dispatch
+                            }
+                        })?;
+                    let request = pending_request.take();
+                    let armed = match task.interp.arm_direct_port_call(request) {
+                        Ok(armed) => armed,
+                        Err((failure, request)) => {
+                            if let Err(payload) = request.retire() {
+                                crate::host_attachment::retire_panic_contained(payload);
+                            }
+                            return Err(failure);
+                        }
+                    };
+                    task.interp.finish_direct_port_return_build(armed, built);
+                    pending.commit();
+                }
+                return Ok(RunningSelectedPortSettlement::Continue);
+            }
+            ResidentPortCallRecipe::Demonitor { reference, options } => {
+                let origin = self
+                    .process()
+                    .selected_port_monitor_origin(&reference)
+                    .cloned();
+                let prepared = port_table
+                    .prepare_port_demonitor(
+                        origin.as_ref().map(|origin| &origin.port),
+                        &reference,
+                        options.flush,
+                    )
+                    .map_err(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                        dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalRef => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                    })?;
+                let result = !options.info || prepared.was_active();
+                let atom = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern(if result { "true" } else { "false" })
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let word = task
+                    .interp
+                    .prepare_direct_port_atom_return(heap_scope, &atom)?;
+                let mut containment =
+                    self.prepare_running_process_bif_postpublication_containment()?;
+                let request = pending_request.take();
+                let armed = match task.interp.arm_direct_port_call(request) {
+                    Ok(armed) => armed,
+                    Err((failure, request)) => {
+                        if let Err(payload) = request.retire() {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(failure);
+                    }
+                };
+
+                // The boolean terminal is private until every fallible build
+                // and continuation admission has completed. The following
+                // target, origin, and tagged-mailbox removals are allocation
+                // free and therefore cannot strand a published partial effect.
+                task.interp.finish_direct_port_return_word(armed, word);
+                let pending_down = prepared.commit();
+                let _origin = self
+                    .process_mut()
+                    .take_selected_port_monitor_origin(&reference);
+                if options.flush {
+                    let _delivered = self
+                        .context
+                        .residents
+                        .remove_exact_current_delivered_monitor_down(&reference);
+                }
+                if let Some(pending_down) = pending_down {
+                    retain_first_panic(
+                        pending_down.retire(),
+                        &mut containment.terminal.holder_drop_panic,
+                    );
+                }
+                if containment.terminal.holder_drop_panic.is_some() {
+                    return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
+                        containment,
+                    ));
+                }
+                return Ok(RunningSelectedPortSettlement::Continue);
+            }
+            ResidentPortCallRecipe::Unlink { port } => {
+                // Admission is complete before the owner link can change. The
+                // fixed result word and lexical continuation are therefore
+                // both private and infallibly consumable once the lower table
+                // operation commits.
+                let atom = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern("true")
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let word = task
+                    .interp
+                    .prepare_direct_port_atom_return(heap_scope, &atom)?;
+                let caller = self.process().pid.clone();
+                let prepared = port_table
+                    .prepare_port_unlink(&port, &caller)
+                    .map_err(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                        dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalRef => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                    })?;
+                let request = pending_request.take();
+                let armed = match task.interp.arm_direct_port_call(request) {
+                    Ok(armed) => armed,
+                    Err((failure, request)) => {
+                        if let Err(payload) = request.retire() {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(failure);
+                    }
+                };
+                task.interp.finish_direct_port_return_word(armed, word);
+                prepared.commit();
+                return Ok(RunningSelectedPortSettlement::Continue);
+            }
+            recipe => {
+                if let Err(payload) = recipe.retire() {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+        };
+
+        enum PreparedPortTerminal {
+            Word(dreamvm_term::ExecutionWord),
+            Build(dreamvm_gc::ProcessBuiltTerm),
+        }
+
+        let prepared_terminal = match settlement {
+            ResidentPortSettlementPlan::Bool(value) => {
+                let atom = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern(if value { "true" } else { "false" })
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                PreparedPortTerminal::Word(
+                    task.interp
+                        .prepare_direct_port_atom_return(heap_scope, &atom)?,
+                )
+            }
+            ResidentPortSettlementPlan::Atom(atom) => {
+                let atom = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern(atom.as_str())
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                PreparedPortTerminal::Word(
+                    task.interp
+                        .prepare_direct_port_atom_return(heap_scope, &atom)?,
+                )
+            }
+            ResidentPortSettlementPlan::Port(port) => {
+                let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                    if !roots.is_empty() {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let value = builder.port(port)?;
+                    builder.select_result(value)
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
+                    task,
+                    heap_scope,
+                    plan,
+                    Vec::new(),
+                )?)
+            }
+            ResidentPortSettlementPlan::Ref(reference) => {
+                let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                    if !roots.is_empty() {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let value = builder.reference(reference)?;
+                    builder.select_result(value)
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
+                    task,
+                    heap_scope,
+                    plan,
+                    Vec::new(),
+                )?)
+            }
+            ResidentPortSettlementPlan::Argument(index) => {
+                PreparedPortTerminal::Word(task.interp.prepare_direct_port_argument_return(
+                    pending_request.as_ref(),
+                    usize::from(index),
+                )?)
+            }
+            ResidentPortSettlementPlan::Build(ResidentPortBuildPlan::Ports(ports)) => {
+                let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                    if !roots.is_empty() {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let mut list = builder.nil()?;
+                    for port in ports.into_iter().rev() {
+                        let port = builder.port(port)?;
+                        list = builder.cons(port, list)?;
+                    }
+                    builder.select_result(list)
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
+                    task,
+                    heap_scope,
+                    plan,
+                    Vec::new(),
+                )?)
+            }
+            ResidentPortSettlementPlan::Build(ResidentPortBuildPlan::Info {
+                snapshot,
+                item,
+                registered_name,
+                monitored_by,
+            }) => {
+                let plan =
+                    selected_port_info_term_plan(snapshot, item, registered_name, monitored_by)?;
+                PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
+                    task,
+                    heap_scope,
+                    plan,
+                    Vec::new(),
+                )?)
+            }
+            ResidentPortSettlementPlan::Build(ResidentPortBuildPlan::Data(
+                dreamvm_port::SelectedPortDataSnapshot::Undefined,
+            )) => {
+                let atom = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern("undefined")
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                PreparedPortTerminal::Word(
+                    task.interp
+                        .prepare_direct_port_atom_return(heap_scope, &atom)?,
+                )
+            }
+            ResidentPortSettlementPlan::Build(ResidentPortBuildPlan::Data(
+                dreamvm_port::SelectedPortDataSnapshot::Value(source),
+            )) => PreparedPortTerminal::Build(
+                self.build_running_selected_port_owned_data(task, heap_scope, source)?,
+            ),
+            ResidentPortSettlementPlan::Write {
+                outcome,
+                suspended: _,
+                return_role,
+            } => {
+                let role = || match return_role {
+                    dreamvm_port::ResidentPortReturnRole::True => {
+                        let atom = self
+                            .context
+                            .state
+                            .arc_atom_table()
+                            .intern("true")
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        Ok(PreparedPortTerminal::Word(
+                            task.interp
+                                .prepare_direct_port_atom_return(heap_scope, &atom)?,
+                        ))
+                    }
+                    dreamvm_port::ResidentPortReturnRole::False => {
+                        let atom = self
+                            .context
+                            .state
+                            .arc_atom_table()
+                            .intern("false")
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        Ok(PreparedPortTerminal::Word(
+                            task.interp
+                                .prepare_direct_port_atom_return(heap_scope, &atom)?,
+                        ))
+                    }
+                    dreamvm_port::ResidentPortReturnRole::Argument(index) => {
+                        Ok(PreparedPortTerminal::Word(
+                            task.interp.prepare_direct_port_argument_return(
+                                pending_request.as_ref(),
+                                usize::from(index),
+                            )?,
+                        ))
+                    }
+                    dreamvm_port::ResidentPortReturnRole::Atom => {
+                        Err(ResidentStatelessBifFailure::Dispatch)
+                    }
+                };
+                match outcome {
+                    dreamvm_port::SelectedPortWriteOutcome::Command(admission) => match admission {
+                        dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(
+                            dreamvm_port::PortWriteCompletion::Success,
+                        ) => role()?,
+                        dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(
+                            dreamvm_port::PortWriteCompletion::Error,
+                        ) => {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        }
+                        dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(future) => {
+                            let request = pending_request.take();
+                            let armed = match task.interp.arm_direct_port_call(request) {
+                                Ok(armed) => armed,
+                                Err((failure, request)) => {
+                                    if let Err(payload) = request.retire() {
+                                        crate::host_attachment::retire_panic_contained(payload);
+                                    }
+                                    return Err(failure);
+                                }
+                            };
+                            return Ok(RunningSelectedPortSettlement::Trap {
+                                request: armed,
+                                future,
+                            });
+                        }
+                    },
+                    outcome @ dreamvm_port::SelectedPortWriteOutcome::Return(_) => {
+                        let retired =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(outcome)
+                            }));
+                        if let Err(payload) = retired {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    }
+                }
+            }
+            settlement => {
+                if let Err(payload) = settlement.retire() {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+        };
+
+        let request = pending_request.take();
+        let armed = match task.interp.arm_direct_port_call(request) {
+            Ok(armed) => armed,
+            Err((failure, request)) => {
+                if let Err(payload) = request.retire() {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                return Err(failure);
+            }
+        };
+        match prepared_terminal {
+            PreparedPortTerminal::Word(word) => {
+                task.interp.finish_direct_port_return_word(armed, word);
+            }
+            PreparedPortTerminal::Build(built) => {
+                task.interp.finish_direct_port_return_build(armed, built);
+            }
+        }
+        Ok(RunningSelectedPortSettlement::Continue)
+    }
+
+    /// Settle one selected explicit port exit after its reason is detached.
+    ///
+    /// Every destination route, close cohort, terminal word, and owner-exit
+    /// containment seat is private before the lexical terminal publishes.
+    /// The borrowed close then commits allocation-free, followed by the
+    /// already-prepared link signal and contained source retirement.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_port_exit_effect(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &mut dreamvm_port::PortTable,
+        handle: &tokio::runtime::Handle,
+        request: dreamvm_interp::ResidentPortSettlementRequest,
+        port: dreamvm_term::Port,
+        reason: dreamvm_term::OwnedTerm,
+        missing_is_success: bool,
+    ) -> Result<RunningSelectedPortSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+
+        let mut pending_request = PendingSelectedPortRequest::new(request);
+        let atom = self
+            .context
+            .state
+            .arc_atom_table()
+            .intern("true")
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let word = task
+            .interp
+            .prepare_direct_port_atom_return(heap_scope, &atom)?;
+        let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
+        let prepared = match dreamvm_port::prepare_port_exit_owned(port.clone(), reason, port_table)
+        {
+            Ok(prepared) => prepared,
+            Err(rejection) => {
+                let (error, source) = rejection.into_parts();
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                return Err(match error {
+                    dreamvm_port::PortIdentityError::Storage => {
+                        ResidentStatelessBifFailure::TerminalInstall
+                    }
+                    dreamvm_port::PortIdentityError::NonLocalPid
+                    | dreamvm_port::PortIdentityError::NonLocalPort
+                    | dreamvm_port::PortIdentityError::NonLocalRef => {
+                        ResidentStatelessBifFailure::Dispatch
+                    }
+                });
+            }
+        };
+        let (prepared, delivery) = match prepared {
+            dreamvm_port::SelectedPortExitPreparation::Missing(source) => {
+                if !missing_is_success {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                    {
+                        crate::host_attachment::retire_panic_contained(payload);
+                    }
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                }
+                let request = pending_request.take();
+                let armed = match task.interp.arm_direct_port_call(request) {
+                    Ok(armed) => armed,
+                    Err((failure, request)) => {
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                        {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        if let Err(payload) = request.retire() {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(failure);
+                    }
+                };
+                task.interp.finish_direct_port_return_word(armed, word);
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+                    &mut containment.terminal.holder_drop_panic,
+                );
+                if containment.terminal.holder_drop_panic.is_some() {
+                    return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
+                        containment,
+                    ));
+                }
+                return Ok(RunningSelectedPortSettlement::Continue);
+            }
+            dreamvm_port::SelectedPortExitPreparation::Live(prepared) => {
+                let caller = self.process().pid.clone();
+                let delivery = match prepared.prepare_link_exit() {
+                    None => Ok(None),
+                    Some(dreamvm_port::PreparedPortLinkExit::Normal { owner, from }) => {
+                        match self.context.state.prepare_resident_port_exit(
+                            owner,
+                            &caller,
+                            from,
+                            dreamvm_process::PreparedResidentPortExitReason::Normal,
+                        ) {
+                            dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
+                                Ok(Some(delivery))
+                            }
+                            dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
+                            dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
+                        }
+                    }
+                    Some(dreamvm_port::PreparedPortLinkExit::Abnormal {
+                        owner,
+                        from,
+                        reason,
+                    }) => match self.context.state.prepare_resident_port_exit(
+                        owner,
+                        &caller,
+                        from,
+                        dreamvm_process::PreparedResidentPortExitReason::Abnormal(reason),
+                    ) {
+                        dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
+                            Ok(Some(delivery))
+                        }
+                        dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
+                        dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
+                    },
+                };
+                let delivery = match delivery {
+                    Ok(delivery) => delivery,
+                    Err(()) => {
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(prepared)
+                            }))
+                        {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    }
+                };
+                (prepared, delivery)
+            }
+        };
+        let request = pending_request.take();
+        let armed = match task.interp.arm_direct_port_call(request) {
+            Ok(armed) => armed,
+            Err((failure, request)) => {
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared)))
+                {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                if let Err(payload) = request.retire() {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                return Err(failure);
+            }
+        };
+        task.interp.finish_direct_port_return_word(armed, word);
+        let committed = prepared.commit(handle);
+        let _ = self.services.unregister_port(&port);
+        if let Some(delivery) = delivery {
+            let publication =
+                dreamvm_process::commit_prepared_resident_port_exit(&mut self.context, delivery);
+            match publication {
+                Ok(commit) if commit.must_drain_self() => {
+                    self.context.residents.request_self_signal_drain();
+                }
+                Ok(_) => {}
+                Err(payload) => {
+                    retain_first_panic(Err(payload), &mut containment.terminal.holder_drop_panic)
+                }
+            }
+        }
+        let (closed, reason, replaced_reason) = committed.into_parts();
+        let (_closed_port, _owner, port_data) = closed.into_parts();
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data))),
+            &mut containment.terminal.holder_drop_panic,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))),
+            &mut containment.terminal.holder_drop_panic,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(replaced_reason))),
+            &mut containment.terminal.holder_drop_panic,
+        );
+        if containment.terminal.holder_drop_panic.is_some() {
+            return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
+                containment,
+            ));
+        }
+        Ok(RunningSelectedPortSettlement::Continue)
+    }
+
+    /// Publish one selected malformed/non-owner port signal after its lexical
+    /// send terminal is private.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_port_badsig_effect(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        request: dreamvm_interp::ResidentPortSettlementRequest,
+        port: dreamvm_term::Port,
+        owner: DreamPid,
+        terminal_word: dreamvm_interp::ProcessWord,
+        return_source: Option<dreamvm_port::SelectedPortWriteReturn>,
+    ) -> Result<RunningSelectedPortSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+
+        let badsig = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("badsig"));
+        let caller = self.process().pid.clone();
+        let delivery = match self.context.state.prepare_resident_port_exit(
+            &owner,
+            &caller,
+            &port,
+            dreamvm_process::PreparedResidentPortExitReason::Abnormal(&badsig),
+        ) {
+            dreamvm_process::PreparedResidentPortExit::Ready(delivery) => Some(delivery),
+            dreamvm_process::PreparedResidentPortExit::Missing => None,
+            dreamvm_process::PreparedResidentPortExit::Retry => {
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(return_source)))
+                {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(badsig)))
+                {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                return Err(ResidentStatelessBifFailure::TerminalInstall);
+            }
+        };
+        let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
+        let armed = match task.interp.arm_direct_port_call(request) {
+            Ok(armed) => armed,
+            Err((failure, request)) => {
+                if let Err(payload) = request.retire() {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(return_source)))
+                {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(badsig)))
+                {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                return Err(failure);
+            }
+        };
+        task.interp
+            .finish_direct_port_return_word(armed, terminal_word);
+        if let Some(delivery) = delivery {
+            let publication =
+                dreamvm_process::commit_prepared_resident_port_exit(&mut self.context, delivery);
+            match publication {
+                Ok(commit) if commit.must_drain_self() => {
+                    self.context.residents.request_self_signal_drain();
+                }
+                Ok(_) => {}
+                Err(payload) => {
+                    retain_first_panic(Err(payload), &mut containment.terminal.holder_drop_panic)
+                }
+            }
+        }
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(return_source))),
+            &mut containment.terminal.holder_drop_panic,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(badsig))),
+            &mut containment.terminal.holder_drop_panic,
+        );
+        if containment.terminal.holder_drop_panic.is_some() {
+            return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
+                containment,
+            ));
+        }
+        Ok(RunningSelectedPortSettlement::Continue)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -10542,7 +15429,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::ResidentExceptionMaterializationFailure;
 
-        let (request, root_count, plan, metadata) = request.into_term_build_parts();
+        let (request, root_selection, plan, metadata) = request.into_term_build_parts();
         let atom_table = self.context.state.arc_atom_table();
         let transaction = (|| {
             task.interp
@@ -10553,50 +15440,92 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-            let root_map = root_plan
-                .x_register_prefix_term_build_root_map(root_count)
-                .map_err(|_| ResidentExceptionMaterializationFailure::RootInventory)?;
             self.with_running_root_inventory(
                 task,
                 x_extent,
                 y_extent,
                 root_plan,
                 |term_lease, inventory| {
+                    let literals = root_selection
+                        .prepare_activated_literal_batch(term_lease)
+                        .map_err(|_| ResidentExceptionMaterializationFailure::HeapInstall)?;
                     let mut retained_zero_roots = None;
-                    let prepared = heap_scope.prepare_term_build(
-                        term_lease,
-                        plan,
-                        root_map,
-                        |atom| atom_table.intern(atom.as_str()),
-                        |admission| {
-                            let inventory = inventory.admit(admission)?;
-                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                            retained_zero_roots = Some(zero_roots);
-                            Ok(roots)
-                        },
-                    );
-                    let prepared = match prepared {
-                        Ok(prepared) => prepared,
-                        Err(PreparationFailure::Inventory(_)) => {
-                            return Err(ResidentExceptionMaterializationFailure::RootInventory);
-                        }
-                        Err(PreparationFailure::Plan(_)) => {
-                            return Err(ResidentExceptionMaterializationFailure::BuildPlan);
-                        }
-                        Err(
-                            PreparationFailure::TermDomain(_)
-                            | PreparationFailure::Pins(_)
-                            | PreparationFailure::RootScratchAllocationFailure,
-                        ) => {
-                            return Err(ResidentExceptionMaterializationFailure::HeapInstall);
-                        }
+                    let built = if let Some(literals) = literals {
+                        let prepared = heap_scope.prepare_same_vm_module_literal_term_build(
+                            term_lease,
+                            literals,
+                            plan,
+                            |atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(LiteralPreparationFailure::Inventory(_)) => {
+                                return Err(ResidentExceptionMaterializationFailure::RootInventory);
+                            }
+                            Err(LiteralPreparationFailure::Build(_)) => {
+                                return Err(ResidentExceptionMaterializationFailure::BuildPlan);
+                            }
+                            Err(
+                                LiteralPreparationFailure::TermDomain(_)
+                                | LiteralPreparationFailure::RootScratchAllocationFailure,
+                            ) => {
+                                return Err(ResidentExceptionMaterializationFailure::HeapInstall);
+                            }
+                        };
+                        let commit = prepared
+                            .install()
+                            .map_err(|_| ResidentExceptionMaterializationFailure::HeapInstall)?;
+                        let (built, _report, _objects, _words, _retirement_incident) =
+                            commit.into_parts();
+                        built
+                    } else {
+                        let root_map = root_plan
+                            .resident_exception_term_build_root_map(root_selection)
+                            .map_err(|_| ResidentExceptionMaterializationFailure::RootInventory)?;
+                        let prepared = heap_scope.prepare_term_build(
+                            term_lease,
+                            plan,
+                            root_map,
+                            |atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(PreparationFailure::Inventory(_)) => {
+                                return Err(ResidentExceptionMaterializationFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::Plan(_)) => {
+                                return Err(ResidentExceptionMaterializationFailure::BuildPlan);
+                            }
+                            Err(
+                                PreparationFailure::TermDomain(_)
+                                | PreparationFailure::Pins(_)
+                                | PreparationFailure::RootScratchAllocationFailure,
+                            ) => {
+                                return Err(ResidentExceptionMaterializationFailure::HeapInstall);
+                            }
+                        };
+                        let commit = prepared
+                            .build()
+                            .map_err(|_| ResidentExceptionMaterializationFailure::HeapInstall)?;
+                        let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+                        built
                     };
                     let retained_zero_roots = retained_zero_roots
                         .expect("a prepared resident-exception transaction admitted its inventory");
-                    let commit = prepared
-                        .build()
-                        .map_err(|_| ResidentExceptionMaterializationFailure::HeapInstall)?;
-                    let (built, _objects, _words, _retirement_incident) = commit.into_parts();
                     drop(retained_zero_roots);
                     Ok::<_, ResidentExceptionMaterializationFailure>(built)
                 },
@@ -10768,17 +15697,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     } else {
                         None
                     };
+                    let caught_exception_value =
+                        if !request.is_uncaught() && request.has_exception_from_marks() {
+                            Some(
+                                heap_scope
+                                    .detach_owned_term(term_lease, outputs[0])
+                                    .map_err(|_| ResidentExceptionUnwindFailure::TerminalDetach)?,
+                            )
+                        } else {
+                            None
+                        };
                     drop(retained_zero_roots);
-                    Ok::<_, ResidentExceptionUnwindFailure>((outputs, non_value, terminal_terms))
+                    Ok::<_, ResidentExceptionUnwindFailure>((
+                        outputs,
+                        non_value,
+                        terminal_terms,
+                        caught_exception_value,
+                    ))
                 },
             )
             .map_err(|_| ResidentExceptionUnwindFailure::RootInventory)?
         })();
 
         match transaction {
-            Ok((outputs, non_value, terminal_terms)) => task
-                .interp
-                .finish_resident_exception_unwind(request, outputs, non_value, terminal_terms),
+            Ok((outputs, non_value, terminal_terms, caught_exception_value)) => {
+                task.interp.finish_resident_exception_unwind(
+                    request,
+                    outputs,
+                    non_value,
+                    terminal_terms,
+                    caught_exception_value,
+                )
+            }
             Err(failure) => match task.interp.abort_resident_exception_unwind(request) {
                 Ok(()) => Err(failure),
                 Err(abort_failure) => Err(abort_failure),
@@ -11017,6 +15967,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(ResidentTerminalSelection::Continue)
     }
 
+    /// Attach a post-publication incident to the active selected terminal.
+    ///
+    /// The terminal has already selected fail-closed owner exit. Retaining the
+    /// incident here makes it the chronological first containment payload and
+    /// keeps it alive through every close retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn retain_active_terminal_contained_incident(
+        &mut self,
+        incident: crate::host_attachment::HostPanic,
+    ) {
+        let Some(PreparedBeamTerminal::Selected(selected)) = self.terminal.as_mut() else {
+            panic!("a selected publication incident requires an active selected terminal");
+        };
+        selected.retain_contained_publication_incident(incident);
+    }
+
     /// Select one active BEAM owner exit while the exact task and heap remain
     /// withdrawn, then retain the move-only terminal for the outer lease.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -11230,14 +16196,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             prepared.select_active_halt(resident)?;
         }
-        let pid = prepared.pid.clone();
-        self.resource_owners.fire_owner_down(&pid);
-        let retirement = dreamvm_process::remove_process_halted(&mut self.context, &pid)
-            .expect("the selected current BEAM resident remains live until common halt");
-        *self.terminal = Some(PreparedBeamTerminal {
-            prepared,
-            retirement,
-        });
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let pid = prepared.pid.clone();
+            self.resource_owners.fire_owner_down(&pid);
+            let retirement = dreamvm_process::remove_process_halted(&mut self.context, &pid)
+                .expect("the selected current BEAM resident remains live until common halt");
+            *self.terminal = Some(PreparedBeamTerminal::Legacy {
+                prepared,
+                retirement,
+            });
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            *self.terminal = Some(PreparedBeamTerminal::Selected(SelectedResidentTerminal {
+                prepared,
+                reason: ExitReason::Normal,
+                halted: true,
+                retry: None,
+            }));
+        }
         Ok(())
     }
 }
@@ -11689,9 +16667,19 @@ pub(crate) struct DrivenBeam<R> {
 /// A native-only build drives it directly and therefore does not link the
 /// interpreter, loader, code server, ETS, ports, distribution, or BIF
 /// implementation crates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KernelShutdownAuthority {
+    Standalone,
+    EmbeddedActive,
+    EmbeddedConsumed,
+}
+
+/// Sole owner of process lifecycle, resident execution, and host ingress for
+/// one scheduler.
 pub struct ProcessKernel {
     pub(crate) state: ProcessState,
     pub(crate) residents: ResidentStore,
+    shutdown_authority: KernelShutdownAuthority,
     /// Narrow VM identity and registered-name authority borrowed by each slot.
     pub(crate) services: ProcessServices,
     atom_table: Arc<AtomTable>,
@@ -11765,8 +16753,84 @@ fn assert_process_kernel_is_send() {
     assert_send::<ProcessKernel>();
 }
 
+/// Consuming authority for one embedded kernel's final resident drain.
+///
+/// Acquisition marks the kernel consumed before any resident cleanup can
+/// unwind. The lower destructor therefore cannot repeat shutdown or substitute
+/// the standalone fallback after the scheduler has begun its journaled close.
+#[cfg(feature = "beam")]
+pub(crate) struct EmbeddedKernelShutdown<'kernel> {
+    kernel: &'kernel mut ProcessKernel,
+}
+
+#[cfg(feature = "beam")]
+impl EmbeddedKernelShutdown<'_> {
+    pub(crate) fn settle_resident_recovery(&mut self) -> Result<(), ResidentSeatError> {
+        self.kernel.settle_resident_recovery()
+    }
+
+    pub(crate) fn resident_pids(&self) -> Vec<DreamPid> {
+        self.kernel.resident_pids()
+    }
+
+    pub(crate) fn take_on_load_terminal_effect(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Option<crate::task::OnLoadCoordinatorTerminalEffect> {
+        self.kernel
+            .with_beam_task_mut(pid, |task| {
+                task.take_on_load_terminal_effect(
+                    crate::task::OnLoadCoordinatorTerminalOutcome::Terminated,
+                )
+            })
+            .flatten()
+    }
+
+    pub(crate) fn halt_resident(&mut self, pid: &DreamPid) {
+        match self
+            .kernel
+            .select_resident_halt(pid)
+            .expect("an embedded shutdown resident retains terminal authority")
+        {
+            ResidentTerminalStart::Ready(selected) => {
+                self.kernel.finish_selected_resident_terminal(selected);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            ResidentTerminalStart::Prepared(prepared) => {
+                self.kernel
+                    .finish_prepared_selected_resident_terminal(prepared);
+            }
+            ResidentTerminalStart::Missing => {}
+            ResidentTerminalStart::Deferred => {
+                unreachable!("VM-halt selection never defers a host terminal")
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.kernel.residents.is_empty()
+            && self.kernel.host_attachments.is_vacant()
+            && self.kernel.fibers.is_empty()
+    }
+}
+
 impl Drop for ProcessKernel {
     fn drop(&mut self) {
+        match self.shutdown_authority {
+            KernelShutdownAuthority::EmbeddedConsumed => {
+                assert!(
+                    self.residents.is_empty()
+                        && self.host_attachments.is_vacant()
+                        && self.fibers.is_empty(),
+                    "a consumed embedded kernel reaches Drop with an empty resident graph"
+                );
+                return;
+            }
+            KernelShutdownAuthority::EmbeddedActive => {
+                panic!("an embedded ProcessKernel reached Drop without scheduler shutdown")
+            }
+            KernelShutdownAuthority::Standalone => {}
+        }
         let already_panicking = std::thread::panicking();
         // A scheduler runtime destroys the complete kernel on its final owner
         // thread. Close every remaining resident there so host and fiber
@@ -11783,12 +16847,37 @@ impl Drop for ProcessKernel {
 }
 
 impl ProcessKernel {
+    #[cfg(feature = "beam")]
+    pub(crate) fn activate_embedded_shutdown_authority(&mut self) {
+        assert_eq!(
+            self.shutdown_authority,
+            KernelShutdownAuthority::Standalone,
+            "a ProcessKernel embeds into one scheduler exactly once"
+        );
+        self.shutdown_authority = KernelShutdownAuthority::EmbeddedActive;
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn consume_embedded_shutdown_authority(&mut self) -> EmbeddedKernelShutdown<'_> {
+        assert_eq!(
+            self.shutdown_authority,
+            KernelShutdownAuthority::EmbeddedActive,
+            "scheduler shutdown consumes one active embedded kernel"
+        );
+        self.shutdown_authority = KernelShutdownAuthority::EmbeddedConsumed;
+        EmbeddedKernelShutdown { kernel: self }
+    }
+
     /// Restore the exact membership saved by one unwind-abandoned lease.
     ///
     /// Shutdown is an owner-entry boundary just like the run loop. It must
     /// settle recovery before enumerating residents because ordinary leasing
     /// deliberately fails closed while a recovery marker is armed.
     pub(crate) fn settle_resident_recovery(&mut self) -> Result<(), ResidentSeatError> {
+        if self.residents.is_empty() && self.host_attachments.is_vacant() && self.fibers.is_empty()
+        {
+            return Ok(());
+        }
         self.residents.claim_current_thread()?;
         while self.residents.restore_one_recovery()? {}
         Ok(())
@@ -11953,6 +17042,7 @@ impl ProcessKernel {
         let Self {
             state,
             residents,
+            shutdown_authority: _,
             services,
             atom_table: _,
             host_op_tx: _,
@@ -12340,7 +17430,7 @@ impl ProcessKernel {
             .into_runtime_admission()
             .expect("a store admission rejects a table-bound reservation");
         let Self {
-            state,
+            state: _,
             residents,
             host_attachments,
             fibers,
@@ -12392,6 +17482,7 @@ impl ProcessKernel {
         let Self {
             state,
             residents,
+            shutdown_authority: _,
             services: _services,
             atom_table: _atom_table,
             host_op_tx: _host_op_tx,
@@ -12438,6 +17529,279 @@ impl ProcessKernel {
                 fibers,
             },
         ))
+    }
+
+    /// Split one exact Rust-host resident from its opaque execution owner.
+    ///
+    /// This is deliberately separate from taskless absence authority. The
+    /// returned proof retains the exact active attachment entry and proves
+    /// that no stackful fiber shares the process while the Store heap scope is
+    /// live.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn split_rust_host_gc_owner<'scope>(
+        &'scope mut self,
+        pid: &'scope DreamPid,
+        directory: DirectoryGeneration,
+    ) -> Result<
+        (
+            &'scope mut ProcessState,
+            &'scope mut ResidentStore,
+            RustHostNativeOwnerAuthority<'scope>,
+        ),
+        RustHostGcBlock,
+    > {
+        let Self {
+            state,
+            residents,
+            shutdown_authority: _,
+            services: _,
+            atom_table: _,
+            host_op_tx: _,
+            host_op_rx: _,
+            host_op_router: _,
+            bounded_tx: _,
+            bounded_rx: _,
+            external_ingress_active: _,
+            quiescence_wake: _,
+            pending_quiescence_acks: _,
+            query_tx: _,
+            query_rx: _,
+            query_router: _,
+            spawn_child_tx: _,
+            spawn_child_rx: _,
+            host_attachments,
+            file_device_service: _,
+            fibers,
+            #[cfg(test)]
+            native_gc_owner_proof_checks,
+            eval_pending: _,
+            live_node: _,
+            external_ingress_notify: _,
+            reply_scope: _,
+            resource_owner_registry: _,
+            gc_accounting: _,
+            vm_registries: _,
+        } = self;
+        #[cfg(test)]
+        {
+            *native_gc_owner_proof_checks = native_gc_owner_proof_checks.saturating_add(1);
+        }
+        if fibers.contains(pid) {
+            return Err(RustHostGcBlock::NativeFiber);
+        }
+        let attachment = host_attachments
+            .exact_active_root_authority(pid, directory)
+            .ok_or(RustHostGcBlock::MissingAttachment)?;
+        Ok((
+            state,
+            residents,
+            RustHostNativeOwnerAuthority {
+                attachment,
+                fibers,
+                pid,
+            },
+        ))
+    }
+
+    /// Build one retained Rust-host reply under its exact keyed root scope.
+    ///
+    /// Destination preflight has already frozen liveness, alias reservation,
+    /// and trace-provider generation. This pass is the sole place the native
+    /// recipe may enter the sender heap. It either returns the common owned
+    /// send transaction, or preserves the exact plan/source for retry.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn prepare_rust_host_selected_send_source(
+        &mut self,
+        pid: &DreamPid,
+        directory: DirectoryGeneration,
+        key: HostAttachmentKey,
+        pending: crate::host_attachment::PendingSelectedRustHostSend,
+    ) -> RustHostSendSourceSettlement {
+        use crate::host_attachment::{
+            PendingSelectedRustHostSend, PendingSelectedRustHostSendState,
+        };
+        use crate::root_inventory::{
+            RootCountPlan, RootScope, RustHostOwnedBuildOutcome,
+            RustHostOwnedBuildPostcommitFailure, RustHostRootInventory,
+        };
+        use dreamvm_interp::SelectedSendFailure as Failure;
+
+        let state = pending.into_state();
+        let (preflight, source_state) = match state {
+            PendingSelectedRustHostSendState::Build {
+                preflight,
+                owned,
+                plan,
+            } => (preflight, EitherRustHostSource::Build { owned, plan }),
+            PendingSelectedRustHostSendState::Owned {
+                preflight,
+                source,
+                retirement_incident,
+            } => (
+                preflight,
+                EitherRustHostSource::Owned {
+                    source,
+                    retirement_incident,
+                },
+            ),
+            other => {
+                let pending = PendingSelectedRustHostSend::from_state(other);
+                let incident = pending.retire_with_incident();
+                return RustHostSendSourceSettlement::Fatal {
+                    failure: Failure::StaleRequest,
+                    retirement_incident: incident.is_some(),
+                    incident,
+                };
+            }
+        };
+        let ordinary_trace_count = preflight.ordinary_trace_count();
+        let atom_table = Arc::clone(&self.atom_table);
+        let (state_owner, residents, native_owner) = match self
+            .split_rust_host_gc_owner(pid, directory)
+        {
+            Ok(parts) => parts,
+            Err(_) => {
+                let pending =
+                    PendingSelectedRustHostSend::from_state(source_state.with_preflight(preflight));
+                let incident = pending.retire_with_incident();
+                return RustHostSendSourceSettlement::Fatal {
+                    failure: Failure::StaleRequest,
+                    retirement_incident: incident.is_some(),
+                    incident,
+                };
+            }
+        };
+        if native_owner.attachment_key() != key || native_owner.receive_trace_pending() {
+            return RustHostSendSourceSettlement::Retry(PendingSelectedRustHostSend::from_state(
+                source_state.with_preflight(preflight),
+            ));
+        }
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .expect("an exact RustHost attachment retains its resident")
+        else {
+            let pending =
+                PendingSelectedRustHostSend::from_state(source_state.with_preflight(preflight));
+            let incident = pending.retire_with_incident();
+            return RustHostSendSourceSettlement::Fatal {
+                failure: Failure::StaleRequest,
+                retirement_incident: incident.is_some(),
+                incident,
+            };
+        };
+        let term_lease = state_owner.term_domain_lease();
+        let prepared = lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store| {
+            let (source, retirement_incident) = match source_state {
+                EitherRustHostSource::Build { owned, plan } => {
+                    let root_plan = RootCountPlan::rust_host(process);
+                    let authorities = RustHostResidentRootAuthorities {
+                        state: state_owner.gc_root_authorities(),
+                        store: store.reborrow(),
+                    };
+                    let scope =
+                        RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+                    let inventory = RustHostRootInventory::new(scope, root_plan);
+                    match inventory.build_owned_plan(
+                        &mut heap_scope,
+                        term_lease,
+                        &atom_table,
+                        owned,
+                        plan,
+                    ) {
+                        RustHostOwnedBuildOutcome::Ready {
+                            source,
+                            retirement_incident,
+                        } => (source, retirement_incident),
+                        RustHostOwnedBuildOutcome::Precommit {
+                            owned,
+                            plan,
+                            failure: _,
+                        } => {
+                            return RustHostSourceBuildPass::Retry(
+                                PendingSelectedRustHostSendState::Build {
+                                    preflight,
+                                    owned,
+                                    plan,
+                                },
+                            );
+                        }
+                        RustHostOwnedBuildOutcome::Postcommit {
+                            failure,
+                            retirement_incident,
+                        } => {
+                            let failure = match failure {
+                                RustHostOwnedBuildPostcommitFailure::Detach(_) => Failure::Detach,
+                                RustHostOwnedBuildPostcommitFailure::Publication(_) => {
+                                    Failure::Publication
+                                }
+                            };
+                            return RustHostSourceBuildPass::Fatal {
+                                failure,
+                                retirement_incident,
+                                incident: None,
+                            };
+                        }
+                    }
+                }
+                EitherRustHostSource::Owned {
+                    source,
+                    retirement_incident,
+                } => (source, retirement_incident),
+            };
+
+            let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+            let root_plan = RootCountPlan::rust_host(process);
+            let authorities = RustHostResidentRootAuthorities {
+                state: state_owner.gc_root_authorities(),
+                store: store.reborrow(),
+            };
+            let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+            let inventory = RustHostRootInventory::new(scope, root_plan);
+            match inventory.prepare_owned_send_sources(
+                &term_context,
+                term_lease,
+                source,
+                ordinary_trace_count,
+            ) {
+                Ok(sources) => RustHostSourceBuildPass::Ready(
+                    crate::task::PendingResidentSend::rust_host_prepared(
+                        preflight,
+                        sources,
+                        retirement_incident,
+                    ),
+                ),
+                Err(failure) => {
+                    RustHostSourceBuildPass::Retry(PendingSelectedRustHostSendState::Owned {
+                        preflight,
+                        source: failure.source,
+                        retirement_incident,
+                    })
+                }
+            }
+        });
+        lease.finish_parked();
+        match prepared {
+            Ok(RustHostSourceBuildPass::Ready(pending)) => {
+                RustHostSendSourceSettlement::Ready(pending)
+            }
+            Ok(RustHostSourceBuildPass::Retry(state)) => {
+                RustHostSendSourceSettlement::Retry(PendingSelectedRustHostSend::from_state(state))
+            }
+            Ok(RustHostSourceBuildPass::Fatal {
+                failure,
+                retirement_incident,
+                incident,
+            }) => RustHostSendSourceSettlement::Fatal {
+                failure,
+                retirement_incident,
+                incident,
+            },
+            Err(_) => RustHostSendSourceSettlement::Fatal {
+                failure: Failure::StaleRequest,
+                retirement_incident: false,
+                incident: None,
+            },
+        }
     }
 
     /// Consume the selected stable producer under one exact resident owner.
@@ -12866,6 +18230,95 @@ impl ProcessKernel {
                 return Err(ResidentMailboxPublicationFailure::UnsupportedToken);
             }
         };
+        self.publish_selected_mailbox_payload(target, payload, token, priority, wake_target)
+    }
+
+    /// Publish one already-prepared rootless build into an exact mailbox.
+    ///
+    /// Port delivery uses this entry after cloning and preparing the guarded
+    /// host source but before committing that FIFO front.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_message_build_plan(
+        &mut self,
+        target: &DreamPid,
+        plan: PreparedTermBuildPlan,
+        wake_target: bool,
+    ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
+        self.publish_selected_mailbox_payload(
+            target,
+            SelectedMailboxPayload::Build(plan),
+            dreamvm_process::InboxMessageTokenPurpose::Preserve,
+            false,
+            wake_target,
+        )
+    }
+
+    /// Publish one prepared build whose exact immutable source roles travel
+    /// with the destination transaction.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_message_owned_build_plan(
+        &mut self,
+        target: &DreamPid,
+        plan: PreparedTermBuildPlan,
+        owned: Vec<OwnedTerm>,
+        wake_target: bool,
+    ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
+        self.publish_selected_mailbox_payload(
+            target,
+            SelectedMailboxPayload::BuildOwned { plan, owned },
+            dreamvm_process::InboxMessageTokenPurpose::Preserve,
+            false,
+            wake_target,
+        )
+    }
+
+    /// Prepare a natural port-exit route while its guarded EOF source remains
+    /// installed in the port table.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn prepare_selected_natural_port_exit(
+        &self,
+        target: &DreamPid,
+        port: &dreamvm_term::Port,
+        owner_linked: bool,
+    ) -> Result<Option<dreamvm_process::PreparedResidentPortExitDelivery>, ()> {
+        if !owner_linked {
+            return Ok(None);
+        }
+        match self.state.prepare_resident_port_exit(
+            target,
+            target,
+            port,
+            dreamvm_process::PreparedResidentPortExitReason::Normal,
+        ) {
+            dreamvm_process::PreparedResidentPortExit::Ready(delivery) => Ok(Some(delivery)),
+            dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
+            dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
+        }
+    }
+
+    /// Publish one prepared off-slot port exit through the scheduler owner.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn commit_selected_natural_port_exit(
+        &mut self,
+        delivery: dreamvm_process::PreparedResidentPortExitDelivery,
+    ) -> std::thread::Result<()> {
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        dreamvm_process::commit_prepared_resident_port_exit(&mut context, delivery).map(drop)
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn publish_selected_mailbox_payload(
+        &mut self,
+        target: &DreamPid,
+        payload: SelectedMailboxPayload,
+        token: dreamvm_process::InboxMessageTokenPurpose,
+        priority: bool,
+        wake_target: bool,
+    ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
         let atom_table = Arc::clone(&self.atom_table);
         let (state, residents, absence) = self
             .split_resident_gc_owner(target)
@@ -12938,6 +18391,17 @@ impl ProcessKernel {
                                     term_lease,
                                     inventory,
                                     &atom_table,
+                                    plan,
+                                    &mut output,
+                                )
+                            }
+                            SelectedMailboxPayload::BuildOwned { plan, owned } => {
+                                install_selected_owned_built_mailbox_message(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    inventory,
+                                    &atom_table,
+                                    owned,
                                     plan,
                                     &mut output,
                                 )
@@ -13015,6 +18479,17 @@ impl ProcessKernel {
                                     term_lease,
                                     inventory,
                                     &atom_table,
+                                    plan,
+                                    &mut output,
+                                )
+                            }
+                            SelectedMailboxPayload::BuildOwned { plan, owned } => {
+                                install_selected_owned_built_mailbox_message(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    inventory,
+                                    &atom_table,
+                                    owned,
                                     plan,
                                     &mut output,
                                 )
@@ -13843,6 +19318,7 @@ impl ProcessKernel {
         Self {
             state,
             residents,
+            shutdown_authority: KernelShutdownAuthority::Standalone,
             services,
             atom_table,
             host_op_tx,
@@ -14014,6 +19490,10 @@ impl ProcessKernel {
         mode: ResidentExitMode<'_>,
         preclose_panic: Option<crate::host_attachment::HostPanic>,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let mut reason = reason;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let mut preclose_panic = preclose_panic;
         let Self {
             state,
             residents,
@@ -14046,6 +19526,33 @@ impl ProcessKernel {
             lease.finish_parked();
             return Ok(ResidentTerminalStart::Missing);
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if lease.body().pending_owner_exit.is_some()
+            || lease.body().process.has_pending_owner_exit_reason()
+            || matches!(
+                lease.process().status,
+                ProcessStatus::Exiting(_) | ProcessStatus::Exited
+            )
+        {
+            if let Some(incident) = preclose_panic.take() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            drop(reason);
+            lease.finish_parked();
+            drop(retry);
+            return Ok(ResidentTerminalStart::Deferred);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let trace_blocked_host = match lease.terminal_attachment() {
+            ResidentTerminalAttachment::RustHost(key)
+                if host_attachments.receive_trace_pending(pid) =>
+            {
+                Some(key)
+            }
+            ResidentTerminalAttachment::None
+            | ResidentTerminalAttachment::RustHost(_)
+            | ResidentTerminalAttachment::Fiber(_) => None,
+        };
         let mut prepared = match prepare_resident_terminal(&lease, host_attachments, fibers) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -14068,6 +19575,34 @@ impl ProcessKernel {
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _ = preclose_panic;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(key) = trace_blocked_host {
+            prepared.force_immediate = reason.is_kill() || mode.force_immediate();
+            lease.process_mut().transition_to_exiting(ExitStatusReason {
+                is_normal: reason.is_normal(),
+            });
+            assert!(
+                host_attachments.arm_exit_behind_receive_trace(
+                    pid,
+                    lease.address().directory_generation(),
+                    key,
+                ),
+                "a trace-blocked terminal arms the same exact host"
+            );
+            park_selected_owner_exit_on_lease(
+                lease,
+                SelectedResidentTerminal {
+                    prepared,
+                    reason,
+                    halted: false,
+                    retry: Some(retry),
+                },
+                false,
+                0,
+                dreamvm_timer::now_ms(),
+            );
+            return Ok(ResidentTerminalStart::Deferred);
+        }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let selection = match prepared.select_exit(
             &mut lease,
@@ -14425,6 +19960,70 @@ impl ProcessKernel {
             }
         };
         self.prepare_live_panic_selection(selected, payload, 0)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn select_owned_replacement_host_exit(
+        &mut self,
+        pid: &DreamPid,
+        replacement: OwnedTerm,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        let selected = match self.select_resident_exit_with_mode(
+            pid,
+            ExitReason::Normal,
+            ResidentExitMode::Ordinary,
+            None,
+        )? {
+            ResidentTerminalStart::Ready(selected) => selected,
+            ResidentTerminalStart::Missing => return Ok(ResidentTerminalStart::Missing),
+            ResidentTerminalStart::Deferred | ResidentTerminalStart::Prepared(_) => {
+                return Ok(ResidentTerminalStart::Deferred);
+            }
+        };
+        match self.prepare_selected_resident_terminal_inner(selected, Some(replacement), false) {
+            Ok(Some(prepared)) => Ok(ResidentTerminalStart::Prepared(prepared)),
+            Ok(None) => Ok(ResidentTerminalStart::Deferred),
+            Err(failure) => {
+                let disposition = failure.disposition();
+                let (selected, replacement) = failure.into_terminal_and_preselection_replacement();
+                self.park_live_panic_selection(
+                    selected,
+                    LivePanicOwnerExitPayload::Owned {
+                        reason: replacement,
+                    },
+                    0,
+                    disposition,
+                )
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_selected_rust_host_fatal(
+        &mut self,
+        pid: &DreamPid,
+        fatal: dreamvm_rust_process::RustHostFatalExit,
+    ) {
+        let selected = match fatal {
+            dreamvm_rust_process::RustHostFatalExit::Closed => self
+                .select_owned_replacement_host_exit(
+                    pid,
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("closed")),
+                ),
+            dreamvm_rust_process::RustHostFatalExit::RustPanic(message) => {
+                self.select_live_panicked_host_exit(pid, message)
+            }
+        }
+        .expect("a selected Rust-host fatal retains exact terminal authority");
+        match selected {
+            ResidentTerminalStart::Ready(selected) => {
+                self.finish_selected_resident_terminal(selected)
+            }
+            ResidentTerminalStart::Prepared(prepared) => {
+                self.finish_prepared_selected_resident_terminal(prepared)
+            }
+            ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
+        }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -14903,6 +20502,7 @@ impl ProcessKernel {
         pid
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn park_live_panic_owner_exit_retry(
         &mut self,
         selected: SelectedResidentTerminal,
@@ -15049,6 +20649,30 @@ impl ProcessKernel {
             .nominate_pending_service(pid, attempt, retry_not_before_ms)
     }
 
+    /// Coalesce one same-IP lexical semantic Service nomination.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn nominate_pending_lexical_semantic_service(
+        &mut self,
+        pid: &DreamPid,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    ) -> Result<(), ResidentSeatError> {
+        self.residents
+            .nominate_pending_lexical_semantic_service(pid, attempt, retry_not_before_ms)
+    }
+
+    /// Coalesce one same-IP selected receive-removal Service nomination.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn nominate_pending_receive_removal_service(
+        &mut self,
+        pid: &DreamPid,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    ) -> Result<(), ResidentSeatError> {
+        self.residents
+            .nominate_pending_receive_removal_service(pid, attempt, retry_not_before_ms)
+    }
+
     /// Observe one due service front without withdrawing its unwind authority.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn pending_resident_service_due(
@@ -15099,6 +20723,26 @@ impl ProcessKernel {
         now_ms: u64,
     ) -> Option<PendingSelectedOwnerExitDrive> {
         let due_pid = due_pending_owner_exit_pid(&mut self.residents, now_ms)?;
+        if self.host_attachments.receive_trace_pending(&due_pid) {
+            let mut claim = claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)?;
+            let attempt = match claim
+                .work
+                .as_ref()
+                .expect("a trace-blocked exit retains its pending purpose")
+            {
+                ClaimedSelectedOwnerExitWork::Prepare { attempt, .. } => *attempt,
+                ClaimedSelectedOwnerExitWork::DeferredOverride { .. }
+                | ClaimedSelectedOwnerExitWork::LivePanic { .. }
+                | ClaimedSelectedOwnerExitWork::PreparedContainment { .. } => {
+                    unreachable!("only the first live-host exit waits for receive trace")
+                }
+            };
+            let retry_not_before_ms = now_ms.saturating_add(1);
+            claim.repark_selected(attempt, retry_not_before_ms);
+            return Some(PendingSelectedOwnerExitDrive::Reparked {
+                retry_not_before_ms,
+            });
+        }
         let prefix_fatal = match self.drain_selected_resident_staging(&due_pid) {
             ResidentStagedDrainOutcome::Drained { .. } => None,
             ResidentStagedDrainOutcome::IntrospectBoundary { .. } => {
@@ -16847,6 +22491,7 @@ impl ProcessKernel {
     }
 
     /// Take one bounded host-ingress pass in scheduler order.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn take_host_ops(&mut self) -> Vec<HostOp> {
         let mut ops = Vec::new();
         if !self.external_ingress_active.load(Ordering::Relaxed) {
@@ -16873,6 +22518,75 @@ impl ProcessKernel {
             }
         }
         ops
+    }
+
+    /// Whether one retained Rust-host reply blocks every later HostOp.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_host_op_cutoff_active(&self) -> bool {
+        self.host_attachments.selected_send_pending()
+    }
+
+    /// Return the exact rootless identity of the retained HostOp FIFO head.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_rust_host_send_identity(
+        &self,
+    ) -> Option<(
+        DreamPid,
+        dreamvm_process::DirectoryGeneration,
+        HostAttachmentKey,
+    )> {
+        self.host_attachments.selected_send_identity()
+    }
+
+    /// Install one exact-generation semantic reply at the HostOp FIFO head.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn accept_selected_rust_host_reply_source(
+        &mut self,
+        subject: DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        target: dreamvm_messaging::runtime::ReplyTarget,
+        source: dreamvm_messaging::SelectedNodeReplySource,
+    ) {
+        let pending =
+            crate::host_attachment::PendingSelectedRustHostSend::unprepared(target, source);
+        let rejected = if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&subject)
+            != Some(generation)
+            || !self.contains_resident(&subject)
+        {
+            Some(pending)
+        } else {
+            self.host_attachments
+                .install_selected_send(&subject, generation, pending)
+                .err()
+        };
+        if let Some(pending) = rejected
+            && let Some(incident) = pending.retire_with_incident()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+
+    /// Take at most one trusted HostOp without crossing the selected cutoff.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn take_one_trusted_host_op(&mut self) -> Option<HostOp> {
+        if self.selected_host_op_cutoff_active() {
+            return None;
+        }
+        self.host_op_rx.try_recv().ok()
+    }
+
+    /// Take at most one bounded HostOp without crossing the selected cutoff.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn take_one_bounded_host_op(&mut self) -> Option<HostOp> {
+        if self.selected_host_op_cutoff_active()
+            || !self.external_ingress_active.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        self.bounded_rx.try_recv().ok()
     }
 
     /// Accept a quiescence marker and fan its first round across the scheduler set.
@@ -16953,12 +22667,43 @@ impl ProcessKernel {
     }
 
     fn drain_host_ops(&mut self) -> bool {
-        let ops = self.take_host_ops();
-        let progressed = !ops.is_empty();
-        for op in ops {
-            self.apply_host_op(op);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let ops = self.take_host_ops();
+            let progressed = !ops.is_empty();
+            for op in ops {
+                self.apply_host_op(op);
+            }
+            progressed
         }
-        progressed
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let mut progressed = false;
+            let mut external_taken = 0usize;
+            loop {
+                let mut round_progressed = false;
+                if let Some(op) = self.take_one_trusted_host_op() {
+                    self.apply_host_op(op);
+                    progressed = true;
+                    round_progressed = true;
+                }
+                if self.selected_host_op_cutoff_active() {
+                    break;
+                }
+                if external_taken < EXTERNAL_INGRESS_BOUND
+                    && let Some(op) = self.take_one_bounded_host_op()
+                {
+                    self.apply_host_op(op);
+                    external_taken += 1;
+                    progressed = true;
+                    round_progressed = true;
+                }
+                if self.selected_host_op_cutoff_active() || !round_progressed {
+                    break;
+                }
+            }
+            progressed
+        }
     }
 
     fn apply_host_op(&mut self, op: HostOp) {
@@ -16968,6 +22713,16 @@ impl ProcessKernel {
                 generation,
                 op,
             } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::ReplySource { target, source } => {
+                        self.accept_selected_rust_host_reply_source(
+                            subject, generation, target, source,
+                        );
+                        return;
+                    }
+                    op => op,
+                };
                 if self
                     .state()
                     .pid_directory_handle()
@@ -20026,14 +25781,6 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn beam_module_named(
-        &self,
-        name: &dreamvm_term::AtomIndex,
-    ) -> Option<Arc<dreamvm_ir::DreamModule>> {
-        self.residents.beam_module_named(name)
-    }
-
-    #[cfg(feature = "beam")]
     pub(crate) fn activate_pending_beam(
         &mut self,
         pid: &DreamPid,
@@ -20729,11 +26476,36 @@ impl ProcessKernel {
             .unwrap_or(false)
     }
 
+    /// Whether a staged direct kill must precede a semantic Service barrier.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn resident_has_staged_high_priority_signal(&self, pid: &DreamPid) -> bool {
+        self.with_resident(pid, |process| {
+            process.inbox.producer().has_staged_high_priority_signal()
+        })
+        .unwrap_or(false)
+    }
+
     /// Whether `pid` already has the sole durable resident-service retry.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn resident_has_pending_service(&self, pid: &DreamPid) -> bool {
         self.residents
             .resident_has_pending_service(pid)
+            .unwrap_or(false)
+    }
+
+    /// Whether `pid` owns the same-IP lexical semantic Service barrier.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn resident_has_pending_lexical_semantic_service(&self, pid: &DreamPid) -> bool {
+        self.residents
+            .resident_has_pending_lexical_semantic_service(pid)
+            .unwrap_or(false)
+    }
+
+    /// Whether `pid` owns an unpublished receive-removal cutoff.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn resident_has_pending_receive_removal_service(&self, pid: &DreamPid) -> bool {
+        self.residents
+            .resident_has_pending_receive_removal_service(pid)
             .unwrap_or(false)
     }
 
@@ -21036,6 +26808,7 @@ impl ProcessKernel {
     }
 
     /// Drive installed Rust hosts and report each host's work to `observe`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn drive_rust_hosts_with(
         &mut self,
         observe: impl FnMut(&'static str, u32, Duration),
@@ -21084,6 +26857,164 @@ impl ProcessKernel {
             },
             observe,
         )
+    }
+
+    /// Drive selected Rust hosts through the sole current-resident term scope.
+    ///
+    /// A token-carrying take stops before user code. The next pass resolves,
+    /// prepares, and publishes its receive event; callback dispatch therefore
+    /// cannot precede the event or repeat the mailbox removal. If an owner exit
+    /// was selected meanwhile, settlement releases that inventoried terminal
+    /// and a later scheduler phase closes the host before its retained callback.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn drive_rust_hosts_with(
+        &mut self,
+        observe: impl FnMut(&'static str, u32, Duration),
+    ) -> (bool, Vec<(DreamPid, ExitReason)>) {
+        use crate::host_attachment::{
+            PendingSelectedNativeReceiveSettlement, SelectedHostDriveExit,
+            SelectedHostServiceOutcome, SelectedHostServiceWork,
+        };
+
+        let (mut progressed, selected_exits) = {
+            let Self {
+                state,
+                residents,
+                host_attachments,
+                #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                vm_registries,
+                ..
+            } = self;
+            residents
+                .claim_current_thread()
+                .expect("Rust hosts run only on their resident Store home");
+            let vm_registries = vm_registries.as_deref();
+            host_attachments.drive_selected_with(
+                |pid, work| match work {
+                    SelectedHostServiceWork::Drive(host) => {
+                        let Some(mut lease) = residents
+                            .lease_pid(pid)
+                            .expect("an installed Rust host has coherent resident authority")
+                        else {
+                            return SelectedHostServiceOutcome::Drive(None);
+                        };
+                        if lease.process().has_deferred_message_builders()
+                            || !lease.startup_drive_allowed()
+                            || matches!(
+                                lease.process().status,
+                                ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                            )
+                        {
+                            lease.finish_parked();
+                            return SelectedHostServiceOutcome::Drive(None);
+                        }
+                        let current_key = LocalPidKey::validated(state.identity_domain(), pid)
+                            .expect("an installed Rust host belongs to this VM");
+                        let outcome = lease.with_exact_resident(|resident, mut heap_scope| {
+                            let term_context =
+                                dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                            let mut context = ResidentCallbackContext {
+                                state: &mut *state,
+                                residents: ResidentAccess::Current(resident),
+                                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                            };
+                            ResidentOps::with_callbacks_with_current_heap(
+                                &mut context,
+                                &ResidentCallbackContext::CALLBACKS,
+                                CurrentResident::new(pid, &current_key),
+                                &term_context,
+                                |residents| host.drive(residents),
+                            )
+                        });
+                        lease.finish_parked();
+                        SelectedHostServiceOutcome::Drive(Some(outcome))
+                    }
+                    SelectedHostServiceWork::Settle(pending) => {
+                        let prepared = match pending {
+                            PendingSelectedNativeReceiveSettlement::Native(trace) => {
+                                let Some(vm) = vm_registries else {
+                                    return SelectedHostServiceOutcome::Settle(Err(
+                                        PendingSelectedNativeReceiveSettlement::Native(trace),
+                                    ));
+                                };
+                                let (message, token) = trace.into_parts();
+                                let Some((tracer, recipe)) =
+                                    dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event(
+                                        vm, pid, message, token,
+                                    )
+                                else {
+                                    return SelectedHostServiceOutcome::Settle(Ok(()));
+                                };
+                                (tracer, recipe)
+                            }
+                            PendingSelectedNativeReceiveSettlement::Recipe { tracer, recipe } => {
+                                (tracer, recipe)
+                            }
+                        };
+                        let (tracer, recipe) = prepared;
+                        let route = match state.prepare_resident_delivery_route(&tracer) {
+                            Ok(Some(route)) => route,
+                            Ok(None) => {
+                                drop(recipe);
+                                return SelectedHostServiceOutcome::Settle(Ok(()));
+                            }
+                            Err(()) => {
+                                return SelectedHostServiceOutcome::Settle(Err(
+                                    PendingSelectedNativeReceiveSettlement::Recipe {
+                                        tracer,
+                                        recipe,
+                                    },
+                                ));
+                            }
+                        };
+                        let delivery = match route.prepare_seq_trace_receive(recipe) {
+                            Ok(delivery) => delivery,
+                            Err(error) => {
+                                return SelectedHostServiceOutcome::Settle(Err(
+                                    PendingSelectedNativeReceiveSettlement::Recipe {
+                                        tracer,
+                                        recipe: error.into_recipe(),
+                                    },
+                                ));
+                            }
+                        };
+                        let mut context = ResidentCallbackContext {
+                            state: &mut *state,
+                            residents: ResidentAccess::Unleased(&mut *residents),
+                            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                        };
+                        if let Err(incident) =
+                            dreamvm_process::commit_prepared_resident_signal_delivery(
+                                &mut context,
+                                delivery,
+                            )
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        SelectedHostServiceOutcome::Settle(Ok(()))
+                    }
+                },
+                observe,
+            )
+        };
+
+        for (pid, selected) in selected_exits {
+            match selected {
+                SelectedHostDriveExit::OwnerExitReady => {
+                    let released = self
+                        .residents
+                        .release_trace_blocked_owner_exit(&pid, dreamvm_timer::now_ms())
+                        .expect("a trace-blocked exit retains exact Store authority");
+                    assert!(released, "trace settlement releases its inventoried exit");
+                    progressed = true;
+                }
+                SelectedHostDriveExit::RustFatal(reason) => {
+                    self.finish_selected_rust_host_fatal(&pid, reason);
+                    progressed = true;
+                }
+            }
+        }
+        (progressed, Vec::new())
     }
 
     /// Drive the nonresident file-device service under its narrow operation
@@ -21937,8 +27868,8 @@ impl Default for ProcessKernel {
 
 #[cfg(test)]
 mod tests {
-    use dreamvm_fiber::{CallError, DEFAULT_STACK_BYTES, FiberBuild, Timeout, normal_result_term};
-    use dreamvm_messaging::{ProcessEffectError, Request, Sig};
+    use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, normal_result_term};
+    use dreamvm_messaging::{ProcessEffectError, Request};
     use dreamvm_nif::{Decode, Encode};
     use dreamvm_node_substrate::{ProcessEffectAck, ResidentHostOp};
     use dreamvm_process::SpawnOpts;
@@ -21951,7 +27882,6 @@ mod tests {
     #[cfg(feature = "beam")]
     use dreamvm_interp::ProcessImpl as InterpreterProcess;
     #[cfg(feature = "beam")]
-    use dreamvm_ir::{DreamModule, Instruction, Label, LabelOffsets};
 
     fn claimed_kernel() -> ProcessKernel {
         let mut kernel = ProcessKernel::new();
@@ -21959,6 +27889,263 @@ mod tests {
             .claim_resident_home()
             .expect("the unit fixture starts on its final owner thread");
         kernel
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    struct TraceBlockedSelectedHost {
+        pid: DreamPid,
+        pending_message: Option<OwnedTerm>,
+        callbacks: Arc<AtomicUsize>,
+        exits: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+        retired_messages: Arc<AtomicUsize>,
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    impl Drop for TraceBlockedSelectedHost {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            if self.pending_message.take().is_some() {
+                self.retired_messages.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    impl dreamvm_rust_process::DriveRustProcess for TraceBlockedSelectedHost {
+        fn pid(&self) -> &DreamPid {
+            &self.pid
+        }
+
+        fn type_name(&self) -> &'static str {
+            "trace-blocked-selected-host"
+        }
+
+        fn drive(
+            &mut self,
+            _residents: &mut dreamvm_process::ResidentOps<'_>,
+        ) -> dreamvm_rust_process::DriveOutcome {
+            self.callbacks.fetch_add(1, Ordering::SeqCst);
+            let message = self
+                .pending_message
+                .take()
+                .expect("the selected callback owns one retained message");
+            drop(message);
+            dreamvm_rust_process::DriveOutcome {
+                messages: 1,
+                receive_trace: None,
+                stop: dreamvm_rust_process::SelectedRustProcessDriveStop::MessageDispatched,
+            }
+        }
+
+        fn has_pending_selected_message(&self) -> bool {
+            self.pending_message.is_some()
+        }
+
+        fn exit_owned(&mut self, _reason: OwnedTerm) -> dreamvm_rust_process::ExitDisposition {
+            self.exits.fetch_add(1, Ordering::SeqCst);
+            dreamvm_rust_process::ExitDisposition::Immediate
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_receive_trace_settles_before_first_terminal_and_retires_callback() {
+        use dreamvm_process::ResidentSeqTraceReceiveRecipe;
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let mut kernel = claimed_kernel();
+        let pid = kernel.spawn_resident(SpawnOpts::default());
+        let tracer = kernel.spawn_resident(SpawnOpts::default());
+        let directory = kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            .expect("the selected host has one directory generation");
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let exits = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let retired_messages = Arc::new(AtomicUsize::new(0));
+        let prepared = kernel
+            .host_attachments
+            .prepare_active(
+                Box::new(TraceBlockedSelectedHost {
+                    pid: pid.clone(),
+                    pending_message: Some(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                        "callback_message",
+                    ))),
+                    callbacks: Arc::clone(&callbacks),
+                    exits: Arc::clone(&exits),
+                    drops: Arc::clone(&drops),
+                    retired_messages: Arc::clone(&retired_messages),
+                }),
+                directory,
+            )
+            .expect("the selected host attachment reserves");
+        let key = kernel.host_attachments.install_prepared_active(prepared);
+        let mut lease = kernel
+            .residents
+            .lease_pid(&pid)
+            .expect("the fixture Store remains coherent")
+            .expect("the selected host remains resident");
+        lease.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(key)));
+        lease.finish_parked();
+        kernel
+            .host_attachments
+            .install_pending_receive_recipe_for_test(
+                &pid,
+                tracer,
+                ResidentSeqTraceReceiveRecipe::new(
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("trace_message")),
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("trace_label")),
+                    9,
+                    10,
+                    None,
+                    pid.clone(),
+                    TraceTimestampSnapshot::None,
+                ),
+            );
+
+        assert!(matches!(
+            kernel.select_resident_exit(&pid, ExitReason::SystemLimit),
+            Ok(ResidentTerminalStart::Deferred)
+        ));
+        assert_eq!(kernel.pending_owner_exit_retry_len(), 1);
+        assert!(kernel.resident_has_pending_owner_exit(&pid));
+        assert!(matches!(
+            kernel.select_resident_exit(&pid, ExitReason::Kill),
+            Ok(ResidentTerminalStart::Deferred)
+        ));
+        assert_eq!(kernel.pending_owner_exit_retry_len(), 1);
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+
+        let first_due = kernel
+            .pending_owner_exit_retry_deadline()
+            .expect("the trace-blocked exit has one deadline");
+        assert!(matches!(
+            kernel.drive_due_pending_owner_exit(first_due),
+            Some(PendingSelectedOwnerExitDrive::Reparked { .. })
+        ));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+
+        let (progressed, legacy_exits) = kernel.drive_rust_hosts_with(|_, _, _| {});
+        assert!(progressed);
+        assert!(legacy_exits.is_empty());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert!(!kernel.host_attachments.receive_trace_pending(&pid));
+
+        let released_due = kernel
+            .pending_owner_exit_retry_deadline()
+            .expect("trace settlement releases the exact owner exit");
+        let prepared = match kernel.drive_due_pending_owner_exit(released_due) {
+            Some(PendingSelectedOwnerExitDrive::Prepared(prepared))
+            | Some(PendingSelectedOwnerExitDrive::Contained(prepared)) => prepared,
+            Some(PendingSelectedOwnerExitDrive::Deferred) => {
+                panic!("the immediate fixture host cannot defer its terminal")
+            }
+            Some(PendingSelectedOwnerExitDrive::Reparked { .. }) | None => {
+                panic!("the released owner exit must become terminal-ready")
+            }
+        };
+        kernel.finish_prepared_selected_resident_terminal(prepared);
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(exits.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(retired_messages.load(Ordering::SeqCst), 1);
+        assert!(kernel.resident_pid(&pid).is_none());
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_host_op_reply_head_blocks_later_ingress_and_callback() {
+        let mut kernel = claimed_kernel();
+        let pid = kernel.spawn_resident(SpawnOpts::default());
+        let directory = kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            .expect("the selected host has one directory generation");
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let exits = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let retired_messages = Arc::new(AtomicUsize::new(0));
+        let prepared = kernel
+            .host_attachments
+            .prepare_active(
+                Box::new(TraceBlockedSelectedHost {
+                    pid: pid.clone(),
+                    pending_message: Some(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                        "retained_callback_message",
+                    ))),
+                    callbacks: Arc::clone(&callbacks),
+                    exits: Arc::clone(&exits),
+                    drops: Arc::clone(&drops),
+                    retired_messages: Arc::clone(&retired_messages),
+                }),
+                directory,
+            )
+            .expect("the selected host attachment reserves");
+        let key = kernel.host_attachments.install_prepared_active(prepared);
+        let mut lease = kernel
+            .residents
+            .lease_pid(&pid)
+            .expect("the fixture Store remains coherent")
+            .expect("the selected host remains resident");
+        lease.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(key)));
+        lease.finish_parked();
+
+        let reply = dreamvm_messaging::ReplyTo::from_selected_parts(
+            pid.clone(),
+            kernel.state().mint_ref(),
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("reply_tag")),
+            false,
+        );
+        let (target, source) = reply
+            .into_unscoped_node_reply_source(23_i64)
+            .expect("the unscoped reply retains one semantic source");
+        let ingress = kernel.host_op_sender();
+        ingress
+            .send(HostOp::Resident {
+                subject: pid.clone(),
+                generation: directory,
+                op: ResidentHostOp::ReplySource { target, source },
+            })
+            .expect("the semantic reply reaches the owner lane");
+        ingress
+            .send(HostOp::Resident {
+                subject: pid.clone(),
+                generation: directory,
+                op: ResidentHostOp::TerminateSelf { reason: None },
+            })
+            .expect("one later HostOp waits behind the semantic reply");
+
+        assert!(kernel.drain_host_ops());
+        assert!(kernel.selected_host_op_cutoff_active());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        let (progressed, fatal) = kernel.drive_rust_hosts_with(|_, _, _| {});
+        assert!(!progressed);
+        assert!(fatal.is_empty());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+
+        assert!(matches!(
+            kernel.host_op_rx.try_recv(),
+            Ok(HostOp::Resident {
+                subject,
+                generation,
+                op: ResidentHostOp::TerminateSelf { reason: None },
+            }) if subject == pid && generation == directory
+        ));
+        kernel.exit_process(&pid, ExitReason::Kill);
+        assert!(!kernel.selected_host_op_cutoff_active());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(exits.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(retired_messages.load(Ordering::SeqCst), 1);
+        assert!(kernel.resident_pid(&pid).is_none());
     }
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -24362,7 +30549,7 @@ mod tests {
             .prepare_runtime_seat(
                 candidate,
                 &publication,
-                test_beam_execution(&pid, state.atom_table()),
+                test_beam_execution(&pid, state),
                 crate::resident_store::InitialMembership::Queued,
             )
             .expect("the matching BEAM seat preflights");
@@ -26042,31 +32229,24 @@ mod tests {
     #[cfg(feature = "beam")]
     fn install_test_beam_execution(
         lease: &mut crate::resident_store::RunLease<'_>,
-        atoms: &AtomTable,
+        state: &dreamvm_process::ProcessState,
     ) {
         let pid = lease.process().pid.clone();
-        lease.replace_execution_for_test(test_beam_execution(&pid, atoms));
+        lease.replace_execution_for_test(test_beam_execution(&pid, state));
     }
 
     #[cfg(feature = "beam")]
     fn test_beam_execution(
         pid: &DreamPid,
-        atoms: &AtomTable,
+        state: &dreamvm_process::ProcessState,
     ) -> crate::resident_store::ResidentExecution {
-        let name = atoms
-            .intern("lease_projection_test")
-            .expect("atom capacity");
-        let module = Arc::new(DreamModule::with_defaults(
-            name,
-            vec![],
-            vec![Instruction::Return],
-            LabelOffsets::from_iter([(Label(1), 0)]),
-        ));
+        let module = crate::portable_return_test_module("lease_projection_test");
+        let activated = crate::activate_test_module_for_state(state, module);
         crate::resident_store::ResidentExecution::Active(
             crate::resident_store::ActiveExecution::Beam(Box::new(crate::Task::new(
                 pid.clone(),
                 InterpreterProcess::new(pid.clone()),
-                module,
+                activated,
             ))),
         )
     }
@@ -26394,7 +32574,7 @@ mod tests {
             .lease_pid(&current)
             .expect("the store observes its own resident")
             .expect("the current resident is seated");
-        install_test_beam_execution(&mut lease, state.atom_table());
+        install_test_beam_execution(&mut lease, &state);
         lease
             .with_active_beam(|scope| {
                 let (task, _roots, residents) = scope.into_parts();
@@ -27218,7 +33398,7 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
-    fn every_collection_lifecycle_refuses_native_owner_rust_host() {
+    fn taskless_collection_refuses_native_owner_rust_host() {
         struct OpaqueHost;
 
         impl dreamvm_rust_process::RustProcess for OpaqueHost {

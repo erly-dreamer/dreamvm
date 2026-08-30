@@ -32,6 +32,25 @@ fn reborrow_ctx<'a, C: ?Sized>(ctx: &'a mut Option<&mut C>) -> Option<&'a mut C>
     ctx.as_deref_mut()
 }
 
+#[inline]
+fn synchronous_apply_fun<P: BifProcess + ?Sized>(
+    process: &mut P,
+    fun: &Term,
+    args: &[Term],
+    ctx: Option<&mut P::Ctx<'_>>,
+) -> Result<Term, Exception> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        process.apply_fun(fun, args, ctx)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let _ = (process, fun, args, ctx);
+        unreachable!("selected higher-order callbacks always return an ApplyFunCall continuation")
+    }
+}
+
 fn ok_term() -> Term {
     Term::atom(Atom::from_utf8(b"ok").expect("ok atom"))
 }
@@ -141,7 +160,7 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
     }
 
     // Synchronous fallback (test doubles and unresolved targets).
-    let new_value = process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
+    let new_value = synchronous_apply_fun(process, fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
     if callback_requested_halt(process, &ctx) {
         return Ok(NativeOutcome::Return(ok_term()));
     }
@@ -219,7 +238,8 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
                 }
             }
 
-            let new_value = process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
+            let new_value =
+                synchronous_apply_fun(process, fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
             if callback_requested_halt(process, &ctx) {
                 return Ok(NativeOutcome::Return(ok_term()));
             }
@@ -370,7 +390,8 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
         // Synchronous fallback (test doubles and unresolved targets).
         for (idx, k, v1, v2) in collisions {
             process.charge_reductions(1);
-            let combined = process.apply_fun(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?;
+            let combined =
+                synchronous_apply_fun(process, combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?;
             if callback_requested_halt(process, &ctx) {
                 return Ok(NativeOutcome::Return(ok_term()));
             }
@@ -421,7 +442,8 @@ pub fn resume_maps_merge_with<P: BifProcess + ?Sized>(
     } else {
         for (idx, k, v1, v2) in collisions.into_iter().skip(next_idx) {
             process.charge_reductions(1);
-            let combined = process.apply_fun(&fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?;
+            let combined =
+                synchronous_apply_fun(process, &fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?;
             if callback_requested_halt(process, &ctx) {
                 return Ok(NativeOutcome::Return(ok_term()));
             }
@@ -495,8 +517,12 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
         let mut result: Vec<(Term, Term)> = Vec::with_capacity(shared.len());
         for (k, v1, v2) in shared {
             process.charge_reductions(1);
-            let combined =
-                process.apply_fun(combiner, &[k.clone(), v1, v2], reborrow_ctx(&mut ctx))?;
+            let combined = synchronous_apply_fun(
+                process,
+                combiner,
+                &[k.clone(), v1, v2],
+                reborrow_ctx(&mut ctx),
+            )?;
             if callback_requested_halt(process, &ctx) {
                 return Ok(NativeOutcome::Return(ok_term()));
             }
@@ -546,8 +572,12 @@ pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
     } else {
         for (k, v1, v2) in shared.into_iter().skip(next_idx) {
             process.charge_reductions(1);
-            let combined =
-                process.apply_fun(&fun_term, &[k.clone(), v1, v2], reborrow_ctx(&mut ctx))?;
+            let combined = synchronous_apply_fun(
+                process,
+                &fun_term,
+                &[k.clone(), v1, v2],
+                reborrow_ctx(&mut ctx),
+            )?;
             if callback_requested_halt(process, &ctx) {
                 return Ok(NativeOutcome::Return(ok_term()));
             }

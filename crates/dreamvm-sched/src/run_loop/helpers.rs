@@ -3,10 +3,10 @@
 //! These helpers support slot execution without owning scheduler state.
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::DreamModule;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_process::{DistMonitorTarget, ExitReason, MonitorNodesOpts, MonitorObject};
 use dreamvm_resources::{DistMonitorObject, DistMonitorRecipient};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Chain B: emit exit trace event before resident retirement
@@ -64,7 +64,7 @@ pub(super) fn maybe_emit_exit_trace(
 pub(super) fn sched_trace_hook(
     residents: &mut dreamvm_process::ResidentOps<'_>,
     pid: &DreamPid,
-    module: &DreamModule,
+    module: &ActivatedExecutionModule,
     ip: usize,
 ) -> Option<(DreamPid, bool, Term)> {
     use dreamvm_bif_erlang::trace::process_trace_pair;
@@ -78,10 +78,21 @@ pub(super) fn sched_trace_hook(
     }
     let tracer = tracer?;
     // The MFA the process is currently at, or `0` when unknown.
-    let mfa = match module.function_at_ip(ip) {
+    let ir = module.module();
+    let mfa = match ir.function_at_ip(ip) {
         Some(fi) => Term::tuple(vec![
-            Term::atom(module.name.atom().clone()),
-            Term::atom(fi.name.atom().clone()),
+            Term::atom_indexed(
+                module
+                    .atom(ir.name)
+                    .expect("an executing module name belongs to its activated image")
+                    .clone(),
+            ),
+            Term::atom_indexed(
+                module
+                    .atom(fi.name)
+                    .expect("an executing function name belongs to its activated image")
+                    .clone(),
+            ),
             Term::int(fi.arity as i64),
         ]),
         None => Term::int(0),
@@ -156,14 +167,29 @@ pub(super) fn atom_undefined_from_table(atom_table: &AtomTable) -> Term {
 ///
 /// OTP: `in_fp` / `out_fp` in `monitor_long_schedule_proc_session`
 /// (`erl_trace.c:1499-1507`).
-pub(super) fn mfa_term_at_ip(module: &DreamModule, ip: usize, atom_table: &AtomTable) -> Term {
-    let Some(func_ir) = module.function_at_ip(ip) else {
+pub(super) fn mfa_term_at_ip(
+    module: &ActivatedExecutionModule,
+    ip: usize,
+    atom_table: &AtomTable,
+) -> Term {
+    let ir = module.module();
+    let Some(func_ir) = ir.function_at_ip(ip) else {
         return Term::atom_indexed(atom_table.intern("undefined").expect("atom table cap"));
     };
     let arity_term = Term::int(func_ir.arity as i64);
     Term::tuple(vec![
-        Term::atom_indexed(module.name.clone()),
-        Term::atom_indexed(func_ir.name.clone()),
+        Term::atom_indexed(
+            module
+                .atom(ir.name)
+                .expect("an executing module name belongs to its activated image")
+                .clone(),
+        ),
+        Term::atom_indexed(
+            module
+                .atom(func_ir.name)
+                .expect("an executing function name belongs to its activated image")
+                .clone(),
+        ),
         arity_term,
     ])
 }

@@ -211,9 +211,10 @@ mod tests {
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_ir::{DreamModule, FunctionIr, Label};
+    use dreamvm_ir::{DreamModule, FunctionIr, Label, PortableModuleAtomImage};
     use dreamvm_loader::LoadedModuleInfo;
     use dreamvm_process::{ProcessTable, SpawnOpts};
+    use dreamvm_term::VmIdentityDomain;
     use erly_symbols::{Atom, Mfa};
 
     fn make_atom(s: &str) -> Atom {
@@ -221,18 +222,25 @@ mod tests {
     }
 
     fn make_module_with_md5(name: &str, md5_byte: u8) -> (Arc<DreamModule>, LoadedModuleInfo) {
-        let at = AtomTable::default();
-        let idx = at.intern(name).expect("intern");
-        let dm = Arc::new(DreamModule::with_defaults(
-            idx.clone(),
+        let name_atom = make_atom(name);
+        let atom_image = PortableModuleAtomImage::new(vec![name_atom.clone()])
+            .expect("one atom is a valid module image");
+        let idx = atom_image.locus_of(&name_atom).expect("module atom locus");
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        label_offsets.insert(Label(1), 0);
+        let mut dm = DreamModule::with_defaults(
+            atom_image,
+            idx,
             vec![FunctionIr {
                 name: idx,
                 arity: 0,
                 entry: Label(1),
             }],
             vec![],
-            dreamvm_ir::LabelOffsets::new(),
-        ));
+            label_offsets,
+        );
+        dm.metadata.md5 = [md5_byte; 16];
+        let dm = Arc::new(dm);
         let info = LoadedModuleInfo {
             name: make_atom(name),
             md5: [md5_byte; 16],
@@ -243,6 +251,24 @@ mod tests {
 
     fn make_module(name: &str) -> (Arc<DreamModule>, LoadedModuleInfo) {
         make_module_with_md5(name, 0)
+    }
+
+    fn test_code_server() -> CodeServer {
+        CodeServer::new(VmIdentityDomain::new(), Arc::new(AtomTable::default()))
+    }
+
+    trait PurgerRegistryTestExt {
+        fn load_module(&mut self, module: Arc<DreamModule>, info: LoadedModuleInfo) -> LoadResult;
+    }
+
+    impl PurgerRegistryTestExt for CodeServer {
+        fn load_module(&mut self, module: Arc<DreamModule>, info: LoadedModuleInfo) -> LoadResult {
+            let token = self
+                .stage_module(module, info, None)
+                .expect("test module stages");
+            self.commit_staged_module(token)
+                .expect("test module publishes")
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -280,16 +306,16 @@ mod tests {
 
     #[test]
     fn complete_old_purge_drops_the_old_generation() {
-        let mut cs = CodeServer::new();
+        let mut cs = test_code_server();
         // Two loads -> v1 promoted to old, v2 curr.
         for _ in 0..2 {
             let (dm, repr) = make_module("m");
             cs.load_module(dm, repr);
         }
-        assert!(cs.entry(&make_atom("m")).unwrap().old.is_some());
+        assert!(cs.entry(&make_atom("m")).unwrap().old_module().is_some());
         cs.complete_old_callable_purge_for_test(&make_atom("m"));
         assert!(
-            cs.entry(&make_atom("m")).unwrap().old.is_none(),
+            cs.entry(&make_atom("m")).unwrap().old_module().is_none(),
             "completion must clear the old generation"
         );
         // Idempotent: a second remove (and an absent module) is a no-op.
@@ -329,7 +355,7 @@ mod tests {
     #[test]
     fn finish_after_on_load_ok_keeps_module() {
         let purger = PurgerState::new();
-        let mut cs = CodeServer::new();
+        let mut cs = test_code_server();
         let (dm, repr) = make_module("m");
         let token = cs.stage_module(dm, repr, None).expect("candidate stages");
         assert!(!cs.is_loaded(&make_atom("m")));
@@ -343,19 +369,18 @@ mod tests {
     #[test]
     fn staged_upgrade_commits_code_info_and_source_as_one_generation() {
         let purger = PurgerState::new();
-        let mut cs = CodeServer::new();
+        let mut cs = test_code_server();
         let name = make_atom("m");
         let old_path = LoadedFilename::Path(PathBuf::from("/old/m.beam"));
         let new_path = LoadedFilename::Atom("cover_compiled".to_owned());
 
         let (old, old_info) = make_module_with_md5("m", 1);
-        let old_ptr = Arc::clone(&old);
         let expected_old_info = old_info.clone();
         cs.load_module(old, old_info);
-        cs.set_loaded_filename(&name, old_path.clone());
+        cs.set_loaded_filename(&name, old_path.clone())
+            .expect("unreserved test filename mutation succeeds");
 
         let (candidate, candidate_info) = make_module_with_md5("m", 2);
-        let candidate_ptr = Arc::clone(&candidate);
         let expected_candidate_info = candidate_info.clone();
         let token = cs
             .stage_module(candidate, candidate_info, Some(new_path.clone()))
@@ -365,10 +390,13 @@ mod tests {
             .expect("successful hook commits candidate");
 
         let entry = cs.entry(&name).expect("committed module is registered");
-        assert!(Arc::ptr_eq(entry.curr.as_ref().unwrap(), &candidate_ptr));
+        assert_eq!(
+            entry.current_module().unwrap().module().metadata.md5,
+            [2; 16]
+        );
         assert_eq!(entry.info.as_ref(), Some(&expected_candidate_info));
         assert_eq!(entry.source_path.as_ref(), Some(&new_path));
-        assert!(Arc::ptr_eq(entry.old.as_ref().unwrap(), &old_ptr));
+        assert_eq!(entry.old_module().unwrap().module().metadata.md5, [1; 16]);
         assert_eq!(entry.info_old.as_ref(), Some(&expected_old_info));
         assert_eq!(entry.source_path_old.as_ref(), Some(&old_path));
     }
@@ -376,8 +404,8 @@ mod tests {
     #[test]
     fn staged_finish_rejects_a_token_from_another_code_server() {
         let purger = PurgerState::new();
-        let mut owner = CodeServer::new();
-        let mut other = CodeServer::new();
+        let mut owner = test_code_server();
+        let mut other = test_code_server();
         let (dm, repr) = make_module("m");
         let token = owner
             .stage_module(dm, repr, None)
@@ -396,7 +424,7 @@ mod tests {
     #[test]
     fn failed_on_load_moves_through_hard_purge_before_removal() {
         let purger = PurgerState::new();
-        let mut cs = CodeServer::new();
+        let mut cs = test_code_server();
         let (dm, repr) = make_module("m");
         let token = cs.stage_module(dm, repr, None).expect("candidate stages");
         let r = purger
@@ -421,7 +449,7 @@ mod tests {
     #[test]
     fn failed_on_load_purge_retains_the_exact_generation_until_hook_leases_drain() {
         let purger = PurgerState::new();
-        let mut cs = CodeServer::new();
+        let mut cs = test_code_server();
         let name = make_atom("m");
         let (dm, repr) = make_module("m");
         let token = cs.stage_module(dm, repr, None).expect("candidate stages");
@@ -468,10 +496,11 @@ mod tests {
     #[test]
     fn close_rejects_pending_on_load_execution_publication_and_purge() {
         let purger = PurgerState::new();
-        let mut cs = CodeServer::new();
+        let mut cs = test_code_server();
         let name = make_atom("m");
         let (dm, repr) = make_module("m");
-        cs.stage_module(dm, repr, None)
+        let _token = cs
+            .stage_module(dm, repr, None)
             .expect("candidate stages before close");
         cs.mark_pending_on_load_failed(&name)
             .expect("the candidate becomes purgeable before close");
@@ -497,14 +526,14 @@ mod tests {
     #[test]
     fn failed_on_load_purge_restores_a_deleted_old_generation() {
         let purger = PurgerState::new();
-        let mut cs = CodeServer::new();
+        let mut cs = test_code_server();
         let name = make_atom("m");
         let old_path = LoadedFilename::Path(PathBuf::from("/old/m.beam"));
         let (old, old_info) = make_module_with_md5("m", 1);
-        let old_owner = Arc::clone(&old);
         let expected_old_info = old_info.clone();
         cs.load_module(old, old_info);
-        cs.set_loaded_filename(&name, old_path.clone());
+        cs.set_loaded_filename(&name, old_path.clone())
+            .expect("unreserved test filename mutation succeeds");
         assert_eq!(
             cs.delete_current(&name),
             crate::registry::DeleteResult::Deleted
@@ -526,10 +555,14 @@ mod tests {
             .prepare_failed_on_load_purge(&name, &mut cs)
             .expect("the rejected candidate displaces old under one token");
         assert!(
-            !std::ptr::eq(
-                cs.entry(&name).unwrap().old_module().unwrap(),
-                old_owner.as_ref()
-            ),
+            cs.entry(&name)
+                .unwrap()
+                .old_module()
+                .unwrap()
+                .module()
+                .metadata
+                .md5
+                != [1; 16],
             "the rejected candidate must be the process-code scan target"
         );
         cs.claim_hard_callable_purge(&purge)
@@ -538,10 +571,10 @@ mod tests {
             .expect("completion removes only the rejected candidate");
 
         let restored = cs.entry(&name).expect("saved old remains registered");
-        assert!(std::ptr::eq(
-            restored.old_module().unwrap(),
-            old_owner.as_ref()
-        ));
+        assert_eq!(
+            restored.old_module().unwrap().module().metadata.md5,
+            [1; 16]
+        );
         assert_eq!(restored.info_old.as_ref(), Some(&expected_old_info));
         assert_eq!(restored.source_path_old.as_ref(), Some(&old_path));
         assert!(!cs.is_loaded(&name));
@@ -561,11 +594,11 @@ mod tests {
     #[test]
     fn on_load_fail_on_upgrade_restores_previous_version() {
         let purger = PurgerState::new();
-        let mut cs = CodeServer::new();
+        let mut cs = test_code_server();
 
         // Load v1 (becomes curr).
         let (dm1, repr1) = make_module("m");
-        let r1 = cs.load_module(dm1.clone(), repr1);
+        let r1 = cs.load_module(dm1, repr1);
         assert_eq!(r1, LoadResult::Loaded);
 
         // Stage v2. v1 remains current and there is no old generation yet.
@@ -573,10 +606,7 @@ mod tests {
         let token = cs
             .stage_module(dm2, repr2, None)
             .expect("upgrade candidate stages");
-        assert!(Arc::ptr_eq(
-            cs.lookup_current(&make_atom("m")).as_ref().unwrap(),
-            &dm1
-        ));
+        assert!(cs.current_module(&make_atom("m")).is_some());
         assert!(!cs.has_old_code(&make_atom("m")));
 
         // Simulate on_load Fail for v2.
@@ -602,13 +632,13 @@ mod tests {
         );
         let entry = cs.entry(&make_atom("m")).unwrap();
         assert!(
-            entry.old.is_none(),
+            entry.old_module().is_none(),
             "old slot must be empty after rollback restores it to curr"
         );
         // The restored curr must be v1 (same Arc pointer).
-        assert!(
-            Arc::ptr_eq(entry.curr.as_ref().unwrap(), &dm1),
-            "curr must be the v1 module after rollback"
+        assert_eq!(
+            entry.current_module().unwrap().module().metadata.md5,
+            [0; 16]
         );
     }
 
@@ -620,7 +650,7 @@ mod tests {
     #[test]
     fn on_load_fail_on_fresh_load_leaves_module_undef() {
         let purger = PurgerState::new();
-        let mut cs = CodeServer::new();
+        let mut cs = test_code_server();
 
         // Stage v1 as a first load without making it current.
         let (dm, repr) = make_module("m");

@@ -466,6 +466,20 @@ impl Scheduler {
                 continue;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
+            if (self
+                .kernel
+                .resident_has_pending_lexical_semantic_service(&pid)
+                || self
+                    .kernel
+                    .resident_has_pending_receive_removal_service(&pid))
+                && !self.kernel.resident_has_staged_high_priority_signal(&pid)
+            {
+                // The semantic Service is the process-local ingress cutoff.
+                // Leave ordinary staged work untouched until the same-IP body
+                // settles. A direct kill remains the sole stronger producer.
+                continue;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             match self.kernel.drain_selected_resident_staging(&pid) {
                 crate::process_kernel::ResidentStagedDrainOutcome::Missing => continue,
                 crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
@@ -786,7 +800,11 @@ impl Scheduler {
 
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(super) fn nominate_selected_resident_service(&mut self, pid: &DreamPid, attempt: u8) {
-        let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt);
+        let delay = if attempt == 0 {
+            0
+        } else {
+            crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt)
+        };
         let deadline = dreamvm_timer::now_ms().saturating_add(delay);
         match self
             .kernel
@@ -798,6 +816,86 @@ impl Scheduler {
             }
         }
         self.schedule_timer_wake(delay);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn nominate_selected_lexical_semantic_service(
+        &mut self,
+        pid: &DreamPid,
+        attempt: u8,
+    ) {
+        let delay = if attempt == 0 {
+            0
+        } else {
+            crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt)
+        };
+        let deadline = dreamvm_timer::now_ms().saturating_add(delay);
+        match self
+            .kernel
+            .nominate_pending_lexical_semantic_service(pid, attempt, deadline)
+        {
+            Ok(()) | Err(crate::resident_store::ResidentSeatError::StaleDirectory) => {}
+            Err(error) => {
+                panic!("a lexical semantic Service nomination was pre-reserved: {error}")
+            }
+        }
+        self.schedule_timer_wake(delay);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn nominate_selected_receive_removal_service(
+        &mut self,
+        pid: &DreamPid,
+        attempt: u8,
+    ) {
+        let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt);
+        let deadline = dreamvm_timer::now_ms().saturating_add(delay);
+        match self
+            .kernel
+            .nominate_pending_receive_removal_service(pid, attempt, deadline)
+        {
+            Ok(()) | Err(crate::resident_store::ResidentSeatError::StaleDirectory) => {}
+            Err(error) => {
+                panic!("a receive-removal Service nomination was pre-reserved: {error}")
+            }
+        }
+        self.schedule_timer_wake(delay);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn wake_lexical_semantic_service(&mut self, pid: &DreamPid) -> bool {
+        if self.kernel.resident_has_pending_owner_exit(pid) {
+            return true;
+        }
+        if !matches!(
+            self.kernel.resident_execution_kind(pid),
+            Some(crate::resident_store::ResidentExecutionKind::Beam)
+        ) {
+            return true;
+        }
+        let Some(status) = self
+            .kernel
+            .with_resident(pid, |process| process.status.clone())
+        else {
+            return true;
+        };
+        match status {
+            ProcessStatus::Waiting => {
+                self.kernel.with_rescheduled_resident_mut(pid, |process| {
+                    process.status = ProcessStatus::Runnable;
+                });
+                self.kernel.ensure_beam_queued(pid, false)
+            }
+            ProcessStatus::Runnable | ProcessStatus::Exiting(_) => {
+                self.kernel.ensure_beam_queued(pid, false)
+            }
+            ProcessStatus::Exited => true,
+            ProcessStatus::Created
+            | ProcessStatus::Running
+            | ProcessStatus::TrapWaiting
+            | ProcessStatus::Hibernated
+            | ProcessStatus::Suspended => false,
+        }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -911,6 +1009,30 @@ impl Scheduler {
                 break;
             };
             let pid = observed.pid().clone();
+            if matches!(
+                observed.retry.kind,
+                crate::resident_store::PendingResidentServiceKind::LexicalSemantic
+                    | crate::resident_store::PendingResidentServiceKind::ReceiveRemoval
+            ) && !self.kernel.resident_has_staged_high_priority_signal(&pid)
+            {
+                if self.wake_lexical_semantic_service(&pid) {
+                    continue;
+                }
+                let next_attempt = observed.retry.attempt.saturating_add(1);
+                let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+                let deadline = now.saturating_add(delay);
+                match self
+                    .kernel
+                    .renew_pending_resident_service(&observed, next_attempt, deadline)
+                {
+                    Ok(()) | Err(crate::resident_store::ResidentSeatError::StaleDirectory) => {}
+                    Err(error) => {
+                        panic!("a semantic Service retained Store authority: {error}")
+                    }
+                }
+                self.schedule_timer_wake(delay);
+                continue;
+            }
             let completed = match self.kernel.drain_selected_resident_staging(&pid) {
                 crate::process_kernel::ResidentStagedDrainOutcome::Missing => true,
                 crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
@@ -1105,68 +1227,96 @@ impl Scheduler {
     /// signal it reaches and stops at the one that starts the exit;
     /// `erts_proc_sig_handle_exit` then drains what is left.
     fn fold_parked_signals(&mut self, pid: &DreamPid) -> ParkedFoldOutcome {
-        let mut secondary_wakeups = Vec::new();
-        let scheduler_id = self.scheduler_id().get();
-        let atom_table = &self.env.atom_table;
-        let result = self
-            .kernel
-            .with_exact_current_resident_ops(pid, |residents| {
-                let result = dreamvm_interp::service_parked_process_signals(
-                    residents,
-                    atom_table,
-                    &mut secondary_wakeups,
-                    scheduler_id,
-                    pid,
-                );
-                // `accept_system_task` arms the same one-shot that makes an
-                // in-slot target yield to its scheduler boundary. This target
-                // is already off-slot and its work is served by the caller,
-                // so consume the exact resident-owned one-shot before the
-                // lease returns to the Store.
-                let _ = residents.take_pending_self_system_task();
-                residents.queue_wakeups(secondary_wakeups);
-                result
-            })
-            .expect("a parked signal fold retains coherent Store authority")
-            .expect("a parked signal fold retains its exact resident");
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            // Selected signal payloads and live tokens never cross back into
+            // the interpreter. The ProcessKernel owns their exact resident
+            // fold and any secondary wake publication under Store authority.
+            let _ = self
+                .kernel
+                .drain_native_process_signals_with_service_authority(pid);
+            if !self.kernel.resident_is_alive(pid) {
+                return ParkedFoldOutcome::Terminated;
+            }
+            if self
+                .kernel
+                .with_resident(pid, dreamvm_process::Process::has_pending_signals)
+                .unwrap_or(false)
+            {
+                return ParkedFoldOutcome::Yielded;
+            }
+            return ParkedFoldOutcome::Drained;
+        }
 
-        match result {
-            Ok(()) => ParkedFoldOutcome::Drained,
-            Err(InterpError::Exception(exception)) => {
-                debug_assert_eq!(exception.class, ExceptionClass::Exit);
-                let reason = OffHeapTerm::detach(&exception.value).into_term();
-                self.terminate_process_immediately(pid, ExitReason::from_exit_term(reason));
-                ParkedFoldOutcome::Terminated
-            }
-            Err(InterpError::DeferredMessageBuildYielded { reductions }) => {
-                self.charge_parked_system_reductions(pid, reductions);
-                self.kernel
-                    .with_resident_ops(|residents| residents.queue_wakeup(pid.clone()));
-                ParkedFoldOutcome::Yielded
-            }
-            Err(InterpError::ResidentIntrospectServiceBoundary) => {
-                ParkedFoldOutcome::IntrospectBoundary
-            }
-            Err(InterpError::ResidentIntrospectAdmissionFailed) => {
-                ParkedFoldOutcome::IntrospectRetry
-            }
-            Err(InterpError::ResidentInternalSystemTaskAdmissionFailed) => {
-                ParkedFoldOutcome::InternalSystemTaskRetry
-            }
-            Err(InterpError::ResidentInternalSystemTaskServiceBoundary) => {
-                ParkedFoldOutcome::InternalSystemTaskBoundary
-            }
-            Err(other) => {
-                // Framework invariant, not a reachable bytecode state: the
-                // parked fold has no dispatch loop, so the only error channels
-                // `drain_signals_inner` has are the exit-exception and
-                // deferred-build-yield arms handled above. `Yielded`,
-                // `WaitingForMessage`, `Trapped`, and the other control states
-                // are produced exclusively by instruction dispatch, which this
-                // service never invokes. Reaching this arm means the signal
-                // fold itself changed shape; fail fast per
-                // `docs/stewardship/resilience.md`.
-                panic!("parked signal service returned interpreter control state: {other}")
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let mut secondary_wakeups = Vec::new();
+            let scheduler_id = self.scheduler_id().get();
+            let atom_table = &self.env.atom_table;
+            let result = self
+                .kernel
+                .with_exact_current_resident_ops(pid, |residents| {
+                    let result = dreamvm_interp::service_parked_process_signals(
+                        residents,
+                        atom_table,
+                        &mut secondary_wakeups,
+                        scheduler_id,
+                        pid,
+                    );
+                    // `accept_system_task` arms the same one-shot that makes an
+                    // in-slot target yield to its scheduler boundary. This target
+                    // is already off-slot and its work is served by the caller,
+                    // so consume the exact resident-owned one-shot before the
+                    // lease returns to the Store.
+                    let _ = residents.take_pending_self_system_task();
+                    residents.queue_wakeups(secondary_wakeups);
+                    result
+                })
+                .expect("a parked signal fold retains coherent Store authority")
+                .expect("a parked signal fold retains its exact resident");
+
+            match result {
+                Ok(()) => ParkedFoldOutcome::Drained,
+                Err(InterpError::Exception(exception)) => {
+                    debug_assert_eq!(exception.class, ExceptionClass::Exit);
+                    let reason = OffHeapTerm::detach(&exception.value).into_term();
+                    self.terminate_process_immediately(pid, ExitReason::from_exit_term(reason));
+                    ParkedFoldOutcome::Terminated
+                }
+                Err(InterpError::DeferredMessageBuildYielded { reductions }) => {
+                    self.charge_parked_system_reductions(pid, reductions);
+                    self.kernel
+                        .with_resident_ops(|residents| residents.queue_wakeup(pid.clone()));
+                    ParkedFoldOutcome::Yielded
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(InterpError::ResidentIntrospectServiceBoundary) => {
+                    ParkedFoldOutcome::IntrospectBoundary
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(InterpError::ResidentIntrospectAdmissionFailed) => {
+                    ParkedFoldOutcome::IntrospectRetry
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(InterpError::ResidentInternalSystemTaskAdmissionFailed) => {
+                    ParkedFoldOutcome::InternalSystemTaskRetry
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(InterpError::ResidentInternalSystemTaskServiceBoundary) => {
+                    ParkedFoldOutcome::InternalSystemTaskBoundary
+                }
+                Err(other) => {
+                    // Framework invariant, not a reachable bytecode state: the
+                    // parked fold has no dispatch loop, so the only error channels
+                    // `drain_signals_inner` has are the exit-exception and
+                    // deferred-build-yield arms handled above. `Yielded`,
+                    // `WaitingForMessage`, `Trapped`, and the other control states
+                    // are produced exclusively by instruction dispatch, which this
+                    // service never invokes. Reaching this arm means the signal
+                    // fold itself changed shape; fail fast per
+                    // `docs/stewardship/resilience.md`.
+                    panic!("parked signal service returned interpreter control state: {other}")
+                }
             }
         }
     }
@@ -3021,8 +3171,33 @@ impl Scheduler {
     /// effect is therefore applied here at the slot boundary, before dequeue.
     /// The channel is non-blocking when no host work is pending.
     pub(super) fn drain_host_ops(&mut self) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         for op in self.kernel.take_host_ops() {
             self.apply_host_op(op);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let mut external_taken = 0usize;
+            loop {
+                let mut progressed = false;
+                if let Some(op) = self.kernel.take_one_trusted_host_op() {
+                    self.apply_host_op(op);
+                    progressed = true;
+                }
+                if self.kernel.selected_host_op_cutoff_active() {
+                    break;
+                }
+                if external_taken < crate::process_kernel::EXTERNAL_INGRESS_BOUND
+                    && let Some(op) = self.kernel.take_one_bounded_host_op()
+                {
+                    self.apply_host_op(op);
+                    external_taken += 1;
+                    progressed = true;
+                }
+                if self.kernel.selected_host_op_cutoff_active() || !progressed {
+                    break;
+                }
+            }
         }
     }
 
@@ -3717,6 +3892,16 @@ impl Scheduler {
                 generation,
                 op,
             } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::ReplySource { target, source } => {
+                        self.kernel.accept_selected_rust_host_reply_source(
+                            subject, generation, target, source,
+                        );
+                        return;
+                    }
+                    op => op,
+                };
                 if self
                     .kernel
                     .state()
@@ -4740,14 +4925,16 @@ impl Scheduler {
         // Spawn the transient applier and register its one-shot result route
         // before it can run (the spawn only enqueues a Task; it is dequeued on a
         // later slot, by which time the route is in place).
-        let applier_pid = self.spawn_module_arc(
-            module_arc,
-            crate::EntryPoint {
-                function: function_idx,
-                args,
-            },
-            SpawnOpts::default(),
-        );
+        let applier_pid = self
+            .try_spawn_activated_module(
+                module_arc,
+                crate::EntryPoint {
+                    function: function_idx,
+                    args,
+                },
+                SpawnOpts::default(),
+            )
+            .unwrap_or_else(|error| panic!("transient apply runner admission failed: {error}"));
         let applier_key = self
             .apply_result_route_key(&applier_pid)
             .expect("a transient applier belongs to this VM");
@@ -5209,7 +5396,6 @@ impl Scheduler {
         reason: OwnedTerm,
         stacktrace: OwnedTerm,
         caught_reason: OwnedTerm,
-        exception_from: Box<[dreamvm_interp::ResidentExceptionFromMark]>,
     ) -> bool {
         if self.io.apply_result_routes.is_empty() {
             return false;
@@ -5220,7 +5406,7 @@ impl Scheduler {
         let Some(route) = self.io.apply_result_routes.remove(&key) else {
             return false;
         };
-        drop((class, reason, stacktrace, caught_reason, exception_from));
+        drop((class, reason, stacktrace, caught_reason));
         self.fail_selected_apply_result_route(route);
         true
     }
@@ -7332,6 +7518,7 @@ impl Scheduler {
         }
 
         // Port deliveries.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if self.io.port_table.has_pending_messages() {
             let port_msgs = self.io.port_table.drain_port_messages();
             for (port, owner_pid, msg) in port_msgs {
@@ -7409,6 +7596,83 @@ impl Scheduler {
                         drop(arena_guard);
                         self.deliver_to_mailbox(&owner, msg_term);
                     }
+                }
+            }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.io.port_table.has_pending_messages() {
+            let mut deliveries = match self.io.port_table.guard_port_deliveries() {
+                Ok(deliveries) => deliveries,
+                Err(_) => return,
+            };
+            loop {
+                let Some(front) = deliveries.front() else {
+                    break;
+                };
+                let (port, owner, binary_mode, _owner_linked, message) = front.parts();
+                if matches!(message, PortMessage::Exit) {
+                    let port_identity = port.clone();
+                    let route = match self.kernel.prepare_selected_natural_port_exit(
+                        owner,
+                        &port_identity,
+                        _owner_linked,
+                    ) {
+                        Ok(route) => route,
+                        Err(()) => break,
+                    };
+                    let (delivery, removal) = match deliveries.commit_natural_exit_front() {
+                        Ok(Some(committed)) => committed,
+                        Ok(None) | Err(_) => break,
+                    };
+                    let (removed, port_data) = removal.into_parts();
+                    if removed {
+                        let _ = self.kernel.services.unregister_port(&port_identity);
+                    }
+                    if let Some(route) = route
+                        && let Err(incident) = self.kernel.commit_selected_natural_port_exit(route)
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data)))
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    if let Err(incident) = delivery.retire() {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    continue;
+                }
+                let plan = match dreamvm_port::prepare_selected_port_message_plan(
+                    port,
+                    message,
+                    binary_mode,
+                ) {
+                    Ok(plan) => plan,
+                    Err(_) => break,
+                };
+                let owner = owner.clone();
+                let publication = match self
+                    .kernel
+                    .publish_selected_message_build_plan(&owner, plan, true)
+                {
+                    Ok(publication) => publication,
+                    Err(_) => break,
+                };
+                let delivery = deliveries
+                    .commit_front()
+                    .expect("one prepared selected port delivery remains at the front");
+                if publication
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.retirement_incident)
+                {
+                    tracing::error!(
+                        target: "dreamvm_sched::port_delivery",
+                        "port mailbox publication contained a destination retirement panic"
+                    );
+                }
+                if let Err(incident) = delivery.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
                 }
             }
         }
@@ -7765,8 +8029,8 @@ impl Scheduler {
             std::task::Poll::Pending => {
                 if let Some(desire) = desire {
                     let startup_terminal = matches!(&desire, Desire::StartupTerminal);
-                    self.apply_fiber_desire(pid, desire);
-                    if !startup_terminal {
+                    let publish_trap = self.apply_fiber_desire(pid, desire);
+                    if !startup_terminal && publish_trap {
                         self.kernel
                             .with_resident_ops(|residents| residents.publish_pending_trap(pid));
                     }
@@ -8154,10 +8418,10 @@ impl Scheduler {
     /// Apply the park [`Desire`] a fiber body just yielded to `Process` state:
     /// record the matching [`FiberPark`], and for `MailboxRefs` install the
     /// `mailbox_await` state (arming its deadline timer) it resolves through.
-    fn apply_fiber_desire(&mut self, pid: &DreamPid, desire: Desire) {
+    fn apply_fiber_desire(&mut self, pid: &DreamPid, desire: Desire) -> bool {
         let now = dreamvm_timer::now_ms();
         let Some(dream_pid) = self.kernel.resident_pid(pid) else {
-            return;
+            return true;
         };
         match desire {
             Desire::StartupTerminal => {
@@ -8275,7 +8539,7 @@ impl Scheduler {
                     })
                     .is_none()
                 {
-                    return;
+                    return true;
                 }
                 let runner = self.spawn_apply_trampoline(
                     module,
@@ -8297,16 +8561,54 @@ impl Scheduler {
                 }
             }
             Desire::Send { dest, msg } => {
-                // Use the ordinary process send primitive so local routing,
-                // remote distribution, wakeups, and seq-trace token handling
-                // stay identical to a BEAM process executing `!`.
-                self.emit_native_send_trace(&dream_pid, dest.clone(), msg.clone());
-                let _ = self
-                    .kernel
-                    .with_resident_ops(|residents| residents.deliver_send(pid, &dest, &msg, true));
-                self.kernel.with_resident_mut(pid, |proc| {
-                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
-                });
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let target = match dest {
+                        dreamvm_messaging::Dest::Pid(target) => target,
+                        _ => {
+                            self.kernel.with_resident_mut(pid, |proc| {
+                                proc.set_fiber_park(FiberPark::Deliver(
+                                    FiberDeliver::EffectUnroutable,
+                                ));
+                            });
+                            return true;
+                        }
+                    };
+                    let installed = self.kernel.with_beam_task_mut(pid, |task| {
+                        assert!(
+                            task.pending_resident_materialization.is_none(),
+                            "one parked fiber retains at most one send transaction"
+                        );
+                        task.pending_resident_materialization =
+                            Some(crate::task::PendingResidentMaterialization::Send(
+                                crate::task::PendingResidentSend::native(target, msg),
+                            ));
+                    });
+                    if installed.is_none() {
+                        self.kernel.with_resident_mut(pid, |proc| {
+                            proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectUnroutable));
+                        });
+                        return true;
+                    }
+                    self.kernel.with_resident_mut(pid, |proc| {
+                        proc.status = dreamvm_process::ProcessStatus::Runnable;
+                    });
+                    self.kernel.queue_wakeup(dream_pid);
+                    return false;
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    // Use the ordinary process send primitive so local routing,
+                    // remote distribution, wakeups, and seq-trace token handling
+                    // stay identical to a BEAM process executing `!`.
+                    self.emit_native_send_trace(&dream_pid, dest.clone(), msg.clone());
+                    let _ = self.kernel.with_resident_ops(|residents| {
+                        residents.deliver_send(pid, &dest, &msg, true)
+                    });
+                    self.kernel.with_resident_mut(pid, |proc| {
+                        proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
+                    });
+                }
             }
             Desire::ResolveSend { module, name, msg } => {
                 self.start_fiber_resolver(
@@ -8352,7 +8654,7 @@ impl Scheduler {
                     Err(ProcessEffectError::RemoteUnsupported) => {
                         FiberDeliver::EffectRemoteUnsupported
                     }
-                    Err(ProcessEffectError::ProcessGone) => return,
+                    Err(ProcessEffectError::ProcessGone) => return true,
                     other => unreachable!("fiber exit returned {other:?}"),
                 };
                 self.kernel.with_resident_mut(pid, |proc| {
@@ -8443,6 +8745,7 @@ impl Scheduler {
                 deadline_ms,
             } => self.apply_fiber_multi_call(pid, servers, req, deadline_ms),
         }
+        true
     }
 
     /// Run a `global` or `via` destination's `whereis_name/1` callback in a
@@ -8868,7 +9171,6 @@ impl Scheduler {
                 "pending trap future retirement panicked"
             );
         }
-        true
     }
 
     /// Consume one typed Ready completion through the exact parked resident.
@@ -9544,6 +9846,8 @@ impl Scheduler {
     /// - `Eof`        -> `{Port, eof}`
     /// - `ExitStatus` -> `{Port, {exit_status, N}}`
     /// - `Closed`     -> `{Port, closed}`
+    /// - `Connected`  -> `{Port, connected}`
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn port_message_term(&self, port_term: &Term, msg: &PortMessage, binary_mode: bool) -> Term {
         match msg {
             PortMessage::Data(bytes) => Term::tuple(vec![
@@ -9587,6 +9891,9 @@ impl Scheduler {
                 ]),
             ]),
             PortMessage::Closed => Term::tuple(vec![port_term.clone(), self.intern_atom("closed")]),
+            PortMessage::Connected => {
+                Term::tuple(vec![port_term.clone(), self.intern_atom("connected")])
+            }
             // `Exit` is a port-exit signal, not a mailbox tuple. The drain loop
             // routes it to `deliver_port_exit_signal` before reaching here.
             PortMessage::Exit => {

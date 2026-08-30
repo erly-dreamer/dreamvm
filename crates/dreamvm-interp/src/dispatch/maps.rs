@@ -9,7 +9,7 @@
 //! active-module binding, so they extract cleanly. `is_map` lives with the
 //! other type-test guards in [`super::guards`].
 
-use dreamvm_ir::{DreamModule, Label, Operand, Register};
+use dreamvm_ir::{Label, Operand, Register};
 use dreamvm_term::{ReprView, Term};
 use smallvec::SmallVec;
 
@@ -18,7 +18,8 @@ use crate::map_update_observation::{
     MapUpdateBackend, MapUpdateOperation, MapUpdateSource, begin_map_update_observation,
 };
 use crate::{
-    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, resolve_label, store_register,
+    ActiveExecutionModule as DreamModule, InterpError, ProcessImpl, SchedulingPolicy, eval_operand,
+    resolve_label, store_register,
 };
 
 /// Find one flat-map key without assuming its stored order is still current.
@@ -50,7 +51,7 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
     src: &Operand,
     pairs: &[(Operand, Register)],
 ) -> Result<(), InterpError> {
-    let map_val = eval_operand(src, process)?;
+    let map_val = eval_operand(src, process, module)?;
     match map_val.view() {
         ReprView::Map(sm) => {
             // Flat map (<=32 entries): binary fast path with a bounded exact
@@ -61,7 +62,7 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
             // so skip the resolved-value Vec allocation entirely (arc-A: one
             // small malloc per map-match, ~13-20 ns on the term_alloc meter).
             if let [(key_op, dst)] = pairs {
-                let key = eval_operand(key_op, process)?;
+                let key = eval_operand(key_op, process, module)?;
                 if let Some(idx) = flat_map_position(entries, &key) {
                     let val = entries[idx].1.clone();
                     store_register(*dst, val, process)?;
@@ -91,7 +92,7 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
             // get() calls is far cheaper than a full sort.
             // Single-key fast path (see the `Map` arm): skip the buffer alloc.
             if let [(key_op, dst)] = pairs {
-                let key = eval_operand(key_op, process)?;
+                let key = eval_operand(key_op, process, module)?;
                 if let Some(val) = hamt.get(&key) {
                     let val = val.clone();
                     store_register(*dst, val, process)?;
@@ -145,7 +146,7 @@ fn get_map_elements_commit<P: SchedulingPolicy>(
     let mut resolved: SmallVec<[Term; 8]> = SmallVec::with_capacity(pairs.len());
     let mut all_found = true;
     for (key_op, _dst) in pairs {
-        let key = eval_operand(key_op, process)?;
+        let key = eval_operand(key_op, process, module)?;
         match lookup(&key) {
             Some(val) => resolved.push(val),
             None => {
@@ -177,7 +178,7 @@ pub(crate) fn has_map_fields<P: SchedulingPolicy>(
     src: &Operand,
     keys: &[Operand],
 ) -> Result<(), InterpError> {
-    let map_val = eval_operand(src, process)?;
+    let map_val = eval_operand(src, process, module)?;
     match map_val.view() {
         ReprView::Map(sm) => {
             // Flat map: validate the binary candidate by equality and fall
@@ -185,7 +186,7 @@ pub(crate) fn has_map_fields<P: SchedulingPolicy>(
             let entries = sm.as_slice();
             let mut all_found = true;
             for key_op in keys {
-                let key = eval_operand(key_op, process)?;
+                let key = eval_operand(key_op, process, module)?;
                 if flat_map_position(entries, &key).is_none() {
                     all_found = false;
                     break;
@@ -206,7 +207,7 @@ pub(crate) fn has_map_fields<P: SchedulingPolicy>(
             // no full-map sort needed.
             let mut all_found = true;
             for key_op in keys {
-                let key = eval_operand(key_op, process)?;
+                let key = eval_operand(key_op, process, module)?;
                 if !hamt.contains_key(&key) {
                     all_found = false;
                     break;
@@ -250,7 +251,7 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
     dst: Register,
     pairs: &[(Operand, Operand)],
 ) -> Result<(), InterpError> {
-    let src_val = eval_operand(src, process)?;
+    let src_val = eval_operand(src, process, module)?;
     match src_val.view() {
         ReprView::Map(sm) => {
             // Preserve the stored position of an existing key. A retained
@@ -288,8 +289,8 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
                 );
             }
             for (k_op, v_op) in pairs {
-                let k = eval_operand(k_op, process)?;
-                let v = eval_operand(v_op, process)?;
+                let k = eval_operand(k_op, process, module)?;
+                let v = eval_operand(v_op, process, module)?;
                 if let Some(index) = flat_map_position(entries, &k) {
                     replacements[index] = Some(v);
                 } else {
@@ -409,8 +410,8 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
                 )>()),
             );
             for (k_op, v_op) in pairs {
-                let k = eval_operand(k_op, process)?;
-                let v = eval_operand(v_op, process)?;
+                let k = eval_operand(k_op, process, module)?;
+                let v = eval_operand(v_op, process, module)?;
                 updates.push((
                     dreamvm_term::OffHeapTerm::detach(&k),
                     dreamvm_term::OffHeapTerm::detach(&v),
@@ -467,7 +468,7 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
     dst: Register,
     pairs: &[(Operand, Operand)],
 ) -> Result<(), InterpError> {
-    let src_val = eval_operand(src, process)?;
+    let src_val = eval_operand(src, process, module)?;
     match src_val.view() {
         ReprView::Map(sm) => {
             // Validate all keys against the original map first (no partial
@@ -492,8 +493,8 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
             );
             let mut missing_key: Option<Term> = None;
             for (k_op, v_op) in pairs {
-                let k = eval_operand(k_op, process)?;
-                let v = eval_operand(v_op, process)?;
+                let k = eval_operand(k_op, process, module)?;
+                let v = eval_operand(v_op, process, module)?;
                 if let Some(index) = flat_map_position(entries, &k) {
                     resolved.push((index, v));
                 } else {
@@ -557,8 +558,8 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
             );
             let mut missing_key: Option<Term> = None;
             for (k_op, v_op) in pairs {
-                let k = eval_operand(k_op, process)?;
-                let v = eval_operand(v_op, process)?;
+                let k = eval_operand(k_op, process, module)?;
+                let v = eval_operand(v_op, process, module)?;
                 if hamt.contains_key(&k) {
                     resolved.push((k, v));
                 } else {

@@ -3,12 +3,23 @@
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 
-use dreamvm_process::{ExitReason, ProcessTable, ResidentOps};
+use dreamvm_process::ResidentOps;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::{ExitReason, ProcessTable};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::{OwnedSeqTraceToken, ResidentNativeMailboxTakeFailure};
 use dreamvm_resources::Resource;
-use dreamvm_term::{Pid as DreamPid, ResourceRef, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::RustPanicMessage;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
+use dreamvm_term::{Pid as DreamPid, ResourceRef};
 
 use crate::trait_def::{ExitDisposition, RustProcess};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn closed_resource_exit_reason() -> ExitReason {
     ExitReason::Abnormal(Term::atom(
         erly_symbols::Atom::from_utf8(b"closed").expect("closed is a valid ASCII atom"),
@@ -28,11 +39,13 @@ fn closed_resource_exit_reason() -> ExitReason {
 /// This low-level table adapter binds the same call-scoped semantic capability
 /// that scheduler-hosted driving receives directly.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn take_native_message(table: &mut ProcessTable, pid: &DreamPid) -> Option<Term> {
     take_native_message_with_residents(&mut ResidentOps::bind(table, None), pid)
 }
 
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn take_native_message_with_residents(
     residents: &mut ResidentOps<'_>,
     pid: &DreamPid,
@@ -51,6 +64,16 @@ pub fn take_native_message_with_residents(
         }
     }
     Some(msg)
+}
+
+/// Remove one selected native message without exposing a resident word.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn take_native_message_with_residents(
+    residents: &mut ResidentOps<'_>,
+    pid: &DreamPid,
+) -> Result<Option<(OwnedTerm, Option<OwnedSeqTraceToken>)>, ResidentNativeMailboxTakeFailure> {
+    residents.take_native_mailbox_message_owned(pid)
 }
 
 // ---------------------------------------------------------------------------
@@ -92,6 +115,9 @@ pub struct RustProcessHost<T: RustProcess> {
     /// Message dispatch borrows `&mut T` through `Resource::with_value_mut` for
     /// the duration of `handle_message`.
     resource: Resource<T>,
+    /// Removed selected message whose receive event must publish first.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_selected_message: Option<OwnedTerm>,
 }
 
 impl<T: RustProcess> Drop for RustProcessHost<T> {
@@ -112,6 +138,52 @@ impl<T: RustProcess> Drop for RustProcessHost<T> {
         // this is a no-op.
         self.resource.as_resource_ref().close();
     }
+}
+
+/// Rootless selected reason the scheduler materializes during owner exit.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RustHostFatalExit {
+    /// The shared Rust resource closed outside the ordinary owner exit.
+    Closed,
+    /// A contained callback panic with bounded immutable diagnostic text.
+    RustPanic(RustPanicMessage),
+}
+
+/// One selected token-carrying receive event awaiting scheduler settlement.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedNativeReceiveTrace {
+    message: OwnedTerm,
+    token: OwnedSeqTraceToken,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedNativeReceiveTrace {
+    /// Consume the two immutable roles without exposing a resident word.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (OwnedTerm, OwnedSeqTraceToken) {
+        (self.message, self.token)
+    }
+}
+
+/// Why one selected Rust host stopped its bounded drive step.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum SelectedRustProcessDriveStop {
+    /// One removed message awaits receive-trace settlement before dispatch.
+    ReceiveTracePending,
+    /// One message completed; the scheduler may run another bounded step.
+    MessageDispatched,
+    /// No current mailbox message remains.
+    MailboxEmpty,
+    /// The exact current source was retained for a later allocation retry.
+    Retry(ResidentNativeMailboxTakeFailure),
+    /// The host resource reached a terminal state.
+    Fatal(RustHostFatalExit),
 }
 
 /// Object-safe drive surface for a [`RustProcessHost`], erasing the concrete
@@ -155,7 +227,21 @@ pub trait DriveRustProcess: Send {
     /// thread. The scheduler applies the reported `rust_panic` reason through
     /// its complete lifecycle policy. The capability exposes only semantic
     /// resident operations and cannot be retained beyond this call.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn drive(&mut self, residents: &mut ResidentOps<'_>) -> DriveOutcome;
+
+    /// Dispatch at most one selected owned mailbox message.
+    ///
+    /// One-message steps keep receive-trace settlement allocation-free and
+    /// give the scheduler an exact reduction and retry boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    fn drive(&mut self, residents: &mut ResidentOps<'_>) -> DriveOutcome;
+
+    /// Whether one removed message is held behind receive-trace settlement.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    fn has_pending_selected_message(&self) -> bool;
 
     /// Deliver a VM-side exit reason to the native implementation, then close
     /// its resource.
@@ -166,6 +252,7 @@ pub trait DriveRustProcess: Send {
     /// host that moves termination work onto an asynchronous drive task returns
     /// [`ExitDisposition::Deferred`]; the task must queue the corresponding
     /// completion effect when that work finishes.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn exit(&mut self, reason: Term) -> ExitDisposition;
 
     /// Deliver one selected move-only exit owner to the native
@@ -189,7 +276,14 @@ pub struct DriveOutcome {
     /// Mailbox messages dispatched during this pass.
     pub messages: u32,
     /// Fatal process exit discovered while dispatching, if any.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fatal_exit: Option<ExitReason>,
+    /// Token-carrying receive event for the one selected dispatched message.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub receive_trace: Option<SelectedNativeReceiveTrace>,
+    /// Exact terminal disposition for this selected bounded step.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub stop: SelectedRustProcessDriveStop,
 }
 
 impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
@@ -202,6 +296,7 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
         std::any::type_name::<T>()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn drive(&mut self, residents: &mut ResidentOps<'_>) -> DriveOutcome {
         // Discard inline replies (supervised hosts reply over HostOp::Reply);
         // keep the message count -- the reduction work the scheduler ledgers.
@@ -213,6 +308,23 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn drive(&mut self, residents: &mut ResidentOps<'_>) -> DriveOutcome {
+        let (_replies, messages, receive_trace, stop) =
+            RustProcessHost::drive_selected_with_residents(self, residents);
+        DriveOutcome {
+            messages,
+            receive_trace,
+            stop,
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn has_pending_selected_message(&self) -> bool {
+        self.pending_selected_message.is_some()
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn exit(&mut self, reason: Term) -> ExitDisposition {
         // A contained callback panic poisons and closes the resource before the
         // scheduler receives its fatal outcome. In that case there is no safe
@@ -252,7 +364,12 @@ impl<T: RustProcess> RustProcessHost<T> {
     ///
     /// Called by `spawn_rust_process`; not intended for direct use.
     pub(crate) fn new(pid: DreamPid, resource: Resource<T>) -> Self {
-        Self { pid, resource }
+        Self {
+            pid,
+            resource,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_message: None,
+        }
     }
 
     /// The VM-owned PID of this process.
@@ -285,6 +402,7 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// If the process resource was closed independently of the process-table
     /// lifecycle, driving converts that terminal state to an abnormal `closed`
     /// process exit. It never unwinds the driving thread.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn drive(&mut self, table: &mut ProcessTable) -> Vec<Term> {
         let (replies, _messages, fatal_exit) = self.drive_counted(table);
         // `RustProcessHost` is also a low-level ProcessTable adapter for users
@@ -314,6 +432,7 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// (`self.pid.local_parts(table.identity_domain())` is `None`). Callers
     /// that keep only one `ProcessTable` per VM never hit this; it fires when
     /// a host is driven against a different VM's table.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn drive_counted(
         &mut self,
         table: &mut ProcessTable,
@@ -321,6 +440,7 @@ impl<T: RustProcess> RustProcessHost<T> {
         self.drive_counted_with_residents(&mut ResidentOps::bind(table, None))
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn drive_counted_with_residents(
         &mut self,
         residents: &mut ResidentOps<'_>,
@@ -390,6 +510,118 @@ impl<T: RustProcess> RustProcessHost<T> {
         (replies, messages, fatal_exit)
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn drive_selected_with_residents(
+        &mut self,
+        residents: &mut ResidentOps<'_>,
+    ) -> (
+        Vec<OwnedTerm>,
+        u32,
+        Option<SelectedNativeReceiveTrace>,
+        SelectedRustProcessDriveStop,
+    ) {
+        assert!(
+            self.pid.local_parts(residents.identity_domain()).is_some(),
+            "RustProcessHost cannot be driven through another VM's resident scope"
+        );
+        if self.resource.is_closed() {
+            return (
+                Vec::new(),
+                0,
+                None,
+                SelectedRustProcessDriveStop::Fatal(RustHostFatalExit::Closed),
+            );
+        }
+        if let Some(message) = self.pending_selected_message.take() {
+            let outcome = {
+                let _caught = dreamvm_resources::CaughtDispatch::new();
+                std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    self.resource
+                        .with_value_mut(|impl_ref: &mut T| impl_ref.handle_message_owned(message))
+                }))
+            };
+            return match outcome {
+                Ok(Ok(replies)) => (
+                    replies,
+                    0,
+                    None,
+                    SelectedRustProcessDriveStop::MessageDispatched,
+                ),
+                Ok(Err(_closed)) => (
+                    Vec::new(),
+                    0,
+                    None,
+                    SelectedRustProcessDriveStop::Fatal(RustHostFatalExit::Closed),
+                ),
+                Err(payload) => (
+                    Vec::new(),
+                    0,
+                    None,
+                    SelectedRustProcessDriveStop::Fatal(self.exit_on_panic_selected(&*payload)),
+                ),
+            };
+        }
+        let (message, token) = match take_native_message_with_residents(residents, &self.pid) {
+            Ok(Some(message)) => message,
+            Ok(None) => {
+                return (
+                    Vec::new(),
+                    0,
+                    None,
+                    SelectedRustProcessDriveStop::MailboxEmpty,
+                );
+            }
+            Err(rejection) => {
+                return (
+                    Vec::new(),
+                    0,
+                    None,
+                    SelectedRustProcessDriveStop::Retry(rejection),
+                );
+            }
+        };
+        if let Some(token) = token {
+            let receive_trace = SelectedNativeReceiveTrace {
+                message: message.clone(),
+                token,
+            };
+            self.pending_selected_message = Some(message);
+            return (
+                Vec::new(),
+                1,
+                Some(receive_trace),
+                SelectedRustProcessDriveStop::ReceiveTracePending,
+            );
+        }
+        let outcome = {
+            let _caught = dreamvm_resources::CaughtDispatch::new();
+            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                self.resource
+                    .with_value_mut(|impl_ref: &mut T| impl_ref.handle_message_owned(message))
+            }))
+        };
+        match outcome {
+            Ok(Ok(replies)) => (
+                replies,
+                1,
+                None,
+                SelectedRustProcessDriveStop::MessageDispatched,
+            ),
+            Ok(Err(_closed)) => (
+                Vec::new(),
+                1,
+                None,
+                SelectedRustProcessDriveStop::Fatal(RustHostFatalExit::Closed),
+            ),
+            Err(payload) => (
+                Vec::new(),
+                1,
+                None,
+                SelectedRustProcessDriveStop::Fatal(self.exit_on_panic_selected(&*payload)),
+            ),
+        }
+    }
+
     /// Convert a caught `handle_message` panic into a scheduler exit outcome.
     ///
     /// Builds a `{rust_panic, Msg}` reason and force-closes the resource so
@@ -398,6 +630,7 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// `dreamvm_resources::MAX_PANIC_MSG_BYTES` so a runaway payload cannot bloat
     /// the exit signal every linked / monitoring process receives. The full
     /// payload is also logged loudly.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn exit_on_panic(&mut self, payload: &(dyn Any + Send)) -> ExitReason {
         let payload_str = panic_payload_str(payload);
         tracing::error!(
@@ -410,6 +643,22 @@ impl<T: RustProcess> RustProcessHost<T> {
         // once the inner `Option<T>` is already `None`.
         self.resource.as_resource_ref().close();
         ExitReason::Abnormal(reason)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn exit_on_panic_selected(
+        &mut self,
+        payload: &(dyn Any + Send),
+    ) -> RustHostFatalExit {
+        let payload_str = panic_payload_str(payload);
+        tracing::error!(
+            pid = ?self.pid,
+            payload = payload_str,
+            "RustProcess body panicked; isolating to a selected rust_panic exit"
+        );
+        let message = RustPanicMessage::new(payload_str);
+        self.resource.as_resource_ref().close();
+        RustHostFatalExit::RustPanic(message)
     }
 
     /// Exit the process: propagate exit signals to links, deliver DOWN to
@@ -435,6 +684,7 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// (`self.pid.local_parts(table.identity_domain())` is `None`). Callers
     /// that keep only one `ProcessTable` per VM never hit this; it fires when
     /// a host is exited against a different VM's table.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn exit(self, table: &mut ProcessTable) {
         assert!(
             self.pid.local_parts(table.identity_domain()).is_some(),
