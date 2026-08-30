@@ -93,6 +93,12 @@ atoms and creates the sole `PreparedTermBuildPlan` under local authority. This
 route includes external funs and value-only local funs; invocation later
 qualifies a local fun against the exact activated module generation.
 
+A token-carrying inbound message joins its payload recipe and label recipe in
+one private two-result build. The destination installs that build once, then
+projects the two children into already reserved mailbox roles before either
+role becomes visible. A capacity failure therefore leaves the immutable
+distribution front unchanged and cannot publish a payload without its label.
+
 The codec never exposes `ExecutionWord`, constructs through ambient arena
 authority, or converts through raw or `OffHeapTerm` ownership. Compound decode
 builds in the destination process or Fragment selected by the caller. The same

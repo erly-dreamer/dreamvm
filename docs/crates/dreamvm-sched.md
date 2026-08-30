@@ -1820,8 +1820,18 @@ registered names before withdrawing the exact destination, reserves FIFO
 publication state, retains the complete running or taskless root inventory
 while importing an owner or building a closed native recipe, and wakes through
 the existing resident disposition. Default drains retain the legacy
-detached-term ABI. Other ingress and signal publishers remain separate cutover
-work.
+detached-term ABI.
+
+Selected inbound distribution uses the same destination terminal. The
+scheduler withdraws exactly one durable distribution-inbox head, resolves a
+pid, registered name, or process alias to its current scheduler owner, and
+restores the unchanged head on any prepublication failure. A carried sequence
+token reserves both payload and label roles, builds them in one destination
+transaction, and publishes the pair atomically. Alias priority is gated only
+after consulting the receiver-owned EEP-76 alias authority. An off-VM channel
+alias remains at the FIFO head until its separate canonical destination decode
+terminal can consume the recipe; it is never silently dropped or reconstructed
+through a legacy term.
 
 ## Garbage collection and limits
 

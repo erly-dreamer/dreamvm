@@ -5881,6 +5881,7 @@ pub(crate) fn commit_selected_introspect_completion(
 enum SelectedMailboxPayload {
     Owned(OwnedTerm),
     Build(PreparedTermBuildPlan),
+    BuildPair(PreparedTermBuildPlan),
     BuildOwned {
         plan: PreparedTermBuildPlan,
         owned: Vec<OwnedTerm>,
@@ -6145,6 +6146,66 @@ fn install_selected_built_mailbox_message<'roots>(
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
     built.publish_into(&mut output[0]);
+    drop(retained_zero_roots);
+    Ok(retirement_incident)
+}
+
+/// Build and atomically unpack one inbound payload and trace-token label.
+///
+/// The direct heap transaction has one private tuple result. Both children
+/// enter fixed destination slots before the caller publishes its mailbox
+/// reservation, so no payload can become visible without its exact label.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn install_selected_built_mailbox_pair<'roots>(
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &SchedulerTermLease,
+    inventory: RunningRootInventory<'roots>,
+    atom_table: &AtomTable,
+    plan: PreparedTermBuildPlan,
+    output: &mut [ExecutionWord],
+) -> Result<bool, ResidentMailboxPublicationFailure> {
+    use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+
+    let output: &mut [ExecutionWord; 2] = output
+        .try_into()
+        .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?;
+    let root_map =
+        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+            .map_err(|_| ResidentMailboxPublicationFailure::RootInventory)?;
+    let mut retained_zero_roots = None;
+    let prepared = heap_scope.prepare_term_build(
+        term_lease,
+        plan,
+        root_map,
+        |atom| atom_table.intern(atom.as_str()),
+        |admission| {
+            let inventory = inventory.admit(admission)?;
+            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+            retained_zero_roots = Some(zero_roots);
+            Ok::<_, dreamvm_term::RegionRootValidationRejection>(roots)
+        },
+    );
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(PreparationFailure::Inventory(_)) => {
+            return Err(ResidentMailboxPublicationFailure::RootInventory);
+        }
+        Err(PreparationFailure::Plan(_)) => {
+            return Err(ResidentMailboxPublicationFailure::ImportPreparation);
+        }
+        Err(
+            PreparationFailure::TermDomain(_) | PreparationFailure::RootScratchAllocationFailure,
+        ) => return Err(ResidentMailboxPublicationFailure::HeapInstall),
+    };
+    let retained_zero_roots = retained_zero_roots
+        .expect("a prepared inbound-message pair admitted its destination inventory");
+    let commit = prepared
+        .build()
+        .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
+    let (built, _objects, _words, retirement_incident) = commit.into_parts();
+    heap_scope
+        .unpack_built_tuple_into(built, output)
+        .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     drop(retained_zero_roots);
     Ok(retirement_incident)
 }
@@ -19563,20 +19624,84 @@ impl ProcessKernel {
         wake_target: bool,
     ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
         let (payload, staged_token, priority) = message.into_parts();
-        let payload = match payload {
-            OwnedMessagePayload::Owned(message) => SelectedMailboxPayload::Owned(message),
-            OwnedMessagePayload::Recipe(recipe) => SelectedMailboxPayload::Build(
-                recipe
-                    .as_ref()
-                    .clone()
-                    .prepare_plan()
-                    .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?,
+        let (payload, token) = match (payload, staged_token) {
+            (OwnedMessagePayload::Etf(payload), StagedToken::InstallEtf(token)) => {
+                let (
+                    label,
+                    serial_prev,
+                    serial_curr,
+                    send,
+                    recv,
+                    print,
+                    timestamp,
+                    monotonic_timestamp,
+                    strict_monotonic_timestamp,
+                    sender,
+                ) = token.into_parts();
+                let plan = payload
+                    .prepare_mailbox_payload_and_label_plan(label.as_ref())
+                    .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?;
+                let metadata = dreamvm_process::InboxSeqTraceTokenMetadata::new(
+                    serial_prev,
+                    serial_curr,
+                    send,
+                    recv,
+                    print,
+                    timestamp,
+                    monotonic_timestamp,
+                    strict_monotonic_timestamp,
+                    sender,
+                );
+                (
+                    SelectedMailboxPayload::BuildPair(plan),
+                    dreamvm_process::InboxMessageTokenPurpose::Install(metadata),
+                )
+            }
+            (OwnedMessagePayload::Etf(payload), StagedToken::Preserve) => (
+                SelectedMailboxPayload::Build(
+                    payload
+                        .prepare_plan()
+                        .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?,
+                ),
+                dreamvm_process::InboxMessageTokenPurpose::Preserve,
             ),
-        };
-        let token = match staged_token {
-            StagedToken::Preserve => dreamvm_process::InboxMessageTokenPurpose::Preserve,
-            StagedToken::Reset => dreamvm_process::InboxMessageTokenPurpose::Reset,
-            StagedToken::Install(_) => {
+            (OwnedMessagePayload::Etf(payload), StagedToken::Reset) => (
+                SelectedMailboxPayload::Build(
+                    payload
+                        .prepare_plan()
+                        .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?,
+                ),
+                dreamvm_process::InboxMessageTokenPurpose::Reset,
+            ),
+            (OwnedMessagePayload::Owned(message), StagedToken::Preserve) => (
+                SelectedMailboxPayload::Owned(message),
+                dreamvm_process::InboxMessageTokenPurpose::Preserve,
+            ),
+            (OwnedMessagePayload::Owned(message), StagedToken::Reset) => (
+                SelectedMailboxPayload::Owned(message),
+                dreamvm_process::InboxMessageTokenPurpose::Reset,
+            ),
+            (OwnedMessagePayload::Recipe(recipe), StagedToken::Preserve) => (
+                SelectedMailboxPayload::Build(
+                    recipe
+                        .as_ref()
+                        .clone()
+                        .prepare_plan()
+                        .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?,
+                ),
+                dreamvm_process::InboxMessageTokenPurpose::Preserve,
+            ),
+            (OwnedMessagePayload::Recipe(recipe), StagedToken::Reset) => (
+                SelectedMailboxPayload::Build(
+                    recipe
+                        .as_ref()
+                        .clone()
+                        .prepare_plan()
+                        .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?,
+                ),
+                dreamvm_process::InboxMessageTokenPurpose::Reset,
+            ),
+            (_, StagedToken::Install(_) | StagedToken::InstallEtf(_)) => {
                 return Err(ResidentMailboxPublicationFailure::UnsupportedToken);
             }
         };
@@ -19669,6 +19794,14 @@ impl ProcessKernel {
         priority: bool,
         wake_target: bool,
     ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
+        let token_has_label = matches!(
+            &token,
+            dreamvm_process::InboxMessageTokenPurpose::Install(_)
+        );
+        if token_has_label != matches!(&payload, SelectedMailboxPayload::BuildPair(_)) {
+            return Err(ResidentMailboxPublicationFailure::UnsupportedToken);
+        }
+        let output_count = 1 + usize::from(token_has_label);
         let atom_table = Arc::clone(&self.atom_table);
         let (state, residents, absence) = self
             .split_resident_gc_owner(target)
@@ -19691,9 +19824,9 @@ impl ProcessKernel {
                         let (task, mut heap_scope, store, mut resident) = scope.into_parts();
                         let mut output = Vec::new();
                         output
-                            .try_reserve_exact(1)
+                            .try_reserve_exact(output_count)
                             .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?;
-                        output.push(heap_scope.non_value());
+                        output.resize(output_count, heap_scope.non_value());
                         let mut output = output.into_boxed_slice();
                         let reservation = resident
                             .process_mut()
@@ -19737,6 +19870,16 @@ impl ProcessKernel {
                             }
                             SelectedMailboxPayload::Build(plan) => {
                                 install_selected_built_mailbox_message(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    inventory,
+                                    &atom_table,
+                                    plan,
+                                    &mut output,
+                                )
+                            }
+                            SelectedMailboxPayload::BuildPair(plan) => {
+                                install_selected_built_mailbox_pair(
                                     &mut heap_scope,
                                     term_lease,
                                     inventory,
@@ -19795,9 +19938,9 @@ impl ProcessKernel {
                     .with_taskless_gc_scope(|process, mut heap_scope, store| {
                         let mut output = Vec::new();
                         output
-                            .try_reserve_exact(1)
+                            .try_reserve_exact(output_count)
                             .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?;
-                        output.push(heap_scope.non_value());
+                        output.resize(output_count, heap_scope.non_value());
                         let mut output = output.into_boxed_slice();
                         let reservation = process
                             .inbox
@@ -19825,6 +19968,16 @@ impl ProcessKernel {
                             }
                             SelectedMailboxPayload::Build(plan) => {
                                 install_selected_built_mailbox_message(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    inventory,
+                                    &atom_table,
+                                    plan,
+                                    &mut output,
+                                )
+                            }
+                            SelectedMailboxPayload::BuildPair(plan) => {
+                                install_selected_built_mailbox_pair(
                                     &mut heap_scope,
                                     term_lease,
                                     inventory,

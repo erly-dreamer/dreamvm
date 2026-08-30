@@ -550,6 +550,19 @@ impl OwnedMessageEnvelope {
         self.priority
     }
 
+    /// Gate wire-priority intent at the exact receiver-side alias authority.
+    ///
+    /// Distribution decoding cannot decide whether an alias is an active
+    /// EEP-76 priority alias. The destination scheduler consumes the envelope
+    /// through this method after resolving that authority, without rebuilding
+    /// or cloning either the payload or its sequence token.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn gate_priority(mut self, allowed: bool) -> Self {
+        self.priority &= allowed;
+        self
+    }
+
     /// Consume the carrier at the destination import boundary.
     #[doc(hidden)]
     pub fn into_parts(self) -> (OwnedMessagePayload, StagedToken, bool) {

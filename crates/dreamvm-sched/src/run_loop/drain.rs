@@ -1415,20 +1415,31 @@ impl Scheduler {
         }
     }
 
-    /// Drain the persistent [`DistInbox`] and apply every queued event.
+    /// Drain the persistent [`DistInbox`] and apply queued events.
     ///
     /// Called at slot entry from [`Self::run_one`], after
-    /// `resume_completed_traps` and before the next Store lease. The drain is
-    /// non-blocking: `DistInboxReceiver::drain` acquires the lock for a
-    /// single `std::mem::take` and returns an empty `Vec` if nothing is
-    /// queued.
+    /// `resume_completed_traps` and before the next Store lease. The default
+    /// runtime swaps out the complete pending batch. The selected
+    /// runtime withdraws one exact FIFO head and restores it when destination
+    /// publication needs another scheduler pass. Later distribution effects
+    /// therefore cannot overtake an unpublished message.
     ///
     /// The inbox uses a short critical section to swap out the pending batch.
     /// Event handling happens after the lock has been released.
     pub(super) fn drain_dist_inbox(&mut self) {
-        let events = self.io.dist_inbox_rx.drain();
-        if !events.is_empty() {
-            self.apply_dist_events(events);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let events = self.io.dist_inbox_rx.drain();
+            if !events.is_empty() {
+                self.apply_dist_events(events);
+            }
+        }
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(event) = self.io.dist_inbox_rx.take_front()
+            && let Err(event) = self.apply_selected_dist_event(event)
+        {
+            self.io.dist_inbox_rx.restore_front(event);
         }
     }
 
@@ -6262,6 +6273,7 @@ impl Scheduler {
     /// event, so re-parsing those same bytes can never trip either of
     /// `Atom::from_utf8`'s failure modes (`TooLong`, `InvalidUtf8`) -- this
     /// is a round-trip identity, not an independent validation.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     pub fn apply_dist_events(&mut self, events: Vec<DistEvent>) {
         use dreamvm_process::signal_queue::Signal;
@@ -7261,6 +7273,84 @@ impl Scheduler {
         }
     }
 
+    /// Apply one selected inbound message while retaining the exact FIFO head
+    /// across destination-capacity and resident-owner retry.
+    ///
+    /// `Ok(())` commits or deliberately drops the front according to OTP's
+    /// dead-pid, absent-name, and absent-alias rules. `Err(event)` returns the
+    /// untouched front to [`dreamvm_resources::DistInboxReceiver`]. Only the
+    /// live selected message family is admitted here; later event families
+    /// remain durably blocked behind their original front until they acquire a
+    /// selected consumer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_selected_dist_event(&mut self, event: DistEvent) -> Result<(), DistEvent> {
+        match &event {
+            DistEvent::Send { to, message } => {
+                if self.forward_dist_event_to_owner(&event, to) {
+                    return Ok(());
+                }
+                self.publish_selected_dist_message(to, message.clone())
+                    .map_err(|_| event)
+            }
+            DistEvent::RegSend { to_name, message } => {
+                let Some(name) = self.env.atom_table.by_name(to_name) else {
+                    return Ok(());
+                };
+                let Some(RegName::Pid(target)) = self.kernel.services.whereis_name(&name) else {
+                    return Ok(());
+                };
+                if self.forward_dist_event_to_owner(&event, &target) {
+                    return Ok(());
+                }
+                self.publish_selected_dist_message(&target, message.clone())
+                    .map_err(|_| event)
+            }
+            DistEvent::AliasSend { alias, message } => {
+                let Some(target) = self.kernel.state().resolve_alias(alias) else {
+                    // Off-VM channel aliases need their own destination-owned
+                    // canonical decode terminal. Retain that FIFO front rather
+                    // than silently dropping or rebuilding it through Term.
+                    return if self.kernel.state().has_channel_alias(alias) {
+                        Err(event)
+                    } else {
+                        Ok(())
+                    };
+                };
+                if self.forward_dist_event_to_owner(&event, &target) {
+                    return Ok(());
+                }
+                let priority = self.kernel.state().is_priority_alias(alias);
+                self.publish_selected_dist_message(
+                    &target,
+                    message.clone().gate_priority(priority),
+                )
+                .map_err(|_| event)
+            }
+            _ => Err(event),
+        }
+    }
+
+    /// Publish one immutable selected distribution recipe under the exact
+    /// destination root inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_selected_dist_message(
+        &mut self,
+        target: &DreamPid,
+        message: dreamvm_resources::OwnedMessageEnvelope,
+    ) -> Result<(), crate::process_kernel::ResidentMailboxPublicationFailure> {
+        if let Some(outcome) = self
+            .kernel
+            .publish_selected_message_envelope(target, message, true)?
+            && outcome.retirement_incident
+        {
+            tracing::error!(
+                target: "dreamvm_sched::distribution",
+                "inbound distribution publication contained a destination retirement panic"
+            );
+        }
+        Ok(())
+    }
+
     /// Route an inbound named-monitor cancellation to the process selected at
     /// monitor time.
     fn route_inbound_dist_name_demonitor(&mut self, target: DreamPid, mref: DreamRef) {
@@ -7293,6 +7383,11 @@ impl Scheduler {
         let Some(target) = event.target_pid() else {
             return false;
         };
+        self.forward_dist_event_to_owner(event, target)
+    }
+
+    /// Re-resolve one known target after registered-name or alias lookup.
+    fn forward_dist_event_to_owner(&self, event: &DistEvent, target: &DreamPid) -> bool {
         if target
             .local_parts(self.kernel.state().identity_domain())
             .is_none()

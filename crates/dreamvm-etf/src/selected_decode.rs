@@ -4,8 +4,8 @@ use std::fmt;
 
 use dreamvm_term::{
     BuiltTerm, CanonicalMapBuildBudget, IdentityClassificationError, OwnedBinaryBytes,
-    OwnedBitstringBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection, VmIdentityDomain,
-    VmIdentityError,
+    OwnedBitstringBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection, TermBuilder,
+    VmIdentityDomain, VmIdentityError,
 };
 use erly_etf::{Sign, Term};
 use erly_symbols::Atom;
@@ -456,132 +456,154 @@ impl SelectedEtfTermBuildRecipe {
     pub fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
         PreparedTermBuildPlan::build(0, |builder, roots| {
             debug_assert!(roots.is_empty());
-            let mut values: Vec<BuiltTerm<'_>> = Vec::new();
-            values
-                .try_reserve(self.semantic_work)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            for op in &self.ops {
-                let value = match op {
-                    BuildOp::Nil => builder.nil()?,
-                    BuildOp::Small(value) => builder.small(*value)?,
-                    BuildOp::BigInt(sign, digits) => {
-                        let sign = match sign {
-                            Sign::Positive => BigIntSign::Plus,
-                            Sign::Negative => BigIntSign::Minus,
-                        };
-                        builder.bigint(BigInt::from_bytes_le(sign, digits))?
-                    }
-                    BuildOp::Float(value) => builder.float(*value)?,
-                    BuildOp::Atom(atom) => builder.atom(atom.clone())?,
-                    BuildOp::Binary(bytes) => {
-                        builder.binary(OwnedBinaryBytes::from_vec(bytes.to_vec()))?
-                    }
-                    BuildOp::BitBinary(bytes, bit_len) => builder.bitstring(
-                        OwnedBitstringBytes::try_from_vec(bytes.to_vec(), *bit_len)
-                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                    )?,
-                    BuildOp::Pid(pid) => builder.pid(pid.clone())?,
-                    BuildOp::Port(port) => builder.port(port.clone())?,
-                    BuildOp::Reference(reference) => builder.reference(reference.clone())?,
-                    BuildOp::Tuple(count) => builder.tuple(&take_last(&mut values, *count)?)?,
-                    BuildOp::List(count) => {
-                        let mut tail = values
-                            .pop()
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                        let heads = take_last(&mut values, *count)?;
-                        for head in heads.into_iter().rev() {
-                            tail = builder.cons(head, tail)?;
-                        }
-                        tail
-                    }
-                    BuildOp::Map(count) => {
-                        let children = take_last(
-                            &mut values,
-                            count
-                                .checked_mul(2)
-                                .ok_or(RegionSetTermBuildRejection::Capacity)?,
-                        )?;
-                        let pairs: Vec<_> = children
-                            .chunks_exact(2)
-                            .map(|pair| (pair[0], pair[1]))
-                            .collect();
-                        let comparisons = count
-                            .checked_mul(usize::BITS as usize)
-                            .and_then(|work| work.checked_add(*count))
-                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                        let semantic_work = self
-                            .semantic_work
-                            .checked_mul(self.semantic_work)
-                            .and_then(|work| work.checked_mul(comparisons.max(1)))
-                            .and_then(|work| work.checked_add(self.semantic_work))
-                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                        let workspace = self
-                            .semantic_work
-                            .checked_mul(256)
-                            .and_then(|bytes| bytes.checked_add(self.scalar_bytes))
-                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                        builder.canonical_map(
-                            &pairs,
-                            CanonicalMapBuildBudget::new(
-                                *count,
-                                comparisons,
-                                semantic_work,
-                                workspace,
-                            ),
-                        )?
-                    }
-                    BuildOp::NativeRecord {
-                        module,
-                        name,
-                        is_exported,
-                        field_names,
-                    } => {
-                        let field_values = take_last(&mut values, field_names.len())?;
-                        let module = builder.atom(module.clone())?;
-                        let name = builder.atom(name.clone())?;
-                        let mut fields = Vec::new();
-                        fields
-                            .try_reserve_exact(field_names.len())
-                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                        for (field_name, field_value) in
-                            field_names.iter().zip(field_values.into_iter())
-                        {
-                            fields.push((builder.atom(field_name.clone())?, field_value));
-                        }
-                        builder.native_record(module, name, *is_exported, &fields)?
-                    }
-                    BuildOp::ExternalFun {
-                        module,
-                        function,
-                        arity,
-                    } => builder.external_fun(module.clone(), function.clone(), *arity)?,
-                    BuildOp::LocalFun {
-                        module,
-                        creator,
-                        arity,
-                        index,
-                        old_index,
-                        old_uniq,
-                        new_uniq,
-                        environment_count,
-                    } => builder.local_fun(
-                        module.clone(),
-                        creator.clone(),
-                        *arity,
-                        *index,
-                        *old_index,
-                        *old_uniq,
-                        *new_uniq,
-                        &take_last(&mut values, *environment_count)?,
-                    )?,
-                };
-                values.push(value);
-            }
-            if values.len() != 1 {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-            }
-            builder.select_result(values[0])
+            let result = self.stage_value(builder)?;
+            builder.select_result(result)
         })
+    }
+
+    /// Build one atomic mailbox payload and sequence-label pair.
+    ///
+    /// The sole plan result is a private two-tuple. The exact destination heap
+    /// terminal unpacks its children into the reserved payload and label slots
+    /// before publishing either slot. Neither recipe is consumed, so a
+    /// prepublication rejection leaves the durable distribution front exact.
+    pub fn prepare_mailbox_payload_and_label_plan(
+        &self,
+        label: &Self,
+    ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        PreparedTermBuildPlan::build(0, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let payload = self.stage_value(builder)?;
+            let label = label.stage_value(builder)?;
+            let pair = builder.tuple(&[payload, label])?;
+            builder.select_result(pair)
+        })
+    }
+
+    fn stage_value<'build>(
+        &self,
+        builder: &mut TermBuilder<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let mut values: Vec<BuiltTerm<'build>> = Vec::new();
+        values
+            .try_reserve(self.semantic_work)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for op in &self.ops {
+            let value = match op {
+                BuildOp::Nil => builder.nil()?,
+                BuildOp::Small(value) => builder.small(*value)?,
+                BuildOp::BigInt(sign, digits) => {
+                    let sign = match sign {
+                        Sign::Positive => BigIntSign::Plus,
+                        Sign::Negative => BigIntSign::Minus,
+                    };
+                    builder.bigint(BigInt::from_bytes_le(sign, digits))?
+                }
+                BuildOp::Float(value) => builder.float(*value)?,
+                BuildOp::Atom(atom) => builder.atom(atom.clone())?,
+                BuildOp::Binary(bytes) => {
+                    builder.binary(OwnedBinaryBytes::from_vec(bytes.to_vec()))?
+                }
+                BuildOp::BitBinary(bytes, bit_len) => builder.bitstring(
+                    OwnedBitstringBytes::try_from_vec(bytes.to_vec(), *bit_len)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                )?,
+                BuildOp::Pid(pid) => builder.pid(pid.clone())?,
+                BuildOp::Port(port) => builder.port(port.clone())?,
+                BuildOp::Reference(reference) => builder.reference(reference.clone())?,
+                BuildOp::Tuple(count) => builder.tuple(&take_last(&mut values, *count)?)?,
+                BuildOp::List(count) => {
+                    let mut tail = values
+                        .pop()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let heads = take_last(&mut values, *count)?;
+                    for head in heads.into_iter().rev() {
+                        tail = builder.cons(head, tail)?;
+                    }
+                    tail
+                }
+                BuildOp::Map(count) => {
+                    let children = take_last(
+                        &mut values,
+                        count
+                            .checked_mul(2)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                    )?;
+                    let pairs: Vec<_> = children
+                        .chunks_exact(2)
+                        .map(|pair| (pair[0], pair[1]))
+                        .collect();
+                    let comparisons = count
+                        .checked_mul(usize::BITS as usize)
+                        .and_then(|work| work.checked_add(*count))
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let semantic_work = self
+                        .semantic_work
+                        .checked_mul(self.semantic_work)
+                        .and_then(|work| work.checked_mul(comparisons.max(1)))
+                        .and_then(|work| work.checked_add(self.semantic_work))
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let workspace = self
+                        .semantic_work
+                        .checked_mul(256)
+                        .and_then(|bytes| bytes.checked_add(self.scalar_bytes))
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    builder.canonical_map(
+                        &pairs,
+                        CanonicalMapBuildBudget::new(*count, comparisons, semantic_work, workspace),
+                    )?
+                }
+                BuildOp::NativeRecord {
+                    module,
+                    name,
+                    is_exported,
+                    field_names,
+                } => {
+                    let field_values = take_last(&mut values, field_names.len())?;
+                    let module = builder.atom(module.clone())?;
+                    let name = builder.atom(name.clone())?;
+                    let mut fields = Vec::new();
+                    fields
+                        .try_reserve_exact(field_names.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    for (field_name, field_value) in
+                        field_names.iter().zip(field_values.into_iter())
+                    {
+                        fields.push((builder.atom(field_name.clone())?, field_value));
+                    }
+                    builder.native_record(module, name, *is_exported, &fields)?
+                }
+                BuildOp::ExternalFun {
+                    module,
+                    function,
+                    arity,
+                } => builder.external_fun(module.clone(), function.clone(), *arity)?,
+                BuildOp::LocalFun {
+                    module,
+                    creator,
+                    arity,
+                    index,
+                    old_index,
+                    old_uniq,
+                    new_uniq,
+                    environment_count,
+                } => builder.local_fun(
+                    module.clone(),
+                    creator.clone(),
+                    *arity,
+                    *index,
+                    *old_index,
+                    *old_uniq,
+                    *new_uniq,
+                    &take_last(&mut values, *environment_count)?,
+                )?,
+            };
+            values.push(value);
+        }
+        if values.len() != 1 {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        Ok(values[0])
     }
 }
 
@@ -682,5 +704,43 @@ mod tests {
         )
         .unwrap();
         assert!(recipe.prepare_plan().is_ok());
+    }
+
+    #[test]
+    fn payload_and_sequence_label_share_one_atomic_plan() {
+        let domain = VmIdentityDomain::new();
+        let payload_source = Term::Tuple(vec![
+            Term::Atom(Atom::known("payload")),
+            Term::List {
+                elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+        let label_source = Term::Map(vec![(
+            Term::Atom(Atom::known("trace_label")),
+            Term::SmallInteger(7),
+        )]);
+        let payload_before = payload_source.clone();
+        let label_before = label_source.clone();
+        let payload = SelectedEtfTermBuildRecipe::from_structurally_validated(
+            &payload_source,
+            &domain,
+            limits(),
+        )
+        .unwrap();
+        let label = SelectedEtfTermBuildRecipe::from_structurally_validated(
+            &label_source,
+            &domain,
+            limits(),
+        )
+        .unwrap();
+
+        assert!(
+            payload
+                .prepare_mailbox_payload_and_label_plan(&label)
+                .is_ok()
+        );
+        assert_eq!(payload_source, payload_before);
+        assert_eq!(label_source, label_before);
     }
 }
