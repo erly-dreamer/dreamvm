@@ -362,3 +362,18 @@ fn selected_field_opcode_cfg_closes_the_legacy_term_path() {
     assert!(default < legacy_read);
     assert_eq!(opcode.matches(".selected_native_record_field(").count(), 1);
 }
+
+#[test]
+fn selected_record_opcodes_exclude_legacy_term_exception_helpers() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+
+    for helper in ["record_fail_or_raise", "operand_atom"] {
+        let declaration =
+            format!("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn {helper}(");
+        assert!(
+            interp.contains(&declaration),
+            "legacy helper remains selected-visible: {helper}"
+        );
+    }
+}

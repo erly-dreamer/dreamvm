@@ -136,3 +136,17 @@ fn replay_abort_and_hibernate_have_one_lifecycle_authority() {
     assert!(interp.contains("self.resident_stateless_bif = None"));
     assert!(interp.contains("hibernate root scope excludes stateless BIF dispatch"));
 }
+
+#[test]
+fn selected_bif_metadata_and_default_undef_keep_separate_authorities() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    assert_eq!(
+        interp.matches("pub fn has_failure_branch(&self)").count(),
+        2
+    );
+    assert!(!interp.contains("pub const fn has_failure_branch(&self)"));
+    assert!(
+        interp
+            .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn bif0_undef(")
+    );
+}

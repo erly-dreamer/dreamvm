@@ -5348,7 +5348,7 @@ impl ResidentStatelessBifRequest {
 
     /// Whether this opcode route turns a BIF exception into a guard branch.
     #[must_use]
-    pub const fn has_failure_branch(&self) -> bool {
+    pub fn has_failure_branch(&self) -> bool {
         self.fail != Label::NO_FAIL
     }
 }
@@ -6485,7 +6485,7 @@ impl ResidentProcessBifCall {
 
     /// Whether the opcode carries a guard failure branch.
     #[must_use]
-    pub const fn has_failure_branch(&self) -> bool {
+    pub fn has_failure_branch(&self) -> bool {
         self.fail != Label::NO_FAIL
     }
 }
@@ -44214,6 +44214,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Arity is 0, so the top stack frame's third element is the empty args
     /// list -- the same `{M, F, Args, _}` shape `op_call_ext`'s undef site
     /// builds.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn bif0_undef(module: &AtomIndex, function: &AtomIndex) -> InterpError {
         trace_dispatch(
             "Bif0",
@@ -45494,6 +45495,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// For a `get_record_field` failure: raise `exc` when `fail` is `NO_FAIL`
     /// (the body form, `Lbl == 0`), else branch to `fail` (the guard form).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn record_fail_or_raise(
         &mut self,
         fail: &Label,
@@ -45542,6 +45544,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Evaluate an operand expected to be an atom and return its `AtomIndex`.
     /// A non-atom is a malformed native-record opcode (loader-validated shape).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn operand_atom(&mut self, op: &Operand) -> Result<AtomIndex, InterpError> {
         let term = eval_operand(op, self.process, self.cur_module.as_ref())?;
         term.as_atom().cloned().ok_or_else(|| {
