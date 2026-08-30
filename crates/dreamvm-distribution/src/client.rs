@@ -3755,7 +3755,7 @@ mod tests {
     }
 
     /// A peer that connects and then stops reading must not be able to stop
-    /// this node.
+    /// this node or consume a refused selected FIFO head.
     ///
     /// The DATA path already contains such a peer: `dispatch_with_backpressure`
     /// enqueues the frame, does one NON-BLOCKING `try_flush`, and leaves the
@@ -3776,7 +3776,7 @@ mod tests {
     /// never writes the socket synchronously
     /// (`erts/emulator/beam/dist.c`, OTP 29.0.5).
     #[tokio::test]
-    async fn a_stalled_peer_cannot_block_a_control_signal() {
+    async fn a_stalled_peer_preserves_the_nonblocking_output_contract() {
         let (mut peer, stalled_server) = connected_test_peer().await;
         // The peer stays connected and never reads. Holding the connection
         // without polling it is what a real stalled peer looks like: the socket
@@ -3786,16 +3786,47 @@ mod tests {
 
         let remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 22, 0, 0);
         let local = ErlPid::new("client@127.0.0.1".parse().unwrap(), 11, 0, 0);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let payload = OffHeapTerm::detach(&Term::binary(vec![0x5a; 256 * 1024]));
-
         // Fill the socket through the DATA path, which is already non-blocking,
         // until bytes genuinely accumulate. Without this the control send below
         // would find a writable socket and pass whether or not it blocks.
         let mut queued = 0;
         for _ in 0..64 {
-            peer.send_term(&remote, &payload, None, None)
-                .await
-                .expect("the accumulating data path must not fail on a stalled peer");
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                peer.send_term(&remote, &payload, None, None)
+                    .await
+                    .expect("the accumulating data path must not fail on a stalled peer");
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                use erly_erldist::PreencodedEtfTerm;
+
+                // The prepared transport enforces its bounded pending-write
+                // budget before installation. Leave enough of that budget for
+                // the following FIFO head while still accumulating until
+                // the peer socket is observably backed up.
+                let payload_len = 64_u32 * 1024;
+                let mut payload = Vec::with_capacity(payload_len as usize + 5);
+                payload.push(109);
+                payload.extend_from_slice(&payload_len.to_be_bytes());
+                payload.resize(payload_len as usize + 5, 0x5a);
+                let payload = PreencodedEtfTerm::try_from_chunks(vec![payload.into_boxed_slice()])
+                    .expect("one valid BINARY_EXT body");
+                let frame = peer
+                    .prepare_selected_preencoded_send(PreparedDistSend::new(
+                        local.clone(),
+                        PreparedDistSendTarget::Pid(remote.clone()),
+                        None,
+                        payload,
+                    ))
+                    .expect("the selected payload frames within the peer budget");
+                peer.commit_selected_prepared_send(frame, None, || {
+                    Ok::<_, core::convert::Infallible>(())
+                })
+                .expect("the accumulating selected path must not fail on a stalled peer");
+            }
             queued = peer.pending_write_bytes();
             if queued > 0 {
                 break;
@@ -3804,35 +3835,82 @@ mod tests {
         assert!(
             queued > 0,
             "the probe must genuinely back the peer's socket up before it can \
-             prove anything about a control signal"
+             prove anything about a later output attempt"
         );
 
-        // The control signal itself. `write_all` on a full socket never
-        // returns, so a timeout is the honest discriminator here rather than a
-        // flake risk: the accumulating path does no I/O wait at all once the
-        // socket is full.
-        let sent = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            peer.send_link(
-                &DreamPid::external(local.clone()),
-                &DreamPid::external(remote.clone()),
-            ),
-        )
-        .await;
-        match sent {
-            Ok(result) => result.expect("queuing a control signal must succeed"),
-            Err(_) => panic!(
-                "a stalled peer blocked a DOP_LINK for 10 s; the node coordinator \
-                 awaits this on the same task that drives the scheduler, so every \
-                 BEAM process on the node is stopped for as long as it lasts"
-            ),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            // The control signal itself. `write_all` on a full socket never
+            // returns, so a timeout is the honest discriminator here rather
+            // than a flake risk: the accumulating path does no I/O wait at all
+            // once the socket is full.
+            let sent = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                peer.send_link(
+                    &DreamPid::external(local.clone()),
+                    &DreamPid::external(remote.clone()),
+                ),
+            )
+            .await;
+            match sent {
+                Ok(result) => result.expect("queuing a control signal must succeed"),
+                Err(_) => panic!(
+                    "a stalled peer blocked a DOP_LINK for 10 s; the node coordinator \
+                     awaits this on the same task that drives the scheduler, so every \
+                     BEAM process on the node is stopped for as long as it lasts"
+                ),
+            }
+
+            assert!(
+                peer.pending_write_bytes() > queued,
+                "the control frame must accumulate in the write buffer like a data \
+                 frame, not disappear"
+            );
         }
 
-        assert!(
-            peer.pending_write_bytes() > queued,
-            "the control frame must accumulate in the write buffer like a data \
-             frame, not disappear"
-        );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            use erly_erldist::{PreencodedEtfTerm, PreparedFrameAdmissionFailureKind};
+
+            let payload = PreencodedEtfTerm::try_from_chunks(vec![vec![97, 7].into_boxed_slice()])
+                .expect("one valid SMALL_INTEGER_EXT body");
+            let frame = peer
+                .prepare_selected_preencoded_send(PreparedDistSend::new(
+                    local,
+                    PreparedDistSendTarget::Pid(remote),
+                    None,
+                    payload,
+                ))
+                .expect("the selected retry head frames within the peer budget");
+            let frame_len = frame.remaining_len();
+            let mut published = false;
+            let failure = peer
+                .commit_selected_prepared_send(frame, None, || {
+                    published = true;
+                    Ok::<_, core::convert::Infallible>(())
+                })
+                .expect_err("older bytes must retain the selected FIFO head");
+            let SelectedPreparedSendCommitFailure::Precommit(
+                PreparedFrameCommitFailure::Admission(failure),
+            ) = failure
+            else {
+                panic!("the stalled peer must reject before publication")
+            };
+            let (kind, frame) = failure.into_parts();
+            assert_eq!(
+                kind,
+                PreparedFrameAdmissionFailureKind::QueueBusy {
+                    pending_bytes: queued,
+                }
+            );
+            assert_eq!(frame.remaining_len(), frame_len, "exact head returned");
+            assert!(!published, "queue refusal cannot publish caller state");
+            assert_eq!(
+                peer.pending_write_bytes(),
+                queued,
+                "queue refusal cannot mutate older output"
+            );
+        }
     }
 
     async fn connected_test_peer() -> (PeerConnection, erly_erldist_tokio::DistConnection) {
@@ -4141,6 +4219,7 @@ mod tests {
             peer.backstop_flush(),
             Err(DistError::DynamicNameAdoptionPending)
         ));
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert!(matches!(
             peer.route_events(
                 Vec::new(),
@@ -4150,6 +4229,15 @@ mod tests {
             .await,
             Err(DistError::DynamicNameAdoptionPending)
         ));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let (inbox, _receiver) = DistInbox::new_in_domain(VmIdentityDomain::new());
+            assert!(matches!(
+                peer.route_events_to_inbox(Vec::new(), &inbox, &atom_table)
+                    .await,
+                Err(DistError::DynamicNameAdoptionPending)
+            ));
+        }
 
         peer.set_dist_buf_busy_limit(17);
         assert_eq!(
@@ -4550,6 +4638,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[tokio::test]
     async fn direct_route_binds_a_confirmed_spawn_reply_link() {
         use dreamvm_process::{DistSpawnReplyState, SpawnOpts};
@@ -4607,6 +4696,7 @@ mod tests {
         assert!(table.pending_dist_spawn_links.is_empty());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[tokio::test]
     async fn direct_route_flushes_late_spawn_reply_cleanup() {
         use std::time::Duration;
@@ -4691,6 +4781,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[tokio::test]
     async fn direct_driver_closes_peer_when_spawn_cleanup_budget_is_full() {
         use dreamvm_process::{DistSpawnCleanupState, DistributedSpawnCleanupLimit};
@@ -4902,6 +4993,7 @@ mod tests {
         assert!(peer.dist_links.is_empty());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[tokio::test]
     async fn stale_same_node_link_target_receives_exact_wire_noproc() {
         use std::time::Duration;
@@ -5064,6 +5156,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[tokio::test]
     async fn monitor_request_and_rollback_share_the_live_wire_ref() {
         use std::time::Duration;
@@ -5610,6 +5703,7 @@ mod tests {
     /// wire choice: every alias send to a `DFLAG_ALTACT_SIG` peer becomes
     /// `DOP_ALTACT_SIG_SEND`; a legacy `DFLAG_ALIAS` peer receives
     /// `DOP_ALIAS_SEND` (or a silent drop when neither flag is negotiated).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn alias_send_form_selection_matches_otp() {
         let altact = DFlags::from_bits(0).set(DFlag::AltactSig).set(DFlag::Alias);

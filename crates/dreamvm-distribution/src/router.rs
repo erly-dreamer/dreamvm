@@ -3596,6 +3596,7 @@ fn deliver_nodedown_subscribers(
 mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use dreamvm_process::{ProcessTable, signal_queue::Signal};
     use erly_erldist::AltactTarget;
     use erly_erldist_tokio::DistMessage;
@@ -3606,6 +3607,7 @@ mod tests {
         Arc::new(AtomTable::default())
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn process_table(at: &Arc<AtomTable>) -> ProcessTable {
         ProcessTable::new(Arc::clone(at))
     }
@@ -3624,6 +3626,7 @@ mod tests {
         ErlRef::new(node.parse::<ErlAtom>().unwrap(), 0, &[n]).expect("valid peer ref")
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn spawn_pid(table: &mut ProcessTable) -> DreamPid {
         use dreamvm_process::SpawnOpts;
         table.spawn(SpawnOpts::default())
@@ -3668,11 +3671,13 @@ mod tests {
         )
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn off(term: dreamvm_term::Term) -> dreamvm_term::OffHeapTerm {
         dreamvm_term::OffHeapTerm::detach(&term)
     }
 
     /// Build a `DOP_SPAWN_REQUEST` option list of bare atoms.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn opts_list(names: &[&str]) -> dreamvm_term::Term {
         names
             .iter()
@@ -3707,6 +3712,7 @@ mod tests {
         dreamvm_resources::DistInbox::new_in_domain(domain)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn distributed_domain(node: &str, creation: u32) -> dreamvm_term::VmIdentityDomain {
         let domain = dreamvm_term::VmIdentityDomain::new();
         let owner = domain
@@ -3819,6 +3825,7 @@ mod tests {
     /// classification happen inside `collect_dist_events`, not in the caller.
     /// The event retains the receiving VM's local provenance and projects its
     /// live wire identity.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_dist_events_pushes_send() {
         let at = atom_table();
@@ -3860,6 +3867,7 @@ mod tests {
     /// Also confirms `link_exit` is set correctly for DOP_EXIT vs DOP_EXIT2:
     /// - `DOP_EXIT` (link-propagated) sets `link_exit = true`.
     /// - `DOP_EXIT2` (direct `exit/2`) sets `link_exit = false`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_dist_events_pushes_exit_with_term_reason() {
         use dreamvm_resources::DistEvent;
@@ -3927,6 +3935,7 @@ mod tests {
     /// The apply side must not infer authority from the wrapper's visible node
     /// or creation. This test mints the event target from the same domain as the
     /// standalone table and confirms delivery through the exact local capability.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn apply_events_to_table_does_not_double_strip() {
         use dreamvm_resources::DistEvent;
@@ -4023,6 +4032,7 @@ mod tests {
     /// `Send` to a dead pid does NOT count toward `delivered`.
     ///
     /// A silent drop must not inflate the `routed` metric in `route_events`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn apply_send_to_dead_pid_does_not_count_as_delivered() {
         use dreamvm_resources::DistEvent;
@@ -4047,6 +4057,7 @@ mod tests {
     }
 
     /// `RegSend` to an unregistered name does NOT count toward `delivered`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn apply_reg_send_to_unregistered_name_does_not_count() {
         use dreamvm_resources::DistEvent;
@@ -4072,6 +4083,7 @@ mod tests {
 
     /// `MonitorP` against a dead pid synthesises a `noproc` reply and counts
     /// the reply as a routed effect.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn apply_monitor_p_noproc_reply_counts_as_delivered() {
         use dreamvm_resources::DistEvent;
@@ -4112,6 +4124,7 @@ mod tests {
     /// the wire `Watched` field must carry the monitored name.
     ///
     /// OTP `dist.c:2367-2408` + wire shape `dist.c:1494-1516`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn apply_monitor_p_name_noproc_reply_uses_name_as_watched() {
         use dreamvm_resources::DistEvent;
@@ -4146,6 +4159,7 @@ mod tests {
 
     /// `DemonitorP` against a live local pid removes the monitor and counts as
     /// delivered.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn apply_demonitor_p_removes_and_counts() {
         use dreamvm_resources::DistEvent;
@@ -4185,6 +4199,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn external_equal_visible_demonitor_cannot_remove_internal_monitor() {
         use dreamvm_resources::DistEvent;
@@ -4229,6 +4244,7 @@ mod tests {
 
     /// End-to-end: MONITOR_P followed by DEMONITOR_P preserves the peer-minted
     /// reference as External and removes that same external key.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_then_apply_demonitor_p_removes_same_external_ref() {
         let at = atom_table();
@@ -4279,6 +4295,7 @@ mod tests {
     /// creation-0 and bounced back stamped delivers to the alias owner. Before
     /// normalization the wire alias ref (creation N) missed the creation-0
     /// `alias_table` key and the message was silently dropped.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_then_apply_alias_send_delivers_via_wire_round_tripped_ref() {
         let at = atom_table();
@@ -4316,6 +4333,7 @@ mod tests {
     }
 
     /// `DemonitorP` against a dead pid does NOT count (no-op per OTP).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn apply_demonitor_p_to_dead_pid_does_not_count() {
         use dreamvm_resources::DistEvent;
@@ -4639,6 +4657,7 @@ mod tests {
     /// OTP passes `token` to `erts_proc_sig_send_dist_exit` for every op-37
     /// target form, so a pid-targeted altact exit installs the token exactly
     /// like `DOP_EXIT2_TT` does (`dist.c` `case DOP_ALTACT_SIG_SEND`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_altact_pid_exit_forwards_the_wire_trace_token() {
         use dreamvm_resources::DistEvent;
@@ -4698,6 +4717,7 @@ mod tests {
     /// `erts_proc_sig_send_dist_altact_msg` whichever branch it takes. DREAM
     /// forwarded it only for the pid-targeted arms; the name-exit, alias-exit
     /// and alias-message arms dropped it on the floor.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_altact_forwards_the_wire_trace_token_for_every_target_form() {
         use dreamvm_resources::DistEvent;
@@ -4765,6 +4785,7 @@ mod tests {
     /// reaches `erts_proc_sig_send_dist_altact_msg` exactly as the op-37 TOKEN
     /// flag does. DREAM decoded op 34 into a `DistEvent::AliasSend` that had no
     /// token field at all.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_alias_send_tt_forwards_the_wire_trace_token() {
         use dreamvm_resources::DistEvent;
@@ -4812,6 +4833,7 @@ mod tests {
     ///
     /// OTP: dist.c:2654-2683 (NAME flag -> whereis; EXIT flag ->
     /// erts_proc_sig_send_dist_exit).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_altact_name_exit_pushes_reg_exit_event() {
         use dreamvm_resources::DistEvent;
@@ -4855,6 +4877,7 @@ mod tests {
     ///
     /// OTP: dist.c:2649-2683 (ALIAS flag keeps `to` a ref; EXIT flag ->
     /// erts_proc_sig_send_dist_exit resolves the alias owner).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_altact_alias_exit_pushes_alias_exit_event() {
         use dreamvm_resources::DistEvent;
@@ -5049,6 +5072,7 @@ mod tests {
     /// alias being an active priority alias). An op-37 alias send WITHOUT the
     /// flag -- and the legacy `DOP_ALIAS_SEND` (op 33), which has no priority
     /// form -- decode to `priority: false`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_altact_alias_message_carries_priority_flag() {
         use dreamvm_resources::DistEvent;
@@ -5180,6 +5204,7 @@ mod tests {
     ///
     /// The Q5 design choice: `DistEvent` stays at layer 5 by carrying raw
     /// `Term`s for exit reasons; the scheduler convert at the apply site.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_monitor_p_exit_pushes_monitor_p_exit_event_with_raw_term_reason() {
         use dreamvm_resources::DistEvent;
@@ -5338,6 +5363,7 @@ mod tests {
 
     /// `collect_dist_events` pushes `DistEvent::SetGroupLeader` for a
     /// `DOP_GROUP_LEADER` message.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_group_leader_pushes_set_group_leader_event() {
         use dreamvm_resources::DistEvent;
@@ -5437,6 +5463,7 @@ mod tests {
 
     /// A `SPAWN_REQUEST` arg containing this VM's exact live wire pid decodes
     /// to an Internal wrapper in the receiving domain.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_spawn_request_strips_nested_this_node_pid_creation() {
         let at = atom_table();
@@ -5489,6 +5516,7 @@ mod tests {
     /// A genuinely-REMOTE pid nested in a `SPAWN_REQUEST` arg list keeps its
     /// creation -- only exact-current THIS-NODE pids gain local authority; a
     /// foreign pid's creation is real dist identity and must never be rewritten.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_spawn_request_preserves_remote_pid_creation() {
         let at = atom_table();
@@ -5616,6 +5644,7 @@ mod tests {
     /// child, set the reply's link_setup flag (bit 0), and surface the
     /// `(child, remote_parent)` pair in `ApplyOutcome::spawn_links` so the
     /// caller records the dist-side reverse link.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn apply_spawn_request_with_link_from_remote_parent_links_and_flags() {
         use dreamvm_resources::DistEvent;
@@ -5701,6 +5730,7 @@ mod tests {
     ///
     /// OTP: `dist.c:2930-2977` (`dist_spawn_error:` ->
     /// `erts_dsig_send_spawn_reply(..., make_small(0), am_badopt, token)`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn apply_spawn_request_with_a_rejected_option_replies_badopt_and_spawns_nothing() {
         use dreamvm_resources::DistEvent;
@@ -5780,6 +5810,7 @@ mod tests {
     /// into the child's `ERTS_P_MONITORS` + the connection's monitor table
     /// (~13071-13083); the reply sets `dsflags |= ERTS_DIST_SPAWN_FLAG_MONITOR`
     /// (~13102).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn apply_spawn_request_with_monitor_from_remote_parent_monitors_and_flags() {
         use dreamvm_resources::DistEvent;
@@ -5858,6 +5889,7 @@ mod tests {
     /// and surfaces both the `spawn_links` pair and the `spawn_monitors` triple.
     /// OTP sets `SPO_LINK | SPO_MONITOR` and replies with both dsflags bits
     /// (`erl_process.c:13099-13103`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn apply_spawn_request_with_link_and_monitor_sets_both_flags() {
         use dreamvm_resources::DistEvent;
@@ -5927,6 +5959,7 @@ mod tests {
 
     /// A SPAWN_REQUEST WITHOUT the link option spawns the child but leaves the
     /// flag clear and surfaces no `spawn_links` entry.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn apply_spawn_request_no_link_from_remote_parent_no_link_no_flag() {
         use dreamvm_resources::DistEvent;
@@ -6004,6 +6037,7 @@ mod tests {
 
     /// A successful SPAWN_REPLY under `{reply, error_only}` delivers NO success
     /// message (the result arrives via the monitor DOWN instead).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn spawn_reply_error_only_suppresses_the_success_message() {
         use dreamvm_process::DistSpawnReplyState;
@@ -6065,6 +6099,7 @@ mod tests {
     /// installed origin monitor. With `error_only` + success, the success message
     /// is suppressed but the monitor + custom DOWN tag are still installed -- the
     /// exact `sr_customtag` shape.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn spawn_reply_custom_monitor_tag_is_recorded_for_the_down() {
         use dreamvm_process::DistSpawnReplyState;
@@ -6134,6 +6169,7 @@ mod tests {
     /// Reply flags confirm only relationships that the requester asked for.
     /// A peer cannot create an initiator-side link or monitor by setting extra
     /// bits on an otherwise valid spawn reply.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn spawn_reply_cannot_add_unrequested_link_or_monitor() {
         use dreamvm_process::DistSpawnReplyState;
@@ -6193,6 +6229,7 @@ mod tests {
     }
 
     /// A SPAWN_REPLY with no recorded pending state is stale and is dropped.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn spawn_reply_without_state_is_dropped() {
         use dreamvm_resources::DistEvent;
@@ -6263,6 +6300,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn requester_exit_monitor_only_reply_queues_remote_demonitor() {
         use dreamvm_process::DistSpawnReplyState;
@@ -6319,6 +6357,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn abandoned_monitor_only_reply_queues_remote_demonitor() {
         let at = atom_table();
@@ -6364,6 +6403,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn spawn_reply_link_before_nodedown_uses_process_owned_backstop() {
         use dreamvm_process::DistSpawnReplyState;
@@ -6428,6 +6468,7 @@ mod tests {
     ///
     /// Dropping at collect time would leave the remote watcher's `monitor/2`
     /// call hanging indefinitely, which is worse than `noproc`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn collect_monitor_p_stale_pid_is_forwarded_for_noproc() {
         use dreamvm_resources::DistEvent;
