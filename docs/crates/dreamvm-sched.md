@@ -1634,6 +1634,12 @@ exit, and either resumes or re-parks. Matching remains ref-based at the tuple
 positions defined by ADR 0031; arbitrary user predicates do not run in the
 scheduler's mailbox path.
 
+Selected typed delivery and Eval decoding remain on the suspended fiber stack.
+Each bounded decoder slice may request `DecodeYield`; the scheduler records
+only a source-free `EffectDone` park and republishes the trap for one later
+pass. No message owner, decode cursor, process word, or mailbox authority moves
+into scheduler state during that cooperative yield.
+
 A fiber is a BEAM-visible process whose Rust body runs on a VM-owned stack. It
 uses the ordinary trap slot and parks through explicit desires such as sleep,
 receive-any, and receive-by-ref. Fiber traps are event-driven rather than

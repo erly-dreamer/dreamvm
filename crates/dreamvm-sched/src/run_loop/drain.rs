@@ -10318,6 +10318,16 @@ impl Scheduler {
                     proc.set_fiber_park(FiberPark::StartupWaiting);
                 });
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Desire::DecodeYield => {
+                // The bounded decoder and its sole OwnedTerm remain on the
+                // suspended coroutine stack. Arm only the source-free
+                // acknowledgement and let the ordinary trap publication below
+                // schedule one later poll.
+                self.kernel.with_resident_mut(pid, |process| {
+                    process.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
+                });
+            }
             Desire::SleepMs(ms) => {
                 let deadline_ms = now.saturating_add(ms);
                 let _ = self.kernel.arm_fiber_wake(pid, deadline_ms);
