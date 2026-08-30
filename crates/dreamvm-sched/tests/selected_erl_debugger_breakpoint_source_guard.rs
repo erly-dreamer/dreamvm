@@ -125,6 +125,81 @@ fn breakpoint_taxonomy_uses_the_rootless_stateless_result_terminal() {
 }
 
 #[test]
+fn selected_breakpoint_enumeration_snapshots_into_the_live_map_terminal() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let intercept = declaration_body(interp, "fn try_intercept_erl_debugger_breakpoints(");
+    let selected = cfg_block(
+        intercept,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]",
+    );
+    for required in [
+        "selected_erl_debugger_breakpoint_replay_ready",
+        "with_selected_resident_term",
+        "value.as_atom()",
+        ".as_small()",
+        "debugger_loaded_module(&m_atom)",
+        "ErlDebuggerBreakpointEnumeration::ModuleMissing",
+        "ErlDebuggerBreakpointEnumeration::FunctionModuleMissing",
+        "ErlDebuggerBreakpointEnumeration::FunctionMissing",
+        "ErlDebuggerBreakpointEnumeration::Module(snapshots)",
+        "ErlDebuggerBreakpointEnumeration::Function(lines)",
+        "debugger::is_line_breakpoint",
+        "prepare_selected_erl_debugger_breakpoint_verdict",
+        "finish_resident_stateless_bif_replay",
+        "request_error_atom_materialization(\"badarg\")",
+    ] {
+        assert!(
+            selected.contains(required),
+            "selected debugger enumeration lost {required}"
+        );
+    }
+    for old_authority in [
+        ".view()",
+        "Term::",
+        "finish_intercept_value",
+        "advance_after_intercept",
+        "InterpError::Exception",
+        "Vec<Term>",
+    ] {
+        assert!(
+            !selected.contains(old_authority),
+            "selected debugger enumeration retains old authority: {old_authority}"
+        );
+    }
+    let snapshot = selected
+        .find("let verdict = match self.debugger_loaded_module(&m_atom)")
+        .expect("the selected producer must snapshot the loaded generation");
+    let publish = selected
+        .find("prepare_selected_erl_debugger_breakpoint_verdict")
+        .expect("the selected producer must publish the snapshot request");
+    assert!(snapshot < publish, "the complete snapshot must precede yielding");
+
+    let verdict = declaration_body(interp, "impl ErlDebuggerBreakpointVerdict");
+    assert!(verdict.contains("ErlDebuggerBreakpointEnumeration::Module(functions)"));
+    assert!(verdict.contains("ErlDebuggerBreakpointEnumeration::Function(lines)"));
+    assert!(verdict.contains("build_debugger_breakpoint_lines"));
+    assert!(verdict.contains("builder.canonical_map"));
+    assert!(verdict.contains("PreparedTermBuildPlan::build(0"));
+    assert!(verdict.contains("builder.select_result(result)"));
+
+    let prepare = declaration_body(
+        interp,
+        "fn prepare_selected_erl_debugger_breakpoint_verdict(",
+    );
+    assert!(prepare.contains("ResidentBifTarget::ErlDebuggerBreakpointVerdict"));
+    assert!(prepare.contains("Register::X(0)"));
+    assert!(prepare.contains("erl_debugger_breakpoint = Some(verdict)"));
+
+    let default = cfg_block(
+        intercept,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    assert!(default.contains("self.process.x_regs[0].view()"));
+    assert!(default.contains("Term::map_from_pairs"));
+    assert!(default.contains("self.advance_after_intercept(is_tail)"));
+}
+
+#[test]
 fn selected_erts_debug_breakpoint_commits_one_lexical_count_verdict() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
     let intercept = declaration_body(interp, "fn try_intercept_erts_debug_breakpoint(");

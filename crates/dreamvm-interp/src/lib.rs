@@ -157,8 +157,9 @@ use dreamvm_process::{OutgoingMonitorTarget, ProcessTable};
 use dreamvm_term::{
     ActivatedModuleLiteralSelection, ActivatedModuleLiteralSemanticCapability,
     ActivatedModuleLiteralTermRef, BuiltTerm, ExecutionWord, LexicalFconvF64,
-    LexicalFunctionArityArgument, LexicalTermClass, ModuleLiteralValueBatchPreparationRejection,
-    OwnedBinaryBytes, OwnedTerm, PreparedLexicalSemanticOperandRef, PreparedLexicalSemanticPurpose,
+    CanonicalMapBuildBudget, LexicalFunctionArityArgument, LexicalTermClass,
+    ModuleLiteralValueBatchPreparationRejection, OwnedBinaryBytes, OwnedTerm,
+    PreparedLexicalSemanticOperandRef, PreparedLexicalSemanticPurpose,
     PreparedLexicalSemanticResult, PreparedLexicalSemanticWorkspace,
     PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceRejection,
     PreparedModuleLiteralValueBatch, PreparedTermBuildPlan, RegionSetListItem, RegionSetListVisit,
@@ -11708,6 +11709,35 @@ enum ErlDebuggerBreakpointVerdict {
         install: bool,
         count: u64,
     },
+    Enumeration(ErlDebuggerBreakpointEnumeration),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+enum ErlDebuggerBreakpointEnumeration {
+    ModuleMissing,
+    FunctionModuleMissing(erly_symbols::Atom),
+    FunctionMissing {
+        function: erly_symbols::Atom,
+        arity: u32,
+    },
+    Module(Vec<ErlDebuggerBreakpointFunctionSnapshot>),
+    Function(Vec<ErlDebuggerBreakpointLineSnapshot>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+struct ErlDebuggerBreakpointFunctionSnapshot {
+    function: erly_symbols::Atom,
+    arity: u32,
+    lines: Vec<ErlDebuggerBreakpointLineSnapshot>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+struct ErlDebuggerBreakpointLineSnapshot {
+    line: u32,
+    armed: bool,
 }
 
 fn resolve_init_get_argument_answer(
@@ -11788,9 +11818,49 @@ impl InitGetArgumentAnswer {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn debugger_breakpoint_map_budget(
+    pair_count: usize,
+) -> Result<CanonicalMapBuildBudget, RegionSetTermBuildRejection> {
+    const MAXIMUM_SEMANTIC_WORK: usize = 64 * 1024 * 1024;
+    let maximum_comparisons = pair_count
+        .checked_mul(pair_count)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    Ok(CanonicalMapBuildBudget::new(
+        pair_count,
+        maximum_comparisons,
+        MAXIMUM_SEMANTIC_WORK,
+        MAXIMUM_SEMANTIC_WORK,
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_debugger_breakpoint_lines<'build>(
+    builder: &mut TermBuilder<'build>,
+    lines: &[ErlDebuggerBreakpointLineSnapshot],
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let mut pairs = Vec::new();
+    pairs
+        .try_reserve_exact(lines.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    for snapshot in lines {
+        let line = builder.small(i64::from(snapshot.line))?;
+        let armed = builder.atom(erly_symbols::Atom::known(if snapshot.armed {
+            "true"
+        } else {
+            "false"
+        }))?;
+        pairs.push((line, armed));
+    }
+    builder.canonical_map(&pairs, debugger_breakpoint_map_budget(lines.len())?)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 impl ErlDebuggerBreakpointVerdict {
-    fn is_line_verdict(&self) -> bool {
-        matches!(self, Self::ModuleMissing(_) | Self::LineRejected { .. })
+    fn is_erl_debugger_verdict(&self) -> bool {
+        matches!(
+            self,
+            Self::ModuleMissing(_) | Self::LineRejected { .. } | Self::Enumeration(_)
+        )
     }
 
     fn is_match_count(&self) -> bool {
@@ -11809,12 +11879,67 @@ impl ErlDebuggerBreakpointVerdict {
                 builder.select_result(count)
             });
         }
+        let verdict = match self {
+            Self::Enumeration(enumeration) => {
+                return PreparedTermBuildPlan::build(0, move |builder, roots| {
+                    if !roots.is_empty() {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                    let badkey = builder.atom(erly_symbols::Atom::known("badkey"))?;
+                    let result = match enumeration {
+                        ErlDebuggerBreakpointEnumeration::ModuleMissing => {
+                            builder.tuple(&[error, badkey])?
+                        }
+                        ErlDebuggerBreakpointEnumeration::FunctionModuleMissing(module) => {
+                            let module = builder.atom(module)?;
+                            let reason = builder.tuple(&[badkey, module])?;
+                            builder.tuple(&[error, reason])?
+                        }
+                        ErlDebuggerBreakpointEnumeration::FunctionMissing { function, arity } => {
+                            let function = builder.atom(function)?;
+                            let arity = builder.small(i64::from(arity))?;
+                            let function = builder.tuple(&[function, arity])?;
+                            let reason = builder.tuple(&[badkey, function])?;
+                            builder.tuple(&[error, reason])?
+                        }
+                        ErlDebuggerBreakpointEnumeration::Module(functions) => {
+                            let mut pairs = Vec::new();
+                            pairs
+                                .try_reserve_exact(functions.len())
+                                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                            for snapshot in &functions {
+                                let function = builder.atom(snapshot.function.clone())?;
+                                let arity = builder.small(i64::from(snapshot.arity))?;
+                                let key = builder.tuple(&[function, arity])?;
+                                let value =
+                                    build_debugger_breakpoint_lines(builder, &snapshot.lines)?;
+                                pairs.push((key, value));
+                            }
+                            let map = builder.canonical_map(
+                                &pairs,
+                                debugger_breakpoint_map_budget(functions.len())?,
+                            )?;
+                            let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                            builder.tuple(&[ok, map])?
+                        }
+                        ErlDebuggerBreakpointEnumeration::Function(lines) => {
+                            let map = build_debugger_breakpoint_lines(builder, &lines)?;
+                            let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                            builder.tuple(&[ok, map])?
+                        }
+                    };
+                    builder.select_result(result)
+                });
+            }
+            verdict => verdict,
+        };
         PreparedTermBuildPlan::build(0, move |builder, roots| {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
             let error = builder.atom(erly_symbols::Atom::known("error"))?;
-            let reason = match self {
+            let reason = match verdict {
                 Self::ModuleMissing(module) => {
                     let badkey = builder.atom(
                         erly_symbols::Atom::from_utf8(b"badkey")
@@ -11834,6 +11959,9 @@ impl ErlDebuggerBreakpointVerdict {
                 }
                 Self::MatchCount { .. } => {
                     unreachable!("the debugger match count returns its scalar plan above")
+                }
+                Self::Enumeration(_) => {
+                    unreachable!("the debugger enumeration returns its map plan above")
                 }
             };
             let result = builder.tuple(&[error, reason])?;
@@ -17915,7 +18043,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 && holder
                     .erl_debugger_breakpoint
                     .as_ref()
-                    .is_some_and(ErlDebuggerBreakpointVerdict::is_line_verdict)
+                    .is_some_and(ErlDebuggerBreakpointVerdict::is_erl_debugger_verdict)
                 && holder.terminal.is_some()
         })
     }
@@ -41469,127 +41597,302 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // No process context means no code table to enumerate; fall through to
         // the preloaded `nif_error(undef)` body rather than invent an answer.
         self.proc_ctx.as_ref()?;
-        let atom =
-            |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"));
-        let badarg = || {
-            Err(InterpError::Exception(with_synthetic_mfa_top_frame(
-                Exception::badarg_no_interner(),
-                "erl_debugger",
-                "breakpoints",
-                arity,
-            )))
-        };
 
-        let m_atom = match self.process.x_regs[0].view() {
-            ReprView::Atom(a) => a.atom().clone(),
-            _ => return Some(badarg()),
-        };
-        // breakpoints/3's Fun and Arity are validated before the module lookup.
-        let target = if arity == 3 {
-            let f_atom = match self.process.x_regs[1].view() {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let site = if is_tail {
+                ResidentStatelessBifSite::CallExtOnly
+            } else {
+                ResidentStatelessBifSite::CallExt
+            };
+            let owner = self.cur_module.owner().dispatch_borrow();
+            if self
+                .process
+                .selected_erl_debugger_breakpoint_replay_ready(site, is_tail, &owner)
+            {
+                return Some(
+                    self.process
+                        .replay_selected_erl_debugger_breakpoint_verdict(site, is_tail, owner)
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
+            }
+
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            let m_atom = match with_selected_resident_term(
+                terms,
+                self.process.x_regs[0],
+                |value| value.as_atom().map_err(|_| ())?.ok_or(()),
+            ) {
+                Ok(module) => module,
+                Err(()) => {
+                    return Some(Err(self
+                        .process
+                        .request_error_atom_materialization("badarg")
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+            };
+            // breakpoints/3 validates Fun and Arity before looking up Module.
+            let target = if arity == 3 {
+                let function = match with_selected_resident_term(
+                    terms,
+                    self.process.x_regs[1],
+                    |value| value.as_atom().map_err(|_| ())?.ok_or(()),
+                ) {
+                    Ok(function) => function,
+                    Err(()) => {
+                        return Some(Err(self
+                            .process
+                            .request_error_atom_materialization("badarg")
+                            .unwrap_or_else(
+                                InterpError::ResidentExceptionMaterializationFailed,
+                            )));
+                    }
+                };
+                let function_arity = match with_selected_resident_term(
+                    terms,
+                    self.process.x_regs[2],
+                    |value| {
+                        value
+                            .as_small()
+                            .and_then(|value| u32::try_from(value).ok())
+                            .ok_or(())
+                    },
+                ) {
+                    Ok(function_arity) => function_arity,
+                    Err(()) => {
+                        return Some(Err(self
+                            .process
+                            .request_error_atom_materialization("badarg")
+                            .unwrap_or_else(
+                                InterpError::ResidentExceptionMaterializationFailed,
+                            )));
+                    }
+                };
+                Some((function, function_arity))
+            } else {
+                None
+            };
+
+            let verdict = match self.debugger_loaded_module(&m_atom) {
+                None if arity == 1 => ErlDebuggerBreakpointEnumeration::ModuleMissing,
+                None => ErlDebuggerBreakpointEnumeration::FunctionModuleMissing(m_atom),
+                Some(module) => {
+                    let snapshot_lines = |index: u32| {
+                        let mut lines: Vec<u32> = module
+                            .module()
+                            .breakpoint_lines
+                            .lines_for_function(index)
+                            .collect();
+                        lines.sort_unstable();
+                        lines.dedup();
+                        let mut snapshots = Vec::new();
+                        snapshots
+                            .try_reserve_exact(lines.len())
+                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                        for line in lines {
+                            snapshots.push(ErlDebuggerBreakpointLineSnapshot {
+                                line,
+                                armed: dreamvm_bif_erlang::debugger::is_line_breakpoint(
+                                    &m_atom, line,
+                                ),
+                            });
+                        }
+                        Ok::<_, ResidentStatelessBifFailure>(snapshots)
+                    };
+                    match target {
+                        None => {
+                            let functions = &module.module().functions;
+                            let mut snapshots = Vec::new();
+                            if snapshots.try_reserve_exact(functions.len()).is_err() {
+                                return Some(Err(
+                                    ResidentStatelessBifFailure::HolderAllocation.into(),
+                                ));
+                            }
+                            for (index, function) in functions.iter().enumerate() {
+                                let index = match u32::try_from(index) {
+                                    Ok(index) => index,
+                                    Err(_) => {
+                                        return Some(Err(
+                                            ResidentStatelessBifFailure::HolderAllocation.into(),
+                                        ));
+                                    }
+                                };
+                                let lines = match snapshot_lines(index) {
+                                    Ok(lines) => lines,
+                                    Err(error) => return Some(Err(error.into())),
+                                };
+                                snapshots.push(ErlDebuggerBreakpointFunctionSnapshot {
+                                    function: module
+                                        .atom(function.name)
+                                        .expect("a debugger function name was activated")
+                                        .atom()
+                                        .clone(),
+                                    arity: function.arity,
+                                    lines,
+                                });
+                            }
+                            ErlDebuggerBreakpointEnumeration::Module(snapshots)
+                        }
+                        Some((function, function_arity)) => {
+                            let found = module.module().functions.iter().position(|candidate| {
+                                module
+                                    .atom(candidate.name)
+                                    .is_some_and(|name| name.atom() == &function)
+                                    && candidate.arity == function_arity
+                            });
+                            match found.and_then(|index| u32::try_from(index).ok()) {
+                                Some(index) => match snapshot_lines(index) {
+                                    Ok(lines) => {
+                                        ErlDebuggerBreakpointEnumeration::Function(lines)
+                                    }
+                                    Err(error) => return Some(Err(error.into())),
+                                },
+                                None => ErlDebuggerBreakpointEnumeration::FunctionMissing {
+                                    function,
+                                    arity: function_arity,
+                                },
+                            }
+                        }
+                    }
+                }
+            };
+            let verdict = ErlDebuggerBreakpointVerdict::Enumeration(verdict);
+            return Some(
+                self.process
+                    .prepare_selected_erl_debugger_breakpoint_verdict(
+                        site, is_tail, owner, verdict,
+                    )
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let atom = |s: &str| {
+                Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
+            };
+            let badarg = || {
+                Err(InterpError::Exception(with_synthetic_mfa_top_frame(
+                    Exception::badarg_no_interner(),
+                    "erl_debugger",
+                    "breakpoints",
+                    arity,
+                )))
+            };
+
+            let m_atom = match self.process.x_regs[0].view() {
                 ReprView::Atom(a) => a.atom().clone(),
                 _ => return Some(badarg()),
             };
-            let f_arity = match self.process.x_regs[2].view() {
-                ReprView::Int(n) if (0..=u32::MAX as i64).contains(&n) => n as u32,
-                _ => return Some(badarg()),
-            };
-            Some((f_atom, f_arity))
-        } else {
-            None
-        };
-
-        let module = match self.debugger_loaded_module(&m_atom) {
-            Some(module) => module,
-            None => {
-                // breakpoints/1 reports a bare `badkey`; breakpoints/3 reports
-                // `{badkey, Module}`.
-                let reason = match arity {
-                    1 => atom("badkey"),
-                    _ => Term::tuple(vec![atom("badkey"), Term::atom(m_atom)]),
+            // breakpoints/3's Fun and Arity are validated before the module lookup.
+            let target = if arity == 3 {
+                let f_atom = match self.process.x_regs[1].view() {
+                    ReprView::Atom(a) => a.atom().clone(),
+                    _ => return Some(badarg()),
                 };
-                self.process.x_regs[0] = Term::tuple(vec![atom("error"), reason]);
-                return Some(self.advance_after_intercept(is_tail));
-            }
-        };
-
-        // Whether a breakpoint is currently armed on `line` in this module.
-        let armed = |line: u32| {
-            if dreamvm_bif_erlang::debugger::is_line_breakpoint(&m_atom, line) {
-                atom("true")
+                let f_arity = match self.process.x_regs[2].view() {
+                    ReprView::Int(n) if (0..=u32::MAX as i64).contains(&n) => n as u32,
+                    _ => return Some(badarg()),
+                };
+                Some((f_atom, f_arity))
             } else {
-                atom("false")
-            }
-        };
-        // One function's `#{Line => boolean()}`, de-duplicating repeated lines
-        // (OTP keeps one instrumentation point per `debug_line` marker but folds
-        // them into a single map key).
-        let lines_map = |index: u32| {
-            let mut lines: Vec<u32> = module
-                .module()
-                .breakpoint_lines
-                .lines_for_function(index)
-                .collect();
-            lines.sort_unstable();
-            lines.dedup();
-            Term::map_from_pairs(
-                lines
-                    .into_iter()
-                    .map(|line| (Term::int(i64::from(line)), armed(line)))
-                    .collect(),
-            )
-        };
+                None
+            };
 
-        let value = match target {
-            None => Term::map_from_pairs(
-                module
+            let module = match self.debugger_loaded_module(&m_atom) {
+                Some(module) => module,
+                None => {
+                    // breakpoints/1 reports a bare `badkey`; breakpoints/3 reports
+                    // `{badkey, Module}`.
+                    let reason = match arity {
+                        1 => atom("badkey"),
+                        _ => Term::tuple(vec![atom("badkey"), Term::atom(m_atom)]),
+                    };
+                    self.process.x_regs[0] = Term::tuple(vec![atom("error"), reason]);
+                    return Some(self.advance_after_intercept(is_tail));
+                }
+            };
+
+            // Whether a breakpoint is currently armed on `line` in this module.
+            let armed = |line: u32| {
+                if dreamvm_bif_erlang::debugger::is_line_breakpoint(&m_atom, line) {
+                    atom("true")
+                } else {
+                    atom("false")
+                }
+            };
+            // One function's `#{Line => boolean()}`, de-duplicating repeated lines
+            // (OTP keeps one instrumentation point per `debug_line` marker but folds
+            // them into a single map key).
+            let lines_map = |index: u32| {
+                let mut lines: Vec<u32> = module
                     .module()
-                    .functions
-                    .iter()
-                    .enumerate()
-                    .map(|(index, function)| {
-                        (
-                            Term::tuple(vec![
-                                Term::atom_indexed(
-                                    module
-                                        .atom(function.name)
-                                        .expect("a debugger function name was activated")
-                                        .clone(),
-                                ),
-                                Term::int(i64::from(function.arity)),
-                            ]),
-                            lines_map(index as u32),
-                        )
-                    })
-                    .collect(),
-            ),
-            Some((f_atom, f_arity)) => {
-                let found = module.module().functions.iter().position(|function| {
+                    .breakpoint_lines
+                    .lines_for_function(index)
+                    .collect();
+                lines.sort_unstable();
+                lines.dedup();
+                Term::map_from_pairs(
+                    lines
+                        .into_iter()
+                        .map(|line| (Term::int(i64::from(line)), armed(line)))
+                        .collect(),
+                )
+            };
+
+            let value = match target {
+                None => Term::map_from_pairs(
                     module
-                        .atom(function.name)
-                        .is_some_and(|name| name.atom().as_str() == f_atom.as_str())
-                        && function.arity == f_arity
-                });
-                match found {
-                    Some(index) => lines_map(index as u32),
-                    None => {
-                        self.process.x_regs[0] = Term::tuple(vec![
-                            atom("error"),
-                            Term::tuple(vec![
-                                atom("badkey"),
+                        .module()
+                        .functions
+                        .iter()
+                        .enumerate()
+                        .map(|(index, function)| {
+                            (
                                 Term::tuple(vec![
-                                    Term::atom(f_atom),
-                                    Term::int(i64::from(f_arity)),
+                                    Term::atom_indexed(
+                                        module
+                                            .atom(function.name)
+                                            .expect("a debugger function name was activated")
+                                            .clone(),
+                                    ),
+                                    Term::int(i64::from(function.arity)),
                                 ]),
-                            ]),
-                        ]);
-                        return Some(self.advance_after_intercept(is_tail));
+                                lines_map(index as u32),
+                            )
+                        })
+                        .collect(),
+                ),
+                Some((f_atom, f_arity)) => {
+                    let found = module.module().functions.iter().position(|function| {
+                        module
+                            .atom(function.name)
+                            .is_some_and(|name| name.atom().as_str() == f_atom.as_str())
+                            && function.arity == f_arity
+                    });
+                    match found {
+                        Some(index) => lines_map(index as u32),
+                        None => {
+                            self.process.x_regs[0] = Term::tuple(vec![
+                                atom("error"),
+                                Term::tuple(vec![
+                                    atom("badkey"),
+                                    Term::tuple(vec![
+                                        Term::atom(f_atom),
+                                        Term::int(i64::from(f_arity)),
+                                    ]),
+                                ]),
+                            ]);
+                            return Some(self.advance_after_intercept(is_tail));
+                        }
                     }
                 }
-            }
-        };
-        self.process.x_regs[0] = Term::tuple(vec![atom("ok"), value]);
-        Some(self.advance_after_intercept(is_tail))
+            };
+            self.process.x_regs[0] = Term::tuple(vec![atom("ok"), value]);
+            Some(self.advance_after_intercept(is_tail))
+        }
     }
 
     /// Reroute a call into an interpreted module to
