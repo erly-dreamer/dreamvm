@@ -788,6 +788,22 @@ pub(crate) enum SelectedNodePreparedCommitFailure<PublicationError> {
 
 impl DreamNode {
     #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_dist_send_term_budget(
+        &self,
+        peer: &NodeName,
+        from: &erly_symbols::Pid,
+        target: &erly_erldist::PreparedDistSendTarget,
+        traced: bool,
+    ) -> Result<usize, erly_erldist::PreparedDistSendFailureKind> {
+        let Some(connection) = self.pool.get(peer) else {
+            return Err(erly_erldist::PreparedDistSendFailureKind::ConnectionClosed);
+        };
+        connection
+            .conn
+            .selected_preencoded_send_term_budget(from, target, traced)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[allow(clippy::result_large_err)]
     pub(crate) fn prepare_selected_dist_send(
         &mut self,

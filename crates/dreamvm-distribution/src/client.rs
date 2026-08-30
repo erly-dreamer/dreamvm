@@ -31,7 +31,8 @@ use dreamvm_term::{
 use erly_erldist::AltactTarget;
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_erldist::{
-    PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedFrameCommitFailure,
+    PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedDistSendFailureKind,
+    PreparedDistSendTarget, PreparedFrameCommitFailure,
 };
 use erly_erldist_tls_tokio::{
     TlsConnectOptions, connect as tls_connect, connect_at as tls_connect_at,
@@ -348,6 +349,12 @@ pub enum SelectedPreparedSendCommitFailure<PublicationError> {
         /// Exact uninstalled frame.
         frame: PreparedDistFrame,
     },
+    /// Scheduler notification storage could not be reserved before caller
+    /// publication. The exact frame remains uninstalled.
+    BackpressureStorage {
+        /// Exact uninstalled frame.
+        frame: PreparedDistFrame,
+    },
     /// Admission or caller publication rejected before frame installation.
     Precommit(PreparedFrameCommitFailure<PublicationError>),
     /// The frame was installed, but the immediate bounded flush found a dead
@@ -369,6 +376,18 @@ impl PeerConnection {
     #[doc(hidden)]
     pub fn preflight_selected_preencoded_send(&self) -> Result<(), DistError> {
         self.ensure_routable()
+    }
+
+    /// Compute the exact combined ETF term allowance for one selected send.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_preencoded_send_term_budget(
+        &self,
+        from: &erly_symbols::Pid,
+        target: &PreparedDistSendTarget,
+        traced: bool,
+    ) -> Result<usize, PreparedDistSendFailureKind> {
+        self.conn.prepared_send_term_budget(from, target, traced)
     }
 
     /// Frame one segmented ETF send through this exact negotiated peer.
@@ -395,6 +414,13 @@ impl PeerConnection {
     ) -> Result<(), SelectedPreparedSendCommitFailure<PublicationError>> {
         if let Err(error) = self.ensure_routable() {
             return Err(SelectedPreparedSendCommitFailure::Routability { error, frame });
+        }
+        if self
+            .out_queue
+            .reserve_prepared_frame_notifications(from)
+            .is_err()
+        {
+            return Err(SelectedPreparedSendCommitFailure::BackpressureStorage { frame });
         }
         let queued_len = frame.remaining_len() as u64;
         self.conn

@@ -157,11 +157,27 @@ pub(crate) enum RustHostSendSourceSettlement {
     },
 }
 
+/// Result of one durable Rust-host send drive pass.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RustHostSelectedSendDrive {
+    /// Ordinary trace, sequential trace, and payload publication completed.
+    Installed,
+    /// The exact holder was restored behind the HostOp cutoff.
+    Retry,
+    /// The exact source was retired. The caller owns host terminal selection.
+    Fatal {
+        failure: dreamvm_interp::SelectedSendFailure,
+        retirement_incident: bool,
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
+}
+
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 enum EitherRustHostSource {
     Build {
         owned: Vec<dreamvm_term::OwnedTerm>,
         plan: dreamvm_term::PreparedTermBuildPlan,
+        retirement_incident: bool,
     },
     Owned {
         source: dreamvm_term::OwnedTerm,
@@ -176,13 +192,16 @@ impl EitherRustHostSource {
         preflight: crate::task::PendingResidentSendPreflight,
     ) -> crate::host_attachment::PendingSelectedRustHostSendState {
         match self {
-            Self::Build { owned, plan } => {
-                crate::host_attachment::PendingSelectedRustHostSendState::Build {
-                    preflight,
-                    owned,
-                    plan,
-                }
-            }
+            Self::Build {
+                owned,
+                plan,
+                retirement_incident,
+            } => crate::host_attachment::PendingSelectedRustHostSendState::Build {
+                preflight,
+                owned,
+                plan,
+                retirement_incident,
+            },
             Self::Owned {
                 source,
                 retirement_incident,
@@ -243,6 +262,95 @@ struct PreparedSelectedSendDestination {
     destination: crate::task::PendingResidentSendDestination,
     trace_target: dreamvm_process::ResidentSendTraceTarget,
     operation: dreamvm_process::ResidentSendTraceOperation,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn prepare_selected_send_destination_in(
+    state: &mut ProcessState,
+    sender: &DreamPid,
+    target: crate::task::PendingResidentSendTarget,
+) -> Result<PreparedSelectedSendDestination, crate::task::PendingResidentSendTarget> {
+    use crate::task::{PendingResidentSendDestination as Destination, PendingResidentSendTarget};
+    use dreamvm_process::{DistSendTarget, ResidentSendTraceOperation as Operation};
+
+    let trace_target = target.trace_target();
+    let destination = match &target {
+        PendingResidentSendTarget::Pid(pid) => {
+            if pid.local_parts(state.identity_domain()).is_some() {
+                match state.prepare_resident_delivery_route(pid) {
+                    Ok(Some(route)) => {
+                        let mut roots = Vec::new();
+                        if roots.try_reserve_exact(2).is_err() {
+                            return Err(target);
+                        }
+                        Destination::LocalPid {
+                            target: pid.clone(),
+                            route,
+                            roots,
+                        }
+                    }
+                    Ok(None) => Destination::Dead,
+                    Err(()) => return Err(target),
+                }
+            } else {
+                let admission = match state
+                    .prepare_owned_dist_send(DistSendTarget::Pid(pid.clone()), sender.clone())
+                {
+                    Ok(admission) => admission,
+                    Err(()) => return Err(target),
+                };
+                Destination::Remote { admission }
+            }
+        }
+        PendingResidentSendTarget::Alias(alias) => {
+            if alias.local_parts(state.identity_domain()).is_none() {
+                let admission = match state.prepare_owned_dist_send(
+                    DistSendTarget::AliasRef {
+                        alias: alias.clone(),
+                        priority: false,
+                    },
+                    sender.clone(),
+                ) {
+                    Ok(admission) => admission,
+                    Err(()) => return Err(target),
+                };
+                Destination::Remote { admission }
+            } else if let Some(owner) = state.resolve_alias(alias) {
+                match state.prepare_resident_delivery_route(&owner) {
+                    Ok(Some(route)) => {
+                        let mut roots = Vec::new();
+                        if roots.try_reserve_exact(2).is_err() {
+                            return Err(target);
+                        }
+                        Destination::LocalAlias {
+                            alias: alias.clone(),
+                            route,
+                            priority: false,
+                            roots,
+                        }
+                    }
+                    Ok(None) => Destination::Dead,
+                    Err(()) => return Err(target),
+                }
+            } else {
+                match state.reserve_selected_channel_alias(alias) {
+                    Ok(Some(reservation)) => Destination::ChannelAlias { reservation },
+                    Ok(None) => Destination::Dead,
+                    Err(()) => return Err(target),
+                }
+            }
+        }
+    };
+    let operation = if matches!(destination, Destination::Dead) {
+        Operation::SendToNonExistingProcess
+    } else {
+        Operation::Send
+    };
+    Ok(PreparedSelectedSendDestination {
+        destination,
+        trace_target,
+        operation,
+    })
 }
 
 /// Result of settling one rootless selected `exception_from` event.
@@ -9664,97 +9772,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         sender: &DreamPid,
         target: crate::task::PendingResidentSendTarget,
     ) -> Result<PreparedSelectedSendDestination, crate::task::PendingResidentSendTarget> {
-        use crate::task::{
-            PendingResidentSendDestination as Destination, PendingResidentSendTarget,
-        };
-        use dreamvm_process::{DistSendTarget, ResidentSendTraceOperation as Operation};
-
-        let trace_target = target.trace_target();
-        let destination = match &target {
-            PendingResidentSendTarget::Pid(pid) => {
-                if pid
-                    .local_parts(self.context.state.identity_domain())
-                    .is_some()
-                {
-                    match self.context.state.prepare_resident_delivery_route(pid) {
-                        Ok(Some(route)) => {
-                            let mut roots = Vec::new();
-                            if roots.try_reserve_exact(2).is_err() {
-                                return Err(target);
-                            }
-                            Destination::LocalPid {
-                                target: pid.clone(),
-                                route,
-                                roots,
-                            }
-                        }
-                        Ok(None) => Destination::Dead,
-                        Err(()) => return Err(target),
-                    }
-                } else {
-                    let admission = match self
-                        .context
-                        .state
-                        .prepare_owned_dist_send(DistSendTarget::Pid(pid.clone()), sender.clone())
-                    {
-                        Ok(admission) => admission,
-                        Err(()) => return Err(target),
-                    };
-                    Destination::Remote { admission }
-                }
-            }
-            PendingResidentSendTarget::Alias(alias) => {
-                if alias
-                    .local_parts(self.context.state.identity_domain())
-                    .is_none()
-                {
-                    let admission = match self.context.state.prepare_owned_dist_send(
-                        DistSendTarget::AliasRef {
-                            alias: alias.clone(),
-                            priority: false,
-                        },
-                        sender.clone(),
-                    ) {
-                        Ok(admission) => admission,
-                        Err(()) => return Err(target),
-                    };
-                    Destination::Remote { admission }
-                } else if let Some(owner) = self.context.state.resolve_alias(alias) {
-                    match self.context.state.prepare_resident_delivery_route(&owner) {
-                        Ok(Some(route)) => {
-                            let mut roots = Vec::new();
-                            if roots.try_reserve_exact(2).is_err() {
-                                return Err(target);
-                            }
-                            Destination::LocalAlias {
-                                alias: alias.clone(),
-                                route,
-                                priority: false,
-                                roots,
-                            }
-                        }
-                        Ok(None) => Destination::Dead,
-                        Err(()) => return Err(target),
-                    }
-                } else {
-                    match self.context.state.reserve_selected_channel_alias(alias) {
-                        Ok(Some(reservation)) => Destination::ChannelAlias { reservation },
-                        Ok(None) => Destination::Dead,
-                        Err(()) => return Err(target),
-                    }
-                }
-            }
-        };
-        let operation = if matches!(destination, Destination::Dead) {
-            Operation::SendToNonExistingProcess
-        } else {
-            Operation::Send
-        };
-        Ok(PreparedSelectedSendDestination {
-            destination,
-            trace_target,
-            operation,
-        })
+        prepare_selected_send_destination_in(self.context.state, sender, target)
     }
 
     /// Freeze one Rust-host reply destination and trace-provider snapshot.
@@ -17632,7 +17650,15 @@ impl ProcessKernel {
                 preflight,
                 owned,
                 plan,
-            } => (preflight, EitherRustHostSource::Build { owned, plan }),
+                retirement_incident,
+            } => (
+                preflight,
+                EitherRustHostSource::Build {
+                    owned,
+                    plan,
+                    retirement_incident,
+                },
+            ),
             PendingSelectedRustHostSendState::Owned {
                 preflight,
                 source,
@@ -17692,7 +17718,11 @@ impl ProcessKernel {
         let term_lease = state_owner.term_domain_lease();
         let prepared = lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store| {
             let (source, retirement_incident) = match source_state {
-                EitherRustHostSource::Build { owned, plan } => {
+                EitherRustHostSource::Build {
+                    owned,
+                    plan,
+                    retirement_incident: prior_retirement_incident,
+                } => {
                     let root_plan = RootCountPlan::rust_host(process);
                     let authorities = RustHostResidentRootAuthorities {
                         state: state_owner.gc_root_authorities(),
@@ -17711,7 +17741,7 @@ impl ProcessKernel {
                         RustHostOwnedBuildOutcome::Ready {
                             source,
                             retirement_incident,
-                        } => (source, retirement_incident),
+                        } => (source, prior_retirement_incident || retirement_incident),
                         RustHostOwnedBuildOutcome::Precommit {
                             owned,
                             plan,
@@ -17722,6 +17752,7 @@ impl ProcessKernel {
                                     preflight,
                                     owned,
                                     plan,
+                                    retirement_incident: prior_retirement_incident,
                                 },
                             );
                         }
@@ -22526,6 +22557,64 @@ impl ProcessKernel {
         self.host_attachments.selected_send_pending()
     }
 
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn prepare_rust_host_selected_send_preflight_for(
+        &mut self,
+        pid: &DreamPid,
+        target: dreamvm_messaging::runtime::ReplyTarget,
+    ) -> RustHostResidentSendPreflightOutcome {
+        use crate::task::{PendingResidentSendCompletion, PendingResidentSendPreflight};
+        use dreamvm_interp::SelectedSendFailure as Failure;
+
+        let Some(vm) = self.vm_registries.as_deref() else {
+            return RustHostResidentSendPreflightOutcome::Fatal(Failure::ProgramGeneration);
+        };
+        let Some((sender, tracer, trace_flags)) = self.with_resident(pid, |process| {
+            (
+                process.pid.clone(),
+                process.flags.tracer.clone(),
+                process.flags.effective_trace_flags(),
+            )
+        }) else {
+            return RustHostResidentSendPreflightOutcome::Fatal(Failure::StaleRequest);
+        };
+        let provider_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
+        let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+            vm,
+            &sender,
+            tracer.as_ref(),
+            trace_flags,
+            dreamvm_trace::registry::SelectedMessageTraceClass::Send,
+        );
+        if routes.iter().any(|route| route.program.is_some()) {
+            return RustHostResidentSendPreflightOutcome::Fatal(Failure::UnsupportedPattern);
+        }
+        if routes
+            .iter()
+            .any(|route| route.generation != provider_generation)
+        {
+            return RustHostResidentSendPreflightOutcome::Fatal(Failure::ProgramGeneration);
+        }
+        let mut ordinary = Vec::new();
+        if ordinary.try_reserve_exact(routes.len()).is_err() {
+            return RustHostResidentSendPreflightOutcome::Retry(target);
+        }
+        let prepared =
+            match prepare_selected_send_destination_in(&mut self.state, &sender, target.into()) {
+                Ok(prepared) => prepared,
+                Err(target) => return RustHostResidentSendPreflightOutcome::Retry(target.into()),
+            };
+        RustHostResidentSendPreflightOutcome::Ready(PendingResidentSendPreflight {
+            completion: PendingResidentSendCompletion::RustHost,
+            destination: prepared.destination,
+            trace_target: prepared.trace_target,
+            operation: prepared.operation,
+            provider_generation,
+            routes,
+            ordinary,
+        })
+    }
+
     /// Return the exact rootless identity of the retained HostOp FIFO head.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn selected_rust_host_send_identity(
@@ -22536,6 +22625,168 @@ impl ProcessKernel {
         HostAttachmentKey,
     )> {
         self.host_attachments.selected_send_identity()
+    }
+
+    /// Advance one retained Rust-host send without borrowing a BEAM Task.
+    ///
+    /// The holder is withdrawn and restored internally. Every retry therefore
+    /// keeps the HostOp cutoff active, while a fatal result has already retired
+    /// the exact semantic or owned source. The caller owns only the later host
+    /// terminal decision and the returned first containment incident.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn drive_rust_host_selected_send(
+        &mut self,
+        expected_pid: &DreamPid,
+        expected_directory: dreamvm_process::DirectoryGeneration,
+        expected_key: HostAttachmentKey,
+    ) -> RustHostSelectedSendDrive {
+        use crate::host_attachment::{
+            PendingSelectedRustHostSend, PendingSelectedRustHostSendState,
+        };
+        use dreamvm_interp::SelectedSendFailure as Failure;
+        use dreamvm_messaging::SelectedNodeReplyPreparation;
+
+        let Some((pid, directory, key, pending)) = self.host_attachments.take_selected_send()
+        else {
+            return RustHostSelectedSendDrive::Fatal {
+                failure: Failure::StaleRequest,
+                retirement_incident: false,
+                incident: None,
+            };
+        };
+        if pid != *expected_pid || directory != expected_directory || key != expected_key {
+            return self.restore_rust_host_selected_send(pid, directory, key, pending);
+        }
+
+        let state = pending.into_state();
+        let next = match state {
+            PendingSelectedRustHostSendState::Unprepared { target, source } => {
+                match self.prepare_rust_host_selected_send_preflight_for(&pid, target) {
+                    RustHostResidentSendPreflightOutcome::Ready(preflight) => {
+                        PendingSelectedRustHostSendState::Preflight { preflight, source }
+                    }
+                    RustHostResidentSendPreflightOutcome::Retry(target) => {
+                        PendingSelectedRustHostSendState::Unprepared { target, source }
+                    }
+                    RustHostResidentSendPreflightOutcome::Fatal(failure) => {
+                        let pending = PendingSelectedRustHostSend::from_state(
+                            PendingSelectedRustHostSendState::Unprepared { target, source },
+                        );
+                        return Self::fatal_rust_host_selected_send(pending, failure, false, None);
+                    }
+                }
+            }
+            PendingSelectedRustHostSendState::Preflight {
+                preflight,
+                mut source,
+            } => match source.prepare() {
+                SelectedNodeReplyPreparation::Ready {
+                    recipe,
+                    retirement_incident,
+                } => {
+                    let (owned, plan) = recipe.into_parts();
+                    PendingSelectedRustHostSendState::Build {
+                        preflight,
+                        owned,
+                        plan,
+                        retirement_incident,
+                    }
+                }
+                SelectedNodeReplyPreparation::Retry(_) => {
+                    PendingSelectedRustHostSendState::Preflight { preflight, source }
+                }
+                SelectedNodeReplyPreparation::Fatal {
+                    rejection: _,
+                    incident,
+                } => {
+                    let pending = PendingSelectedRustHostSend::from_state(
+                        PendingSelectedRustHostSendState::Preflight { preflight, source },
+                    );
+                    return Self::fatal_rust_host_selected_send(
+                        pending,
+                        Failure::Publication,
+                        incident.is_some(),
+                        incident,
+                    );
+                }
+            },
+            build @ (PendingSelectedRustHostSendState::Build { .. }
+            | PendingSelectedRustHostSendState::Owned { .. }) => {
+                let pending = PendingSelectedRustHostSend::from_state(build);
+                match self.prepare_rust_host_selected_send_source(&pid, directory, key, pending) {
+                    RustHostSendSourceSettlement::Ready(pending) => {
+                        PendingSelectedRustHostSendState::Prepared(pending)
+                    }
+                    RustHostSendSourceSettlement::Retry(pending) => {
+                        return self.restore_rust_host_selected_send(pid, directory, key, pending);
+                    }
+                    RustHostSendSourceSettlement::Fatal {
+                        failure,
+                        retirement_incident,
+                        incident,
+                    } => {
+                        return RustHostSelectedSendDrive::Fatal {
+                            failure,
+                            retirement_incident,
+                            incident,
+                        };
+                    }
+                }
+            }
+            PendingSelectedRustHostSendState::Prepared(pending) => {
+                PendingSelectedRustHostSendState::Prepared(pending)
+            }
+        };
+        self.restore_rust_host_selected_send(
+            pid,
+            directory,
+            key,
+            PendingSelectedRustHostSend::from_state(next),
+        )
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn restore_rust_host_selected_send(
+        &mut self,
+        pid: DreamPid,
+        directory: dreamvm_process::DirectoryGeneration,
+        key: HostAttachmentKey,
+        pending: crate::host_attachment::PendingSelectedRustHostSend,
+    ) -> RustHostSelectedSendDrive {
+        match self
+            .host_attachments
+            .restore_selected_send(&pid, directory, key, pending)
+        {
+            Ok(()) => RustHostSelectedSendDrive::Retry,
+            Err(pending) => Self::fatal_rust_host_selected_send(
+                pending,
+                dreamvm_interp::SelectedSendFailure::StaleRequest,
+                false,
+                None,
+            ),
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn fatal_rust_host_selected_send(
+        pending: crate::host_attachment::PendingSelectedRustHostSend,
+        failure: dreamvm_interp::SelectedSendFailure,
+        mut retirement_incident: bool,
+        mut incident: Option<crate::host_attachment::HostPanic>,
+    ) -> RustHostSelectedSendDrive {
+        if let Some(later) = pending.retire_with_incident() {
+            retirement_incident = true;
+            if incident.is_none() {
+                incident = Some(later);
+            } else {
+                crate::host_attachment::retire_panic_contained(later);
+            }
+        }
+        RustHostSelectedSendDrive::Fatal {
+            failure,
+            retirement_incident,
+            incident,
+        }
     }
 
     /// Install one exact-generation semantic reply at the HostOp FIFO head.

@@ -270,6 +270,27 @@ impl DistOutQueue {
         std::mem::take(&mut self.suspends)
     }
 
+    /// Reserve every scheduler notification which one prepared frame can
+    /// publish after transport admission.
+    ///
+    /// The prepared-send commit path calls this before its irreversible caller
+    /// publication. Later queue accounting is then allocation-free even when
+    /// this frame opens and immediately closes a busy interval.
+    pub(crate) fn reserve_prepared_frame_notifications(
+        &mut self,
+        from: Option<&DreamPid>,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if self.dist_port.is_none() {
+            return Ok(());
+        }
+        self.resumes.try_reserve(1)?;
+        if from.is_some() {
+            self.suspends.try_reserve(1)?;
+            self.parks.try_reserve(1)?;
+        }
+        Ok(())
+    }
+
     /// Enqueue an outbound frame's `len` wire bytes under the ACCUMULATING
     /// producer model (bytes buffered but NOT yet flushed), attributing the busy
     /// up-crossing to `from`.

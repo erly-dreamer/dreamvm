@@ -164,6 +164,22 @@ impl DistTransport {
         }
     }
 
+    /// Compute the exact combined ETF token and payload allowance for one
+    /// prepared send on this live adapter.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepared_send_term_budget(
+        &self,
+        from: &erly_symbols::Pid,
+        target: &erly_erldist::PreparedDistSendTarget,
+        traced: bool,
+    ) -> Result<usize, erly_erldist::PreparedDistSendFailureKind> {
+        match self {
+            DistTransport::Plain(c, _) => c.prepared_send_term_budget(from, target, traced),
+            DistTransport::Tls(c, _) => c.prepared_send_term_budget(from, target, traced),
+        }
+    }
+
     /// Admit, publish, and install one exact prepared FIFO head.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]

@@ -53,10 +53,15 @@ pub(crate) enum PendingSelectedRustHostSendState {
         target: dreamvm_messaging::runtime::ReplyTarget,
         source: dreamvm_messaging::SelectedNodeReplySource,
     },
+    Preflight {
+        preflight: crate::task::PendingResidentSendPreflight,
+        source: dreamvm_messaging::SelectedNodeReplySource,
+    },
     Build {
         preflight: crate::task::PendingResidentSendPreflight,
         owned: Vec<dreamvm_term::OwnedTerm>,
         plan: dreamvm_term::PreparedTermBuildPlan,
+        retirement_incident: bool,
     },
     Owned {
         preflight: crate::task::PendingResidentSendPreflight,
@@ -101,6 +106,11 @@ impl PendingSelectedRustHostSend {
                     std::panic::resume_unwind(incident);
                 }
             }
+            Some(PendingSelectedRustHostSendState::Preflight { source, .. }) => {
+                if let Some(incident) = source.retire_with_incident() {
+                    std::panic::resume_unwind(incident);
+                }
+            }
             Some(PendingSelectedRustHostSendState::Prepared(pending)) => {
                 if let Some(incident) = pending.retire_with_incident() {
                     std::panic::resume_unwind(incident);
@@ -118,6 +128,11 @@ impl Drop for PendingSelectedRustHostSend {
         let state = self.state.take();
         let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match state {
             Some(PendingSelectedRustHostSendState::Unprepared { source, .. }) => {
+                if let Some(incident) = source.retire_with_incident() {
+                    std::panic::resume_unwind(incident);
+                }
+            }
+            Some(PendingSelectedRustHostSendState::Preflight { source, .. }) => {
                 if let Some(incident) = source.retire_with_incident() {
                     std::panic::resume_unwind(incident);
                 }
