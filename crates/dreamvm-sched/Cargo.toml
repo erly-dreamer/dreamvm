@@ -8,7 +8,7 @@ description = "BEAM process scheduling, runtime coordination, and reduction acco
 
 [features]
 default = ["beam"]
-native-processes = []
+native-processes = ["dep:dreamvm-gc"]
 beam = [
     "native-processes",
     "dep:core_affinity",

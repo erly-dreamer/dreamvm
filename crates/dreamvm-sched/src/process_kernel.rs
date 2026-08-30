@@ -13,6 +13,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(not(feature = "beam"))]
 use dreamvm_error::MailboxAwait;
 #[cfg(not(feature = "beam"))]
 use dreamvm_fiber::{Desire, TimerDeadline};
@@ -41,12 +42,13 @@ use dreamvm_process::{
     CurrentResident, LocalPidKey, ResidentCallbacks, ResidentOps, ResidentSemanticCallbacks,
 };
 use dreamvm_process::{
-    ExitReason, ExitStatusReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef, MsgToken,
-    NameRegError, PendingWorkDefaultsStore, PendingWorkLimits, PreparedReceiveTrace, ProcessLimit,
-    ProcessServices, ProcessState, ProcessStatus, RegName, ResidentCloseClaim,
-    ResidentMessageAdmission, ResidentOwner, ResidentRetirement, SignalDispatch,
-    SpawnDefaultsStore, SpawnOpts,
+    ExitReason, ExitStatusReason, MonitorRef, MsgToken, NameRegError, PendingWorkDefaultsStore,
+    PendingWorkLimits, PreparedReceiveTrace, ProcessLimit, ProcessServices, ProcessState,
+    ProcessStatus, RegName, ResidentCloseClaim, ResidentMessageAdmission, ResidentOwner,
+    ResidentRetirement, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
+#[cfg(not(feature = "beam"))]
+use dreamvm_process::{MailboxAwaitResolution, MailboxAwaitState};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
     PrevalidatedResidentStagedPublication, ResidentInboxPublicationInstallFailure,
@@ -5694,6 +5696,7 @@ impl NativeFiberRegistry {
         self.entries.remove(&resident).map(|entry| entry.fiber)
     }
 
+    #[cfg(not(feature = "beam"))]
     fn get_mut(&mut self, pid: &DreamPid) -> Option<&mut NativeFiber> {
         let key = self.key(pid)?;
         self.entries.get_mut(&key).map(|entry| &mut entry.fiber)
@@ -9165,13 +9168,18 @@ enum NativeFiberPark {
     StartupWaiting,
     #[cfg(not(feature = "beam"))]
     StartupReleased,
+    #[cfg(not(feature = "beam"))]
     Sleep(u64),
+    #[cfg(not(feature = "beam"))]
     RecvAny(Option<u64>),
+    #[cfg(not(feature = "beam"))]
     RecvRefs,
+    #[cfg(not(feature = "beam"))]
     GenCall {
         reply_ref: DreamRef,
         server: DreamPid,
     },
+    #[cfg(not(feature = "beam"))]
     MultiCall {
         servers: Vec<DreamPid>,
         pending: Vec<(usize, DreamRef, DreamPid)>,
@@ -9193,28 +9201,7 @@ enum NativeFiberPoll {
 #[cfg(feature = "beam")]
 impl NativeFiberPark {
     fn assert_gc_field_contract(&self) {
-        match self {
-            Self::Ready
-            | Self::Sleep(_)
-            | Self::RecvAny(_)
-            | Self::RecvRefs
-            | Self::GenCall {
-                reply_ref: _,
-                server: _,
-            } => {}
-            Self::MultiCall {
-                servers: _,
-                pending: _,
-                replies,
-                server_down,
-                unroutable: _,
-                timed_out: _,
-                deadline: _,
-            } => {
-                let _: &Vec<(usize, OffHeapTerm)> = replies;
-                let _: &Vec<(usize, OffHeapTerm)> = server_down;
-            }
-        }
+        let Self::Ready = self;
     }
 }
 
@@ -28379,6 +28366,7 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(not(feature = "beam"))]
     pub(crate) fn fiber_drive_allowed(&self, pid: &DreamPid) -> bool {
         self.residents
             .resident_startup_drive_allowed(pid)
@@ -34349,6 +34337,7 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(not(feature = "beam"))]
     fn resolve_fiber_wake(&mut self, pid: &DreamPid) -> Option<Option<Resume>> {
         let pid_key = self.local_pid_key(pid)?;
         let park = {
@@ -34512,12 +34501,14 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(not(feature = "beam"))]
     fn restore_fiber_park(&mut self, pid: &DreamPid, park: NativeFiberPark) {
         if let Some(fiber) = self.fibers.get_mut(pid) {
             fiber.park = park;
         }
     }
 
+    #[cfg(not(feature = "beam"))]
     fn install_fiber_ref_await(
         &mut self,
         pid: &DreamPid,
@@ -34540,6 +34531,7 @@ impl ProcessKernel {
         });
     }
 
+    #[cfg(not(feature = "beam"))]
     fn resolve_fiber_ref_await(&mut self, pid: &DreamPid) -> Option<Resume> {
         let pid = self.local_pid_key(pid)?;
         match self.with_resident_mut(&pid, dreamvm_process::Process::resolve_mailbox_await)? {
@@ -34551,6 +34543,7 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(not(feature = "beam"))]
     fn start_fiber_gen_call(
         &mut self,
         caller: &DreamPid,
@@ -34576,6 +34569,7 @@ impl ProcessKernel {
         NativeFiberPark::GenCall { reply_ref, server }
     }
 
+    #[cfg(not(feature = "beam"))]
     fn start_fiber_multi_call(
         &mut self,
         caller: &DreamPid,
@@ -34627,6 +34621,7 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(not(feature = "beam"))]
     fn resolve_fiber_dest(&self, destination: &Term) -> Option<DreamPid> {
         match destination.view() {
             ReprView::Pid(pid) if pid.local_parts(self.services.identity_domain()).is_some() => {
@@ -34659,6 +34654,7 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(not(feature = "beam"))]
     fn fiber_dest_is_remote(&self, destination: &Term) -> bool {
         match destination.view() {
             ReprView::Pid(pid) => pid.local_parts(self.services.identity_domain()).is_none(),
@@ -34669,6 +34665,7 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(not(feature = "beam"))]
     fn wire_out_gen_call(
         &mut self,
         caller: &DreamPid,
@@ -34689,10 +34686,12 @@ impl ProcessKernel {
     }
 }
 
+#[cfg(not(feature = "beam"))]
 fn atom_term(name: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static ASCII atom"))
 }
 
+#[cfg(not(feature = "beam"))]
 fn unwrap_ok_reply(reply: Term) -> Term {
     match reply.view() {
         ReprView::Tuple(elements) if elements.len() == 2 => elements[1].clone(),
@@ -34700,6 +34699,7 @@ fn unwrap_ok_reply(reply: Term) -> Term {
     }
 }
 
+#[cfg(not(feature = "beam"))]
 fn gen_call_reply_outcome(message: Term) -> Resume {
     if let ReprView::Tuple(elements) = message.view() {
         if elements.len() == 5
@@ -34714,6 +34714,7 @@ fn gen_call_reply_outcome(message: Term) -> Resume {
     Resume::Message(message)
 }
 
+#[cfg(not(feature = "beam"))]
 fn is_gen_call_down(message: &Term) -> bool {
     matches!(
         message.view(),
@@ -34723,11 +34724,13 @@ fn is_gen_call_down(message: &Term) -> bool {
     )
 }
 
+#[cfg(not(feature = "beam"))]
 enum MultiMatch {
     Reply(Term),
     Down(Term),
 }
 
+#[cfg(not(feature = "beam"))]
 fn split_gen_call_match(message: &Term) -> Option<(DreamRef, MultiMatch)> {
     let ReprView::Tuple(elements) = message.view() else {
         return None;
@@ -34746,6 +34749,7 @@ fn split_gen_call_match(message: &Term) -> Option<(DreamRef, MultiMatch)> {
     None
 }
 
+#[cfg(not(feature = "beam"))]
 fn build_multi_call_done(
     servers: Vec<DreamPid>,
     replies: Vec<(usize, OffHeapTerm)>,
@@ -41809,6 +41813,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "beam"))]
     fn local_name_on_node_call_resolves_in_the_native_process_kernel() {
         let mut kernel = claimed_kernel();
         let pid = kernel.spawn_resident(SpawnOpts::default());
@@ -41827,6 +41832,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "beam"))]
     fn remote_name_on_node_is_unroutable_in_the_native_process_kernel() {
         let kernel = claimed_kernel();
         let destination = Term::tuple2(

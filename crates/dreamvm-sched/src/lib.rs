@@ -103,9 +103,11 @@
 //! observability, and OTP runtime services. The `native-processes` feature
 //! provides only [`ProcessKernel`], a smaller native process runtime without
 //! the interpreter, loader, code server, ETS, ports, distribution, or BIF
-//! crates. The `unsafe-arena` feature selects the arena garbage collector; the
-//! `unsafe-jit` feature installs the native-resume probe used by the JIT. Both
-//! are off by default in this crate and enabled by the top-level facade.
+//! crates. It retains the shared `dreamvm-gc` process-heap sizing dependency
+//! because `ProcessKernel` owns those limits in both build shapes. The
+//! `unsafe-arena` feature selects the arena garbage collector; the `unsafe-jit`
+//! feature installs the native-resume probe used by the JIT. Both are off by
+//! default in this crate and enabled by the top-level facade.
 
 #![cfg_attr(
     not(any(feature = "unsafe-jit", feature = "unsafe-arena")),

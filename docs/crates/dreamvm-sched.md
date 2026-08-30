@@ -14,7 +14,9 @@ The crate has two build shapes:
   runtime services.
 - The additive `native-processes` feature provides `ProcessKernel`, a smaller
   native process runtime without the interpreter, loader, code server, ETS,
-  ports, distribution, or BIF crates.
+  ports, distribution, or BIF crates. It retains the shared `dreamvm-gc`
+  process-heap sizing dependency because `ProcessKernel` owns those limits in
+  both build shapes.
 
 The completed PID-layout and run-transfer tournaments are retained as
 historical performance reports. Their compiled candidate kernels and Cargo
