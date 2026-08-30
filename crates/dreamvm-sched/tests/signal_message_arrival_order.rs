@@ -72,8 +72,13 @@ use dreamvm_term::{ReprView, Term};
 ///   Wait { start: Label(1) }                 <- park if mailbox empty
 /// ```
 fn receive_return_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let mod_name = atom_table.intern("recv_return").expect("intern");
-    let func_name = atom_table.intern("run").expect("intern");
+    let module_atom: erly_symbols::Atom = "recv_return".parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
+    let atom_image =
+        dreamvm_ir::PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+            .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let func_locus = atom_image.locus_of(&function_atom).expect("function locus");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -95,9 +100,10 @@ fn receive_return_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::
     }
 
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: func_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -105,7 +111,7 @@ fn receive_return_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::
         label_offsets,
     );
 
-    (module, func_name)
+    (module, atom_table.intern("run").expect("entry atom"))
 }
 
 // ---------------------------------------------------------------------------
@@ -119,7 +125,10 @@ fn nonparked_link_exit_before_later_message() {
 
     // T: the trapping target. Spawned FIRST so it is the run-queue head, but
     // NOT run yet -- it must be non-parked (Runnable) when W dies.
-    let t = sched.spawn(
+    let t_module = sched
+        .activate_portable_module(std::sync::Arc::new(t_module))
+        .expect("activate trapping target module");
+    let t = sched.spawn_activated_module(
         t_module,
         EntryPoint {
             function: run_idx.clone(),
@@ -129,7 +138,10 @@ fn nonparked_link_exit_before_later_message() {
     );
 
     // W: the linked process that will die.
-    let w = sched.spawn(
+    let w_module = sched
+        .activate_portable_module(std::sync::Arc::new(w_module))
+        .expect("activate linked worker module");
+    let w = sched.spawn_activated_module(
         w_module,
         EntryPoint {
             function: run_idx,

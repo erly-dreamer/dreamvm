@@ -81,7 +81,9 @@ fn lower_bytes(sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
 
 fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
     let module = lower_bytes(sched, label, bytes);
-    sched.register_module(Arc::new(module));
+    let _module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 }
 
 /// Test-only runtime composition which admits one real BEAM process directly

@@ -55,10 +55,12 @@ fn run_counts() -> Vec<Term> {
     let mut sched = Scheduler::new(atom_table, bif_table);
     // register_module populates the export registry's exported + all-function
     // tables, which `trace_pattern/3` enumerates for its match count.
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern entry");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

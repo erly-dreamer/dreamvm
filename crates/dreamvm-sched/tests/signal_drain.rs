@@ -29,8 +29,10 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{
-    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, ModuleValue, Operand,
+    PortableModuleAtomImage, Register,
 };
 use dreamvm_process::{
     ExitReason, GcRequest, ProcessStatus, Signal, SpawnIntent, SpawnOpts, SystemTaskKind,
@@ -60,10 +62,17 @@ use erly_symbols::Atom;
 /// The process parks at `Wait` if the mailbox is empty on first entry, or
 /// after each unsuccessful pattern match.  Signal drain happens at `LoopRec`
 /// (before the mailbox scan).
-fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let mod_name = atom_table.intern("recv_test").expect("intern");
-    let func_name = atom_table.intern("run").expect("intern");
-    let ok_idx = atom_table.intern("ok").expect("intern");
+fn receive_any_module(
+    scheduler: &mut Scheduler,
+) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
+    let canonical =
+        ["recv_test", "run", "ok"].map(|name| name.parse::<Atom>().expect("canonical atom"));
+    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
+    let [module_atom, function_atom, ok_atom] = &canonical;
+    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let ok_locus = atom_image.locus_of(ok_atom).expect("ok locus");
+    let func_name = scheduler.atom_table().intern("run").expect("intern");
 
     // Instruction offsets (0-indexed):
     //   0: Label(1)
@@ -81,9 +90,7 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
-                ok_idx.clone(),
-            ))),
+            src: Operand::Literal(Box::new(ModuleValue::Atom(ok_locus))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -99,9 +106,10 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
     }
 
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -109,6 +117,9 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         label_offsets,
     );
 
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact receive owner");
     (module, func_name)
 }
 
@@ -124,9 +135,16 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
 /// before A.15, ignore a queued abnormal Exit signal indefinitely. With the
 /// reduction-boundary signal check, the signal is handled at the slot boundary
 /// and a non-trap process dies.
-fn spin_forever_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let mod_name = atom_table.intern("spin_test").expect("intern");
-    let func_name = atom_table.intern("run").expect("intern");
+fn spin_forever_module(
+    scheduler: &mut Scheduler,
+) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
+    let module_atom: Atom = "spin_test".parse().expect("module atom");
+    let function_atom: Atom = "run".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
+    let func_name = scheduler.atom_table().intern("run").expect("intern");
 
     // `Label(1); CallOnly Label(1)` -- the self tail call `run() -> run().`
     // compiles to. Reductions are charged per call, so the tail call is what
@@ -149,9 +167,10 @@ fn spin_forever_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
     }
 
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -159,6 +178,9 @@ fn spin_forever_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         label_offsets,
     );
 
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact spin owner");
     (module, func_name)
 }
 
@@ -187,17 +209,26 @@ fn make_scheduler() -> Scheduler {
 /// The BIF appends the target to the current slot's `signal_wakeups` vector.
 /// The receive keeps the requester live so the tagged reply remains observable
 /// and isolates the in-slot target wake from the table-level target wake path.
-fn request_system_task_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let module = atom_table
-        .intern("system_task_wake")
-        .expect("intern module");
-    let function = atom_table.intern("run").expect("intern function");
-    let erts_internal = atom_table
-        .intern("erts_internal")
-        .expect("intern erts_internal");
-    let request_system_task = atom_table
-        .intern("request_system_task")
-        .expect("intern request_system_task");
+fn request_system_task_module(
+    scheduler: &mut Scheduler,
+) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
+    let canonical = [
+        "system_task_wake",
+        "run",
+        "erts_internal",
+        "request_system_task",
+    ]
+    .map(|name| name.parse::<Atom>().expect("canonical atom"));
+    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
+    let [module_atom, function_atom, erts_atom, request_atom] = &canonical;
+    let module = atom_image.locus_of(module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let erts_internal = atom_image.locus_of(erts_atom).expect("erts locus");
+    let request_system_task = atom_image.locus_of(request_atom).expect("request locus");
+    let function = scheduler
+        .atom_table()
+        .intern("run")
+        .expect("intern function");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -227,15 +258,19 @@ fn request_system_task_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex
         }
     }
     let module = DreamModule::with_defaults(
+        atom_image,
         module,
         vec![FunctionIr {
-            name: function.clone(),
+            name: function_locus,
             arity: 3,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact system task owner");
     (module, function)
 }
 
@@ -258,9 +293,9 @@ fn request_system_task_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex
 #[test]
 fn signal_drain_exit_kills_non_trapping_waiting_process() {
     let mut sched = make_scheduler();
-    let (module, func_idx) = receive_any_module(sched.atom_table());
+    let (module, func_idx) = receive_any_module(&mut sched);
 
-    let pid = sched.spawn(
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,
@@ -363,9 +398,9 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
 #[test]
 fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
     let mut sched = make_scheduler();
-    let (module, func_idx) = receive_any_module(sched.atom_table());
+    let (module, func_idx) = receive_any_module(&mut sched);
 
-    let pid = sched.spawn(
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,
@@ -453,9 +488,9 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
 #[test]
 fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
     let mut sched = make_scheduler();
-    let (module, func_idx) = spin_forever_module(sched.atom_table());
+    let (module, func_idx) = spin_forever_module(&mut sched);
 
-    let pid = sched.spawn(
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,
@@ -529,9 +564,9 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
 #[test]
 fn signal_drain_at_reduction_boundary_normal_exit_is_noop() {
     let mut sched = make_scheduler();
-    let (module, func_idx) = spin_forever_module(sched.atom_table());
+    let (module, func_idx) = spin_forever_module(&mut sched);
 
-    let pid = sched.spawn(
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,
@@ -606,11 +641,11 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
     let mut sched = make_scheduler();
 
     // Build the shared receive-any module (used for both processes).
-    let (module, func_idx) = receive_any_module(sched.atom_table());
+    let (module, func_idx) = receive_any_module(&mut sched);
     let _ok_idx = sched.atom_table().intern("ok").unwrap();
 
     // Spawn the requester: waits for a message.
-    let requester_pid = sched.spawn(
+    let requester_pid = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: func_idx.clone(),
@@ -621,7 +656,7 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
 
     // Spawn the target: also waits for a message (so the signal lands on a
     // parked process that needs to be woken).
-    let target_pid = sched.spawn(
+    let target_pid = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: func_idx.clone(),
@@ -737,8 +772,8 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
 #[test]
 fn check_process_code_system_task_uses_target_owned_scan_and_tagged_reply() {
     let mut sched = make_scheduler();
-    let (module, func_idx) = receive_any_module(sched.atom_table());
-    let requester_pid = sched.spawn(
+    let (module, func_idx) = receive_any_module(&mut sched);
+    let requester_pid = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: func_idx.clone(),
@@ -746,7 +781,7 @@ fn check_process_code_system_task_uses_target_owned_scan_and_tagged_reply() {
         },
         SpawnOpts::default(),
     );
-    let target_pid = sched.spawn(
+    let target_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,
@@ -880,7 +915,7 @@ fn slot_local_signal_wake_serves_a_taskless_targets_system_task() {
     ] {
         let mut sched = make_scheduler();
         let target = sched.test_admit_resident(SpawnOpts::default());
-        let (module, function) = request_system_task_module(sched.atom_table());
+        let (module, function) = request_system_task_module(&mut sched);
         let priority = sched.atom_table().intern("normal").expect("priority atom");
         let tag_atom = sched.atom_table().intern(tag).expect("request tag");
         let payload_atom = sched.atom_table().intern(payload).expect("request payload");
@@ -889,7 +924,7 @@ fn slot_local_signal_wake_serves_a_taskless_targets_system_task() {
             Term::int(request_id),
             Term::atom_indexed(payload_atom),
         ]);
-        let requester = sched.spawn(
+        let requester = sched.spawn_activated_module(
             module,
             EntryPoint {
                 function,
@@ -945,14 +980,14 @@ fn slot_local_signal_wake_keeps_pending_spawn_work_parked() {
             },
         )
         .expect("pending BEAM child admission");
-    let (module, function) = request_system_task_module(sched.atom_table());
+    let (module, function) = request_system_task_module(&mut sched);
     let priority = sched.atom_table().intern("normal").expect("priority atom");
     let request_tag = sched
         .atom_table()
         .intern("garbage_collect")
         .expect("request tag");
     let mode = sched.atom_table().intern("major").expect("GC mode");
-    let requester = sched.spawn(
+    let requester = sched.spawn_activated_module(
         module,
         EntryPoint {
             function,
@@ -1080,8 +1115,8 @@ fn system_task_reply_to_dead_requester_is_dropped() {
     let mut sched = make_scheduler();
 
     // Spawn a requester that waits for a message.
-    let (module, func_idx) = receive_any_module(sched.atom_table());
-    let requester_pid = sched.spawn(
+    let (module, func_idx) = receive_any_module(&mut sched);
+    let requester_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,
@@ -1152,9 +1187,9 @@ fn system_task_reply_to_dead_requester_is_dropped() {
 #[test]
 fn signal_drain_kill_bypasses_trap_exit() {
     let mut sched = make_scheduler();
-    let (module, func_idx) = receive_any_module(sched.atom_table());
+    let (module, func_idx) = receive_any_module(&mut sched);
 
-    let pid = sched.spawn(
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,

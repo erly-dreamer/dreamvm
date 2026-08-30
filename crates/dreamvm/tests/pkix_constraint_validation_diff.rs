@@ -254,13 +254,13 @@ fn build_arg(sched: &Scheduler, dir: &str, case: &str, chain_len: usize) -> Term
 
 fn run_case(
     sched: &mut Scheduler,
-    module: &DreamModule,
+    module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     dir: &str,
     case: &str,
 ) -> Result<Verdict, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let arg = build_arg(sched, dir, case, chain_len(case));
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: run_fn,
@@ -331,7 +331,9 @@ fn pkix_path_validation_constraints_match_otp() {
     let driver_repr = dreamvm_loader::parse_beam(&driver_beam).expect("parse driver beam");
     let driver: DreamModule =
         lower(&driver_repr, &dreamvm::build_bif_table()).expect("lower driver");
-    sched.register_module(Arc::new(driver.clone()));
+    let driver = sched
+        .activate_portable_module(Arc::new(driver))
+        .expect("portable test driver activates");
 
     let fixtures_str = fixtures.to_str().expect("utf8 fixtures path");
 

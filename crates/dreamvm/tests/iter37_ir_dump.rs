@@ -46,8 +46,8 @@ fn dump_ip_in_function() {
     if let Some(func) = m.function_at_ip(target_ip) {
         eprintln!(
             "function at ip={target_ip}: {}:{}/{}",
-            m.name.atom().as_str(),
-            func.name.atom().as_str(),
+            m.module_name().as_str(),
+            m.atom(func.name).expect("function atom locus").as_str(),
             func.arity
         );
         if let Some(entry_off) = m.label_offsets.get(&func.entry).copied() {
@@ -67,12 +67,12 @@ fn dump_ip_in_function() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         for f in &m.functions {
-            if f.name.atom().as_str() == fname && f.arity == farity {
+            if m.atom(f.name).expect("function atom locus").as_str() == fname && f.arity == farity {
                 let off = m.label_offsets.get(&f.entry).copied();
                 eprintln!(
                     "  function {}:{}/{} entry label: {} offset: {off:?}",
-                    m.name.atom().as_str(),
-                    f.name.atom().as_str(),
+                    m.module_name().as_str(),
+                    m.atom(f.name).expect("function atom locus").as_str(),
                     f.arity,
                     f.entry.0
                 );
@@ -138,7 +138,11 @@ fn dump_ip_in_function() {
             .iter()
             .filter_map(|f| {
                 let off = *m.label_offsets.get(&f.entry)?;
-                Some((off, f.name.atom().as_str(), f.arity))
+                Some((
+                    off,
+                    m.atom(f.name).expect("function atom locus").as_str(),
+                    f.arity,
+                ))
             })
             .collect();
         entries.sort_by_key(|(off, _, _)| *off);

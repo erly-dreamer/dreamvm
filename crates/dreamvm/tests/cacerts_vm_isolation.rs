@@ -15,7 +15,11 @@ fn boot() -> SchedulerRuntime {
     let mut vm = Vm::new();
     vm.load_bytes(fixture_bytes("cacerts_vm_isolation_probe"))
         .expect("load CA-cache probe");
-    SchedulerRuntime::spawn(vm.build_persistent_scheduler()).expect("scheduler runtime starts")
+    SchedulerRuntime::spawn(
+        vm.build_persistent_scheduler()
+            .expect("scheduler seed activation"),
+    )
+    .expect("scheduler runtime starts")
 }
 
 fn fixture_path() -> String {

@@ -657,14 +657,14 @@ fn decode_string(term: &Term) -> Result<String, String> {
 
 fn run_case(
     sched: &mut Scheduler,
-    module: &DreamModule,
+    module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     dir: &str,
     selector: &str,
 ) -> Result<String, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let dir_bin = Term::binary(dir.as_bytes().to_vec());
     let sel_bin = Term::binary(selector.as_bytes().to_vec());
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: run_fn,
@@ -734,7 +734,9 @@ fn pubkey_crypto_surface_matches_otp() {
     let driver_repr = dreamvm_loader::parse_beam(&driver_beam).expect("parse driver beam");
     let driver: DreamModule =
         lower(&driver_repr, &dreamvm::build_bif_table()).expect("lower driver");
-    sched.register_module(Arc::new(driver.clone()));
+    let driver = sched
+        .activate_portable_module(Arc::new(driver))
+        .expect("portable test driver activates");
 
     // The negative-key oracle is a committed real BEAM fixture. Lower it with
     // the same merged BIF table so every crypto call exercises the public MFA
@@ -747,7 +749,9 @@ fn pubkey_crypto_surface_matches_otp() {
         dreamvm_loader::parse_beam(&negative_beam).expect("parse negative key_integer fixture");
     let negative_module: DreamModule = lower(&negative_repr, &dreamvm::build_bif_table())
         .expect("lower negative key_integer fixture");
-    sched.register_module(Arc::new(negative_module));
+    let _negative_module = sched
+        .activate_portable_module(Arc::new(negative_module))
+        .expect("negative fixture activates");
 
     let wrapper_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../dreamvm-test-fixtures/fixtures/crypto_wrapper_taxonomy.beam");
@@ -757,7 +761,9 @@ fn pubkey_crypto_surface_matches_otp() {
         dreamvm_loader::parse_beam(&wrapper_beam).expect("parse crypto wrapper fixture");
     let wrapper_module: DreamModule =
         lower(&wrapper_repr, &dreamvm::build_bif_table()).expect("lower crypto wrapper fixture");
-    sched.register_module(Arc::new(wrapper_module));
+    let _wrapper_module = sched
+        .activate_portable_module(Arc::new(wrapper_module))
+        .expect("wrapper fixture activates");
 
     let fixtures_str = fixtures.to_str().expect("utf8 fixtures path");
 

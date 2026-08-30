@@ -27,7 +27,7 @@ use dreamvm_bif_erlang::{BifFn, BifTable};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use dreamvm_error::{Exception, MailboxAwait, MailboxAwaitEvent, NativeOutcome};
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
+use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, PortableModuleAtomImage};
 use dreamvm_messaging::{Delivery, KernelMask, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder, TermRef as NifTermRef};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
@@ -107,11 +107,30 @@ fn bif_table() -> BifTable {
 
 /// A client process that calls `test_await:await/3(X0, X1, X2)` and returns its
 /// result -- so the EXIT VALUE is the await's resolution (the gen_call reply).
-fn await_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let name_idx = atom_table.intern("gen_call_client").unwrap();
-    let fun_idx = atom_table.intern("run").unwrap();
-    let callee_mod = atom_table.intern("test_await").unwrap();
-    let callee_fun = atom_table.intern("await").unwrap();
+fn await_module(
+    scheduler: &mut Scheduler,
+) -> (
+    std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    let canonical = ["gen_call_client", "run", "test_await", "await"]
+        .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
+    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
+    let [
+        module_atom,
+        function_atom,
+        callee_module_atom,
+        callee_function_atom,
+    ] = &canonical;
+    let name_idx = atom_image.locus_of(module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let callee_mod = atom_image
+        .locus_of(callee_module_atom)
+        .expect("callee module locus");
+    let callee_fun = atom_image
+        .locus_of(callee_function_atom)
+        .expect("callee function locus");
+    let fun_idx = scheduler.atom_table().intern("run").unwrap();
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::CallExt {
@@ -128,15 +147,19 @@ fn await_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         name_idx,
         vec![FunctionIr {
-            name: fun_idx.clone(),
+            name: function_locus,
             arity: 3,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact await owner");
     (module, fun_idx)
 }
 
@@ -162,9 +185,8 @@ fn spawn_client(serial: u32, deadline: Term) -> (Scheduler, TermPid, TermRef) {
         .vm_identity_domain()
         .mint_ref([serial, 0, 0])
         .expect("valid client monitor ref");
-    let atoms = AtomTable::default();
-    let (module, fun) = await_module(&atoms);
-    let pid = sched.spawn(
+    let (module, fun) = await_module(&mut sched);
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: fun,

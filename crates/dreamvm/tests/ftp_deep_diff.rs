@@ -405,10 +405,12 @@ fn ftp_deep_command_surface_byte_identical_to_otp() {
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse ftp driver .beam");
     let module: DreamModule =
         lower(&repr, &dreamvm::build_bif_table()).expect("lower ftp driver module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: run_fn,

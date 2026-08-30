@@ -30,12 +30,13 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, TestCoroutine, channel};
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_ir::lower;
 use dreamvm_process::{ExitReason, FiberPark, ProcessPriority, ProcessStatus, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
 use dreamvm_sched::{ChildConfig, ChildPlan, EntryPoint, InterpError, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, ReprView, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -49,15 +50,17 @@ fn test_fiber(coroutine: TestCoroutine, label: &str) -> FiberFuture {
 /// co-runner. The fiber tier (bootstrap BIF + synthetic `dreamvm_fiber:boot/1`
 /// module) is baked into every `Scheduler` at construction, so no explicit
 /// wiring is needed. Returns `(scheduler, sibling_module)`.
-fn build_fiber_sched() -> (Scheduler, DreamModule) {
+fn build_fiber_sched() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let bif_table = BifTable::new();
     let atom_table = AtomTable::default();
     let bytes = dreamvm_test_fixtures::fixture_bytes("fairness_balanced");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
-    let sibling: DreamModule = lower(&repr, &bif_table).expect("lower fairness_balanced");
+    let sibling = lower(&repr, &bif_table).expect("lower fairness_balanced");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
-    sched.register_module(Arc::new(sibling.clone()));
+    let sibling = sched
+        .activate_portable_module(Arc::new(sibling))
+        .expect("fairness sibling activates");
     (sched, sibling)
 }
 
@@ -65,7 +68,11 @@ fn build_fiber_sched() -> (Scheduler, DreamModule) {
 /// executes the ordinary `!` opcode inside a scheduler slot, exercising the
 /// in-slot wake drain rather than the host/table delivery path used by most
 /// fiber tests.
-fn build_fiber_sched_with_sender() -> (Scheduler, DreamModule, DreamModule) {
+fn build_fiber_sched_with_sender() -> (
+    Scheduler,
+    Arc<ActivatedExecutionModule>,
+    Arc<ActivatedExecutionModule>,
+) {
     let bif_table = BifTable::new();
     let atom_table = AtomTable::default();
 
@@ -80,17 +87,25 @@ fn build_fiber_sched_with_sender() -> (Scheduler, DreamModule, DreamModule) {
     let sender = lower(&sender_repr, &bif_table).expect("lower trace_events");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
-    sched.register_module(Arc::new(sibling.clone()));
-    sched.register_module(Arc::new(sender.clone()));
+    let sibling = sched
+        .activate_portable_module(Arc::new(sibling))
+        .expect("fairness sibling activates");
+    let sender = sched
+        .activate_portable_module(Arc::new(sender))
+        .expect("BEAM sender activates");
     (sched, sibling, sender)
 }
 
 /// Spawn the CPU-bound `fairness_balanced:spin/1` sibling so the run queue stays
 /// non-empty and `resume_completed_traps` keeps polling the fiber's trap.
-fn spawn_sibling(sched: &mut Scheduler, sibling: &DreamModule, count: i64) -> dreamvm_term::Pid {
+fn spawn_sibling(
+    sched: &mut Scheduler,
+    sibling: &Arc<ActivatedExecutionModule>,
+    count: i64,
+) -> dreamvm_term::Pid {
     let spin = sched.atom_table().intern("spin").expect("intern spin");
-    sched.spawn(
-        sibling.clone(),
+    sched.spawn_activated_module(
+        Arc::clone(sibling),
         EntryPoint {
             function: spin,
             args: vec![Term::int(count)],
@@ -226,7 +241,7 @@ impl Drop for CapturedDrop {
 fn reaping_before_fiber_bootstrap_drops_the_deposited_future() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let spin = sched.atom_table().intern("spin").expect("intern spin");
-    let sibling = sched.spawn(
+    let sibling = sched.spawn_activated_module(
         sibling_mod,
         EntryPoint {
             function: spin,
@@ -599,7 +614,7 @@ fn in_slot_beam_send_resumes_the_fiber_instead_of_its_bytecode_tail() {
         .atom_table()
         .intern("send_msg")
         .expect("intern send_msg");
-    let sender_pid = sched.spawn(
+    let sender_pid = sched.spawn_activated_module(
         sender_mod,
         EntryPoint {
             function: send_msg,

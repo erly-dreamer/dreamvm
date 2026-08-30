@@ -303,7 +303,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 /// return the resulting binary's bytes.
 fn encode_pdu(
     sched: &mut Scheduler,
-    module: &DreamModule,
+    module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     selector: &str,
 ) -> Result<Vec<u8>, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
@@ -311,7 +311,7 @@ fn encode_pdu(
         .atom_table()
         .intern(selector)
         .expect("intern selector");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: run_fn,
@@ -387,7 +387,9 @@ fn eldap_request_pdus_ber_encode_byte_identical_to_otp() {
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse driver .beam");
     let module: DreamModule =
         lower(&repr, &dreamvm::build_bif_table()).expect("lower driver module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let mut failures = Vec::new();
     for (selector, expected_hex) in REFERENCE {
@@ -521,11 +523,13 @@ fn eldap_open_to_closed_port_matches_otp() {
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse open driver .beam");
     let module: DreamModule =
         lower(&repr, &dreamvm::build_bif_table()).expect("lower open driver module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let port = closed_loopback_port();
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: run_fn,
@@ -680,10 +684,12 @@ fn eldap_simple_bind_roundtrip_over_gen_tcp() {
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse bind driver .beam");
     let module: DreamModule =
         lower(&repr, &dreamvm::build_bif_table()).expect("lower bind driver module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: run_fn,

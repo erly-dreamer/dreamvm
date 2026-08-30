@@ -11,6 +11,7 @@ use std::process::Command;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
@@ -76,10 +77,12 @@ fn drive_caller_with_args(dir: &Path, caller: &str, args: Vec<Term>) -> Term {
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(std::sync::Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -118,10 +121,12 @@ fn drive_caller_with_resident_processes(dir: &Path, caller: &str, extra: usize) 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(std::sync::Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -140,21 +145,30 @@ fn drive_caller_with_resident_processes(dir: &Path, caller: &str, extra: usize) 
     panic!("entry did not reach a terminal state in 2000 slots")
 }
 
-fn install_module(sched: &mut Scheduler, dir: &Path, name: &str) -> DreamModule {
+fn install_module(
+    sched: &mut Scheduler,
+    dir: &Path,
+    name: &str,
+) -> std::sync::Arc<ActivatedExecutionModule> {
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read module .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse module");
     let module = lower(&repr, &BifTable::new()).expect("lower module");
-    sched.register_module(std::sync::Arc::new(module.clone()));
-    module
+    sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact fixture owner")
 }
 
-fn drive_function(sched: &mut Scheduler, module: DreamModule, function: &str) -> Term {
+fn drive_function(
+    sched: &mut Scheduler,
+    module: std::sync::Arc<ActivatedExecutionModule>,
+    function: &str,
+) -> Term {
     let function = sched
         .atom_table()
         .intern(function)
         .expect("intern function");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function,
@@ -205,10 +219,12 @@ fn drive_caller_with_max_processes(dir: &Path, caller: &str, max_processes: u32)
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(std::sync::Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -249,7 +265,9 @@ fn drive_caller_with_shared_process_limit(
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
-    primary.register_module(std::sync::Arc::new(module.clone()));
+    let module = primary
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact caller owner");
 
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -261,7 +279,7 @@ fn drive_caller_with_shared_process_limit(
         .atom_table()
         .intern("run")
         .expect("intern run");
-    let entry = schedulers[0].spawn(
+    let entry = schedulers[0].spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -307,10 +325,12 @@ fn drive_caller_with_scheduler_counts(dir: &Path, caller: &str, total: u32, onli
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(std::sync::Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -2979,10 +2999,12 @@ fn system_info_creation_distributed_returns_seeded_value() {
     let bytes = std::fs::read(dir.join("si_creation_dist.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(std::sync::Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

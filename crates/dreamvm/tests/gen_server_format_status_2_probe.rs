@@ -51,12 +51,18 @@ use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, Sp
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 
-fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
+fn preload_bytes(
+    sched: &mut Scheduler,
+    label: &str,
+    bytes: &[u8],
+) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
     let module: DreamModule = dreamvm_ir::lower(&repr, &BifTable::new())
         .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"));
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
     module
 }
 
@@ -130,7 +136,7 @@ fn gen_server_legacy_format_status_2_customizes_get_status() {
                     dreamvm_test_fixtures::fixture_bytes("gss_fs2_worker"),
                 );
                 let run_fn = sched.atom_table().intern("run").expect("intern run");
-                let entry = sched.spawn(
+                let entry = sched.spawn_activated_module(
                     driver_mod,
                     EntryPoint {
                         function: run_fn,

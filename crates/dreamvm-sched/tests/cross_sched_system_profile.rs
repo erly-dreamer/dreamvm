@@ -98,7 +98,10 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
         .atom_table()
         .intern("stuck")
         .expect("intern stuck/0");
-    let profiler = schedulers[PROFILER_SCHED].spawn(
+    let profiler_module = schedulers[PROFILER_SCHED]
+        .activate_portable_module(Arc::new(profiler_module))
+        .expect("activate profiler module");
+    let profiler = schedulers[PROFILER_SCHED].spawn_activated_module(
         profiler_module,
         EntryPoint {
             function: stuck,
@@ -132,7 +135,10 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
         .atom_table()
         .intern("spin")
         .expect("intern spin/1");
-    let worker = schedulers[WORKER_SCHED].spawn(
+    let worker_module = schedulers[WORKER_SCHED]
+        .activate_portable_module(Arc::new(worker_module))
+        .expect("activate profiled worker module");
+    let worker = schedulers[WORKER_SCHED].spawn_activated_module(
         worker_module,
         EntryPoint {
             function: spin,

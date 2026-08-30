@@ -95,11 +95,13 @@ fn run_arm_result(
         std::fs::read(fixture_dir.join(&beam_name)).unwrap_or_else(|_| panic!("read {beam_name}"));
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let f = sched.atom_table().intern("f").expect("intern f");
     let arg = Term::atom(erly_symbols::Atom::from_utf8(arm.as_bytes()).expect("atom"));
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: f,
@@ -309,7 +311,9 @@ fn load_file_forces_reload_of_already_loaded_module() {
     // Pre-load v1 into the scheduler's registry so it IS already loaded.
     let v1_repr = dreamvm_loader::parse_beam(&v1_bytes).expect("parse v1 .beam");
     let v1_dm: DreamModule = lower(&v1_repr, &dreamvm::build_bif_table()).expect("lower v1 module");
-    sched.register_module(Arc::new(v1_dm));
+    let _v1 = sched
+        .activate_portable_module(Arc::new(v1_dm))
+        .expect("v1 portable module activates");
 
     // Load and register the fixture module.
     let fixture_bytes =
@@ -317,13 +321,15 @@ fn load_file_forces_reload_of_already_loaded_module() {
     let fixture_repr = dreamvm_loader::parse_beam(&fixture_bytes).expect("parse fixture");
     let fixture_dm: DreamModule =
         lower(&fixture_repr, &dreamvm::build_bif_table()).expect("lower fixture");
-    sched.register_module(Arc::new(fixture_dm.clone()));
+    let fixture_dm = sched
+        .activate_portable_module(Arc::new(fixture_dm))
+        .expect("portable test fixture activates");
 
     // Spawn and run the process.
     let f = sched.atom_table().intern("f").expect("intern f");
     let arm_atom =
         Term::atom(erly_symbols::Atom::from_utf8("do_load_file".as_bytes()).expect("atom"));
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         fixture_dm,
         EntryPoint {
             function: f,

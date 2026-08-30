@@ -33,7 +33,10 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, ModuleValue, Operand, PortableModuleAtomImage,
+    Register,
+};
 use dreamvm_process::{ProcessStatus, Signal, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
@@ -54,9 +57,13 @@ use erly_symbols::Atom;
 /// Label(2)  Wait { start: Label(1) }
 /// ```
 fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let mod_name = atom_table.intern("sigcap_recv").expect("intern");
-    let func_name = atom_table.intern("run").expect("intern");
-    let ok_idx = atom_table.intern("ok").expect("intern");
+    let canonical =
+        ["sigcap_recv", "run", "ok"].map(|name| name.parse::<Atom>().expect("canonical atom"));
+    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
+    let [module_atom, function_atom, ok_atom] = &canonical;
+    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
+    let func_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let ok_idx = atom_image.locus_of(ok_atom).expect("ok locus");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -66,9 +73,7 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
-                ok_idx.clone(),
-            ))),
+            src: Operand::Literal(Box::new(ModuleValue::Atom(ok_idx))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -84,9 +89,10 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
     }
 
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: func_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -94,7 +100,7 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         label_offsets,
     );
 
-    (module, func_name)
+    (module, atom_table.intern("run").expect("entry atom"))
 }
 
 /// A distinct `Pid` from the nonode@nohost node, for use as a signal sender.
@@ -113,7 +119,10 @@ fn make_scheduler() -> Scheduler {
 /// process status is `Waiting` (it ran one slot, found no message, parked).
 fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
     let (module, func_idx) = receive_any_module(sched.atom_table());
-    let pid = sched.spawn(
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate parked receiver module");
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,

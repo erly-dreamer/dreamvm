@@ -13,10 +13,43 @@
 
 use std::path::PathBuf;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_code_server::{CodePath, CodePathSources, CodeServer, EnsureLoaded};
+use dreamvm_code_server::{
+    CodePath, CodePathSources, CodeServer, LoadResult, LoadedFilename, prepare_resolved_module,
+};
 use erly_symbols::Atom;
+
+mod support;
+
+fn resolve_prepare_publish(
+    server: &mut CodeServer,
+    path: &CodePath,
+    module: &Atom,
+    bifs: &BifTable,
+) -> Result<Option<LoadResult>, String> {
+    if server.is_loaded(module) {
+        return Ok(None);
+    }
+    let Some(resolved) = path
+        .resolve_module(module)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let prepared =
+        prepare_resolved_module(module, &resolved, bifs).map_err(|error| error.to_string())?;
+    let token = server
+        .stage_module(
+            std::sync::Arc::new(prepared.module),
+            prepared.info,
+            Some(LoadedFilename::Path(resolved.filename)),
+        )
+        .map_err(|error| error.to_string())?;
+    server
+        .commit_staged_module(token)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
 
 // ---------------------------------------------------------------------------
 // OTP discovery + lowering harness
@@ -49,7 +82,7 @@ const CANDIDATE_MODULES: &[&str] = &["lists", "string", "proplists", "dict", "qu
 // ---------------------------------------------------------------------------
 
 #[test]
-fn loads_a_real_otp_module_from_disk_via_the_code_path() {
+fn resolves_prepares_and_publishes_a_real_otp_module_from_disk() {
     let Some(lib) = otp_lib_dir() else {
         eprintln!("SKIP: no reference OTP installation found");
         return;
@@ -67,12 +100,12 @@ fn loads_a_real_otp_module_from_disk_via_the_code_path() {
         "OTP lib expansion must discover */ebin dirs"
     );
 
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let mut cs = CodeServer::new();
+    let mut cs = support::code_server();
 
     // Find a candidate the loader+IR can ingest end-to-end. `which` proves
-    // on-disk resolution; `ensure_loaded` proves the lazy load.
+    // on-disk resolution; the explicit scheduler-shaped transaction proves
+    // preparation and registry publication.
     let mut loaded = None;
     for name in CANDIDATE_MODULES {
         let atom = Atom::from_utf8(name.as_bytes()).unwrap();
@@ -85,31 +118,23 @@ fn loads_a_real_otp_module_from_disk_via_the_code_path() {
             "resolved .beam must live under the OTP install, not in-repo: {beam:?}"
         );
 
-        match cs.ensure_loaded(&atom, &path, &bif_table) {
-            Ok(EnsureLoaded::Loaded) => {
+        match resolve_prepare_publish(&mut cs, &path, &atom, &bif_table) {
+            Ok(Some(LoadResult::Loaded)) => {
                 loaded = Some(*name);
                 // The module is now registered in the two-version model.
                 assert!(
                     cs.is_loaded(&atom),
-                    "module {name} must be loaded after ensure_loaded"
+                    "module {name} must be loaded after publication"
                 );
-                // Second ensure_loaded must short-circuit (already loaded).
-                let again = cs
-                    .ensure_loaded(&atom, &path, &bif_table)
-                    .expect("second ensure_loaded");
                 assert_eq!(
-                    again,
-                    EnsureLoaded::AlreadyLoaded,
-                    "second ensure_loaded must not re-read disk"
+                    resolve_prepare_publish(&mut cs, &path, &atom, &bif_table).unwrap(),
+                    None,
+                    "an already-current generation does not reopen source selection"
                 );
                 break;
             }
-            // A fresh CodeServer never reports AlreadyLoaded here; treat it as
-            // success for exhaustiveness.
-            Ok(EnsureLoaded::AlreadyLoaded) => {
-                loaded = Some(*name);
-                break;
-            }
+            Ok(None) => continue,
+            Ok(Some(outcome)) => panic!("fresh module returned {outcome:?}"),
             // Lowering tripped an opcode the interpreter does not yet cover --
             // try the next candidate. (Resolution + read + parse all worked.)
             Err(e) => {
@@ -127,18 +152,16 @@ fn loads_a_real_otp_module_from_disk_via_the_code_path() {
 }
 
 #[test]
-fn ensure_loaded_reports_nofile_for_unresolvable_module() {
+fn resolution_reports_none_for_an_unresolvable_module() {
     // Empty path -> nothing resolves -> NoFile (OTP `{error, nofile}`).
     let path = CodePath::new();
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let mut cs = CodeServer::new();
+    let mut cs = support::code_server();
     let ghost = Atom::from_utf8(b"definitely_not_a_module_xyz").unwrap();
 
-    let err = cs.ensure_loaded(&ghost, &path, &bif_table).unwrap_err();
-    assert!(
-        matches!(err, dreamvm_code_server::CodeServerError::NoFile(_)),
-        "unresolvable module must surface as NoFile, got: {err:?}"
+    assert_eq!(
+        resolve_prepare_publish(&mut cs, &path, &ghost, &bif_table).unwrap(),
+        None
     );
 }
 
@@ -150,8 +173,8 @@ fn pa_dir_takes_precedence_and_loads_from_there() {
     // module), copied into a temp -pa dir under a fresh module name's file.
     //
     // The fixture is `factorial.beam`; we write it as `factorial.beam` in the
-    // -pa dir so `which(factorial)` resolves there, and ensure_loaded lowers
-    // it (the committed factorial fixture is known to lower).
+    // -pa dir so `which(factorial)` resolves there, then the test-owned
+    // prepare and publish path lowers it.
     let tmp = unique_tmpdir();
     std::fs::create_dir_all(&tmp).unwrap();
     let fixture = dreamvm_test_fixtures::fixture_bytes("factorial");
@@ -184,13 +207,11 @@ fn pa_dir_takes_precedence_and_loads_from_there() {
         "which must resolve factorial to the -pa dir"
     );
 
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let mut cs = CodeServer::new();
-    let outcome = cs
-        .ensure_loaded(&factorial, &path, &bif_table)
-        .expect("factorial from -pa dir must load");
-    assert_eq!(outcome, EnsureLoaded::Loaded);
+    let mut cs = support::code_server();
+    let outcome = resolve_prepare_publish(&mut cs, &path, &factorial, &bif_table)
+        .expect("factorial from -pa dir must prepare and publish");
+    assert_eq!(outcome, Some(LoadResult::Loaded));
     assert!(cs.is_loaded(&factorial));
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -204,8 +225,8 @@ fn pa_dir_takes_precedence_and_loads_from_there() {
 /// 1. `CodePath::which` finds the module when a direct `.ez` file is on the path.
 /// 2. `CodePath::which` finds the module when the path entry is a virtual
 ///    `<archive>.ez/<app>/<ebin>` path.
-/// 3. `CodeServer::ensure_loaded` successfully reads, parses, and lowers the
-///    module from the archive.
+/// 3. The owning prepare and publish path reads, parses, lowers, activates,
+///    and commits the module from the archive.
 ///
 /// These tests use `factorial.beam` because it is a committed fixture known to
 /// lower cleanly. The `.ez` file is
@@ -403,29 +424,28 @@ mod ez_archive_loading {
         );
     }
 
-    /// End-to-end: `ensure_loaded` loads a real BEAM module from a `.ez` archive.
+    /// End-to-end: ordinary resolution prepares and publishes a real BEAM
+    /// module from a `.ez` archive.
     ///
     /// This is the integration proof: the full pipeline (which -> read -> parse
     /// -> lower -> register) works for archive-backed modules.
     #[test]
-    fn ensure_loaded_loads_module_from_ez_archive() {
+    fn resolved_ez_module_prepares_and_publishes() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let archive_path = write_factorial_ez(tmp.path());
 
         let path = CodePath::from_dirs(vec![archive_path]);
 
-        let atom_table = AtomTable::default();
         let bif_table = BifTable::new();
-        let mut cs = CodeServer::new();
+        let mut cs = support::code_server();
 
         let factorial = Atom::from_utf8(b"factorial").unwrap();
-        let outcome = cs
-            .ensure_loaded(&factorial, &path, &bif_table)
-            .expect("ensure_loaded must succeed for .ez-backed factorial module");
+        let outcome = resolve_prepare_publish(&mut cs, &path, &factorial, &bif_table)
+            .expect(".ez-backed factorial must prepare and publish");
 
         assert_eq!(
             outcome,
-            EnsureLoaded::Loaded,
+            Some(LoadResult::Loaded),
             "module must be freshly loaded from the .ez archive"
         );
         assert!(

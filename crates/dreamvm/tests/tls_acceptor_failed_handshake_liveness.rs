@@ -107,7 +107,9 @@ fn tls_acceptor_survives_failed_handshake() {
             "tls_acceptor_failed_handshake_liveness",
             dreamvm_test_fixtures::fixture_bytes("tls_acceptor_failed_handshake_liveness"),
         );
-        sched.register_module(Arc::new(module.clone()));
+        let module = sched
+            .activate_portable_module(Arc::new(module))
+            .expect("portable test module activates");
 
         // ssl:listen / connect spawn async trap tasks via Handle::try_current()
         // inside the BIF body; an entered multi-thread runtime drives them.
@@ -132,7 +134,7 @@ fn tls_acceptor_survives_failed_handshake() {
         let cert_arg = Term::binary(cert_pem.to_string_lossy().as_bytes().to_vec());
         let key_arg = Term::binary(key_pem.to_string_lossy().as_bytes().to_vec());
 
-        let entry = sched.spawn(
+        let entry = sched.spawn_activated_module(
             module,
             EntryPoint {
                 function: run_fn,

@@ -47,7 +47,10 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_ir::{
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
+    Register,
+};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term, VmIdentityDomain};
@@ -67,9 +70,13 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
 /// target with a mailbox + signal queue, never self-consuming. (The
 /// `cross_sched_signal_routing.rs` `recv_loop` shape.)
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let mod_name = atoms
-        .intern(&format!("xpi_recv_{suffix}"))
-        .expect("intern module name");
+    let module_atom: Atom = format!("xpi_recv_{suffix}").parse().expect("module atom");
+    let function_atom: Atom = "loop".parse().expect("function atom");
+    let atom_image =
+        PortableModuleAtomImage::deduplicated([module_atom.clone(), function_atom.clone()])
+            .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let func_name = atoms.intern("loop").expect("intern function name");
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -88,9 +95,10 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
         }
     }
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -104,12 +112,24 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
 /// X0 (the target pid) and X1 (the key) are placed by the spawn args. The tail
 /// call's return value becomes the process's exit value.
 fn probe_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let mod_name = atoms
-        .intern(&format!("xpi_probe_{suffix}"))
-        .expect("intern module name");
+    let module_atom: Atom = format!("xpi_probe_{suffix}").parse().expect("module atom");
+    let function_atom: Atom = "probe".parse().expect("function atom");
+    let erlang_atom: Atom = "erlang".parse().expect("erlang atom");
+    let process_info_atom: Atom = "process_info".parse().expect("process_info atom");
+    let atom_image = PortableModuleAtomImage::deduplicated([
+        module_atom.clone(),
+        function_atom.clone(),
+        erlang_atom.clone(),
+        process_info_atom.clone(),
+    ])
+    .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
+    let erlang = atom_image.locus_of(&erlang_atom).expect("erlang locus");
+    let process_info = atom_image
+        .locus_of(&process_info_atom)
+        .expect("process_info locus");
     let func_name = atoms.intern("probe").expect("intern probe");
-    let erlang = atoms.intern("erlang").expect("intern erlang");
-    let process_info = atoms.intern("process_info").expect("intern process_info");
     let instructions = vec![
         Instruction::Label { n: 1 },
         // Tail external call: erlang:process_info/2 with X0, X1 already loaded.
@@ -126,9 +146,10 @@ fn probe_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
     let mut label_offsets = LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 2,
             entry: Label(1),
         }],
@@ -177,7 +198,10 @@ fn spawn_target_on(
     target_sched: usize,
 ) -> DreamPid {
     let (module, func) = recv_loop_module(scheds[target_sched].atom_table(), "q");
-    let q = scheds[target_sched].spawn(
+    let module = scheds[target_sched]
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate process-info target module");
+    let q = scheds[target_sched].spawn_activated_module(
         module,
         EntryPoint {
             function: func,
@@ -209,7 +233,10 @@ fn run_probe(
 ) -> Term {
     let (module, func) = probe_module(scheds[SCHED_P].atom_table(), suffix);
     let target = target.clone();
-    let p = scheds[SCHED_P].spawn(
+    let module = scheds[SCHED_P]
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate process-info probe module");
+    let p = scheds[SCHED_P].spawn_activated_module(
         module,
         EntryPoint {
             function: func,
@@ -255,7 +282,10 @@ fn sibling_reply_resumes_the_requester_in_the_same_slot() {
     let (mut scheds, placement) = two_scheds();
     let q = spawn_target_q(&mut scheds, &placement);
     let (module, function) = probe_module(scheds[SCHED_P].atom_table(), "same_slot");
-    let p = scheds[SCHED_P].spawn(
+    let module = scheds[SCHED_P]
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate same-slot process-info probe");
+    let p = scheds[SCHED_P].spawn_activated_module(
         module,
         EntryPoint {
             function,

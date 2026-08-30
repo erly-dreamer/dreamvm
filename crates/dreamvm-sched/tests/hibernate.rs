@@ -23,21 +23,34 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_ir::{
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, ModuleValue, Operand,
+    PortableModuleAtomImage, Register,
+};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term};
+use dreamvm_term::{AtomIndex, ReprView, Term};
+use erly_symbols::Atom;
 
-fn literal(term: Term) -> Operand {
-    Operand::Literal(OffHeapTerm::detach(&term))
+fn literal(value: ModuleValue) -> Operand {
+    Operand::Literal(Box::new(value))
 }
 
-/// Build a list `Term` from elements (a proper list ending in `[]`).
-fn list_of(elems: Vec<Term>) -> Term {
-    elems
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |acc, t| Term::cons(t, acc))
+#[derive(Clone)]
+enum TestLiteral {
+    Small(i64),
+    Atom(Atom),
+}
+
+impl TestLiteral {
+    fn module_value(&self, image: &PortableModuleAtomImage) -> ModuleValue {
+        match self {
+            Self::Small(value) => ModuleValue::Small(*value),
+            Self::Atom(atom) => {
+                ModuleValue::Atom(image.locus_of(atom).expect("literal atom locus"))
+            }
+        }
+    }
 }
 
 /// Build the hibernator module: `hib:start/0` loads `(M, F, Args)` into
@@ -47,33 +60,69 @@ fn hibernator_module(
     atoms: &AtomTable,
     resume_mod: &str,
     resume_fun: &str,
-    resume_args: Vec<Term>,
+    resume_args: Vec<TestLiteral>,
 ) -> (DreamModule, AtomIndex) {
-    let name_idx = atoms.intern("hib").unwrap();
+    let module_atom: Atom = "hib".parse().unwrap();
+    let start_atom: Atom = "start".parse().unwrap();
+    let resume_module_atom: Atom = resume_mod.parse().unwrap();
+    let resume_function_atom: Atom = resume_fun.parse().unwrap();
+    let erlang_atom: Atom = "erlang".parse().unwrap();
+    let hibernate_atom: Atom = "hibernate".parse().unwrap();
+    let mut image_atoms = vec![
+        module_atom.clone(),
+        start_atom.clone(),
+        resume_module_atom.clone(),
+        resume_function_atom.clone(),
+        erlang_atom.clone(),
+        hibernate_atom.clone(),
+    ];
+    image_atoms.extend(resume_args.iter().filter_map(|arg| match arg {
+        TestLiteral::Atom(atom) => Some(atom.clone()),
+        TestLiteral::Small(_) => None,
+    }));
+    let atom_image = PortableModuleAtomImage::deduplicated(image_atoms).unwrap();
+    let name_idx = atom_image.locus_of(&module_atom).unwrap();
+    let start_locus = atom_image.locus_of(&start_atom).unwrap();
+    let resume_module = atom_image.locus_of(&resume_module_atom).unwrap();
+    let resume_function = atom_image.locus_of(&resume_function_atom).unwrap();
+    let erlang = atom_image.locus_of(&erlang_atom).unwrap();
+    let hibernate = atom_image.locus_of(&hibernate_atom).unwrap();
     let start_idx = atoms.intern("start").unwrap();
-    let m_atom = Term::atom(erly_symbols::Atom::from_utf8(resume_mod.as_bytes()).unwrap());
-    let f_atom = Term::atom(erly_symbols::Atom::from_utf8(resume_fun.as_bytes()).unwrap());
-    let args_term = list_of(resume_args);
 
-    let instructions = vec![
+    let mut instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Move {
-            src: literal(m_atom),
+            src: literal(ModuleValue::Atom(resume_module)),
             dst: Register::X(0),
         },
         Instruction::Move {
-            src: literal(f_atom),
+            src: literal(ModuleValue::Atom(resume_function)),
             dst: Register::X(1),
         },
-        Instruction::Move {
-            src: literal(args_term),
+    ];
+    for (position, arg) in resume_args.iter().rev().enumerate() {
+        instructions.push(Instruction::PutList {
+            head: literal(arg.module_value(&atom_image)),
+            tail: if position == 0 {
+                literal(ModuleValue::Nil)
+            } else {
+                Operand::Register(Register::X(2))
+            },
             dst: Register::X(2),
-        },
+        });
+    }
+    if resume_args.is_empty() {
+        instructions.push(Instruction::Move {
+            src: literal(ModuleValue::Nil),
+            dst: Register::X(2),
+        });
+    }
+    instructions.extend([
         Instruction::CallExt {
             arity: 3,
             dest: ExtFunc {
-                module: atoms.intern("erlang").unwrap(),
-                function: atoms.intern("hibernate").unwrap(),
+                module: erlang,
+                function: hibernate,
                 arity: 3,
                 bif_slot: None,
             },
@@ -83,17 +132,18 @@ fn hibernator_module(
         // fixture-shaped `ip+1` bug) instead of at the MFA, the exit value would
         // be this sentinel, not the MFA result.
         Instruction::Move {
-            src: literal(Term::from(-1i64)),
+            src: literal(ModuleValue::Small(-1)),
             dst: Register::X(0),
         },
         Instruction::Return,
-    ];
+    ]);
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         name_idx,
         vec![FunctionIr {
-            name: start_idx.clone(),
+            name: start_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -107,8 +157,14 @@ fn hibernator_module(
 /// unchanged. The process's exit value is therefore the resume arg, proving the
 /// MFA ran with the args carried through the hibernate.
 fn resume_module(atoms: &AtomTable) -> Arc<DreamModule> {
-    let name_idx = atoms.intern("resume").unwrap();
-    let wake_idx = atoms.intern("wake").unwrap();
+    let module_atom: Atom = "resume".parse().unwrap();
+    let function_atom: Atom = "wake".parse().unwrap();
+    let atom_image =
+        PortableModuleAtomImage::deduplicated([module_atom.clone(), function_atom.clone()])
+            .unwrap();
+    let name_idx = atom_image.locus_of(&module_atom).unwrap();
+    let wake_locus = atom_image.locus_of(&function_atom).unwrap();
+    let _ = atoms.intern("wake").unwrap();
     let instructions = vec![
         Instruction::Label { n: 1 },
         // X(0) already holds the single arg; just return it.
@@ -117,9 +173,10 @@ fn resume_module(atoms: &AtomTable) -> Arc<DreamModule> {
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     Arc::new(DreamModule::with_defaults(
+        atom_image,
         name_idx,
         vec![FunctionIr {
-            name: wake_idx,
+            name: wake_locus,
             arity: 1,
             entry: Label(1),
         }],
@@ -165,14 +222,25 @@ fn hibernate3_parks_then_resumes_via_mfa_on_message() {
     let atoms = AtomTable::default();
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
 
-    let resume = resume_module(&atoms);
-    sched.register_module(resume);
+    let resume = sched
+        .activate_portable_module(resume_module(&atoms))
+        .expect("resume fixture activates");
+    assert_eq!(resume.module().module_name().as_str(), "resume");
 
     // Resume with the atom `awake` so the exit value uniquely identifies the
     // MFA-resume path (not the unreachable `-1` sentinel after the call).
-    let awake = Term::atom(erly_symbols::Atom::from_utf8(b"awake").unwrap());
-    let (hib_mod, start) = hibernator_module(&atoms, "resume", "wake", vec![awake.clone()]);
-    let pid = sched.spawn(
+    let awake_atom: Atom = "awake".parse().unwrap();
+    let awake = Term::atom(awake_atom.clone());
+    let (hib_mod, start) = hibernator_module(
+        &atoms,
+        "resume",
+        "wake",
+        vec![TestLiteral::Atom(awake_atom)],
+    );
+    let hib_mod = sched
+        .activate_portable_module(Arc::new(hib_mod))
+        .expect("hibernator fixture activates");
+    let pid = sched.spawn_activated_module(
         hib_mod,
         EntryPoint {
             function: start,
@@ -240,9 +308,11 @@ fn hibernate3_unresolvable_mfa_raises_undef() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
 
     // No resume module registered: `ghost:wake/1` cannot resolve.
-    let arg = Term::from(7i64);
-    let (hib_mod, start) = hibernator_module(&atoms, "ghost", "wake", vec![arg]);
-    let pid = sched.spawn(
+    let (hib_mod, start) = hibernator_module(&atoms, "ghost", "wake", vec![TestLiteral::Small(7)]);
+    let hib_mod = sched
+        .activate_portable_module(Arc::new(hib_mod))
+        .expect("unresolvable hibernator fixture activates");
+    let pid = sched.spawn_activated_module(
         hib_mod,
         EntryPoint {
             function: start,
@@ -266,27 +336,44 @@ fn hibernate3_non_atom_module_raises_badarg() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
 
     // Hand-build a hibernator whose X0 (Module) is an integer, not an atom.
-    let name_idx = atoms.intern("badhib").unwrap();
+    let module_atom: Atom = "badhib".parse().unwrap();
+    let start_atom: Atom = "start".parse().unwrap();
+    let wake_atom: Atom = "wake".parse().unwrap();
+    let erlang_atom: Atom = "erlang".parse().unwrap();
+    let hibernate_atom: Atom = "hibernate".parse().unwrap();
+    let atom_image = PortableModuleAtomImage::deduplicated([
+        module_atom.clone(),
+        start_atom.clone(),
+        wake_atom.clone(),
+        erlang_atom.clone(),
+        hibernate_atom.clone(),
+    ])
+    .unwrap();
+    let name_idx = atom_image.locus_of(&module_atom).unwrap();
+    let start_locus = atom_image.locus_of(&start_atom).unwrap();
+    let wake_locus = atom_image.locus_of(&wake_atom).unwrap();
+    let erlang = atom_image.locus_of(&erlang_atom).unwrap();
+    let hibernate = atom_image.locus_of(&hibernate_atom).unwrap();
     let start_idx = atoms.intern("start").unwrap();
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Move {
-            src: literal(Term::from(42i64)), // Module is NOT an atom
+            src: literal(ModuleValue::Small(42)), // Module is NOT an atom
             dst: Register::X(0),
         },
         Instruction::Move {
-            src: literal(Term::atom(erly_symbols::Atom::from_utf8(b"wake").unwrap())),
+            src: literal(ModuleValue::Atom(wake_locus)),
             dst: Register::X(1),
         },
         Instruction::Move {
-            src: literal(Term::nil()),
+            src: literal(ModuleValue::Nil),
             dst: Register::X(2),
         },
         Instruction::CallExt {
             arity: 3,
             dest: ExtFunc {
-                module: atoms.intern("erlang").unwrap(),
-                function: atoms.intern("hibernate").unwrap(),
+                module: erlang,
+                function: hibernate,
                 arity: 3,
                 bif_slot: None,
             },
@@ -296,16 +383,20 @@ fn hibernate3_non_atom_module_raises_badarg() {
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let hib_mod = DreamModule::with_defaults(
+        atom_image,
         name_idx,
         vec![FunctionIr {
-            name: start_idx.clone(),
+            name: start_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    let pid = sched.spawn(
+    let hib_mod = sched
+        .activate_portable_module(Arc::new(hib_mod))
+        .expect("badarg hibernator fixture activates");
+    let pid = sched.spawn_activated_module(
         hib_mod,
         EntryPoint {
             function: start_idx,
@@ -336,15 +427,29 @@ fn hibernate0_resumes_caller_with_ok_when_no_receive_follows() {
 
     // `h0:start/0` calls erlang:hibernate/0, then RETURNS (no receive). After a
     // message wakes it, it must resume right after the call and return `ok`.
-    let name_idx = atoms.intern("h0").unwrap();
+    let module_atom: Atom = "h0".parse().unwrap();
+    let start_atom: Atom = "start".parse().unwrap();
+    let erlang_atom: Atom = "erlang".parse().unwrap();
+    let hibernate_atom: Atom = "hibernate".parse().unwrap();
+    let atom_image = PortableModuleAtomImage::deduplicated([
+        module_atom.clone(),
+        start_atom.clone(),
+        erlang_atom.clone(),
+        hibernate_atom.clone(),
+    ])
+    .unwrap();
+    let name_idx = atom_image.locus_of(&module_atom).unwrap();
+    let start_locus = atom_image.locus_of(&start_atom).unwrap();
+    let erlang = atom_image.locus_of(&erlang_atom).unwrap();
+    let hibernate = atom_image.locus_of(&hibernate_atom).unwrap();
     let start_idx = atoms.intern("start").unwrap();
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::CallExt {
             arity: 0,
             dest: ExtFunc {
-                module: atoms.intern("erlang").unwrap(),
-                function: atoms.intern("hibernate").unwrap(),
+                module: erlang,
+                function: hibernate,
                 arity: 0,
                 bif_slot: None,
             },
@@ -355,16 +460,20 @@ fn hibernate0_resumes_caller_with_ok_when_no_receive_follows() {
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let h0_mod = DreamModule::with_defaults(
+        atom_image,
         name_idx,
         vec![FunctionIr {
-            name: start_idx.clone(),
+            name: start_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    let pid = sched.spawn(
+    let h0_mod = sched
+        .activate_portable_module(Arc::new(h0_mod))
+        .expect("hibernate/0 fixture activates");
+    let pid = sched.spawn_activated_module(
         h0_mod,
         EntryPoint {
             function: start_idx,

@@ -194,10 +194,12 @@ fn rotation_smoke_inner() {
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse probe .beam");
     let module: DreamModule =
         lower(&repr, &dreamvm::build_bif_table()).expect("lower kb_rot_probe module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let run_atom = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_atom,

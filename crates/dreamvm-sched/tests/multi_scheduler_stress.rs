@@ -38,7 +38,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
+};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::{Pid as DreamPid, Term};
@@ -57,9 +59,14 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> Loc
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
     use dreamvm_ir::Register;
 
-    let mod_name = atoms
-        .intern(&format!("recv_loop_{suffix}"))
-        .expect("intern module name");
+    let module_atom: erly_symbols::Atom =
+        format!("recv_loop_{suffix}").parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "loop".parse().expect("function atom");
+    let atom_image =
+        PortableModuleAtomImage::deduplicated([module_atom.clone(), function_atom.clone()])
+            .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let func_name = atoms.intern("loop").expect("intern function name");
     // A receive that never removes a message: LoopRec with no match path that
     // returns -> Wait -> back to LoopRec. The process parks Waiting on first
@@ -85,9 +92,10 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
         }
     }
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -103,7 +111,10 @@ fn spawn_parked_receivers(sched: &mut Scheduler, suffix: &str, count: usize) -> 
     let mut pids = Vec::with_capacity(count);
     for i in 0..count {
         let (module, func) = recv_loop_module(sched.atom_table(), &format!("{suffix}_{i}"));
-        let pid = sched.spawn(
+        let module = sched
+            .activate_portable_module(std::sync::Arc::new(module))
+            .expect("activate stress receiver module");
+        let pid = sched.spawn_activated_module(
             module,
             EntryPoint {
                 function: func,

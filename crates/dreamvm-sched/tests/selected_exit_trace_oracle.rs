@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{
@@ -18,12 +19,13 @@ use dreamvm_sched::{
 use dreamvm_term::Pid as DreamPid;
 use dreamvm_trace::flags as trace_flags;
 
-fn load_fixture(scheduler: &mut Scheduler, name: &str) -> DreamModule {
+fn load_fixture(scheduler: &mut Scheduler, name: &str) -> Arc<ActivatedExecutionModule> {
     let bytes = dreamvm_test_fixtures::fixture_bytes(name);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse BEAM fixture");
     let module = lower(&repr, &BifTable::new()).expect("lower BEAM fixture");
-    scheduler.register_module(Arc::new(module.clone()));
-    module
+    scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("publish the fixture through joined activation")
 }
 
 fn spawn_parked(scheduler: &mut Scheduler) -> DreamPid {
@@ -62,8 +64,10 @@ fn spawn_parked(scheduler: &mut Scheduler) -> DreamPid {
         instructions,
         label_offsets,
     );
-    scheduler.register_module(Arc::new(module.clone()));
-    scheduler.spawn(
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("publish the parked tracer through joined activation");
+    scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function: function_name,
@@ -91,7 +95,7 @@ fn run_fixture_exit(
         .atom_table()
         .intern(function)
         .expect("intern entry function");
-    let tracee = scheduler.spawn(
+    let tracee = scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function,

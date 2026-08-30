@@ -132,13 +132,20 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     Err("entry did not complete within the slot budget (possible O(n^2) blowup)".into())
 }
 
-fn build_sched(dir: &Path) -> (Scheduler, DreamModule) {
+fn build_sched(
+    dir: &Path,
+) -> (
+    Scheduler,
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+) {
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let bytes = std::fs::read(dir.join("churn_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse probe");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower probe");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
     (sched, module)
 }
 
@@ -147,7 +154,7 @@ fn build_sched(dir: &Path) -> (Scheduler, DreamModule) {
 fn run_probe(dir: &Path, map_size: i64, iters: i64) -> Result<(i64, i64), String> {
     let (mut sched, module) = build_sched(dir);
     let f = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: f,

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifFn, BifTable};
 use dreamvm_error::{MailboxAwait, NativeOutcome};
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
+use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, PortableModuleAtomImage};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Ref as DreamRef, ReprView, Term};
@@ -63,10 +63,22 @@ fn bif_table() -> BifTable {
 /// so the process's EXIT VALUE is the await's resolution
 /// (`{ok, Msg}` | `timeout` | `interrupted`).
 fn await_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let name_idx = atom_table.intern("await_proc").unwrap();
+    let module_atom: erly_symbols::Atom = "await_proc".parse().unwrap();
+    let function_atom: erly_symbols::Atom = "run".parse().unwrap();
+    let callee_module_atom: erly_symbols::Atom = "test_await".parse().unwrap();
+    let callee_function_atom: erly_symbols::Atom = "await".parse().unwrap();
+    let atom_image = PortableModuleAtomImage::deduplicated([
+        module_atom.clone(),
+        function_atom.clone(),
+        callee_module_atom.clone(),
+        callee_function_atom.clone(),
+    ])
+    .unwrap();
+    let name_idx = atom_image.locus_of(&module_atom).unwrap();
+    let function_locus = atom_image.locus_of(&function_atom).unwrap();
+    let callee_mod = atom_image.locus_of(&callee_module_atom).unwrap();
+    let callee_fun = atom_image.locus_of(&callee_function_atom).unwrap();
     let fun_idx = atom_table.intern("run").unwrap();
-    let callee_mod = atom_table.intern("test_await").unwrap();
-    let callee_fun = atom_table.intern("await").unwrap();
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::CallExt {
@@ -83,9 +95,10 @@ fn await_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         name_idx,
         vec![FunctionIr {
-            name: fun_idx.clone(),
+            name: function_locus,
             arity: 3,
             entry: Label(1),
         }],
@@ -123,7 +136,10 @@ fn spawn_awaiting(
     let ref2 = ref2_n.map(|n| mint_ref(&sched, n));
     let atoms = AtomTable::default();
     let (module, fun) = await_module(&atoms);
-    let pid = sched.spawn(
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("await fixture activates");
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: fun,
@@ -390,18 +406,30 @@ fn await_timeout_resolves_with_timeout() {
 #[test]
 fn unresolved_await_resumes_in_the_module_that_issued_the_await() {
     let atoms = AtomTable::default();
-    let entry_name = atoms.intern("await_entry").unwrap();
-    let target_name = atoms.intern("await_target").unwrap();
     let run = atoms.intern("run").unwrap();
-    let await_mod = atoms.intern("test_await").unwrap();
-    let await_fun = atoms.intern("await").unwrap();
+    let entry_atom: erly_symbols::Atom = "await_entry".parse().unwrap();
+    let target_atom: erly_symbols::Atom = "await_target".parse().unwrap();
+    let run_atom: erly_symbols::Atom = "run".parse().unwrap();
+    let await_module_atom: erly_symbols::Atom = "test_await".parse().unwrap();
+    let await_function_atom: erly_symbols::Atom = "await".parse().unwrap();
+
+    let entry_atoms = PortableModuleAtomImage::deduplicated([
+        entry_atom.clone(),
+        target_atom.clone(),
+        run_atom.clone(),
+    ])
+    .unwrap();
+    let entry_name = entry_atoms.locus_of(&entry_atom).unwrap();
+    let entry_run = entry_atoms.locus_of(&run_atom).unwrap();
+    let entry_target = entry_atoms.locus_of(&target_atom).unwrap();
 
     let mut entry_offsets = dreamvm_ir::LabelOffsets::new();
     entry_offsets.insert(Label(1), 0);
     let entry = DreamModule::with_defaults(
+        entry_atoms,
         entry_name,
         vec![FunctionIr {
-            name: run.clone(),
+            name: entry_run,
             arity: 3,
             entry: Label(1),
         }],
@@ -410,8 +438,8 @@ fn unresolved_await_resumes_in_the_module_that_issued_the_await() {
             Instruction::CallExt {
                 arity: 3,
                 dest: ExtFunc {
-                    module: target_name.clone(),
-                    function: run.clone(),
+                    module: entry_target,
+                    function: entry_run,
                     arity: 3,
                     bif_slot: None,
                 },
@@ -426,10 +454,22 @@ fn unresolved_await_resumes_in_the_module_that_issued_the_await() {
     // against `target` executes Return and yields the timeout atom.
     let mut target_offsets = dreamvm_ir::LabelOffsets::new();
     target_offsets.insert(Label(1), 0);
+    let target_atoms = PortableModuleAtomImage::deduplicated([
+        target_atom.clone(),
+        run_atom.clone(),
+        await_module_atom.clone(),
+        await_function_atom.clone(),
+    ])
+    .unwrap();
+    let target_name = target_atoms.locus_of(&target_atom).unwrap();
+    let target_run = target_atoms.locus_of(&run_atom).unwrap();
+    let await_mod = target_atoms.locus_of(&await_module_atom).unwrap();
+    let await_fun = target_atoms.locus_of(&await_function_atom).unwrap();
     let target = DreamModule::with_defaults(
+        target_atoms,
         target_name,
         vec![FunctionIr {
-            name: run.clone(),
+            name: target_run,
             arity: 3,
             entry: Label(1),
         }],
@@ -452,9 +492,14 @@ fn unresolved_await_resumes_in_the_module_that_issued_the_await() {
     );
 
     let mut sched = Scheduler::new(AtomTable::default(), bif_table());
-    sched.register_module(Arc::new(target));
+    sched
+        .activate_portable_module(Arc::new(target))
+        .expect("await target fixture activates");
+    let entry = sched
+        .activate_portable_module(Arc::new(entry))
+        .expect("await entry fixture activates");
     let watched = mint_ref(&sched, 31);
-    let pid = sched.spawn(
+    let pid = sched.spawn_activated_module(
         entry,
         EntryPoint {
             function: run,

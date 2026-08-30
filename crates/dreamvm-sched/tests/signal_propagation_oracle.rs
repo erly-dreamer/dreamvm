@@ -45,7 +45,11 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, ModuleValue, Operand, PortableModuleAtomImage,
+    Register,
+};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
@@ -65,12 +69,24 @@ use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
 ///            Return
 /// Label(2):  Wait { start: L1 }
 /// ```
-fn recv_any_module(atom_table: &AtomTable, mod_suffix: &str) -> (DreamModule, AtomIndex) {
-    let mod_name = atom_table
-        .intern(&format!("recv_{mod_suffix}"))
-        .expect("intern");
-    let func_name = atom_table.intern("run").expect("intern");
-    let ok_idx = atom_table.intern("ok").expect("intern");
+fn recv_any_module(
+    scheduler: &mut Scheduler,
+    mod_suffix: &str,
+) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
+    let module_atom: erly_symbols::Atom =
+        format!("recv_{mod_suffix}").parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
+    let ok_atom: erly_symbols::Atom = "ok".parse().expect("ok atom");
+    let atom_image = PortableModuleAtomImage::new(vec![
+        module_atom.clone(),
+        function_atom.clone(),
+        ok_atom.clone(),
+    ])
+    .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
+    let ok_idx = atom_image.locus_of(&ok_atom).expect("ok locus");
+    let func_name = scheduler.atom_table().intern("run").expect("intern");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -80,9 +96,7 @@ fn recv_any_module(atom_table: &AtomTable, mod_suffix: &str) -> (DreamModule, At
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
-                ok_idx,
-            ))),
+            src: Operand::Literal(Box::new(ModuleValue::Atom(ok_idx))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -98,15 +112,19 @@ fn recv_any_module(atom_table: &AtomTable, mod_suffix: &str) -> (DreamModule, At
     }
 
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact receive owner");
     (module, func_name)
 }
 
@@ -118,8 +136,8 @@ fn make_sched() -> Scheduler {
 /// Spawn a receive-any process and run it until it parks (Waiting).
 /// Returns the PID.
 fn spawn_parked(sched: &mut Scheduler, mod_suffix: &str) -> Pid {
-    let (module, func_idx) = recv_any_module(sched.atom_table(), mod_suffix);
-    let pid = sched.spawn(
+    let (module, func_idx) = recv_any_module(sched, mod_suffix);
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,
@@ -753,17 +771,22 @@ fn multiple_monitors_all_receive_down() {
 
 /// Build a `DreamModule` whose `run/0` returns the atom `ok` immediately --
 /// no receive, no yield. Models a process body that finishes promptly.
-fn return_ok_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let mod_name = atom_table.intern("return_ok").expect("intern");
-    let func_name = atom_table.intern("run").expect("intern");
-    let ok_idx = atom_table.intern("ok").expect("intern");
+fn return_ok_module(
+    scheduler: &mut Scheduler,
+) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
+    let canonical = ["return_ok", "run", "ok"]
+        .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
+    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
+    let [module_atom, function_atom, ok_atom] = &canonical;
+    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let ok_idx = atom_image.locus_of(ok_atom).expect("ok locus");
+    let func_name = scheduler.atom_table().intern("run").expect("intern");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Move {
-            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
-                ok_idx,
-            ))),
+            src: Operand::Literal(Box::new(ModuleValue::Atom(ok_idx))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -777,15 +800,19 @@ fn return_ok_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
     }
 
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact return owner");
     (module, func_name)
 }
 
@@ -793,8 +820,8 @@ fn return_ok_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
 fn self_exit_kill_at_tail_dies_killed_not_normal() {
     use dreamvm_process::Signal;
     let mut sched = make_sched();
-    let (module, func_idx) = return_ok_module(sched.atom_table());
-    let pid = sched.spawn(
+    let (module, func_idx) = return_ok_module(&mut sched);
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,

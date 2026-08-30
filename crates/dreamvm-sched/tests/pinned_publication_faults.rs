@@ -66,7 +66,10 @@ fn receive_once_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm
 
 fn spawn_parked_receiver(scheduler: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, function) = receive_once_module(scheduler.atom_table(), suffix);
-    let pid = scheduler.spawn(
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate parked receiver module");
+    let pid = scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function,

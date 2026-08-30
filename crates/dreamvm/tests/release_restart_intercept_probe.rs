@@ -76,12 +76,18 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
+fn preload_bytes(
+    sched: &mut Scheduler,
+    label: &str,
+    bytes: &[u8],
+) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
     let module: DreamModule = dreamvm_ir::lower(&repr, &BifTable::new())
         .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"));
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
     module
 }
 
@@ -119,7 +125,12 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 /// enough for `resolve_dream_root`'s code-path-derivation fallback -- no
 /// `$DREAM_ROOT` env var needed, so this stays hermetic across parallel
 /// test threads) and the `release_restart_intercept_test` fixture loaded.
-fn scheduler_with_root(root: &Path) -> (Scheduler, DreamModule) {
+fn scheduler_with_root(
+    root: &Path,
+) -> (
+    Scheduler,
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+) {
     let marker = root.join("lib").join("kernel-11.0.1").join("ebin");
     std::fs::create_dir_all(&marker).expect("mkdir synthetic kernel ebin marker");
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
@@ -134,11 +145,11 @@ fn scheduler_with_root(root: &Path) -> (Scheduler, DreamModule) {
 
 fn run_fixture(
     sched: &mut Scheduler,
-    module: &DreamModule,
+    module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     function: &str,
 ) -> Result<Term, String> {
     let fn_atom = sched.atom_table().intern(function).expect("intern fn name");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: fn_atom,

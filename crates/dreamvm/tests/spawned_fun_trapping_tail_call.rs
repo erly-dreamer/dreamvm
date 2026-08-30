@@ -170,13 +170,20 @@ fn charlist(s: &str) -> Term {
     })
 }
 
-fn build_sched(dir: &Path) -> (Scheduler, DreamModule) {
+fn build_sched(
+    dir: &Path,
+) -> (
+    Scheduler,
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+) {
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let bytes = std::fs::read(dir.join("trap_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse probe");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower probe");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
     (sched, module)
 }
 
@@ -187,7 +194,7 @@ fn run_probe(dir: &Path, function: &str, probe_path: &str) -> Result<Term, Strin
         .atom_table()
         .intern(function)
         .unwrap_or_else(|_| panic!("intern {function}"));
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: f,

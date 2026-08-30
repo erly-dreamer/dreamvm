@@ -12,7 +12,9 @@ use dreamvm::Vm;
 #[test]
 fn default_vm_builds_scheduler_with_extensions_off() {
     let vm = Vm::new();
-    let scheduler = vm.build_persistent_scheduler();
+    let scheduler = vm
+        .build_persistent_scheduler()
+        .expect("scheduler seed activation");
     assert!(
         !scheduler
             .vm_registries()
@@ -26,7 +28,9 @@ fn default_vm_builds_scheduler_with_extensions_off() {
 fn enable_dream_extensions_threads_to_scheduler_settings() {
     let mut vm = Vm::new();
     vm.enable_dream_extensions();
-    let scheduler = vm.build_persistent_scheduler();
+    let scheduler = vm
+        .build_persistent_scheduler()
+        .expect("scheduler seed activation");
     assert!(
         scheduler
             .vm_registries()

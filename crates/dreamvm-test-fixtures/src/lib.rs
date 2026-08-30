@@ -1272,6 +1272,15 @@ static DBG_TRACE_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/dbg_trace_smoke
 // `[{'_', [], []}]` shortway -- through the real trace BIFs from bytecode.
 // Source: sources/dbg_tpl_empty_ms.erl. Compiled against OTP 29.0.5.
 static DBG_TPL_EMPTY_MS_BEAM: &[u8] = include_bytes!("../fixtures/dbg_tpl_empty_ms.beam");
+// Selected lexical call matcher and trace-before-body ordering differential.
+// Sources: sources/selected_call_trace{,_peer}.erl. Compiled against OTP 29.0.5.
+static SELECTED_CALL_TRACE_BEAM: &[u8] = include_bytes!("../fixtures/selected_call_trace.beam");
+static SELECTED_CALL_TRACE_PEER_BEAM: &[u8] =
+    include_bytes!("../fixtures/selected_call_trace_peer.beam");
+// Selected exception-from ordering across caught handlers and owner exit.
+// Source: sources/selected_exception_trace.erl. Compiled against OTP 29.0.5.
+static SELECTED_EXCEPTION_TRACE_BEAM: &[u8] =
+    include_bytes!("../fixtures/selected_exception_trace.beam");
 static TRACE_SESSION_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/trace_session_smoke.beam");
 static TRACE_INFO_READBACK_BEAM: &[u8] = include_bytes!("../fixtures/trace_info_readback.beam");
 static TPL_TAIL_CALL_BEAM: &[u8] = include_bytes!("../fixtures/tpl_tail_call.beam");
@@ -2421,6 +2430,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "dbg_trace_smoke" => DBG_TRACE_SMOKE_BEAM,
         // :dbg empty-match-spec (`dbg:tpl(M, F, [])`) call-trace smoke.
         "dbg_tpl_empty_ms" => DBG_TPL_EMPTY_MS_BEAM,
+        "selected_call_trace" => SELECTED_CALL_TRACE_BEAM,
+        "selected_call_trace_peer" => SELECTED_CALL_TRACE_PEER_BEAM,
+        "selected_exception_trace" => SELECTED_EXCEPTION_TRACE_BEAM,
         // Session-scoped trace smoke (trace:* / erts_internal:trace/4).
         "trace_session_smoke" => TRACE_SESSION_SMOKE_BEAM,
         // erlang:trace/3 flag validation + trace_info/2 MFA read-back.
@@ -2935,6 +2947,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ring",
         "run_queue_probe",
         "select_arity_test",
+        "selected_call_trace",
+        "selected_call_trace_peer",
+        "selected_exception_trace",
         "self_node_routing",
         "seq_trace_events",
         "sieve",

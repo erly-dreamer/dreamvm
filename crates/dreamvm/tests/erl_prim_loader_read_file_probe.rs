@@ -147,9 +147,13 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 }
 
 /// Spawn `module:run/1` with `arg`, drive to exit, return the result Term.
-fn run_probe(sched: &mut Scheduler, module: &DreamModule, arg: Term) -> Result<Term, String> {
+fn run_probe(
+    sched: &mut Scheduler,
+    module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    arg: Term,
+) -> Result<Term, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: run_fn,
@@ -205,7 +209,9 @@ fn erl_prim_loader_read_file_round_trips_real_bytes() {
         std::fs::read(dir.join("erl_prim_loader_read_file_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     // 1. Happy path: existing file -> {ok, Bin} with the exact bytes.
     let arg = charlist(&payload_path.to_string_lossy());

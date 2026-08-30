@@ -21,10 +21,15 @@ fn fixed_schedulers(home: usize) -> Vec<Scheduler> {
 }
 
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module = atoms
-        .intern(&format!("pinned_recv_{suffix}"))
-        .expect("intern module name");
-    let function = atoms.intern("loop").expect("intern function name");
+    let module_atom: erly_symbols::Atom = format!("pinned_recv_{suffix}")
+        .parse()
+        .expect("module atom");
+    let function_atom: erly_symbols::Atom = "loop".parse().expect("function atom");
+    let atom_image =
+        dreamvm_ir::PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+            .expect("portable atom image");
+    let module = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::LoopRec {
@@ -43,22 +48,26 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
     }
     (
         DreamModule::with_defaults(
+            atom_image,
             module,
             vec![FunctionIr {
-                name: function.clone(),
+                name: function_locus,
                 arity: 0,
                 entry: Label(1),
             }],
             instructions,
             labels,
         ),
-        function,
+        atoms.intern("loop").expect("entry atom"),
     )
 }
 
 fn spawn_parked_receiver(scheduler: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, function) = recv_loop_module(scheduler.atom_table(), suffix);
-    let pid = scheduler.spawn(
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate parked receiver module");
+    let pid = scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function,

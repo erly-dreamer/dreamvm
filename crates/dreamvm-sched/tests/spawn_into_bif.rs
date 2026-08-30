@@ -103,10 +103,12 @@ fn drive_caller_with_bifs(dir: &Path, caller: &str, bifs: BifTable) -> Term {
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(std::sync::Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

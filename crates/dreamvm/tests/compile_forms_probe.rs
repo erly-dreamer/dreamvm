@@ -284,11 +284,13 @@ fn compile_forms_produces_loadable_beam_binary() {
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse compile_forms_runner.beam");
     let module: DreamModule =
         lower(&repr, &dreamvm::build_bif_table()).expect("lower compile_forms_runner module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     // Spawn the probe entry function: compile_forms_runner:run/0.
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -471,10 +473,12 @@ fn compile_file_produces_beam_file() {
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse compile_file_runner.beam");
     let module: DreamModule =
         lower(&repr, &dreamvm::build_bif_table()).expect("lower compile_file_runner module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

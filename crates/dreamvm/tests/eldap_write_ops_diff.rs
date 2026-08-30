@@ -507,7 +507,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 
 fn encode_pdu(
     sched: &mut Scheduler,
-    module: &DreamModule,
+    module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     selector: &str,
 ) -> Result<Vec<u8>, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
@@ -515,7 +515,7 @@ fn encode_pdu(
         .atom_table()
         .intern(selector)
         .expect("intern selector");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: run_fn,
@@ -582,7 +582,9 @@ fn eldap_write_ops_and_filters_ber_encode_byte_identical_to_otp() {
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse driver .beam");
     let module: DreamModule =
         lower(&repr, &dreamvm::build_bif_table()).expect("lower driver module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let mut failures = Vec::new();
     for (selector, expected_hex) in REFERENCE {

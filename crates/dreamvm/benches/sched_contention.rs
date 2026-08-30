@@ -62,9 +62,12 @@ use std::thread;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
+};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term, VmIdentityDomain};
+use erly_symbols::Atom;
 
 fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
     pid.local_parts(domain)
@@ -102,10 +105,14 @@ const MSGS_PER_PAIR: usize = 16;
 /// (yields on reduction-budget exhaustion each slot, re-enqueues), so it keeps a
 /// scheduler busy and is always a steal candidate.
 fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let mod_name = atoms
-        .intern(&format!("busy_{suffix}"))
-        .expect("intern module name");
+    let module_name = format!("busy_{suffix}");
     let func = atoms.intern("loop").expect("intern function name");
+    let module_atom = Atom::from_utf8(module_name.as_bytes()).expect("module atom");
+    let function_atom = Atom::from_utf8(b"loop").expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("synthetic module atoms are unique");
+    let module_locus = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Jump { label: Label(1) },
@@ -113,9 +120,10 @@ fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
     let mut offsets = LabelOffsets::new();
     offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
-        mod_name,
+        atom_image,
+        module_locus,
         vec![FunctionIr {
-            name: func.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -129,10 +137,14 @@ fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
 /// labels. The process parks Waiting with a live mailbox that cross-scheduler
 /// `Send` signals accumulate into -- a genuine table entry, not a mock.
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let mod_name = atoms
-        .intern(&format!("recv_{suffix}"))
-        .expect("intern module name");
+    let module_name = format!("recv_{suffix}");
     let func = atoms.intern("loop").expect("intern function name");
+    let module_atom = Atom::from_utf8(module_name.as_bytes()).expect("module atom");
+    let function_atom = Atom::from_utf8(b"loop").expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("synthetic module atoms are unique");
+    let module_locus = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::LoopRec {
@@ -147,9 +159,10 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 3);
     let module = DreamModule::with_defaults(
-        mod_name,
+        atom_image,
+        module_locus,
         vec![FunctionIr {
-            name: func.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],

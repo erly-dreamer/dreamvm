@@ -170,7 +170,9 @@ fn inner() {
     let bytes = std::fs::read(dir.join("trap_tail_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse probe");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower probe");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     // Build the path as an Erlang charlist (a list of integer codepoints), the
@@ -182,7 +184,7 @@ fn inner() {
         .fold(Term::nil(), |acc, &b| {
             Term::cons(Term::int(i64::from(b)), acc)
         });
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

@@ -11,12 +11,14 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{
-    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register, lower,
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, ModuleValue, Operand,
+    PortableModuleAtomImage, Register, lower,
 };
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
 
 const PURGER_HOME: usize = 0;
 const HOLDER_HOME: usize = 1;
@@ -27,21 +29,24 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> Loc
         .expect("the placement and baseline directories only track pids owned by this VM")
 }
 
-fn lower_fixture(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+fn lower_fixture(bifs: &BifTable) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("purge_live_frame"))
         .expect("parse purge_live_frame.beam");
     lower(&repr, bifs).expect("lower purge fixture")
 }
 
 fn version_module(atoms: &AtomTable, version: i64) -> (DreamModule, AtomIndex) {
-    let module = atoms
-        .intern("purge_spawn_generation")
-        .expect("intern module");
+    let module_atom: erly_symbols::Atom = "purge_spawn_generation".parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "version".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let module = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let function = atoms.intern("version").expect("intern function");
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Move {
-            src: Operand::Literal(OffHeapTerm::detach(&Term::from(version))),
+            src: Operand::Literal(Box::new(ModuleValue::Small(version))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -50,9 +55,10 @@ fn version_module(atoms: &AtomTable, version: i64) -> (DreamModule, AtomIndex) {
     labels.insert(Label(1), 0);
     (
         DreamModule::with_defaults(
+            atom_image,
             module,
             vec![FunctionIr {
-                name: function.clone(),
+                name: function_locus,
                 arity: 0,
                 entry: Label(1),
             }],
@@ -66,7 +72,7 @@ fn version_module(atoms: &AtomTable, version: i64) -> (DreamModule, AtomIndex) {
 struct Scenario {
     schedulers: Vec<Scheduler>,
     placement: Arc<Mutex<HashMap<LocalPidKey, usize>>>,
-    module_v1: DreamModule,
+    module_v1: Arc<ActivatedExecutionModule>,
     module_name: AtomIndex,
     holder: DreamPid,
     holders: Vec<DreamPid>,
@@ -79,15 +85,20 @@ fn stage_old_frame_on_sibling() -> Scenario {
 fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize) -> Scenario {
     let atoms = AtomTable::default();
     let bifs = BifTable::new();
-    let module_v1 = lower_fixture(&atoms, &bifs);
-    let module_name = module_v1.name.clone();
-    let arc_v1 = Arc::new(module_v1.clone());
+    let module_v1 = lower_fixture(&bifs);
+    let module_name_atom = module_v1.module_name().clone();
 
     let mut primary = Scheduler::new(atoms, bifs);
     // Public registration joins this exact Arc to both CodeServer and
     // dispatch. A second direct CodeServer load would falsely demote v1
     // before the fixture publishes v2 below.
-    primary.register_module(Arc::clone(&arc_v1));
+    let arc_v1 = primary
+        .activate_portable_module(Arc::new(module_v1))
+        .expect("activate exact v1 owner");
+    let module_name = primary
+        .atom_table()
+        .existing(module_name_atom.as_str())
+        .expect("activation interns module name");
 
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
@@ -128,8 +139,8 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
         .atom_table()
         .intern(bootstrap_function)
         .expect("intern bootstrap");
-    let bootstrap = schedulers[HOLDER_HOME].spawn(
-        module_v1.clone(),
+    let bootstrap = schedulers[HOLDER_HOME].spawn_activated_module(
+        Arc::clone(&arc_v1),
         EntryPoint {
             function: bootstrap_fn,
             args: vec![],
@@ -194,20 +205,22 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
 
     // Loading a distinct Arc demotes the exact generation held by the worker's
     // live frames to `old`.
-    let module_v2 = lower_fixture(schedulers[PURGER_HOME].atom_table(), &BifTable::new());
-    let arc_v2 = Arc::new(module_v2);
-    schedulers[PURGER_HOME]
-        .try_register_module(Arc::clone(&arc_v2))
+    let module_v2 = lower_fixture(&BifTable::new());
+    let arc_v2 = schedulers[PURGER_HOME]
+        .activate_portable_module(Arc::new(module_v2))
         .expect("joined v2 registration must demote v1");
     {
         let code = schedulers[PURGER_HOME].code_server();
         let entry = code.entry(module_name.atom()).expect("module entry");
         assert!(
-            Arc::ptr_eq(entry.curr.as_ref().expect("current generation"), &arc_v2),
+            std::ptr::eq(
+                entry.current_module().expect("current generation"),
+                arc_v2.as_ref()
+            ),
             "joined dispatch and CodeServer current must retain the exact v2 Arc"
         );
         assert!(
-            Arc::ptr_eq(entry.old.as_ref().expect("old generation"), &arc_v1),
+            std::ptr::eq(entry.old_module().expect("old generation"), arc_v1.as_ref()),
             "the parked holder must reference the generation demoted to old"
         );
     }
@@ -215,7 +228,7 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
     Scenario {
         schedulers,
         placement,
-        module_v1,
+        module_v1: arc_v1,
         module_name,
         holder,
         holders,
@@ -227,8 +240,8 @@ fn spawn_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> Dre
         .atom_table()
         .intern(function)
         .expect("intern driver function");
-    let driver = scenario.schedulers[PURGER_HOME].spawn(
-        scenario.module_v1.clone(),
+    let driver = scenario.schedulers[PURGER_HOME].spawn_activated_module(
+        Arc::clone(&scenario.module_v1),
         EntryPoint { function, args },
         SpawnOpts::default(),
     );
@@ -283,10 +296,7 @@ fn soft_purge_refuses_an_old_frame_owned_by_a_sibling_scheduler() {
     assert!(
         scenario.schedulers[PURGER_HOME]
             .code_server()
-            .entry(scenario.module_name.atom())
-            .expect("module entry")
-            .old
-            .is_some(),
+            .has_old_code(scenario.module_name.atom()),
         "a refused soft purge must retain the old generation"
     );
     assert!(
@@ -321,12 +331,9 @@ fn hard_purge_kills_an_old_frame_holder_on_a_sibling_scheduler() {
 
     assert_eq!(atom_name(&verdict), Some("true"));
     assert!(
-        scenario.schedulers[PURGER_HOME]
+        !scenario.schedulers[PURGER_HOME]
             .code_server()
-            .entry(scenario.module_name.atom())
-            .expect("module entry")
-            .old
-            .is_none(),
+            .has_old_code(scenario.module_name.atom()),
         "hard purge must remove the old generation"
     );
 
@@ -443,12 +450,9 @@ fn killing_the_purger_does_not_abandon_remaining_victim_batches() {
         "killing the caller must not abandon the remaining old-code victims"
     );
     assert!(
-        scenario.schedulers[PURGER_HOME]
+        !scenario.schedulers[PURGER_HOME]
             .code_server()
-            .entry(scenario.module_name.atom())
-            .expect("module entry")
-            .old
-            .is_none(),
+            .has_old_code(scenario.module_name.atom()),
         "caller exit must not strand the old generation"
     );
 }
@@ -464,14 +468,21 @@ fn process_born_after_candidate_snapshot_enters_the_current_generation() {
     let atoms = AtomTable::default();
     let (old, function) = version_module(&atoms, 1);
     let (current, _) = version_module(&atoms, 2);
-    let module_name = old.name.clone();
+    let module_name_atom = old.module_name().clone();
 
     let mut primary = Scheduler::new(atoms, BifTable::new());
-    let old = Arc::new(old);
-    primary.register_module(Arc::clone(&old));
+    primary
+        .activate_portable_module(Arc::new(old))
+        .expect("activate exact old owner");
+    let module_name = primary
+        .atom_table()
+        .existing(module_name_atom.as_str())
+        .expect("activation interns module name");
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_pid| HOLDER_HOME));
     let mut schedulers = set.into_schedulers();
-    schedulers[PURGER_HOME].register_module(Arc::new(current));
+    schedulers[PURGER_HOME]
+        .activate_portable_module(Arc::new(current))
+        .expect("activate exact current owner");
 
     // This is the candidate-set linearization point. The child is deliberately
     // created afterward, so a purge walk over this snapshot would not scan it.

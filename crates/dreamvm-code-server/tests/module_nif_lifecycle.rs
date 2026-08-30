@@ -6,19 +6,21 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::nif_interception::{ModuleNifInterception, VerifiedAgainst};
 use dreamvm_code_server::{
-    CodeServer, DeleteResult, LoadResult, ModuleNifLoadResult, PrepareCallablePurge, RollbackResult,
+    ActivatedExecutionModule, CallableGenerationLease, CodeServer, DeleteResult, LoadResult,
+    ModuleNifLoadResult, PrepareCallablePurge, RollbackResult, StagedModuleToken,
 };
 use dreamvm_error::BifDeclaration;
-use dreamvm_ir::{DreamModule, FunctionIr, Label, LabelOffsets};
+use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_resources::{
     NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceRegistration,
 };
 use dreamvm_term::Term;
 use erly_symbols::Atom;
+
+mod support;
 
 const MODULE: &str = "Elixir.DreamvmNifLifecycle.Native";
 const UNOWNED_MODULE: &str = "Elixir.DreamvmNifLifecycle.Unowned";
@@ -126,31 +128,33 @@ dreamvm_code_server::inventory::submit! {
 }
 
 fn atom(name: &str) -> Atom {
-    Atom::from_utf8(name.as_bytes()).expect("test module atom")
+    support::atom(name)
 }
 
 fn module(name: &str, md5_byte: u8) -> (Arc<DreamModule>, LoadedModuleInfo) {
-    let atoms = AtomTable::default();
-    let name_index = atoms.intern(name).expect("test atom table capacity");
-    let module = Arc::new(DreamModule::with_defaults(
-        name_index.clone(),
-        vec![FunctionIr {
-            name: name_index,
-            arity: 0,
-            entry: Label(1),
-        }],
-        Vec::new(),
-        LabelOffsets::new(),
-    ));
-    let info = LoadedModuleInfo {
-        name: atom(name),
-        md5: [md5_byte; 16],
-        on_load: None,
+    let (module, mut info) = support::synthetic_module(name, 0);
+    let mut module = match Arc::try_unwrap(module) {
+        Ok(module) => module,
+        Err(_) => panic!("a fresh synthetic module has one owner"),
     };
-    (module, info)
+    module.metadata.md5 = [md5_byte; 16];
+    info.md5 = [md5_byte; 16];
+    (Arc::new(module), info)
 }
 
-fn load_successfully(server: &mut CodeServer, module: &DreamModule) {
+fn pending_owner(server: &CodeServer, token: &StagedModuleToken) -> Arc<ActivatedExecutionModule> {
+    server
+        .acquire_pending_for_on_load(token)
+        .expect("the exact staged token retains its activated owner")
+}
+
+fn current_lease(server: &CodeServer, module: &Atom) -> CallableGenerationLease {
+    server
+        .admit_current_module(module)
+        .expect("the test module has one callable current generation")
+}
+
+fn load_successfully(server: &mut CodeServer, module: &ActivatedExecutionModule) {
     let ModuleNifLoadResult::Started(attempt) = server.begin_module_nif_load(module) else {
         panic!("expected a fresh module NIF load attempt");
     };
@@ -159,7 +163,7 @@ fn load_successfully(server: &mut CodeServer, module: &DreamModule) {
         .expect("fresh attempt finalizes");
 }
 
-fn load_registered_resources(server: &mut CodeServer, module: &DreamModule) {
+fn load_registered_resources(server: &mut CodeServer, module: &ActivatedExecutionModule) {
     let ModuleNifLoadResult::Started(attempt) = server.begin_module_nif_load(module) else {
         panic!("expected a fresh resource-bearing NIF load attempt");
     };
@@ -173,7 +177,7 @@ fn load_registered_resources(server: &mut CodeServer, module: &DreamModule) {
 
 #[test]
 fn pending_binding_commits_and_aborts_with_its_exact_generation() {
-    let mut server = CodeServer::new();
+    let mut server = support::code_server();
     let name = atom(MODULE);
     assert_eq!(server.module_nif_interception_ready(&name), Some(false));
     assert_eq!(
@@ -185,11 +189,12 @@ fn pending_binding_commits_and_aborts_with_its_exact_generation() {
     let token = server
         .stage_module(Arc::clone(&candidate), info, None)
         .expect("first candidate stages");
+    let candidate_owner = pending_owner(&server, &token);
 
-    load_successfully(&mut server, &candidate);
+    load_successfully(&mut server, &candidate_owner);
     assert_eq!(server.module_nif_interception_ready(&name), Some(false));
     assert_eq!(
-        server.begin_module_nif_load(&candidate),
+        server.begin_module_nif_load(&candidate_owner),
         ModuleNifLoadResult::Reload
     );
     server
@@ -201,51 +206,54 @@ fn pending_binding_commits_and_aborts_with_its_exact_generation() {
     let retry_token = server
         .stage_module(Arc::clone(&retry), retry_info, None)
         .expect("aborted first load can retry");
-    load_successfully(&mut server, &retry);
+    let retry_owner = pending_owner(&server, &retry_token);
+    load_successfully(&mut server, &retry_owner);
     assert_eq!(
         server.commit_staged_module(retry_token),
         Ok(LoadResult::Loaded)
     );
     assert_eq!(server.module_nif_interception_ready(&name), Some(true));
     assert_eq!(
-        server.begin_module_nif_load(&retry),
+        server.begin_module_nif_load(&retry_owner),
         ModuleNifLoadResult::Reload
     );
 }
 
 #[test]
 fn loaded_predecessor_rejects_candidate_upgrade_without_mutation() {
-    let mut server = CodeServer::new();
+    let mut server = support::code_server();
     let name = atom(MODULE);
     let (current, current_info) = module(MODULE, 1);
     assert_eq!(
-        server.load_module(Arc::clone(&current), current_info),
+        support::publish_module(&mut server, current, current_info),
         LoadResult::Loaded
     );
-    load_successfully(&mut server, &current);
+    let current_owner = current_lease(&server, &name);
+    load_successfully(&mut server, current_owner.module());
 
     let (candidate, candidate_info) = module(MODULE, 2);
     let token = server
         .stage_module(Arc::clone(&candidate), candidate_info, None)
         .expect("upgrade candidate stages");
+    let candidate_owner = pending_owner(&server, &token);
     assert_eq!(
-        server.begin_module_nif_load(&candidate),
+        server.begin_module_nif_load(&candidate_owner),
         ModuleNifLoadResult::Upgrade
     );
     assert_eq!(
-        server.begin_module_nif_load(&current),
+        server.begin_module_nif_load(current_owner.module()),
         ModuleNifLoadResult::Upgrade,
         "OTP targets the on_load candidate while one exists, even from current code"
     );
     server
         .abort_staged_module(token)
         .expect("rejected candidate can be aborted");
-    assert!(Arc::ptr_eq(
-        &server.lookup_current(&name).expect("v1 remains current"),
-        &current
+    assert!(std::ptr::eq(
+        support::current_module(&server, &name),
+        current_owner.module()
     ));
     assert_eq!(
-        server.begin_module_nif_load(&current),
+        server.begin_module_nif_load(current_owner.module()),
         ModuleNifLoadResult::Reload
     );
 
@@ -256,32 +264,34 @@ fn loaded_predecessor_rejects_candidate_upgrade_without_mutation() {
     let handled_token = server
         .stage_module(Arc::clone(&handled), handled_info, None)
         .expect("second candidate stages");
+    let handled_owner = pending_owner(&server, &handled_token);
     assert_eq!(
         server.commit_staged_module(handled_token),
         Ok(LoadResult::Upgraded)
     );
     assert_eq!(
-        server.begin_module_nif_load(&handled),
+        server.begin_module_nif_load(&handled_owner),
         ModuleNifLoadResult::Upgrade
     );
     assert_eq!(server.rollback_to_old(&name), RollbackResult::RolledBack);
     assert_eq!(
-        server.begin_module_nif_load(&current),
+        server.begin_module_nif_load(current_owner.module()),
         ModuleNifLoadResult::Reload
     );
 }
 
 #[test]
 fn delete_and_purge_move_and_drop_the_generation_binding() {
-    let mut server = CodeServer::new();
+    let mut server = support::code_server();
     let name = atom(MODULE);
     let (current, current_info) = module(MODULE, 1);
-    server.load_module(Arc::clone(&current), current_info);
-    load_successfully(&mut server, &current);
+    support::publish_module(&mut server, current, current_info);
+    let current_owner = current_lease(&server, &name);
+    load_successfully(&mut server, current_owner.module());
 
     assert_eq!(server.delete_current(&name), DeleteResult::Deleted);
     assert_eq!(
-        server.begin_module_nif_load(&current),
+        server.begin_module_nif_load(current_owner.module()),
         ModuleNifLoadResult::OldCode
     );
 
@@ -289,8 +299,9 @@ fn delete_and_purge_move_and_drop_the_generation_binding() {
     let token = server
         .stage_module(Arc::clone(&before_purge), before_purge_info, None)
         .expect("deleted module leaves current slot available");
+    let before_purge_owner = pending_owner(&server, &token);
     assert_eq!(
-        server.begin_module_nif_load(&before_purge),
+        server.begin_module_nif_load(&before_purge_owner),
         ModuleNifLoadResult::Upgrade
     );
     server
@@ -302,39 +313,44 @@ fn delete_and_purge_move_and_drop_the_generation_binding() {
     let token = server
         .stage_module(Arc::clone(&after_purge), after_purge_info, None)
         .expect("purge frees the predecessor");
-    load_successfully(&mut server, &after_purge);
+    let after_purge_owner = pending_owner(&server, &token);
+    load_successfully(&mut server, &after_purge_owner);
     server
         .commit_staged_module(token)
         .expect("loaded post-purge candidate commits");
     assert_eq!(
-        server.begin_module_nif_load(&after_purge),
+        server.begin_module_nif_load(&after_purge_owner),
         ModuleNifLoadResult::Reload
     );
 }
 
 #[test]
 fn explicit_rollback_unlinks_the_discarded_resource_generation() {
-    let mut server = CodeServer::new();
+    let mut server = support::code_server();
     let name = atom(RESOURCE_ONLY_MODULE);
     let (previous, previous_info) = module(RESOURCE_ONLY_MODULE, 1);
     assert_eq!(
-        server.load_module(Arc::clone(&previous), previous_info),
+        support::publish_module(&mut server, previous, previous_info),
         LoadResult::Loaded
     );
+    let previous_owner = current_lease(&server, &name);
 
     let (discarded, discarded_info) = module(RESOURCE_ONLY_MODULE, 2);
     assert_eq!(
-        server.load_module(Arc::clone(&discarded), discarded_info),
+        support::publish_module(&mut server, discarded, discarded_info),
         LoadResult::Upgraded
     );
-    load_registered_resources(&mut server, &discarded);
-    let discarded_resources = server.module_nif_resources(&discarded).unwrap();
+    let discarded_owner = current_lease(&server, &name);
+    load_registered_resources(&mut server, discarded_owner.module());
+    let discarded_resources = server
+        .module_nif_resources(discarded_owner.module())
+        .unwrap();
     assert!(discarded_resources.is_resource_type_searchable("registered-only"));
 
     assert_eq!(server.rollback_to_old(&name), RollbackResult::RolledBack);
-    assert!(Arc::ptr_eq(
-        &server.lookup_current(&name).expect("predecessor restored"),
-        &previous
+    assert!(std::ptr::eq(
+        support::current_module(&server, &name),
+        previous_owner.module()
     ));
     assert!(
         !discarded_resources.is_resource_type_searchable("registered-only"),
@@ -343,13 +359,14 @@ fn explicit_rollback_unlinks_the_discarded_resource_generation() {
 
     let (retry, retry_info) = module(RESOURCE_ONLY_MODULE, 3);
     assert_eq!(
-        server.load_module(Arc::clone(&retry), retry_info),
+        support::publish_module(&mut server, retry, retry_info),
         LoadResult::Upgraded
     );
-    load_registered_resources(&mut server, &retry);
+    let retry_owner = current_lease(&server, &name);
+    load_registered_resources(&mut server, retry_owner.module());
     assert!(
         server
-            .module_nif_resources(&retry)
+            .module_nif_resources(retry_owner.module())
             .unwrap()
             .is_resource_type_searchable("registered-only"),
         "rollback must leave the CREATE key reusable"
@@ -358,20 +375,24 @@ fn explicit_rollback_unlinks_the_discarded_resource_generation() {
 
 #[test]
 fn module_object_identity_and_native_owner_are_both_required() {
-    let mut server = CodeServer::new();
+    let mut server = support::code_server();
     let (current, current_info) = module(MODULE, 1);
-    server.load_module(Arc::clone(&current), current_info);
+    support::publish_module(&mut server, current, current_info);
 
     let (same_name_other_object, _) = module(MODULE, 2);
+    let same_name_other_owner = server
+        .activate_default_direct(same_name_other_object)
+        .expect("foreign same-name module activates outside the registry");
     assert_eq!(
-        server.begin_module_nif_load(&same_name_other_object),
+        server.begin_module_nif_load(&same_name_other_owner),
         ModuleNifLoadResult::UnknownGeneration
     );
 
     let (unowned, unowned_info) = module(UNOWNED_MODULE, 1);
-    server.load_module(Arc::clone(&unowned), unowned_info);
+    support::publish_module(&mut server, unowned, unowned_info);
+    let unowned_owner = current_lease(&server, &atom(UNOWNED_MODULE));
     assert_eq!(
-        server.begin_module_nif_load(&unowned),
+        server.begin_module_nif_load(unowned_owner.module()),
         ModuleNifLoadResult::UnsupportedEmptyRegistration
     );
 }
@@ -379,27 +400,29 @@ fn module_object_identity_and_native_owner_are_both_required() {
 #[test]
 fn separate_code_servers_load_the_same_module_independently() {
     let (shared, info) = module(MODULE, 1);
-    let mut first = CodeServer::new();
-    let mut second = CodeServer::new();
-    first.load_module(Arc::clone(&shared), info.clone());
-    second.load_module(Arc::clone(&shared), info);
+    let mut first = support::code_server();
+    let mut second = support::code_server();
+    support::publish_module(&mut first, Arc::clone(&shared), info.clone());
+    support::publish_module(&mut second, shared, info);
+    let first_owner = current_lease(&first, &atom(MODULE));
+    let second_owner = current_lease(&second, &atom(MODULE));
 
-    load_successfully(&mut first, &shared);
+    load_successfully(&mut first, first_owner.module());
     assert_eq!(
-        first.begin_module_nif_load(&shared),
+        first.begin_module_nif_load(first_owner.module()),
         ModuleNifLoadResult::Reload
     );
-    load_successfully(&mut second, &shared);
+    load_successfully(&mut second, second_owner.module());
     assert_eq!(
-        second.begin_module_nif_load(&shared),
+        second.begin_module_nif_load(second_owner.module()),
         ModuleNifLoadResult::Reload
     );
 
     let first_resources = first
-        .module_nif_resources(&shared)
+        .module_nif_resources(first_owner.module())
         .expect("first VM owns a committed set");
     let second_resources = second
-        .module_nif_resources(&shared)
+        .module_nif_resources(second_owner.module())
         .expect("second VM owns a committed set");
     assert!(first_resources.is_bound());
     assert!(second_resources.is_bound());
@@ -411,14 +434,18 @@ fn separate_code_servers_load_the_same_module_independently() {
 
 #[test]
 fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
-    let mut server = CodeServer::new();
+    let mut server = support::code_server();
 
     let (resource_only, info) = module(RESOURCE_ONLY_MODULE, 1);
-    server.load_module(Arc::clone(&resource_only), info);
-    load_registered_resources(&mut server, &resource_only);
-    assert_eq!(server.module_nif_resource_count(&resource_only), Some(1));
+    support::publish_module(&mut server, resource_only, info);
+    let resource_only_owner = current_lease(&server, &atom(RESOURCE_ONLY_MODULE));
+    load_registered_resources(&mut server, resource_only_owner.module());
+    assert_eq!(
+        server.module_nif_resource_count(resource_only_owner.module()),
+        Some(1)
+    );
     let committed = server
-        .module_nif_resources(&resource_only)
+        .module_nif_resources(resource_only_owner.module())
         .expect("successful finalization publishes the exact generation set");
     let lease = committed
         .lease_for::<RegisteredOnly>()
@@ -426,7 +453,9 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
     assert_eq!(lease.name(), "registered-only");
     drop(committed);
 
-    let same_name_foreign_object = module(RESOURCE_ONLY_MODULE, 9).0;
+    let same_name_foreign_object = server
+        .activate_default_direct(module(RESOURCE_ONLY_MODULE, 9).0)
+        .expect("foreign resource owner activates");
     assert!(
         server
             .module_nif_resources(&same_name_foreign_object)
@@ -440,7 +469,9 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
         DeleteResult::Deleted
     );
     assert!(
-        server.module_nif_resources(&resource_only).is_some(),
+        server
+            .module_nif_resources(resource_only_owner.module())
+            .is_some(),
         "delete moves the complete generation binding to old"
     );
 
@@ -448,15 +479,20 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
     let before_purge_token = server
         .stage_module(Arc::clone(&before_purge), before_purge_info, None)
         .expect("deleted module leaves a current slot");
+    let before_purge_owner = pending_owner(&server, &before_purge_token);
     assert_eq!(
-        server.begin_module_nif_load(&before_purge),
+        server.begin_module_nif_load(&before_purge_owner),
         ModuleNifLoadResult::Upgrade,
         "the deleted-but-unpurged type remains searchable with old code"
     );
     server.abort_staged_module(before_purge_token).unwrap();
 
     complete_old(&mut server, &resource_only_name);
-    assert!(server.module_nif_resources(&resource_only).is_none());
+    assert!(
+        server
+            .module_nif_resources(resource_only_owner.module())
+            .is_none()
+    );
     assert_eq!(
         lease.name(),
         "registered-only",
@@ -467,10 +503,11 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
     let after_purge_token = server
         .stage_module(Arc::clone(&after_purge), after_purge_info, None)
         .expect("purge frees the current slot");
-    load_registered_resources(&mut server, &after_purge);
+    let after_purge_owner = pending_owner(&server, &after_purge_token);
+    load_registered_resources(&mut server, &after_purge_owner);
     server.commit_staged_module(after_purge_token).unwrap();
     let replacement = server
-        .module_nif_resources(&after_purge)
+        .module_nif_resources(&after_purge_owner)
         .unwrap()
         .lease_for::<RegisteredOnly>()
         .unwrap();
@@ -478,9 +515,10 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
     assert!(lease.same_domain(&replacement));
 
     let (callback_only_module, info) = module(CALLBACK_ONLY_MODULE, 1);
-    server.load_module(Arc::clone(&callback_only_module), info);
+    support::publish_module(&mut server, callback_only_module, info);
+    let callback_owner = current_lease(&server, &atom(CALLBACK_ONLY_MODULE));
     let ModuleNifLoadResult::Started(callback_attempt) =
-        server.begin_module_nif_load(&callback_only_module)
+        server.begin_module_nif_load(callback_owner.module())
     else {
         panic!("callback-only declaration must start");
     };
@@ -492,13 +530,14 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
 
 #[test]
 fn aborted_resource_registration_does_not_leak_a_searchable_type() {
-    let mut server = CodeServer::new();
+    let mut server = support::code_server();
     let (aborted, aborted_info) = module(RESOURCE_ONLY_MODULE, 1);
     let aborted_token = server
         .stage_module(Arc::clone(&aborted), aborted_info, None)
         .unwrap();
-    load_registered_resources(&mut server, &aborted);
-    let staged_resources = server.module_nif_resources(&aborted).unwrap();
+    let aborted_owner = pending_owner(&server, &aborted_token);
+    load_registered_resources(&mut server, &aborted_owner);
+    let staged_resources = server.module_nif_resources(&aborted_owner).unwrap();
     assert!(
         !staged_resources.is_resource_type_searchable("registered-only"),
         "successful callback finalization does not publish a pending generation"
@@ -510,12 +549,13 @@ fn aborted_resource_registration_does_not_leak_a_searchable_type() {
     let retry_token = server
         .stage_module(Arc::clone(&retry), retry_info, None)
         .expect("aborted registration leaves no module candidate");
-    load_registered_resources(&mut server, &retry);
+    let retry_owner = pending_owner(&server, &retry_token);
+    load_registered_resources(&mut server, &retry_owner);
     server.commit_staged_module(retry_token).unwrap();
-    assert_eq!(server.module_nif_resource_count(&retry), Some(1));
+    assert_eq!(server.module_nif_resource_count(&retry_owner), Some(1));
     assert!(
         server
-            .module_nif_resources(&retry)
+            .module_nif_resources(&retry_owner)
             .unwrap()
             .is_resource_type_searchable("registered-only")
     );
@@ -524,20 +564,22 @@ fn aborted_resource_registration_does_not_leak_a_searchable_type() {
 #[test]
 fn resource_type_create_tables_are_isolated_per_code_server() {
     let (shared, info) = module(RESOURCE_ONLY_MODULE, 1);
-    let mut first = CodeServer::new();
-    let mut second = CodeServer::new();
-    first.load_module(Arc::clone(&shared), info.clone());
-    second.load_module(Arc::clone(&shared), info);
+    let mut first = support::code_server();
+    let mut second = support::code_server();
+    support::publish_module(&mut first, Arc::clone(&shared), info.clone());
+    support::publish_module(&mut second, shared, info);
+    let first_owner = current_lease(&first, &atom(RESOURCE_ONLY_MODULE));
+    let second_owner = current_lease(&second, &atom(RESOURCE_ONLY_MODULE));
 
-    load_registered_resources(&mut first, &shared);
-    load_registered_resources(&mut second, &shared);
+    load_registered_resources(&mut first, first_owner.module());
+    load_registered_resources(&mut second, second_owner.module());
     let first_lease = first
-        .module_nif_resources(&shared)
+        .module_nif_resources(first_owner.module())
         .unwrap()
         .lease_for::<RegisteredOnly>()
         .unwrap();
     let second_lease = second
-        .module_nif_resources(&shared)
+        .module_nif_resources(second_owner.module())
         .unwrap()
         .lease_for::<RegisteredOnly>()
         .unwrap();
@@ -546,16 +588,18 @@ fn resource_type_create_tables_are_isolated_per_code_server() {
 
 #[test]
 fn failed_finalize_rolls_back_and_a_stale_attempt_cannot_publish() {
-    let mut server = CodeServer::new();
+    let mut server = support::code_server();
     let (candidate, info) = module(MODULE, 1);
     let token = server
         .stage_module(Arc::clone(&candidate), info, None)
         .unwrap();
-    let ModuleNifLoadResult::Started(failed) = server.begin_module_nif_load(&candidate) else {
+    let candidate_owner = pending_owner(&server, &token);
+    let ModuleNifLoadResult::Started(failed) = server.begin_module_nif_load(&candidate_owner)
+    else {
         panic!("first attempt starts");
     };
     server.finalize_module_nif_load(failed, None).unwrap();
-    let ModuleNifLoadResult::Started(stale) = server.begin_module_nif_load(&candidate) else {
+    let ModuleNifLoadResult::Started(stale) = server.begin_module_nif_load(&candidate_owner) else {
         panic!("vetoed attempt is retryable");
     };
     server.abort_staged_module(token).unwrap();

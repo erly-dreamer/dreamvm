@@ -33,9 +33,13 @@ use std::time::Instant;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, ModuleValue, Operand,
+    PortableModuleAtomImage, Register,
+};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::Term;
+use erly_symbols::Atom;
 
 /// A terminating CPU-bound countdown: `loop(N)` runs `N` iterations then returns.
 ///
@@ -57,16 +61,20 @@ fn countdown_module(
     minus: dreamvm_term::BifRef,
     suffix: &str,
 ) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let mod_name = atoms
-        .intern(&format!("cd_{suffix}"))
-        .expect("intern module");
+    let module_name = format!("cd_{suffix}");
     let func = atoms.intern("loop").expect("intern func");
+    let module_atom = Atom::from_utf8(module_name.as_bytes()).expect("module atom");
+    let function_atom = Atom::from_utf8(b"loop").expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("synthetic module atoms are unique");
+    let module_locus = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let instrs = vec![
         Instruction::Label { n: 1 },
         // if NOT (0 < X0) jump to done (Label 2)
         Instruction::IsLt {
             fail: Label(2),
-            a: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(0))),
+            a: Operand::Literal(Box::new(ModuleValue::Small(0))),
             b: Operand::Register(Register::X(0)),
         },
         // X0 = X0 - 1
@@ -75,7 +83,7 @@ fn countdown_module(
             live: 1,
             bif: minus,
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(1))),
+            b: Operand::Literal(Box::new(ModuleValue::Small(1))),
             dst: Register::X(0),
         },
         // self-tail call: one LOCAL CALL per iteration (exercises the trace gate)
@@ -90,9 +98,10 @@ fn countdown_module(
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 4);
     let module = DreamModule::with_defaults(
-        mod_name,
+        atom_image,
+        module_locus,
         vec![FunctionIr {
-            name: func.clone(),
+            name: function_locus,
             arity: 1,
             entry: Label(1),
         }],

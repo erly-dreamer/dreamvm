@@ -96,10 +96,12 @@ fn setup(dir: &Path, caller_name: &str, mode: BootMode) -> (Scheduler, dreamvm_t
         std::fs::read(dir.join(format!("{caller_name}.beam"))).expect("read caller .beam");
     let caller_repr = dreamvm_loader::parse_beam(&caller_bytes).expect("parse caller");
     let caller_module: DreamModule = lower(&caller_repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(std::sync::Arc::new(caller_module.clone()));
+    let caller_module = sched
+        .activate_portable_module(std::sync::Arc::new(caller_module))
+        .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         caller_module,
         EntryPoint {
             function: run_fn,

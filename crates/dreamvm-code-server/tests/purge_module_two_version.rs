@@ -27,12 +27,13 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{CodeServer, LoadResult, PrepareCallablePurge};
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_loader::LoadedModuleInfo;
 use erly_symbols::Atom;
+
+mod support;
 
 fn complete_old(server: &mut CodeServer, module: &Atom) {
     let PrepareCallablePurge::Prepared(token) = server.prepare_old_callable_purge(module) else {
@@ -48,10 +49,7 @@ fn complete_old(server: &mut CodeServer, module: &Atom) {
 /// Parse + lower a committed real-`.beam` fixture into an executable and its
 /// durable loaded metadata. `factorial` is the v0.1
 /// success-criterion fixture: real OTP-compiled bytes that lower cleanly.
-fn load_factorial(
-    atom_table: &AtomTable,
-    bif_table: &BifTable,
-) -> (Arc<DreamModule>, LoadedModuleInfo) {
+fn load_factorial(bif_table: &BifTable) -> (Arc<DreamModule>, LoadedModuleInfo) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let repr = dreamvm_loader::parse_beam(bytes).expect("factorial fixture parses");
     let dm = lower(&repr, bif_table).expect("factorial lowers");
@@ -61,15 +59,17 @@ fn load_factorial(
 
 #[test]
 fn purge_module_prepare_complete_removes_old_generation_of_real_beam() {
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
 
-    let mut cs = CodeServer::new();
+    let mut cs = support::code_server();
 
     // Load v1 of a real module: becomes the current generation.
-    let (dm1, repr1) = load_factorial(&atom_table, &bif_table);
+    let (dm1, repr1) = load_factorial(&bif_table);
     let module = repr1.name.clone();
-    assert_eq!(cs.load_module(dm1, repr1), LoadResult::Loaded);
+    assert_eq!(
+        support::publish_module(&mut cs, dm1, repr1),
+        LoadResult::Loaded
+    );
 
     // No old generation yet: `prepare` would report `false` ("nothing to
     // purge"). This is C BEAM's `modp->old.code_hdr == NULL` branch.
@@ -79,8 +79,11 @@ fn purge_module_prepare_complete_removes_old_generation_of_real_beam() {
     );
 
     // Load v2 (real bytes again): v1 is demoted to the old generation.
-    let (dm2, repr2) = load_factorial(&atom_table, &bif_table);
-    assert_eq!(cs.load_module(dm2, repr2), LoadResult::Upgraded);
+    let (dm2, repr2) = load_factorial(&bif_table);
+    assert_eq!(
+        support::publish_module(&mut cs, dm2, repr2),
+        LoadResult::Upgraded
+    );
 
     // Now there IS an old generation: `prepare`/`prepare_on_load` must report
     // `true` -- the value the BIF arm returns from `has_old_code`.
@@ -115,13 +118,12 @@ fn purge_module_complete_on_clean_module_reports_no_old_generation() {
     // The C BIF returns `am_false` from `complete` when `modp->old.code_hdr`
     // is NULL. DREAM's arm reports `false` because `has_old_code` is false and
     // `remove_old` is a no-op.
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let mut cs = CodeServer::new();
+    let mut cs = support::code_server();
 
-    let (dm1, repr1) = load_factorial(&atom_table, &bif_table);
+    let (dm1, repr1) = load_factorial(&bif_table);
     let module = repr1.name.clone();
-    cs.load_module(dm1, repr1);
+    support::publish_module(&mut cs, dm1, repr1);
 
     assert!(matches!(
         cs.prepare_old_callable_purge(&module),
@@ -136,15 +138,14 @@ fn purge_module_abort_leaves_old_generation_in_place() {
     // DREAM's arm mirrors this: `abort` is a no-op against the code server, so
     // the old generation remains until a later `complete` (or the interpreter
     // orchestrator's hard purge) removes it.
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let mut cs = CodeServer::new();
+    let mut cs = support::code_server();
 
-    let (dm1, repr1) = load_factorial(&atom_table, &bif_table);
+    let (dm1, repr1) = load_factorial(&bif_table);
     let module = repr1.name.clone();
-    cs.load_module(dm1, repr1);
-    let (dm2, repr2) = load_factorial(&atom_table, &bif_table);
-    cs.load_module(dm2, repr2);
+    support::publish_module(&mut cs, dm1, repr1);
+    let (dm2, repr2) = load_factorial(&bif_table);
+    support::publish_module(&mut cs, dm2, repr2);
     assert!(
         cs.has_old_code(&module),
         "upgrade created an old generation"

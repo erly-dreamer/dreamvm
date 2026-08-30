@@ -245,10 +245,12 @@ fn get_supervised_procs_enumerates_file_server_2() {
         .expect("read get_supervised_procs_probe.beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

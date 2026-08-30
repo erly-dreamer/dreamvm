@@ -209,13 +209,15 @@ fn error_logger_format_depth_reflects_post_boot_set_env() {
     let beam_bytes = std::fs::read(dir.join("errlog_depth_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse probe .beam");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower probe .beam");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     // Step 4: spawn errlog_depth_probe:run/0 and drive to completion. The probe
     // does two `application:set_env/3` gen_server:calls into the running AC plus
     // three depth reads; 2_000_000 slots is ample headroom.
     let run_fn = sched.atom_table().intern("run").expect("intern atom `run`");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

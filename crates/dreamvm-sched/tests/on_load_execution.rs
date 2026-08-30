@@ -173,8 +173,10 @@ fn accepted_image_executes_on_load_before_the_module_becomes_visible() {
     let mut sched = Scheduler::new(AtomTable::default(), bifs);
     *sched.code_path_mut() = path;
     let driver = fixture_module(&sched, "on_load_driver");
-    sched.register_module(Arc::new(driver.clone()));
-    let entry_pid = sched.spawn(
+    let driver = sched
+        .activate_portable_module(Arc::new(driver))
+        .expect("activate exact driver owner");
+    let entry_pid = sched.spawn_activated_module(
         driver,
         EntryPoint {
             function: sched.atom_table().intern("run").unwrap(),
@@ -184,7 +186,7 @@ fn accepted_image_executes_on_load_before_the_module_becomes_visible() {
     );
     assert_eq!(drive_to_exit(&mut sched, &entry_pid), Term::int(42));
     let module_idx = sched.atom_table().intern("on_load_ok").unwrap();
-    assert!(sched.module_table().contains_key(&module_idx));
+    assert!(sched.acquire_current_dispatch_module(&module_idx).is_some());
 
     let key = Term::atom(erly_symbols::Atom::from_utf8(b"on_load_ok_key").unwrap());
     let expected = Term::atom(erly_symbols::Atom::from_utf8(b"on_load_ran").unwrap());
@@ -204,7 +206,9 @@ fn auto_load_runs_on_load_before_resuming_caller() {
     let mut sched = sched_with_code_path(&dir);
 
     let driver_module = fixture_module(&sched, "on_load_driver");
-    sched.register_module(Arc::new(driver_module.clone()));
+    let driver_module = sched
+        .activate_portable_module(Arc::new(driver_module))
+        .expect("activate exact driver owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let on_load_ok_atom = Term::atom_indexed(
@@ -213,7 +217,7 @@ fn auto_load_runs_on_load_before_resuming_caller() {
             .intern("on_load_ok")
             .expect("intern on_load_ok"),
     );
-    let entry_pid = sched.spawn(
+    let entry_pid = sched.spawn_activated_module(
         driver_module,
         EntryPoint {
             function: run_fn,
@@ -227,7 +231,7 @@ fn auto_load_runs_on_load_before_resuming_caller() {
         "the first caller must park while the ordinary on_load process runs"
     );
     let module_idx = sched.atom_table().intern("on_load_ok").unwrap();
-    assert!(!sched.module_table().contains_key(&module_idx));
+    assert!(sched.acquire_current_dispatch_module(&module_idx).is_none());
 
     let result = drive_to_exit(&mut sched, &entry_pid);
 
@@ -256,17 +260,19 @@ fn concurrent_auto_load_callers_wait_for_the_same_hook_flight() {
 
     let mut sched = sched_with_code_path(&dir);
     let driver_module = fixture_module(&sched, "on_load_waiter_driver");
-    sched.register_module(Arc::new(driver_module.clone()));
+    let driver_module = sched
+        .activate_portable_module(Arc::new(driver_module))
+        .expect("activate exact driver owner");
     let run = sched.atom_table().intern("run").unwrap();
-    let first = sched.spawn(
-        driver_module.clone(),
+    let first = sched.spawn_activated_module(
+        Arc::clone(&driver_module),
         EntryPoint {
             function: run.clone(),
             args: Vec::new(),
         },
         SpawnOpts::default(),
     );
-    let second = sched.spawn(
+    let second = sched.spawn_activated_module(
         driver_module,
         EntryPoint {
             function: run,
@@ -308,7 +314,9 @@ fn sibling_schedulers_share_the_flight_and_wake_both_callers() {
 
     let mut primary = sched_with_code_path(&dir);
     let driver_module = fixture_module(&primary, "on_load_waiter_driver");
-    primary.register_module(Arc::new(driver_module.clone()));
+    let driver_module = primary
+        .activate_portable_module(Arc::new(driver_module))
+        .expect("activate exact driver owner");
 
     let placement = Arc::new(Mutex::new(HashMap::<LocalPidKey, usize>::new()));
     let resolver_placement = Arc::clone(&placement);
@@ -326,8 +334,8 @@ fn sibling_schedulers_share_the_flight_and_wake_both_callers() {
     );
     let mut schedulers = set.into_schedulers();
     let run = schedulers[0].atom_table().intern("run").unwrap();
-    let first = schedulers[0].spawn(
-        driver_module.clone(),
+    let first = schedulers[0].spawn_activated_module(
+        Arc::clone(&driver_module),
         EntryPoint {
             function: run.clone(),
             args: Vec::new(),
@@ -338,7 +346,7 @@ fn sibling_schedulers_share_the_flight_and_wake_both_callers() {
         .lock()
         .unwrap()
         .insert(local_pid_key(&first, schedulers[0].vm_identity_domain()), 0);
-    let second = schedulers[1].spawn(
+    let second = schedulers[1].spawn_activated_module(
         driver_module,
         EntryPoint {
             function: run,
@@ -392,8 +400,10 @@ fn auto_load_non_ok_hook_aborts_candidate_and_resumes_caller_with_undef() {
 
     let mut sched = sched_with_code_path(&dir);
     let driver_module = fixture_module(&sched, "on_load_fail_driver");
-    sched.register_module(Arc::new(driver_module.clone()));
-    let entry_pid = sched.spawn(
+    let driver_module = sched
+        .activate_portable_module(Arc::new(driver_module))
+        .expect("activate exact driver owner");
+    let entry_pid = sched.spawn_activated_module(
         driver_module,
         EntryPoint {
             function: sched.atom_table().intern("run").unwrap(),
@@ -425,7 +435,7 @@ fn auto_load_non_ok_hook_aborts_candidate_and_resumes_caller_with_undef() {
     let idx = sched.atom_table().intern("on_load_fail").unwrap();
     assert!(sched.code_server().pending_module(&name).is_none());
     assert!(!sched.code_server().is_loaded(&name));
-    assert!(!sched.module_table().contains_key(&idx));
+    assert!(sched.acquire_current_dispatch_module(&idx).is_none());
 }
 
 #[test]
@@ -440,8 +450,10 @@ fn strict_import_rejection_happens_before_on_load_side_effects() {
     let mut sched = sched_with_code_path(&dir);
     sched.native_import_state().set_strict_imports(true);
     let driver_module = fixture_module(&sched, "on_load_waiter_driver");
-    sched.register_module(Arc::new(driver_module.clone()));
-    let entry_pid = sched.spawn(
+    let driver_module = sched
+        .activate_portable_module(Arc::new(driver_module))
+        .expect("activate exact driver owner");
+    let entry_pid = sched.spawn_activated_module(
         driver_module,
         EntryPoint {
             function: sched.atom_table().intern("run").unwrap(),
@@ -476,7 +488,7 @@ fn strict_import_rejection_happens_before_on_load_side_effects() {
     let idx = sched.atom_table().intern("on_load_ok").unwrap();
     assert!(sched.code_server().pending_module(&name).is_none());
     assert!(!sched.code_server().is_loaded(&name));
-    assert!(!sched.module_table().contains_key(&idx));
+    assert!(sched.acquire_current_dispatch_module(&idx).is_none());
 }
 
 fn native_answer(_args: &[Term]) -> NativeOutcome {
@@ -532,10 +544,12 @@ fn runtime_intercept_precedes_unrelated_wrapper_autoload() {
     let driver_bytes = std::fs::read(dir.join("intercept_driver.beam")).expect("read driver");
     let driver_repr = dreamvm_loader::parse_beam(&driver_bytes).expect("parse driver");
     let driver_module: DreamModule = lower(&driver_repr, &BifTable::new()).expect("lower driver");
-    sched.register_module(Arc::new(driver_module.clone()));
+    let driver_module = sched
+        .activate_portable_module(Arc::new(driver_module))
+        .expect("activate exact driver owner");
 
     let run = sched.atom_table().intern("run").expect("intern run");
-    let entry_pid = sched.spawn(
+    let entry_pid = sched.spawn_activated_module(
         driver_module,
         EntryPoint {
             function: run,
@@ -607,17 +621,19 @@ fn native_backed_call_loads_wrapper_and_runs_on_load_first() {
                 instruction,
                 dreamvm_ir::Instruction::CallExt { dest, .. }
                     | dreamvm_ir::Instruction::CallExtOnly { dest, .. }
-                    if dest.module.atom().as_str() == "on_load_ok"
-                        && dest.function.atom().as_str() == "answer"
+                    if driver_module.atom(dest.module).is_some_and(|atom| atom.as_str() == "on_load_ok")
+                        && driver_module.atom(dest.function).is_some_and(|atom| atom.as_str() == "answer")
                         && dest.bif_ref().is_some()
             )
         }),
         "the regression must exercise a caller lowered directly to BifRef"
     );
-    sched.register_module(Arc::new(driver_module.clone()));
+    let driver_module = sched
+        .activate_portable_module(Arc::new(driver_module))
+        .expect("activate exact driver owner");
 
     let run = sched.atom_table().intern("run").expect("intern run");
-    let entry_pid = sched.spawn(
+    let entry_pid = sched.spawn_activated_module(
         driver_module,
         EntryPoint {
             function: run,
@@ -674,9 +690,11 @@ fn native_backed_call_fails_loud_when_wrapper_is_missing() {
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("native_wrapper_call"))
             .expect("parse driver");
     let driver_module: DreamModule = lower(&driver_repr, &bif_table).expect("lower driver");
-    sched.register_module(Arc::new(driver_module.clone()));
+    let driver_module = sched
+        .activate_portable_module(Arc::new(driver_module))
+        .expect("activate exact driver owner");
 
-    let entry_pid = sched.spawn(
+    let entry_pid = sched.spawn_activated_module(
         driver_module,
         EntryPoint {
             function: sched.atom_table().intern("run").expect("intern run"),
@@ -746,7 +764,9 @@ fn native_only_call_does_not_probe_the_code_path() {
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("native_wrapper_call"))
             .expect("parse driver");
     let driver_module: DreamModule = lower(&driver_repr, &bif_table).expect("lower driver");
-    sched.register_module(Arc::new(driver_module.clone()));
+    let driver_module = sched
+        .activate_portable_module(Arc::new(driver_module))
+        .expect("activate exact driver owner");
 
     let environment = sched.arc_environment();
     assert!(
@@ -758,7 +778,7 @@ fn native_only_call_does_not_probe_the_code_path() {
         .is_err()
     );
 
-    let entry_pid = sched.spawn(
+    let entry_pid = sched.spawn_activated_module(
         driver_module,
         EntryPoint {
             function: sched.atom_table().intern("run").expect("intern run"),

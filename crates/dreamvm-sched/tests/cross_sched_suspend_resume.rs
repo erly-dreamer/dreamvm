@@ -49,7 +49,8 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
-    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, Operand,
+    PortableModuleAtomImage, Register,
 };
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
@@ -71,9 +72,13 @@ const SCHED_B: usize = 1;
 /// `Process::reductions` climb while it is scheduled and FREEZE while it is
 /// suspended -- the runtime progress observable.
 fn spin_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let mod_name = atoms
-        .intern(&format!("xsr_spin_{suffix}"))
-        .expect("intern module name");
+    let module_atom: Atom = format!("xsr_spin_{suffix}").parse().expect("module atom");
+    let function_atom: Atom = "spin".parse().expect("function atom");
+    let atom_image =
+        PortableModuleAtomImage::deduplicated([module_atom.clone(), function_atom.clone()])
+            .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let func_name = atoms.intern("spin").expect("intern spin");
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -85,9 +90,10 @@ fn spin_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
     let mut label_offsets = LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -114,11 +120,25 @@ fn spin_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
 /// ```
 fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, AtomIndex) {
     assert!(!bifs.is_empty(), "seq_probe needs at least one op");
-    let mod_name = atoms
-        .intern(&format!("xsr_seq_{suffix}"))
-        .expect("intern module name");
+    let module_atom: Atom = format!("xsr_seq_{suffix}").parse().expect("module atom");
+    let function_atom: Atom = "seq".parse().expect("function atom");
+    let erlang_atom: Atom = "erlang".parse().expect("erlang atom");
+    let bif_atoms: Vec<Atom> = bifs
+        .iter()
+        .map(|name| name.parse().expect("BIF atom"))
+        .collect();
+    let mut image_atoms = vec![
+        module_atom.clone(),
+        function_atom.clone(),
+        erlang_atom.clone(),
+    ];
+    image_atoms.extend(bif_atoms.iter().cloned());
+    let atom_image =
+        PortableModuleAtomImage::deduplicated(image_atoms).expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
+    let erlang = atom_image.locus_of(&erlang_atom).expect("erlang locus");
     let func_name = atoms.intern("seq").expect("intern seq");
-    let erlang = atoms.intern("erlang").expect("intern erlang");
 
     // Label numbering: 1 = entry; per op k (0-based) uses recv-head 10+k*2 and
     // wait 11+k*2.
@@ -143,8 +163,8 @@ fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, At
     // NEXT op's recv-head; the final `CallExtOnly` tail-calls out. The paired
     // `Wait` blocks live at the end (pass 2) so the non-tail fall-through never
     // re-parks on the same receive.
-    for (k, bif) in bifs.iter().enumerate() {
-        let bif_atom = atoms.intern(bif).expect("intern bif");
+    for (k, bif_atom) in bif_atoms.iter().enumerate() {
+        let bif_locus = atom_image.locus_of(bif_atom).expect("BIF locus");
         instructions.push(Instruction::Label { n: recv_head(k).0 });
         instructions.push(Instruction::LoopRec {
             fail: wait_lbl(k),
@@ -163,7 +183,7 @@ fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, At
                 arity: 1,
                 dest: ExtFunc {
                     module: erlang.clone(),
-                    function: bif_atom,
+                    function: bif_locus,
                     arity: 1,
                     bif_slot: None,
                 },
@@ -175,7 +195,7 @@ fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, At
                 arity: 1,
                 dest: ExtFunc {
                     module: erlang.clone(),
-                    function: bif_atom,
+                    function: bif_locus,
                     arity: 1,
                     bif_slot: None,
                 },
@@ -198,9 +218,10 @@ fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, At
         }
     }
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 1,
             entry: Label(1),
         }],
@@ -238,7 +259,10 @@ fn spawn_spin_on(
     suffix: &str,
 ) -> DreamPid {
     let (module, func) = spin_module(scheds[sched].atom_table(), suffix);
-    let b = scheds[sched].spawn(
+    let module = scheds[sched]
+        .activate_portable_module(Arc::new(module))
+        .expect("spinner fixture activates");
+    let b = scheds[sched].spawn_activated_module(
         module,
         EntryPoint {
             function: func,
@@ -266,8 +290,11 @@ fn spawn_seq_probe(
     bifs: &[&str],
 ) -> DreamPid {
     let (module, func) = seq_probe(scheds[SCHED_A].atom_table(), suffix, bifs);
+    let module = scheds[SCHED_A]
+        .activate_portable_module(Arc::new(module))
+        .expect("sequence probe fixture activates");
     let target = target.clone();
-    let a = scheds[SCHED_A].spawn(
+    let a = scheds[SCHED_A].spawn_activated_module(
         module,
         EntryPoint {
             function: func,

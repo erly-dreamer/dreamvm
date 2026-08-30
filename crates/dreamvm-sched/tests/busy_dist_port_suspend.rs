@@ -26,7 +26,9 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
+};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{EntryPoint, Scheduler};
@@ -40,28 +42,36 @@ fn make_scheduler() -> Scheduler {
 /// resident, schedulable process the suspend can actually hold off the queue,
 /// never run, so its status is inspected exactly as `apply_dist_events` left it.
 fn noop_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let mod_name = atom_table.intern("busy_dist_sus").expect("intern");
-    let func_name = atom_table.intern("run").expect("intern");
+    let module_atom: erly_symbols::Atom = "busy_dist_sus".parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let func_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let instructions = vec![Instruction::Label { n: 1 }, Instruction::Return];
     let mut label_offsets = LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: func_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    (module, func_name)
+    (module, atom_table.intern("run").expect("entry atom"))
 }
 
 /// Spawn a resident, schedulable process and return its (erly) pid.
 fn spawn_sender(sched: &mut Scheduler) -> DreamPid {
     let (module, func_idx) = noop_module(sched.atom_table());
-    let pid = sched.spawn(
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate sender module");
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,

@@ -152,20 +152,24 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
     let cb_repr = parse_beam(cb_bytes).expect("cfg_reload_cb.beam must parse");
     let cb_module: DreamModule =
         lower(&cb_repr, &BifTable::new()).expect("cfg_reload_cb.beam must lower");
-    sched.register_module(Arc::new(cb_module));
+    sched
+        .activate_portable_module(Arc::new(cb_module))
+        .expect("cfg_reload_cb activates");
 
     let bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_driver");
     let repr = parse_beam(bytes).expect("cfg_reload_driver.beam must parse");
     let module: DreamModule =
         lower(&repr, &BifTable::new()).expect("cfg_reload_driver.beam must lower");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("cfg_reload_driver activates");
 
     // --- Phase 3: run the driver and capture its return value. ---
     //
     // `BootExecutor::Apply` only exposes ok/err, not the actual return term,
     // so we spawn + run_one manually to capture `pass` vs `{fail, _, _}`.
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -279,16 +283,20 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
     let cb_repr = parse_beam(cb_bytes).expect("cfg_reload_cb_v2.beam must parse");
     let cb_module: DreamModule =
         lower(&cb_repr, &BifTable::new()).expect("cfg_reload_cb_v2.beam must lower");
-    sched.register_module(Arc::new(cb_module));
+    sched
+        .activate_portable_module(Arc::new(cb_module))
+        .expect("cfg_reload_cb_v2 activates");
 
     let bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_driver_v2");
     let repr = parse_beam(bytes).expect("cfg_reload_driver_v2.beam must parse");
     let module: DreamModule =
         lower(&repr, &BifTable::new()).expect("cfg_reload_driver_v2.beam must lower");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("cfg_reload_driver_v2 activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

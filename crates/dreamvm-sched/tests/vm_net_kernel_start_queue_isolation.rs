@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
+use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, PortableModuleAtomImage};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId, SchedulerSet};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
@@ -19,22 +19,30 @@ fn start_arg(name: &str) -> Term {
 }
 
 fn spawn_start_caller(scheduler: &mut Scheduler, name: &str) -> DreamPid {
-    let module_name = scheduler
-        .atom_table()
-        .intern(&format!("start_{name}"))
-        .expect("module");
-    let function = scheduler.atom_table().intern("run").expect("function");
-    let net_kernel = scheduler
-        .atom_table()
-        .intern("net_kernel")
-        .expect("net_kernel");
-    let start = scheduler.atom_table().intern("start").expect("start");
+    let module_atom: Atom = format!("start_{name}").parse().expect("module atom");
+    let function_atom: Atom = "run".parse().expect("function atom");
+    let net_kernel_atom: Atom = "net_kernel".parse().expect("net_kernel atom");
+    let start_atom: Atom = "start".parse().expect("start atom");
+    let atom_image = PortableModuleAtomImage::new(vec![
+        module_atom.clone(),
+        function_atom.clone(),
+        net_kernel_atom.clone(),
+        start_atom.clone(),
+    ])
+    .expect("portable atom image");
+    let module_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
+    let net_kernel = atom_image
+        .locus_of(&net_kernel_atom)
+        .expect("net_kernel locus");
+    let start = atom_image.locus_of(&start_atom).expect("start locus");
     let mut labels = dreamvm_ir::LabelOffsets::new();
     labels.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         module_name,
         vec![FunctionIr {
-            name: function.clone(),
+            name: function_locus,
             arity: 1,
             entry: Label(1),
         }],
@@ -53,7 +61,11 @@ fn spawn_start_caller(scheduler: &mut Scheduler, name: &str) -> DreamPid {
         ],
         labels,
     );
-    scheduler.spawn(
+    let function = scheduler.atom_table().intern("run").expect("function");
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate net-kernel start caller");
+    scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function,

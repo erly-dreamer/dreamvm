@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
+};
 use dreamvm_node_substrate::{
     HostOp, ProcessEffectAck, ProcessEffectError, QuiescenceAck, SendDest, SubstrateQuery,
 };
@@ -31,9 +33,14 @@ const RECEIVER_SCHED: usize = 1;
 const THIRD_SCHED: usize = 2;
 
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let module = atoms
-        .intern(&format!("host_op_receiver_{suffix}"))
-        .expect("intern module name");
+    let module_atom: Atom = format!("host_op_receiver_{suffix}")
+        .parse()
+        .expect("module atom");
+    let function_atom: Atom = "loop".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let module = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let function = atoms.intern("loop").expect("intern function name");
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -53,9 +60,10 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
     }
     (
         DreamModule::with_defaults(
+            atom_image,
             module,
             vec![FunctionIr {
-                name: function.clone(),
+                name: function_locus,
                 arity: 0,
                 entry: Label(1),
             }],
@@ -68,7 +76,10 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
 
 fn spawn_parked(scheduler: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, function) = recv_loop_module(scheduler.atom_table(), suffix);
-    let pid = scheduler.spawn(
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact receive owner");
+    let pid = scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function,

@@ -2,21 +2,40 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Register};
+use dreamvm_ir::{
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, PortableModuleAtomImage, Register,
+};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId};
 use dreamvm_term::{Pid, ReprView, Term};
 
 fn spawn_notifier(scheduler: &mut Scheduler, name: &str, wait_for_completion: bool) -> Pid {
-    let atoms = scheduler.atom_table();
-    let module_name = atoms.intern(&format!("init_gate_{name}")).expect("module");
-    let function = atoms.intern("run").expect("function");
-    let erlang = atoms.intern("erlang").expect("erlang");
-    let self_fn = atoms.intern("self").expect("self");
-    let init = atoms.intern("init").expect("init");
-    let notify = atoms
-        .intern("notify_when_started")
-        .expect("notify_when_started");
+    let canonical = [
+        format!("init_gate_{name}"),
+        "run".into(),
+        "erlang".into(),
+        "self".into(),
+        "init".into(),
+        "notify_when_started".into(),
+    ]
+    .map(|atom| atom.parse::<erly_symbols::Atom>().expect("canonical atom"));
+    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
+    let [
+        module_atom,
+        function_atom,
+        erlang_atom,
+        self_atom,
+        init_atom,
+        notify_atom,
+    ] = &canonical;
+    let module_name = atom_image.locus_of(module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let erlang = atom_image.locus_of(erlang_atom).expect("erlang locus");
+    let self_fn = atom_image.locus_of(self_atom).expect("self locus");
+    let init = atom_image.locus_of(init_atom).expect("init locus");
+    let notify = atom_image
+        .locus_of(notify_atom)
+        .expect("notify_when_started locus");
     let mut instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::CallExt {
@@ -61,16 +80,21 @@ fn spawn_notifier(scheduler: &mut Scheduler, name: &str, wait_for_completion: bo
         }
     }
     let module = DreamModule::with_defaults(
+        atom_image,
         module_name,
         vec![FunctionIr {
-            name: function.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         labels,
     );
-    scheduler.spawn(
+    let function = scheduler.atom_table().intern("run").expect("entry atom");
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate init-gate notifier module");
+    scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function,

@@ -79,7 +79,10 @@ fn observed_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::Ato
 fn explicit_running_process_gc_records_exact_x_y_and_other_slots() {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     let (module, function) = observed_gc_module(scheduler.atom_table());
-    let pid = scheduler.spawn(
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate GC observation module");
+    let pid = scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function,

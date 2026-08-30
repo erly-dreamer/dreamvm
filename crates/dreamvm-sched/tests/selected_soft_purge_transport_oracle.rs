@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ProcessExecutionRootKind, ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::{
@@ -35,7 +36,7 @@ fn lower_fixture(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
 struct Scenario {
     schedulers: Vec<Scheduler>,
     placement: Placement,
-    module_v2: DreamModule,
+    module_v2: Arc<ActivatedExecutionModule>,
     module_name: AtomIndex,
     holder: DreamPid,
 }
@@ -46,10 +47,10 @@ impl Scenario {
         let bifs = BifTable::new();
         let module_v1 = lower_fixture(&atoms, &bifs);
         let module_name = module_v1.name.clone();
-        let arc_v1 = Arc::new(module_v1.clone());
-
         let mut primary = Scheduler::new(atoms, bifs);
-        primary.register_module(Arc::clone(&arc_v1));
+        let arc_v1 = primary
+            .activate_portable_module(Arc::new(module_v1.clone()))
+            .expect("publish fixture v1 through joined activation");
 
         let placement: Placement = Arc::new(Mutex::new(HashMap::new()));
         let resolver_placement = Arc::clone(&placement);
@@ -80,8 +81,8 @@ impl Scenario {
             .atom_table()
             .intern("bootstrap")
             .expect("intern bootstrap");
-        let bootstrap = schedulers[HOLDER_HOME].spawn(
-            module_v1,
+        let bootstrap = schedulers[HOLDER_HOME].spawn_activated_module(
+            Arc::clone(&arc_v1),
             EntryPoint {
                 function: bootstrap_function,
                 args: vec![],
@@ -125,10 +126,9 @@ impl Scenario {
         );
 
         let module_v2 = lower_fixture(schedulers[CALLER_HOME].atom_table(), &BifTable::new());
-        let arc_v2 = Arc::new(module_v2.clone());
-        schedulers[CALLER_HOME]
-            .try_register_module(Arc::clone(&arc_v2))
-            .expect("register fixture v2 and demote v1");
+        let arc_v2 = schedulers[CALLER_HOME]
+            .activate_portable_module(Arc::new(module_v2))
+            .expect("publish fixture v2 and demote v1");
         let code_entry = schedulers[CALLER_HOME]
             .code_server()
             .entry(module_name.atom())
@@ -156,8 +156,8 @@ impl Scenario {
             .atom_table()
             .intern(function)
             .expect("intern fixture driver");
-        let driver = self.schedulers[CALLER_HOME].spawn(
-            self.module_v2.clone(),
+        let driver = self.schedulers[CALLER_HOME].spawn_activated_module(
+            Arc::clone(&self.module_v2),
             EntryPoint { function, args },
             SpawnOpts::default(),
         );

@@ -227,14 +227,14 @@ fn decode_verdict(term: &Term) -> Verdict {
 
 fn run_case(
     sched: &mut Scheduler,
-    module: &DreamModule,
+    module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     dir: &str,
     selector: &str,
 ) -> Result<Verdict, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let dir_bin = Term::binary(dir.as_bytes().to_vec());
     let sel_bin = Term::binary(selector.as_bytes().to_vec());
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: run_fn,
@@ -299,7 +299,9 @@ fn pkix_verify_fun_callback_matches_otp() {
     let driver_repr = dreamvm_loader::parse_beam(&driver_beam).expect("parse driver beam");
     let driver: DreamModule =
         lower(&driver_repr, &dreamvm::build_bif_table()).expect("lower driver");
-    sched.register_module(Arc::new(driver.clone()));
+    let driver = sched
+        .activate_portable_module(Arc::new(driver))
+        .expect("portable test driver activates");
 
     let fixtures_str = fixtures.to_str().expect("utf8 fixtures path");
 

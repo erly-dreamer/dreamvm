@@ -35,7 +35,10 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifFn, BifTable};
 use dreamvm_error::NativeOutcome;
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_ir::{
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, ModuleValue, Operand,
+    PortableModuleAtomImage, Register,
+};
 use dreamvm_process::{ExitReason, GcRequest, ProcessStatus, Signal, SpawnOpts, SystemTaskKind};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
@@ -66,12 +69,32 @@ fn bif_table_with_park() -> BifTable {
 /// `victim:run/1` -- park in the trapping BIF, then SEND `done` to the watcher
 /// pid passed in X[0]. The send is the CONTINUATION: a signal OTP treats as
 /// fatal must stop execution before it.
-fn victim_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let mod_idx = atom_table.intern("victim").expect("intern");
-    let fun_idx = atom_table.intern("run").expect("intern");
-    let park_mod = atom_table.intern("test_park").expect("intern");
-    let park_fun = atom_table.intern("park").expect("intern");
-    let done_idx = atom_table.intern("done").expect("intern");
+fn victim_module(
+    scheduler: &mut Scheduler,
+) -> (
+    std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    let canonical = ["victim", "run", "test_park", "park", "done"]
+        .map(|name| name.parse::<Atom>().expect("canonical atom"));
+    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
+    let [
+        module_atom,
+        function_atom,
+        park_module_atom,
+        park_function_atom,
+        done_atom,
+    ] = &canonical;
+    let mod_idx = atom_image.locus_of(module_atom).expect("module locus");
+    let fun_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let park_mod = atom_image
+        .locus_of(park_module_atom)
+        .expect("park module locus");
+    let park_fun = atom_image
+        .locus_of(park_function_atom)
+        .expect("park function locus");
+    let done_idx = atom_image.locus_of(done_atom).expect("done locus");
+    let fun_idx = scheduler.atom_table().intern("run").expect("intern");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -98,9 +121,7 @@ fn victim_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
             dst: Register::X(0),
         },
         Instruction::Move {
-            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
-                done_idx,
-            ))),
+            src: Operand::Literal(Box::new(ModuleValue::Atom(done_idx))),
             dst: Register::X(1),
         },
         Instruction::Send,
@@ -110,24 +131,38 @@ fn victim_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_idx,
         vec![FunctionIr {
-            name: fun_idx.clone(),
+            name: fun_locus,
             arity: 1,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact victim owner");
     (module, fun_idx)
 }
 
 /// `watcher:run/0` -- park on an empty `receive`. Its mailbox is the
 /// instrument: anything the victim's continuation sends lands here.
-fn watcher_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let mod_idx = atom_table.intern("watcher").expect("intern");
-    let fun_idx = atom_table.intern("run").expect("intern");
-    let ok_idx = atom_table.intern("ok").expect("intern");
+fn watcher_module(
+    scheduler: &mut Scheduler,
+) -> (
+    std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    let canonical =
+        ["watcher", "run", "ok"].map(|name| name.parse::<Atom>().expect("canonical atom"));
+    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
+    let [module_atom, function_atom, ok_atom] = &canonical;
+    let mod_idx = atom_image.locus_of(module_atom).expect("module locus");
+    let fun_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let ok_idx = atom_image.locus_of(ok_atom).expect("ok locus");
+    let fun_idx = scheduler.atom_table().intern("run").expect("intern");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -137,9 +172,7 @@ fn watcher_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
-                ok_idx,
-            ))),
+            src: Operand::Literal(Box::new(ModuleValue::Atom(ok_idx))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -150,15 +183,19 @@ fn watcher_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 5);
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_idx,
         vec![FunctionIr {
-            name: fun_idx.clone(),
+            name: fun_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact watcher owner");
     (module, fun_idx)
 }
 
@@ -171,9 +208,8 @@ fn sender_pid(n: u32) -> Pid {
 fn park_a_victim(trap_exit: bool) -> (Scheduler, Pid, Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_park());
 
-    let w_atoms = AtomTable::default();
-    let (w_mod, w_fun) = watcher_module(&w_atoms);
-    let watcher = sched.spawn(
+    let (w_mod, w_fun) = watcher_module(&mut sched);
+    let watcher = sched.spawn_activated_module(
         w_mod,
         EntryPoint {
             function: w_fun,
@@ -182,9 +218,8 @@ fn park_a_victim(trap_exit: bool) -> (Scheduler, Pid, Pid) {
         SpawnOpts::default(),
     );
 
-    let v_atoms = AtomTable::default();
-    let (v_mod, v_fun) = victim_module(&v_atoms);
-    let victim = sched.spawn(
+    let (v_mod, v_fun) = victim_module(&mut sched);
+    let victim = sched.spawn_activated_module(
         v_mod,
         EntryPoint {
             function: v_fun,

@@ -90,15 +90,19 @@ fn setup(dir: &Path, caller_name: &str, arg: i64) -> (Scheduler, dreamvm_term::P
     let lists_bytes = dreamvm_test_fixtures::fixture_bytes("otp/lists");
     let lists_repr = dreamvm_loader::parse_beam(lists_bytes).expect("parse otp/lists");
     let lists_module: DreamModule = lower(&lists_repr, &BifTable::new()).expect("lower otp/lists");
-    sched.register_module(std::sync::Arc::new(lists_module));
+    sched
+        .activate_portable_module(std::sync::Arc::new(lists_module))
+        .expect("activate exact lists owner");
 
     let caller_bytes = std::fs::read(dir.join(format!("{caller_name}.beam"))).unwrap();
     let caller_repr = dreamvm_loader::parse_beam(&caller_bytes).expect("parse caller");
     let caller_module: DreamModule = lower(&caller_repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(std::sync::Arc::new(caller_module.clone()));
+    let caller_module = sched
+        .activate_portable_module(std::sync::Arc::new(caller_module))
+        .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         caller_module,
         EntryPoint {
             function: run_fn,

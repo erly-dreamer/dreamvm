@@ -301,11 +301,13 @@ fn tftp_transfers_files_over_gen_udp_byte_identical_to_otp() {
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse tftp driver .beam");
     let module: DreamModule =
         lower(&repr, &dreamvm::build_bif_table()).expect("lower tftp driver module");
-    sched.register_module(std::sync::Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("portable test module activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let dir_arg = charlist(&dir.to_string_lossy());
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: run_fn,

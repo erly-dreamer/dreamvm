@@ -11,14 +11,16 @@ use dreamvm_boot_image::{
 };
 use dreamvm_code_server::{
     ApplicationBundle, BootImageAdmission, BootImageFallback, CodePath, CodeServer, DeleteResult,
-    EMBEDDED_OTP_ROOT, EmbeddedArchive, EnsureLoaded, LoadResult, LoadedFilename,
-    PrepareCallablePurge, RuntimeBundle, prepare_resolved_module,
+    EMBEDDED_OTP_ROOT, EmbeddedArchive, LoadResult, LoadedFilename, PrepareCallablePurge,
+    RuntimeBundle, prepare_resolved_module,
 };
 use dreamvm_ir::{AtomAdmissionPlan, encode_relocatable_module, lower};
 use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256, parse_beam};
 use dreamvm_term::{BifRef, BifResolver};
 use erly_symbols::Atom;
 use sha2::{Digest, Sha256};
+
+mod support;
 
 const ENTRY: &str = "lib/test-1/ebin/factorial.beam";
 const OTP_RELEASE: &str = "29.0.5";
@@ -65,7 +67,11 @@ fn first_body_instruction(module: &dreamvm_ir::DreamModule, function: &str) -> u
     let function_index = module
         .functions
         .iter()
-        .position(|candidate| candidate.name.atom().as_str() == function)
+        .position(|candidate| {
+            module
+                .atom(candidate.name)
+                .is_some_and(|name| name.as_str() == function)
+        })
         .expect("fixture function");
     let start = module
         .label_offsets
@@ -241,8 +247,43 @@ fn runtime_bundle_without_image_preserves_the_same_raw_module() {
     ));
     assert_eq!(enabled_resolved.bytes, disabled_resolved.bytes);
     assert_eq!(enabled.info, disabled.info);
-    assert_eq!(enabled.module.functions, disabled.module.functions);
-    assert_eq!(enabled.module.instructions, disabled.module.instructions);
+    let enabled_functions: Vec<_> = enabled
+        .module
+        .functions
+        .iter()
+        .map(|function| {
+            (
+                enabled
+                    .module
+                    .atom(function.name)
+                    .expect("function name belongs to the enabled image")
+                    .clone(),
+                function.arity,
+                function.entry,
+            )
+        })
+        .collect();
+    let disabled_functions: Vec<_> = disabled
+        .module
+        .functions
+        .iter()
+        .map(|function| {
+            (
+                disabled
+                    .module
+                    .atom(function.name)
+                    .expect("function name belongs to the disabled image")
+                    .clone(),
+                function.arity,
+                function.entry,
+            )
+        })
+        .collect();
+    assert_eq!(enabled_functions, disabled_functions);
+    assert_eq!(
+        enabled.module.instructions.len(),
+        disabled.module.instructions.len()
+    );
 }
 
 #[test]
@@ -454,13 +495,20 @@ fn accepted_image_keeps_loaded_filename_and_reflection_bytes_on_raw_source() {
     let name = atom("factorial");
     let expected = path.resolve_module(&name).unwrap().unwrap();
     let expected_filename = expected.filename.clone();
-    let expected_raw = expected.bytes;
+    let expected_raw = expected.bytes.clone();
     let bifs = BifTable::new();
-    let mut server = CodeServer::new();
-
+    let mut server = support::code_server();
+    let prepared = prepare_resolved_module(&name, &expected, &bifs).unwrap();
+    let token = server
+        .stage_module(
+            Arc::new(prepared.module),
+            prepared.info,
+            Some(LoadedFilename::Path(expected_filename.clone())),
+        )
+        .unwrap();
     assert_eq!(
-        server.ensure_loaded(&name, &path, &bifs).unwrap(),
-        EnsureLoaded::Loaded
+        server.commit_staged_module(token).unwrap(),
+        LoadResult::Loaded
     );
     assert_eq!(
         server.source_path(&name),
@@ -481,11 +529,19 @@ fn accepted_image_uses_the_normal_reload_delete_and_purge_generations() {
     let path = attached_path(zip, image);
     let name = atom("factorial");
     let bifs = BifTable::new();
-    let mut server = CodeServer::new();
-
+    let mut server = support::code_server();
+    let first = path.resolve_module(&name).unwrap().unwrap();
+    let prepared = prepare_resolved_module(&name, &first, &bifs).unwrap();
+    let token = server
+        .stage_module(
+            Arc::new(prepared.module),
+            prepared.info,
+            Some(LoadedFilename::Path(first.filename)),
+        )
+        .unwrap();
     assert_eq!(
-        server.ensure_loaded(&name, &path, &bifs).unwrap(),
-        EnsureLoaded::Loaded
+        server.commit_staged_module(token).unwrap(),
+        LoadResult::Loaded
     );
     let resolved = path.resolve_module(&name).unwrap().unwrap();
     let replacement = prepare_resolved_module(&name, &resolved, &bifs).unwrap();
@@ -494,7 +550,7 @@ fn accepted_image_uses_the_normal_reload_delete_and_purge_generations() {
         BootImageAdmission::Accepted
     ));
     assert_eq!(
-        server.load_module(Arc::new(replacement.module), replacement.info),
+        support::publish_module(&mut server, Arc::new(replacement.module), replacement.info),
         LoadResult::Upgraded
     );
     assert!(server.has_old_code(&name));

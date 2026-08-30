@@ -18,7 +18,9 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
     let module: DreamModule = dreamvm_ir::lower(&repr, &BifTable::new())
         .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"));
-    sched.register_module(Arc::new(module));
+    let _module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 }
 
 #[test]

@@ -48,11 +48,12 @@ fn run_fixture(fixture_name: &str) -> Term {
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
-    let arc_mod = Arc::new(module.clone());
-    sched.register_module(Arc::clone(&arc_mod));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry_pid = sched.spawn(
+    let entry_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -199,11 +200,12 @@ fn max_heap_size_kill_terminates_process() {
     let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse gc_stress");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower gc_stress");
-    let arc_mod = Arc::new(module.clone());
-    sched.register_module(Arc::clone(&arc_mod));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let pid = sched.spawn(
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -281,11 +283,12 @@ fn max_heap_size_log_only_does_not_kill_process() {
     let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse gc_stress");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower gc_stress");
-    let arc_mod = Arc::new(module.clone());
-    sched.register_module(Arc::clone(&arc_mod));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let pid = sched.spawn(
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

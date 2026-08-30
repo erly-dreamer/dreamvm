@@ -47,10 +47,15 @@ use erly_symbols::Atom;
 ///   * `receive Msg -> Msg end` -- returns the first received message so the
 ///     test can inspect its heap payload after the GC.
 fn inbox_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let mod_name = atom_table.intern("inbox_gc").expect("intern mod");
-    let func_name = atom_table.intern("run").expect("intern fun");
-    let erlang_idx = atom_table.intern("erlang").expect("intern erlang");
-    let gc_idx = atom_table.intern("garbage_collect").expect("intern gc");
+    let canonical = ["inbox_gc", "run", "erlang", "garbage_collect"]
+        .map(|name| name.parse::<Atom>().expect("canonical atom"));
+    let atom_image =
+        dreamvm_ir::PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
+    let [module_atom, function_atom, erlang_atom, gc_atom] = &canonical;
+    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
+    let func_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let erlang_idx = atom_image.locus_of(erlang_atom).expect("erlang locus");
+    let gc_idx = atom_image.locus_of(gc_atom).expect("GC locus");
 
     // Offsets:
     //   0: Label(1)
@@ -67,17 +72,17 @@ fn inbox_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIn
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::PutList {
-            head: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(3))),
-            tail: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::nil())),
+            head: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(3))),
+            tail: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Nil)),
             dst: Register::X(2),
         },
         Instruction::PutList {
-            head: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(2))),
+            head: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(2))),
             tail: Operand::Register(Register::X(2)),
             dst: Register::X(2),
         },
         Instruction::PutList {
-            head: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(1))),
+            head: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(1))),
             tail: Operand::Register(Register::X(2)),
             dst: Register::X(2),
         },
@@ -109,16 +114,17 @@ fn inbox_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIn
     }
 
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: func_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    (module, func_name)
+    (module, atom_table.intern("run").expect("entry atom"))
 }
 
 fn sender_pid(n: u32) -> Pid {
@@ -145,7 +151,10 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     let (module, func_idx) = inbox_gc_module(sched.atom_table());
 
-    let pid = sched.spawn(
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate inbox GC module");
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,

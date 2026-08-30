@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifFn, BifTable};
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::{
     BifCostMetadata, BifRegistration, BifSchedule, NativeOutcome, ReductionChargeOwner,
 };
@@ -80,24 +81,32 @@ fn lower_fixture(name: &str, atoms: &AtomTable, bifs: &BifTable) -> DreamModule 
     lower(&repr, bifs).expect("committed fixture lowers")
 }
 
-fn scheduler_and_driver() -> (Scheduler, DreamModule) {
+fn scheduler_and_driver() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let atoms = AtomTable::default();
     let bifs = bif_table();
     let target = lower_fixture("native_ho_native_target", &atoms, &bifs);
     let driver = lower_fixture("native_ho_native_callback", &atoms, &bifs);
     let mut scheduler = Scheduler::new(atoms, bifs);
-    scheduler.register_module(Arc::new(target));
-    scheduler.register_module(Arc::new(driver.clone()));
+    scheduler
+        .activate_portable_module(Arc::new(target))
+        .expect("activate exact target owner");
+    let driver = scheduler
+        .activate_portable_module(Arc::new(driver))
+        .expect("activate exact driver owner");
     (scheduler, driver)
 }
 
-fn spawn(scheduler: &mut Scheduler, driver: DreamModule, function: &str) -> dreamvm_term::Pid {
+fn spawn(
+    scheduler: &mut Scheduler,
+    driver: Arc<ActivatedExecutionModule>,
+    function: &str,
+) -> dreamvm_term::Pid {
     spawn_args(scheduler, driver, function, vec![])
 }
 
 fn spawn_args(
     scheduler: &mut Scheduler,
-    driver: DreamModule,
+    driver: Arc<ActivatedExecutionModule>,
     function: &str,
     args: Vec<Term>,
 ) -> dreamvm_term::Pid {
@@ -105,7 +114,7 @@ fn spawn_args(
         .atom_table()
         .intern(function)
         .expect("fixture entry atom");
-    scheduler.spawn(driver, EntryPoint { function, args }, SpawnOpts::default())
+    scheduler.spawn_activated_module(driver, EntryPoint { function, args }, SpawnOpts::default())
 }
 
 fn expected_map() -> Term {

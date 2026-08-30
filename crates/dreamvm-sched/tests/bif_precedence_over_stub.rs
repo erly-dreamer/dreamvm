@@ -194,16 +194,20 @@ fn setup(dir: &Path, caller_name: &str, args: Vec<Term>) -> (Scheduler, Pid) {
     let lists_repr = dreamvm_loader::parse_beam(lists_bytes).expect("parse otp/lists");
     let lists_module: DreamModule =
         lower(&lists_repr, &build_bif_table_with_stub()).expect("lower otp/lists");
-    sched.register_module(std::sync::Arc::new(lists_module));
+    sched
+        .activate_portable_module(std::sync::Arc::new(lists_module))
+        .expect("activate exact lists owner");
 
     let caller_bytes = std::fs::read(dir.join(format!("{caller_name}.beam"))).unwrap();
     let caller_repr = dreamvm_loader::parse_beam(&caller_bytes).expect("parse caller");
     let caller_module: DreamModule =
         lower(&caller_repr, &build_bif_table_with_stub()).expect("lower caller");
-    sched.register_module(std::sync::Arc::new(caller_module.clone()));
+    let caller_module = sched
+        .activate_portable_module(std::sync::Arc::new(caller_module))
+        .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         caller_module,
         EntryPoint {
             function: run_fn,
@@ -350,7 +354,9 @@ fn host_eval_preserves_native_precedence_traps_and_raises() {
     let stub_repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("d1c_stub"))
         .expect("parse committed stub fixture");
     let stub_module = lower(&stub_repr, &build_bif_table_with_stub()).expect("lower stub fixture");
-    sched.register_module(std::sync::Arc::new(stub_module));
+    sched
+        .activate_portable_module(std::sync::Arc::new(stub_module))
+        .expect("activate exact stub owner");
 
     expect_host_eval_return(
         host_eval(&mut sched, "stub_fn", vec![Term::int(7)]),

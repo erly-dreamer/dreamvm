@@ -56,19 +56,38 @@ use dreamvm_term::{Pid, ReprView, Term};
 /// only until the send, so the young region has real content to relocate, making
 /// the missing-root reclaim of `[42]` observable rather than a no-op empty sweep.
 fn dist_send_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let mod_name = atom_table.intern("dist_send_gc").expect("intern mod");
-    let func_name = atom_table.intern("run").expect("intern fun");
-    let erlang_idx = atom_table.intern("erlang").expect("intern erlang");
-    let send_idx = atom_table.intern("send").expect("intern send");
-    let gc_idx = atom_table.intern("garbage_collect").expect("intern gc");
-    let ok_idx = atom_table.intern("ok").expect("intern ok");
+    let canonical = [
+        "dist_send_gc",
+        "run",
+        "erlang",
+        "send",
+        "garbage_collect",
+        "ok",
+    ]
+    .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
+    let atom_image =
+        dreamvm_ir::PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
+    let [
+        module_atom,
+        function_atom,
+        erlang_atom,
+        send_atom,
+        gc_atom,
+        ok_atom,
+    ] = &canonical;
+    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
+    let func_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let erlang_idx = atom_image.locus_of(erlang_atom).expect("erlang locus");
+    let send_idx = atom_image.locus_of(send_atom).expect("send locus");
+    let gc_idx = atom_image.locus_of(gc_atom).expect("GC locus");
+    let ok_idx = atom_image.locus_of(ok_atom).expect("ok locus");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
         // X(1) = [42] -- the arena cons cell we will park for the remote peer.
         Instruction::PutList {
-            head: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(42))),
-            tail: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::nil())),
+            head: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(42))),
+            tail: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Nil)),
             dst: Register::X(1),
         },
         // erlang:send(X(0)=RemotePid, X(1)=[42]) parks in the distribution outbox
@@ -96,9 +115,7 @@ fn dist_send_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::At
         },
         // Return `ok`.
         Instruction::Move {
-            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
-                ok_idx,
-            ))),
+            src: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Atom(ok_idx))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -112,16 +129,17 @@ fn dist_send_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::At
     }
 
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: func_locus,
             arity: 1,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    (module, func_name)
+    (module, atom_table.intern("run").expect("entry atom"))
 }
 
 /// A pid on a DIFFERENT node than the scheduler's (`nonode@nohost`), so a send
@@ -137,7 +155,10 @@ fn parked_remote_send_survives_slot_boundary_gc() {
     let (module, func_idx) = dist_send_gc_module(sched.atom_table());
 
     let rpid = Term::pid(remote_pid());
-    let pid = sched.spawn(
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate distribution GC module");
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,

@@ -90,10 +90,12 @@ fn runnable_processes_drain_before_halt_surfaces() {
     let bytes = std::fs::read(dir.join("halt_drain_caller.beam")).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("halt fixture activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let _entry = sched.spawn(
+    let _entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -185,10 +187,12 @@ fn erlang_halt_stops_scheduling_processes_at_the_halt_site() {
     let bytes = std::fs::read(dir.join("erl_halt_caller.beam")).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("halt fixture activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let _entry = sched.spawn(
+    let _entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -258,10 +262,12 @@ fn erlang_halt_integer_status_surfaces_code() {
     let bytes = std::fs::read(dir.join("erl_halt_code.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("halt fixture activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let _entry = sched.spawn(
+    let _entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -331,10 +337,12 @@ fn shared_halt_cell_poll_surfaces_halt_without_local_pending() {
     let bytes = std::fs::read(dir.join("spinner_loop.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("spinner fixture activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let _entry = sched.spawn(
+    let _entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -420,10 +428,12 @@ fn shared_halt_cell_immediate_kind_surfaces_without_burning_the_backstop() {
     let bytes = std::fs::read(dir.join("spinner_now.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("spinner fixture activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let _entry = sched.spawn(
+    let _entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -517,10 +527,12 @@ fn erlang_halt_via_dynamic_apply_also_stops_scheduling_processes() {
     let bytes = std::fs::read(dir.join("erl_halt_apply.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("halt fixture activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let _entry = sched.spawn(
+    let _entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -612,10 +624,12 @@ fn erlang_halt_terminates_caller_at_halt_site() {
     let bytes = std::fs::read(dir.join("halt_caller_stop.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("halt fixture activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let _entry = sched.spawn(
+    let _entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -695,10 +709,12 @@ fn erlang_halt_no_badmatch_ok_from_caller_continuation() {
     let bytes = std::fs::read(dir.join("halt_badmatch.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("halt fixture activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let _entry = sched.spawn(
+    let _entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -775,10 +791,12 @@ fn erlang_halt_in_native_ho_bif_stops_callback_loop() {
     let bytes = std::fs::read(dir.join("ho_halt_caller.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("halt fixture activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let _entry = sched.spawn(
+    let _entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -893,13 +911,15 @@ fn halt_caller_must_not_deliver_down_to_monitor_observer() {
     let bytes = std::fs::read(dir.join("halt_no_down.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("halt fixture activates");
 
     let observer_fn = sched
         .atom_table()
         .intern("observer")
         .expect("intern observer");
-    let _observer_pid = sched.spawn(
+    let _observer_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: observer_fn,
@@ -992,13 +1012,15 @@ fn normal_exit_must_still_deliver_down_to_monitor_observer() {
     let bytes = std::fs::read(dir.join("normal_exit_down.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("normal-exit fixture activates");
 
     let observer_fn = sched
         .atom_table()
         .intern("observer")
         .expect("intern observer");
-    let _observer_pid = sched.spawn(
+    let _observer_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: observer_fn,

@@ -84,10 +84,12 @@ fn run_reload_scenario(driver_dir: &Path, v1_dir: &Path, new_bin: Vec<u8>) -> Te
     sched.code_path_mut().add_pathz(driver_dir.to_path_buf());
 
     let driver = lower_beam(&sched, &driver_dir.join("reload_driver.beam"));
-    sched.register_module(Arc::new(driver.clone()));
+    let driver = sched
+        .activate_portable_module(Arc::new(driver))
+        .expect("portable test driver activates");
 
     let run = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         driver,
         EntryPoint {
             function: run,

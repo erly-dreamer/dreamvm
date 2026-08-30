@@ -9,16 +9,25 @@ use std::sync::atomic::Ordering;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register, lower};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
+    lower,
+};
 use dreamvm_process::ProcessStatus;
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
 
 fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_name = atoms
-        .intern(&format!("pinned_busy_{suffix}"))
-        .expect("intern module name");
+    let module_atom: erly_symbols::Atom = format!("pinned_busy_{suffix}")
+        .parse()
+        .expect("module atom");
+    let function_atom: erly_symbols::Atom = "loop".parse().expect("function atom");
+    let atom_image =
+        PortableModuleAtomImage::deduplicated([module_atom.clone(), function_atom.clone()])
+            .expect("portable atom image");
+    let module_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let function = atoms.intern("loop").expect("intern function name");
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -30,9 +39,10 @@ fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
     let mut label_offsets = LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         module_name,
         vec![FunctionIr {
-            name: function.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -43,9 +53,15 @@ fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
 }
 
 fn receive_once_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_name = atoms
-        .intern(&format!("pinned_receive_{suffix}"))
-        .expect("intern module name");
+    let module_atom: erly_symbols::Atom = format!("pinned_receive_{suffix}")
+        .parse()
+        .expect("module atom");
+    let function_atom: erly_symbols::Atom = "loop".parse().expect("function atom");
+    let atom_image =
+        PortableModuleAtomImage::deduplicated([module_atom.clone(), function_atom.clone()])
+            .expect("portable atom image");
+    let module_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let function = atoms.intern("loop").expect("intern function name");
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -62,9 +78,10 @@ fn receive_once_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 4);
     let module = DreamModule::with_defaults(
+        atom_image,
         module_name,
         vec![FunctionIr {
-            name: function.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -76,7 +93,10 @@ fn receive_once_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm
 
 fn spawn_parked_receiver(scheduler: &mut Scheduler, suffix: &str) -> dreamvm_term::Pid {
     let (module, function) = receive_once_module(scheduler.atom_table(), suffix);
-    let pid = scheduler.spawn(
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate parked receiver module");
+    let pid = scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function,
@@ -114,7 +134,10 @@ fn set_online(scheduler: &Scheduler, count: usize) {
 fn reported_offline_owner_runs_pinned_runnable_residue() {
     let mut schedulers = build_schedulers(2);
     let (module, function) = busy_loop_module(schedulers[1].atom_table(), "offline");
-    let pid = schedulers[1].spawn(
+    let module = schedulers[1]
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate offline-owner module");
+    let pid = schedulers[1].spawn_activated_module(
         module,
         EntryPoint {
             function,
@@ -155,7 +178,10 @@ fn empty_reported_offline_owner_drains_and_online_readback_changes() {
     set_online(&schedulers[0], 2);
     assert!(schedulers[1].is_online());
     let (module, function) = busy_loop_module(schedulers[1].atom_table(), "reported_online");
-    let pid = schedulers[1].spawn(
+    let module = schedulers[1]
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate online-owner module");
+    let pid = schedulers[1].spawn_activated_module(
         module,
         EntryPoint {
             function,
@@ -229,13 +255,15 @@ fn reported_offline_resident_can_admit_a_local_child() {
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fairness_spawn_burst"))
             .expect("parse fairness_spawn_burst");
     let module = lower(&repr, &BifTable::new()).expect("lower fairness_spawn_burst");
-    schedulers[1].register_module(std::sync::Arc::new(module.clone()));
+    let module = schedulers[1]
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("spawn burst fixture activates");
     let baseline = schedulers[1].test_resident_pids();
     let function = schedulers[1]
         .atom_table()
         .intern("run")
         .expect("intern run");
-    let parent = schedulers[1].spawn(
+    let parent = schedulers[1].spawn_activated_module(
         module,
         EntryPoint {
             function,

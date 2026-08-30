@@ -160,7 +160,9 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
             && let Ok(repr) = dreamvm_loader::parse_beam(&bytes)
             && let Ok(module) = lower(&repr, &BifTable::new())
         {
-            sched.register_module(Arc::new(module));
+            sched
+                .activate_portable_module(Arc::new(module))
+                .expect("stdlib support module activates");
         }
     }
 
@@ -175,10 +177,12 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
     let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read smoke .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse smoke .beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower smoke .beam");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("smoke fixture activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

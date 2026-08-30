@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
@@ -41,26 +42,39 @@ fn atom(s: &str) -> Term {
 
 /// Build a scheduler with the `fairness_balanced` fixture (the `spin/1`
 /// CPU-bound countdown) loaded.
-fn build_sched() -> (Scheduler, DreamModule) {
+fn build_sched() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("fairness_balanced");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table);
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
     (sched, module)
 }
 
 /// Spawn a process that parks immediately (an infinite `receive`), so its
 /// mailbox accumulates the profile messages without being consumed.
 fn spawn_parked(sched: &mut Scheduler) -> dreamvm_term::Pid {
-    use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Operand, Register};
+    use dreamvm_ir::{
+        FunctionIr, Instruction, Label, LabelOffsets, ModuleValue, Operand,
+        PortableModuleAtomImage, Register,
+    };
 
-    let at = sched.atom_table();
-    let mod_name = at.intern("parked_profiler").expect("intern");
-    let func_name = at.intern("run").expect("intern");
-    let never = at.intern("never").expect("intern");
+    let module_atom: erly_symbols::Atom = "parked_profiler".parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
+    let never_atom: erly_symbols::Atom = "never".parse().expect("literal atom");
+    let atom_image = PortableModuleAtomImage::new(vec![
+        module_atom.clone(),
+        function_atom.clone(),
+        never_atom.clone(),
+    ])
+    .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let func_name = atom_image.locus_of(&function_atom).expect("function locus");
+    let never = atom_image.locus_of(&never_atom).expect("literal locus");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -74,9 +88,7 @@ fn spawn_parked(sched: &mut Scheduler) -> dreamvm_term::Pid {
         Instruction::IsEqExact {
             fail: Label(2),
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
-                never,
-            ))),
+            b: Operand::Literal(Box::new(ModuleValue::Atom(never))),
         },
         Instruction::RemoveMessage,
         Instruction::Label { n: 2 },
@@ -91,6 +103,7 @@ fn spawn_parked(sched: &mut Scheduler) -> dreamvm_term::Pid {
         }
     }
     let m = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
             name: func_name.clone(),
@@ -100,11 +113,14 @@ fn spawn_parked(sched: &mut Scheduler) -> dreamvm_term::Pid {
         instructions,
         label_offsets,
     );
-    sched.register_module(Arc::new(m.clone()));
-    sched.spawn(
+    let m = sched
+        .activate_portable_module(Arc::new(m))
+        .expect("activate exact parked profiler owner");
+    let function = sched.atom_table().intern("run").expect("intern run");
+    sched.spawn_activated_module(
         m,
         EntryPoint {
-            function: func_name,
+            function,
             args: vec![],
         },
         SpawnOpts::default(),
@@ -163,7 +179,7 @@ fn system_profile_scheduler_emits_on_sleep_wake_edge_not_per_slot() {
     // A CPU-bound countdown that spans many scheduler slots (20_000 recursions
     // >> the 4_000-reduction slot budget), then exits.
     let spin = sched.atom_table().intern("spin").expect("intern");
-    let worker = sched.spawn(
+    let worker = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: spin,

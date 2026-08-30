@@ -25,7 +25,7 @@ fn request_holder_and_inventory_keep_one_exact_rooted_cohort() {
     for field in [
         "generation:",
         "resume_ip:",
-        "bif:",
+        "target:",
         "site:",
         "destination:",
         "fail:",
@@ -35,8 +35,12 @@ fn request_holder_and_inventory_keep_one_exact_rooted_cohort() {
         assert!(request.contains(field));
         assert!(holder.contains(field));
     }
-    assert!(request.contains("activated: Option<Vec<ActivatedModuleLiteralValue>>"));
+    assert!(request.contains("activated: Box<[ResidentActivatedOperandCoordinate]>"));
     assert!(request.contains("literal_slots: Box<[usize]>"));
+    assert!(interp.contains("pub fn prepare_literal_batch("));
+    assert!(interp.contains("Result<PreparedModuleLiteralValueBatch,"));
+    assert!(!request.contains("ActivatedModuleLiteralValue"));
+    assert!(!request.contains("PreparedModuleLiteralValue>"));
     assert!(holder.contains("arguments: Box<[ProcessWord]>"));
     assert!(holder.contains("exception: Option<ResidentException>"));
     assert!(interp.contains("InterpreterExecutionRootRole::ResidentStatelessBif"));

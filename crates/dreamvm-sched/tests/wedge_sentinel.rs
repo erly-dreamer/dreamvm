@@ -15,11 +15,25 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, ModuleValue, Operand, PortableModuleAtomImage,
+    Register,
+};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Term};
+
+fn spawn_portable(
+    scheduler: &mut Scheduler,
+    module: DreamModule,
+    entry: EntryPoint,
+) -> dreamvm_term::Pid {
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate wedge fixture module");
+    scheduler.spawn_activated_module(module, entry, SpawnOpts::default())
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -27,9 +41,19 @@ use dreamvm_term::{AtomIndex, Term};
 
 /// Build a module that parks on `receive`, accepts one message, then returns.
 fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let mod_name = atom_table.intern("wedge_test").expect("intern");
+    let module_atom: erly_symbols::Atom = "wedge_test".parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
+    let ok_atom: erly_symbols::Atom = "ok".parse().expect("ok atom");
+    let atom_image = PortableModuleAtomImage::deduplicated([
+        module_atom.clone(),
+        function_atom.clone(),
+        ok_atom.clone(),
+    ])
+    .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
+    let ok_locus = atom_image.locus_of(&ok_atom).expect("ok locus");
     let func_name = atom_table.intern("run").expect("intern");
-    let ok_idx = atom_table.intern("ok").expect("intern");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -39,9 +63,7 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
-                ok_idx,
-            ))),
+            src: Operand::Literal(Box::new(ModuleValue::Atom(ok_locus))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -57,9 +79,10 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
     }
 
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -107,13 +130,13 @@ fn inbound_dist_send_wakes_parked_process_without_wedge() {
     let mut sched = make_scheduler();
     let (module, func_idx) = receive_any_module(sched.atom_table());
 
-    let pid = sched.spawn(
+    let pid = spawn_portable(
+        &mut sched,
         module,
         EntryPoint {
             function: func_idx,
             args: vec![],
         },
-        SpawnOpts::default(),
     );
 
     // Slot 1: process hits LoopRec, empty mailbox, parks Waiting.
@@ -184,13 +207,13 @@ fn no_false_positive_for_legitimately_parked_process() {
     let mut sched = make_scheduler();
     let (module, func_idx) = receive_any_module(sched.atom_table());
 
-    let pid = sched.spawn(
+    let pid = spawn_portable(
+        &mut sched,
         module,
         EntryPoint {
             function: func_idx,
             args: vec![],
         },
-        SpawnOpts::default(),
     );
 
     // Slot 1: process parks as Waiting. Status is Waiting, not Runnable.

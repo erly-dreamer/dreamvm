@@ -108,7 +108,9 @@ fn load_otp(sched: &mut Scheduler, name: &str) {
     let repr = parse_beam(bytes).unwrap_or_else(|e| panic!("parse otp/{name}: {e}"));
     let module: DreamModule =
         lower(&repr, &BifTable::new()).unwrap_or_else(|e| panic!("lower otp/{name}: {e}"));
-    sched.register_module(Arc::new(module));
+    sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact OTP owner");
 }
 
 /// Load a compiled user beam from `dir/<name>.beam` into the scheduler.
@@ -118,7 +120,9 @@ fn load_from(sched: &mut Scheduler, dir: &Path, name: &str) {
     let repr = parse_beam(&bytes).unwrap_or_else(|e| panic!("parse {name}: {e}"));
     let module: DreamModule =
         lower(&repr, &BifTable::new()).unwrap_or_else(|e| panic!("lower {name}: {e}"));
-    sched.register_module(Arc::new(module));
+    sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact compiled owner");
 }
 
 /// Load the full OTP behaviour stack needed for gen_server:start_link ->
@@ -271,11 +275,14 @@ fn proc_lib_crash_report_surfaces_real_reason() {
     load_from(&mut sched, &dir, "crash_reason_probe");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let probe_bytes = std::fs::read(dir.join("crash_reason_probe.beam")).expect("read probe");
-    let probe_repr = parse_beam(&probe_bytes).expect("parse probe");
-    let probe_module: DreamModule = lower(&probe_repr, &BifTable::new()).expect("lower probe");
-
-    let entry = sched.spawn(
+    let probe_name = sched
+        .atom_table()
+        .intern("crash_reason_probe")
+        .expect("intern probe module");
+    let probe_module = sched
+        .acquire_current_dispatch_module(&probe_name)
+        .expect("loaded probe has one exact dispatch owner");
+    let entry = sched.spawn_activated_module(
         probe_module,
         EntryPoint {
             function: run_fn,

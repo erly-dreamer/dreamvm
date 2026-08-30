@@ -64,12 +64,18 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
+fn preload_bytes(
+    sched: &mut Scheduler,
+    label: &str,
+    bytes: &[u8],
+) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
     let module: DreamModule = dreamvm_ir::lower(&repr, &BifTable::new())
         .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"));
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
     module
 }
 
@@ -210,7 +216,7 @@ fn cprof_analyse_call_counts_match_otp() {
                     dreamvm_test_fixtures::fixture_bytes("cprof_driver"),
                 );
                 let run_fn = sched.atom_table().intern("run").expect("intern run");
-                let entry = sched.spawn(
+                let entry = sched.spawn_activated_module(
                     driver_mod,
                     EntryPoint {
                         function: run_fn,

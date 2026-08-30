@@ -355,10 +355,12 @@ fn release_handler_which_releases_and_error_returns_match_c_beam() {
     let repr = dreamvm_loader::parse_beam(&beam).expect("parse driver .beam");
     let module: DreamModule =
         lower(&repr, &dreamvm::build_bif_table()).expect("lower driver module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let run_atom = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_atom,

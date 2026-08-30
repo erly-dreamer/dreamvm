@@ -26,7 +26,9 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
+};
 use dreamvm_process::SpawnOpts;
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{EntryPoint, Scheduler};
@@ -41,15 +43,21 @@ fn make_scheduler() -> Scheduler {
 /// resident as the `system_monitor` target; never run, so its mailbox is
 /// inspected exactly as `apply_dist_events` left it.
 fn noop_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let mod_name = atom_table.intern("busy_dist_mon").expect("intern");
+    let module_atom: Atom = "busy_dist_mon".parse().expect("module atom");
+    let function_atom: Atom = "run".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let func_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let func_name = atom_table.intern("run").expect("intern");
     let instructions = vec![Instruction::Label { n: 1 }, Instruction::Return];
     let mut label_offsets = LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: func_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -63,7 +71,10 @@ fn noop_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex)
 /// `busy_dist_port` flag. Returns its pid.
 fn spawn_and_arm_monitor(sched: &mut Scheduler, flag: &str) -> DreamPid {
     let (module, func_idx) = noop_module(sched.atom_table());
-    let mon_pid = sched.spawn(
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact monitor owner");
+    let mon_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func_idx,

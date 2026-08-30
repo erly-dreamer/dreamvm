@@ -4,14 +4,19 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Label, LabelOffsets};
+use dreamvm_ir::{DreamModule, FunctionIr, Label, LabelOffsets, PortableModuleAtomImage};
 use dreamvm_sched::{Scheduler, SchedulerId};
 
 fn module(scheduler: &Scheduler, name: &str) -> Arc<DreamModule> {
-    let atoms = scheduler.arc_environment().atom_table.clone();
-    let module = atoms.intern(name).expect("module atom");
-    let function = atoms.intern("value").expect("function atom");
+    let _ = scheduler;
+    let module_atom: erly_symbols::Atom = name.parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "value".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let module = atom_image.locus_of(&module_atom).expect("module locus");
+    let function = atom_image.locus_of(&function_atom).expect("function locus");
     Arc::new(DreamModule::with_defaults(
+        atom_image,
         module,
         vec![FunctionIr {
             name: function,
@@ -38,7 +43,8 @@ fn independent_vms_do_not_share_code_load_epochs() {
         "equivalent fresh VMs start at the same generation"
     );
 
-    a.register_module(module(&a, "epoch_a"));
+    a.activate_portable_module(module(&a, "epoch_a"))
+        .expect("activate exact epoch owner");
 
     assert_eq!(a_epoch.load(), a_start + 1);
     assert_eq!(b_epoch.load(), b_start);
@@ -53,7 +59,9 @@ fn scheduler_siblings_share_the_vm_epoch() {
 
     assert!(Arc::ptr_eq(&primary_epoch, &sibling_epoch));
     let start = sibling_epoch.load();
-    primary.register_module(module(&primary, "sibling_visible"));
+    primary
+        .activate_portable_module(module(&primary, "sibling_visible"))
+        .expect("activate exact sibling-visible owner");
     assert_eq!(sibling_epoch.load(), start + 1);
 }
 
@@ -63,7 +71,9 @@ fn recreated_vm_starts_with_a_fresh_epoch() {
         let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
         let epoch = Arc::clone(&scheduler.arc_environment().code_load_epoch);
         let fresh_generation = epoch.load();
-        scheduler.register_module(module(&scheduler, "old_vm"));
+        scheduler
+            .activate_portable_module(module(&scheduler, "old_vm"))
+            .expect("activate exact old-VM owner");
         assert_eq!(epoch.load(), fresh_generation + 1);
         (epoch, fresh_generation)
     };

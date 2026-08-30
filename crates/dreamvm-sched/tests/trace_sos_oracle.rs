@@ -52,6 +52,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
@@ -59,24 +60,34 @@ use dreamvm_term::{Pid, ReprView, Term};
 use dreamvm_trace::flags as trace_flags;
 
 /// Build a scheduler with the named inheritance fixture loaded.
-fn build_sched(fixture: &str) -> (Scheduler, DreamModule) {
+fn build_sched(fixture: &str) -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table);
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("trace inheritance fixture activates");
     (sched, module)
 }
 
 /// Spawn a process that parks forever, accumulating its mailbox -- used as the
 /// tracer so we can read back the trace messages it received.
 fn spawn_parked_tracer(sched: &mut Scheduler) -> Pid {
-    use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Register};
+    use dreamvm_ir::{
+        FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
+    };
 
     let at = sched.atom_table();
-    let mod_name = at.intern("sos_tracer").expect("intern");
+    let module_atom: erly_symbols::Atom = "sos_tracer".parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
+    let atom_image =
+        PortableModuleAtomImage::deduplicated([module_atom.clone(), function_atom.clone()])
+            .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let func_name = at.intern("run").expect("intern");
 
     let instructions = vec![
@@ -95,17 +106,20 @@ fn spawn_parked_tracer(sched: &mut Scheduler) -> Pid {
         }
     }
     let m = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    sched.register_module(Arc::new(m.clone()));
-    sched.spawn(
+    let m = sched
+        .activate_portable_module(Arc::new(m))
+        .expect("tracer fixture activates");
+    sched.spawn_activated_module(
         m,
         EntryPoint {
             function: func_name,
@@ -125,7 +139,7 @@ fn run_scenario(fixture: &str, extra_flag: u32) -> Vec<Term> {
 
     let run_fn = sched.atom_table().intern("run").expect("intern");
     let ignore = Term::atom_indexed(sched.atom_table().intern("ignore").expect("intern"));
-    let root_pid = sched.spawn(
+    let root_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

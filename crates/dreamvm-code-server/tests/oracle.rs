@@ -26,14 +26,16 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{
-    BootInstruction, CodePath, CodeServer, LoadResult, PrepareCallablePurge, parse_boot_script,
+    BootInstruction, CodePath, CodeServer, LoadResult, PrepareCallablePurge, StageModuleError,
+    parse_boot_script,
 };
-use dreamvm_ir::{DreamModule, FunctionIr, Label};
+use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
 use erly_etf::{Term as EtfTerm, encode_with_prefix};
 use erly_symbols::Atom;
+
+mod support;
 
 fn complete_old(server: &mut CodeServer, module: &Atom) {
     match server.prepare_old_callable_purge(module) {
@@ -82,24 +84,7 @@ fn make_atom(s: &str) -> Atom {
 }
 
 fn make_module(name: &str) -> (Arc<DreamModule>, LoadedModuleInfo) {
-    let at = AtomTable::default();
-    let idx = at.intern(name).expect("intern");
-    let dm = Arc::new(DreamModule::with_defaults(
-        idx.clone(),
-        vec![FunctionIr {
-            name: idx,
-            arity: 0,
-            entry: Label(1),
-        }],
-        vec![],
-        dreamvm_ir::LabelOffsets::new(),
-    ));
-    let info = LoadedModuleInfo {
-        name: make_atom(name),
-        md5: [0u8; 16],
-        on_load: None,
-    };
-    (dm, info)
+    support::synthetic_module(name, 0)
 }
 
 fn atom_etf(s: &str) -> EtfTerm {
@@ -159,7 +144,7 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
 
         "is_loaded_absent" => {
             // OTP code:is_loaded(absent) -> false; DREAM is_loaded -> false.
-            let cs = CodeServer::new();
+            let cs = support::code_server();
             if cs.is_loaded(&make_atom("no_such_module_xyz_qqq")) {
                 "file_tuple".to_string()
             } else {
@@ -171,10 +156,11 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
             // OTP code:is_loaded(Loaded) -> {file, _}; DREAM: load a module and
             // record a source path, then project the {file, _} shape. The path
             // itself is intentionally NOT compared (OTP/DREAM never agree).
-            let mut cs = CodeServer::new();
+            let mut cs = support::code_server();
             let (dm, repr) = make_module("loadedmod");
-            cs.load_module(dm, repr);
-            cs.set_source_path(&make_atom("loadedmod"), "/dream/loadedmod.beam".into());
+            support::publish_module(&mut cs, dm, repr);
+            cs.set_source_path(&make_atom("loadedmod"), "/dream/loadedmod.beam".into())
+                .expect("unreserved oracle source mutation succeeds");
             let loaded = cs.is_loaded(&make_atom("loadedmod"));
             let has_path = cs.source_path(&make_atom("loadedmod")).is_some();
             if loaded && has_path {
@@ -186,9 +172,9 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
 
         // ----- Two-version model -----
         "load_fresh" => {
-            let mut cs = CodeServer::new();
+            let mut cs = support::code_server();
             let (dm, repr) = make_module("mymod");
-            let r = cs.load_module(dm, repr);
+            let r = support::publish_module(&mut cs, dm, repr);
             match r {
                 LoadResult::Loaded => "loaded".to_string(),
                 LoadResult::Upgraded => "upgraded".to_string(),
@@ -198,11 +184,11 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
 
         "load_upgrade" => {
             // Load x once (Loaded), then again (Upgraded). Verify second load.
-            let mut cs = CodeServer::new();
+            let mut cs = support::code_server();
             let (dm1, r1) = make_module("x");
-            cs.load_module(dm1, r1);
+            support::publish_module(&mut cs, dm1, r1);
             let (dm2, r2) = make_module("x");
-            let result = cs.load_module(dm2, r2);
+            let result = support::publish_module(&mut cs, dm2, r2);
             match result {
                 LoadResult::Loaded => "loaded".to_string(),
                 LoadResult::Upgraded => "upgraded".to_string(),
@@ -211,17 +197,15 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
         }
 
         "load_not_purged" => {
-            let mut cs = CodeServer::new();
+            let mut cs = support::code_server();
             for _ in 0..2 {
                 let (dm, repr) = make_module("x");
-                cs.load_module(dm, repr);
+                support::publish_module(&mut cs, dm, repr);
             }
             let (dm, repr) = make_module("x");
-            let result = cs.load_module(dm, repr);
-            match result {
-                LoadResult::Loaded => "loaded".to_string(),
-                LoadResult::Upgraded => "upgraded".to_string(),
-                LoadResult::NotPurged => "not_purged".to_string(),
+            match support::stage_module(&mut cs, dm, repr, None) {
+                Err(StageModuleError::NotPurged { .. }) => "not_purged".to_string(),
+                other => format!("unexpected: {other:?}"),
             }
         }
 
@@ -359,7 +343,7 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
         // cases (absent module, empty process table), where the orchestrator's
         // verdict is unconditionally "purge".
         "soft_purge_absent" => {
-            let mut cs = CodeServer::new();
+            let mut cs = support::code_server();
             // No old generation -> nothing to remove (no-op); OTP `soft_purge`
             // returns `true` for an unknown module.
             complete_old(&mut cs, &make_atom("ghost"));
@@ -367,27 +351,27 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
         }
 
         "soft_purge_no_consumers" => {
-            let mut cs = CodeServer::new();
+            let mut cs = support::code_server();
             for _ in 0..2 {
                 let (dm, repr) = make_module("m");
-                cs.load_module(dm, repr);
+                support::publish_module(&mut cs, dm, repr);
             }
             // No consumers -> the orchestrator's verdict is "purge"; the registry
             // removes the old generation.
             complete_old(&mut cs, &make_atom("m"));
-            let old_gone = cs.entry(&make_atom("m")).unwrap().old.is_none();
+            let old_gone = cs.entry(&make_atom("m")).unwrap().old_module().is_none();
             if old_gone { "true" } else { "false" }.to_string()
         }
 
         "hard_purge_clears_old" => {
-            let mut cs = CodeServer::new();
+            let mut cs = support::code_server();
             for _ in 0..2 {
                 let (dm, repr) = make_module("m");
-                cs.load_module(dm, repr);
+                support::publish_module(&mut cs, dm, repr);
             }
             complete_old(&mut cs, &make_atom("m"));
             // Verify old is gone.
-            let old_gone = cs.entry(&make_atom("m")).unwrap().old.is_none();
+            let old_gone = cs.entry(&make_atom("m")).unwrap().old_module().is_none();
             if old_gone { "true" } else { "false" }.to_string()
         }
 

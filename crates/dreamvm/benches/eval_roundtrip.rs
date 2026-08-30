@@ -32,7 +32,9 @@ fn bench_eval_roundtrip(c: &mut Criterion) {
     let mut vm = Vm::new();
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("arith"))
         .expect("arith.beam must load");
-    let scheduler = vm.build_persistent_scheduler();
+    let scheduler = vm
+        .build_persistent_scheduler()
+        .expect("scheduler seed activation");
     let runtime = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
     let node = runtime.node().clone();
 

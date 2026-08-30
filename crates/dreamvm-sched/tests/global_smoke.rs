@@ -192,10 +192,12 @@ fn drive(
         std::fs::read(&beam_path).unwrap_or_else(|e| panic!("read {}: {e}", beam_path.display()));
     let repr = parse_beam(&bytes).expect("parse smoke beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower smoke beam");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact smoke owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

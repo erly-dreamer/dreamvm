@@ -25,7 +25,9 @@ fn preload_otp_lists(sched: &mut Scheduler) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("otp/lists");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse otp/lists");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower otp/lists");
-    sched.register_module(std::sync::Arc::new(module));
+    sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("otp/lists activates");
 }
 
 /// Locate `erlc` in the pinned OTP installation.

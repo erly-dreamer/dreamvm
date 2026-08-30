@@ -14,7 +14,7 @@ use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
 
-fn lower_fixture(scheduler: &Scheduler, name: &str) -> DreamModule {
+fn lower_fixture(_scheduler: &Scheduler, name: &str) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
         .unwrap_or_else(|error| panic!("parse {name}: {error}"));
     lower(&repr, &dreamvm::build_bif_table())
@@ -42,11 +42,13 @@ fn old_and_current_processes_use_their_exact_native_generation() {
     let run = scheduler.atom_table().intern("run").expect("intern run");
     let identity_domain = scheduler.vm_identity_domain().clone();
 
-    scheduler.register_module(Arc::new(old.clone()));
+    let old = scheduler
+        .activate_portable_module(Arc::new(old))
+        .expect("old portable generation activates");
     let mut expected: HashMap<(u32, u32), i64> = HashMap::new();
     for _ in 0..12 {
-        let pid = scheduler.spawn(
-            old.clone(),
+        let pid = scheduler.spawn_activated_module(
+            Arc::clone(&old),
             EntryPoint {
                 function: run.clone(),
                 args: Vec::new(),
@@ -61,10 +63,12 @@ fn old_and_current_processes_use_their_exact_native_generation() {
 
     // Reload before either generation runs. Old processes still own `old`,
     // while the live module table now names `current` for external dispatch.
-    scheduler.register_module(Arc::new(current.clone()));
+    let current = scheduler
+        .activate_portable_module(Arc::new(current))
+        .expect("current portable generation activates");
     for _ in 0..12 {
-        let pid = scheduler.spawn(
-            current.clone(),
+        let pid = scheduler.spawn_activated_module(
+            Arc::clone(&current),
             EntryPoint {
                 function: run.clone(),
                 args: Vec::new(),
@@ -94,7 +98,7 @@ fn old_and_current_processes_use_their_exact_native_generation() {
             RunResult::Drained => panic!("scheduler drained with live test processes"),
             RunResult::NodeTerminated(reason) => panic!("node terminated: {reason:?}"),
             RunResult::HaltRequested(code) => panic!("node halted with status {code}"),
-            RunResult::Yielded(_) | RunResult::Waiting(_) => {}
+            RunResult::Yielded(_) | RunResult::Waiting(_) | RunResult::ProcessCapacityWait(_) => {}
         }
     }
 

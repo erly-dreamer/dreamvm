@@ -1,0 +1,260 @@
+//! Source guards for selected BEAM receive candidate settlement.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn read(path: impl AsRef<Path>) -> String {
+    fs::read_to_string(path.as_ref())
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.as_ref().display()))
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("dreamvm-sched remains below <workspace>/crates")
+        .to_path_buf()
+}
+
+fn rust_item<'source>(source: &'source str, marker: &str) -> &'source str {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing Rust item: {marker}"));
+    let body = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .unwrap_or_else(|| panic!("missing Rust item body: {marker}"));
+    let mut depth = 0usize;
+    for (offset, byte) in source[body..].bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .unwrap_or_else(|| panic!("unbalanced Rust item: {marker}"));
+                if depth == 0 {
+                    return &source[start..=body + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated Rust item: {marker}")
+}
+
+fn position(source: &str, marker: &str) -> usize {
+    source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing receive settlement step: {marker}"))
+}
+
+#[test]
+fn complete_inventory_is_the_sole_process_term_context_caller() {
+    let root = workspace_root();
+    let inventory = read(root.join("crates/dreamvm-sched/src/root_inventory.rs"));
+    let terminal = rust_item(
+        &inventory,
+        "pub(crate) fn prepare_exact_resident_receive_removal(",
+    );
+    assert_eq!(
+        inventory
+            .matches("term_context.prepare_exact_resident_receive_removal(")
+            .count(),
+        1
+    );
+    for required in [
+        "let ProcessRootScope { process } = process",
+        "ExecutionRoots::Running",
+        "RootCountPlan::running(process, interp, x_extent, y_extent)",
+        ".with_resident_receive_removal_source(request",
+        "term_context.prepare_exact_resident_receive_removal(",
+        "drop((zero, table))",
+    ] {
+        assert!(
+            terminal.contains(required),
+            "missing inventory law: {required}"
+        );
+    }
+    for forbidden in [
+        "ExecutionWord",
+        "ProcessTable",
+        "ResidentOps::bind",
+        "*const",
+        "*mut",
+    ] {
+        assert!(
+            !terminal.contains(forbidden),
+            "purpose terminal exposes forbidden authority: {forbidden}"
+        );
+    }
+
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    assert!(!kernel.contains("term_context.prepare_exact_resident_receive_removal("));
+    assert!(!kernel.contains("PreparedResidentReceiveSource"));
+    assert!(!kernel.contains("detach_prepared_resident_receive_source"));
+}
+
+#[test]
+fn retry_holder_is_owned_or_scalar_and_retires_under_containment() {
+    let root = workspace_root();
+    let task = read(root.join("crates/dreamvm-sched/src/task.rs"));
+    let pending = rust_item(&task, "pub(crate) enum PendingResidentReceiveRemoval");
+    for forbidden in [
+        "ExecutionWord",
+        "ProcessTermContext",
+        "RunLease",
+        "ProcessHeap",
+        "&'",
+    ] {
+        assert!(
+            !pending.contains(forbidden),
+            "receive retry holder retains forbidden state: {forbidden}"
+        );
+    }
+    assert!(pending.contains("PreparedResidentReceiveRemoval"));
+    assert!(pending.contains("PendingResidentReceiveTrace"));
+
+    let trace = rust_item(&task, "pub(crate) struct PendingResidentReceiveTrace");
+    assert!(trace.contains("tracer: Option<Pid>"));
+    assert!(trace.contains("ResidentSeqTraceReceiveRecipe"));
+    assert!(!trace.contains("ExecutionWord"));
+    assert!(task.contains("impl Drop for PendingResidentReceiveTrace"));
+    assert!(task.contains("retire_panic_contained(incident)"));
+}
+
+#[test]
+fn trace_publication_precedes_infallible_removal_and_body_resume() {
+    let root = workspace_root();
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let settle = rust_item(
+        &kernel,
+        "pub(crate) fn settle_running_resident_receive_removal(",
+    );
+    let inventory = position(settle, "inventory.prepare_exact_resident_receive_removal(");
+    let route = position(settle, "prepare_resident_delivery_route(&tracer)");
+    let build = position(settle, "route.prepare_seq_trace_receive(recipe)");
+    let publish = position(settle, "commit_prepared_resident_signal_delivery(");
+    let remove = position(
+        settle,
+        "commit_exact_current_receive_removal(&pid, removal)",
+    );
+    let finish = position(settle, "finish_resident_receive_removal(request)");
+    assert!(inventory < route);
+    assert!(route < build);
+    assert!(build < publish);
+    assert!(publish < remove);
+    assert!(remove < finish);
+    assert!(settle.contains("PendingResidentReceiveRemoval::Prepared"));
+    assert!(settle.contains("RunningResidentMaterialization::Retry"));
+    assert!(
+        !settle.contains("if let Err(failure) = task.interp.finish_resident_receive_removal"),
+        "the postpublication IP/barrier commit is an infallible framework invariant"
+    );
+
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let finish_receive = rust_item(&interp, "pub fn finish_resident_receive_removal(");
+    assert!(finish_receive.contains("checked_add(1)"));
+    assert!(finish_receive.contains("resident_receive_candidate\n            .take()"));
+    assert!(finish_receive.contains("self.ip = next_ip"));
+    assert!(!finish_receive.contains(">= request.resume_ip"));
+    assert!(!finish_receive.contains("Result<"));
+    let loop_rec = rust_item(&interp, "fn op_loop_rec(");
+    let selected_loop_rec = loop_rec
+        .split("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+        .next()
+        .expect("selected loop_rec prefix");
+    assert!(selected_loop_rec.contains("reserve_operand_destination(*dst)"));
+    assert!(selected_loop_rec.contains("install_exact_current_receive_candidate"));
+    assert!(
+        position(selected_loop_rec, "reserve_operand_destination(*dst)")
+            < position(selected_loop_rec, "install_exact_current_receive_candidate")
+    );
+    assert!(selected_loop_rec.contains("ResidentReceiveService"));
+    assert!(!selected_loop_rec.contains("peek_current_message"));
+
+    let remove_message = rust_item(&interp, "fn op_remove_message(");
+    let selected = remove_message
+        .split("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+        .next()
+        .expect("selected remove_message prefix");
+    assert!(selected.contains("ResidentReceiveRemovalRequested"));
+    assert!(!selected.contains("consume_current_message_state"));
+    assert!(!selected.contains("MsgToken"));
+}
+
+#[test]
+fn candidate_cutoff_survives_yield_and_capacity_service() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    assert!(interp.contains("fcalls_before_instruction"));
+    assert!(interp.contains("e @ InterpError::ResidentReceiveService"));
+    assert!(interp.contains("has_active_resident_receive_candidate()"));
+
+    let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+    assert!(run_loop.contains("selected_receive_removal_retry"));
+    assert!(run_loop.contains("complete_receive_removal_service()"));
+    assert!(run_loop.contains("PendingResidentMaterialization::ReceiveRemoval"));
+
+    let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+    assert!(drain.contains("resident_has_pending_receive_removal_service"));
+    assert!(drain.contains("resident_has_staged_high_priority_signal"));
+    assert!(drain.contains("PendingResidentServiceKind::ReceiveRemoval"));
+}
+
+#[test]
+fn trace_outcomes_and_terminal_retirement_are_explicit() {
+    let root = workspace_root();
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let settle = rust_item(
+        &kernel,
+        "pub(crate) fn settle_running_resident_receive_removal(",
+    );
+    for required in [
+        "None => None",
+        "prepare_selected_receive_event(",
+        "Ok(None) =>",
+        "Err(()) =>",
+        "PendingResidentReceiveRemoval::Prepared",
+        "failure.into_recipe()",
+        "commit_prepared_resident_signal_delivery(",
+        "RunningResidentMaterialization::Fatal(Failure::TracePublication)",
+        "RunningResidentMaterialization::Installed",
+    ] {
+        assert!(
+            settle.contains(required),
+            "missing receive outcome: {required}"
+        );
+    }
+    assert!(
+        position(
+            settle,
+            "commit_exact_current_receive_removal(&pid, removal)"
+        ) < position(
+            settle,
+            "RunningResidentMaterialization::Fatal(Failure::TracePublication)"
+        ),
+        "a publication incident closes only after exact message removal"
+    );
+
+    let task = read(root.join("crates/dreamvm-sched/src/task.rs"));
+    assert!(task.contains("impl Drop for PendingResidentReceiveTrace"));
+    assert!(task.contains("retire_panic_contained(incident)"));
+    let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+    assert!(run_loop.contains("task.interp.abort_resident_receive_candidate()"));
+    assert!(run_loop.contains("complete_receive_removal_service()"));
+}
+
+#[test]
+fn real_beam_fixture_pins_receive_trace_and_body_once() {
+    let root = workspace_root();
+    let fixture = read(root.join("crates/dreamvm-test-fixtures/sources/seq_trace_events.erl"));
+    let oracle = read(root.join("crates/dreamvm-sched/tests/trace_oracle.rs"));
+    let expected = read(root.join("crates/dreamvm-sched/tests/oracles/trace_oracle.toml"));
+
+    assert!(fixture.contains("receive"));
+    assert!(oracle.contains("fn run_seq_trace(entry_fn: &str)"));
+    assert!(oracle.contains("drive_until_exit(&mut sched, &tracee)"));
+    assert!(oracle.contains("let events = render_mailbox(&mut sched, &tracer)"));
+    assert!(expected.contains("name = \"seq_trace_send_recv\""));
+    assert!(expected.contains("{seq_trace,17,{receive,{0,1},$pid,$pid,hello}}"));
+}

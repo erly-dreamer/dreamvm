@@ -115,10 +115,12 @@ fn drive_caller_with(dir: &Path, caller: &str, configure: impl FnOnce(&mut Sched
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -629,9 +631,11 @@ fn load_binary_external_fatal_during_local_hard_scan_drains_before_post_call_cod
     let bytes = std::fs::read(dir.join("load_binary_exit_caller.beam")).expect("read caller");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact caller owner");
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let supervisor = sched.spawn(
+    let supervisor = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -2044,7 +2048,9 @@ fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
         std::fs::read(dir.join("explicit_on_load_spin_caller.beam")).expect("read caller beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller beam");
     let caller_module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller beam");
-    primary.register_module(Arc::new(caller_module.clone()));
+    let caller_module = primary
+        .activate_portable_module(Arc::new(caller_module))
+        .expect("activate exact caller owner");
 
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
@@ -2052,7 +2058,7 @@ fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
         .atom_table()
         .intern("run")
         .expect("intern run");
-    let caller = schedulers[0].spawn(
+    let caller = schedulers[0].spawn_activated_module(
         caller_module,
         EntryPoint {
             function: run,

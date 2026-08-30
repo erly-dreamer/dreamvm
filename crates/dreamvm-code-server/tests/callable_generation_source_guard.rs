@@ -462,8 +462,8 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         registry
             .matches("Arc::new(CallableGenerationRecord {")
             .count(),
-        2,
-        "single and batch activation each mint one private callable-generation record"
+        3,
+        "default single, selected single, and selected batch staging mint records"
     );
     assert_eq!(
         registry.matches("Some(CallableGenerationLease {").count(),
@@ -519,13 +519,13 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     assert_eq!(
         beam.matches("pub(crate) fn try_register_dispatch_only_module(")
             .count(),
-        1,
-        "the scheduler has one private dispatch-only publication seam"
+        0,
+        "dispatch-only publication cannot bypass the composite registry"
     );
     assert_eq!(
         beam.matches("module: Arc<ActivatedExecutionModule>")
             .count(),
-        6,
+        3,
         "scheduler registration surfaces accept only activated execution owners"
     );
     assert_eq!(
@@ -538,14 +538,15 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         module_load
             .matches(".try_register_dispatch_only_module(")
             .count(),
-        1,
-        "completed transactional loading consumes the private mirror once"
+        0,
+        "completed transactional loading cannot publish a private mirror"
     );
     assert_eq!(
         fiber.matches(".try_register_dispatch_only_module(").count(),
-        1,
-        "the internal fiber trampoline is the sole non-BEAM-visible consumer"
+        0,
+        "the hidden fiber owner cannot use a dispatch-only registry seam"
     );
+    assert_eq!(fiber.matches(".install_fiber_module(activated)").count(), 1);
     assert!(interp.contains(
         "enum ExecutionModuleOwnerKind {\n    Activated(Arc<ActivatedExecutionModule>),\n    Callable(CallableGenerationLease),\n    PendingOnLoad(PendingOnLoadExecutionLease),\n}"
     ));
@@ -661,6 +662,7 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     for holder in [
         "return_module: Option<ExecutionModuleOwner>",
         "dispatch_module: Option<ExecutionModuleOwner>",
+        "handler_owner: Option<ExecutionModuleOwner>",
         "ho_caller_modules: Vec<ExecutionModuleOwner>",
         "module_catch_stack: Vec<ExecutionModuleCatchOwner>",
     ] {
@@ -670,7 +672,7 @@ fn callable_generation_authority_and_holder_census_is_exact() {
             "the structural holder {holder} must remain unique"
         );
     }
-    assert_eq!(interp.matches("Option<ExecutionModuleOwner>").count(), 5);
+    assert_eq!(interp.matches("Option<ExecutionModuleOwner>").count(), 6);
     assert_eq!(interp.matches("Vec<ExecutionModuleOwner>").count(), 1);
     assert_eq!(interp.matches("Vec<ExecutionModuleCatchOwner>").count(), 1);
     assert_eq!(
@@ -862,11 +864,31 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     assert!(interp.contains(
         "#[doc(hidden)]\n    pub fn seed_activated_dispatch_module(&mut self, module: Arc<ActivatedExecutionModule>) {\n        if self.module.is_none() {\n            self.module = Some(Arc::clone(&module));\n        }\n        if self.dispatch_module.is_none() {\n            self.dispatch_module = Some(ExecutionModuleOwner::activated(module));\n        }\n    }"
     ));
-    assert_eq!(beam.matches(".return_module()").count(), 2);
-    assert_eq!(beam.matches(".current_dispatch_module()").count(), 2);
-    assert_eq!(break_info.matches(".current_dispatch_module()").count(), 1);
-    assert_eq!(crashdump.matches(".current_dispatch_module()").count(), 1);
-    assert_eq!(run_loop.matches(".current_dispatch_module()").count(), 5);
+    assert_eq!(beam.matches(".return_module()").count(), 0);
+    assert_eq!(beam.matches(".return_activated_module()").count(), 2);
+    assert_eq!(beam.matches(".current_dispatch_module()").count(), 0);
+    assert_eq!(
+        beam.matches(".current_dispatch_activated_module()").count(),
+        2
+    );
+    assert_eq!(
+        break_info
+            .matches(".current_dispatch_activated_module()")
+            .count(),
+        1
+    );
+    assert_eq!(
+        crashdump
+            .matches(".current_dispatch_activated_module()")
+            .count(),
+        1
+    );
+    assert_eq!(
+        run_loop
+            .matches(".current_dispatch_activated_module()")
+            .count(),
+        5
+    );
     assert_eq!(interp.matches("Arc::new(target_module.clone())").count(), 0);
     assert_eq!(
         interp.matches("Some(Arc::new(cur_module.clone()))").count(),
@@ -927,7 +949,7 @@ fn callable_generation_authority_and_holder_census_is_exact() {
                     "crates/dreamvm-interp/src/dispatch/runtime_erts_internal.rs",
                     2,
                 ),
-                ("crates/dreamvm-interp/src/lib.rs", 5),
+                ("crates/dreamvm-interp/src/lib.rs", 6),
             ]),
         ),
         (
@@ -950,6 +972,7 @@ fn callable_generation_authority_and_holder_census_is_exact() {
             ".old_code_scan_identity(",
             expected(&[
                 ("crates/dreamvm-interp/src/lib.rs", 3),
+                ("crates/dreamvm-sched/src/process_kernel.rs", 4),
                 ("crates/dreamvm-sched/src/run_loop/drain.rs", 1),
             ]),
         ),
@@ -957,13 +980,7 @@ fn callable_generation_authority_and_holder_census_is_exact() {
             ".try_register_module(",
             expected(&[("crates/dreamvm-sched/src/beam.rs", 1)]),
         ),
-        (
-            ".try_register_dispatch_only_module(",
-            expected(&[
-                ("crates/dreamvm-sched/src/fiber.rs", 1),
-                ("crates/dreamvm-sched/src/run_loop/module_load.rs", 1),
-            ]),
-        ),
+        (".try_register_dispatch_only_module(", expected(&[])),
         (
             "old.matches_callable_lease(",
             expected(&[("crates/dreamvm-interp/src/lib.rs", 1)]),
@@ -979,7 +996,7 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         ),
         (
             "pending_callable_admission_root",
-            expected(&[("crates/dreamvm-interp/src/lib.rs", 17)]),
+            expected(&[("crates/dreamvm-interp/src/lib.rs", 18)]),
         ),
         (
             ".prepare_old_callable_purge(",

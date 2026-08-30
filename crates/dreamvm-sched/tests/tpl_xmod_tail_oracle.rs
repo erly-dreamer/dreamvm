@@ -46,11 +46,15 @@ fn run_entry(entry_name: &str) -> Vec<Term> {
     .expect("lower callee");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
-    sched.register_module(Arc::new(driver.clone()));
-    sched.register_module(Arc::new(callee));
+    let driver = sched
+        .activate_portable_module(Arc::new(driver))
+        .expect("activate exact driver owner");
+    sched
+        .activate_portable_module(Arc::new(callee))
+        .expect("activate exact callee owner");
 
     let run_fn = sched.atom_table().intern(entry_name).expect("intern entry");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         driver,
         EntryPoint {
             function: run_fn,

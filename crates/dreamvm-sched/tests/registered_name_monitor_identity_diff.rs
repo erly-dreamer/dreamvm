@@ -44,17 +44,22 @@ fn run_dream_two_home() -> Term {
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
-    let module = lower_fixture(&schedulers[0]);
+    let module = Arc::new(lower_fixture(&schedulers[0]));
+    let mut owners = Vec::new();
     for scheduler in &mut schedulers {
-        scheduler.register_module(Arc::new(module.clone()));
+        owners.push(
+            scheduler
+                .activate_portable_module(Arc::clone(&module))
+                .expect("activate exact fixture owner"),
+        );
     }
 
     let target_fn = schedulers[1]
         .atom_table()
         .intern("target")
         .expect("intern target/0");
-    let target = schedulers[1].spawn(
-        module.clone(),
+    let target = schedulers[1].spawn_activated_module(
+        Arc::clone(&owners[1]),
         EntryPoint {
             function: target_fn,
             args: vec![],
@@ -69,8 +74,8 @@ fn run_dream_two_home() -> Term {
         .atom_table()
         .intern("run")
         .expect("intern run/1");
-    let watcher = schedulers[0].spawn(
-        module,
+    let watcher = schedulers[0].spawn_activated_module(
+        Arc::clone(&owners[0]),
         EntryPoint {
             function: run_fn,
             args: vec![Term::pid(target)],

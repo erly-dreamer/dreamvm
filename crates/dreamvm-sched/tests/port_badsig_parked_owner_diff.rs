@@ -134,10 +134,12 @@ fn dream_subject(dir: &Path) -> Term {
     let bytes = std::fs::read(dir.join(format!("{MODULE}.beam"))).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower .beam");
-    sched.register_module(std::sync::Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact fixture owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

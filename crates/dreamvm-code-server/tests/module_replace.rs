@@ -26,21 +26,16 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_code_server::{CodeServer, LoadResult};
-use dreamvm_ir::{DreamModule, FunctionIr, Label, lower};
+use dreamvm_code_server::{LoadResult, StageModuleError};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_loader::{BeamSourceIdentity, LoadedModuleInfo, parse_beam};
-use dreamvm_term::AtomIndex;
-use erly_symbols::Atom;
+
+mod support;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn make_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid ascii atom")
-}
 
 fn with_ignored_chunk(source: &[u8], id: [u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = source.to_vec();
@@ -56,7 +51,6 @@ fn with_ignored_chunk(source: &[u8], id: [u8; 4], payload: &[u8]) -> Vec<u8> {
 fn lower_fixture(bytes: &[u8]) -> (Arc<DreamModule>, LoadedModuleInfo) {
     let repr = parse_beam(bytes).expect("fixture variant parses");
     let info = repr.loaded_info();
-    let atoms = AtomTable::default();
     let module = Arc::new(lower(&repr, &BifTable::new()).expect("fixture variant lowers"));
     (module, info)
 }
@@ -68,25 +62,7 @@ fn lower_fixture(bytes: &[u8]) -> (Arc<DreamModule>, LoadedModuleInfo) {
 /// the `arity` field. Two calls with different `version` values produce
 /// modules that are not pointer-equal.
 fn make_versioned_module(name: &str, version: u32) -> (Arc<DreamModule>, LoadedModuleInfo) {
-    let atom = make_atom(name);
-    let at = AtomTable::default();
-    let idx = at.intern(name).expect("intern");
-    let dm = Arc::new(DreamModule::with_defaults(
-        idx.clone(),
-        vec![FunctionIr {
-            name: idx,
-            arity: version, // version distinguishes the two modules
-            entry: Label(1),
-        }],
-        vec![],
-        dreamvm_ir::LabelOffsets::new(),
-    ));
-    let info = LoadedModuleInfo {
-        name: atom,
-        md5: [version as u8; 16],
-        on_load: None,
-    };
-    (dm, info)
+    support::synthetic_module(name, version)
 }
 
 // ---------------------------------------------------------------------------
@@ -108,12 +84,11 @@ fn make_versioned_module(name: &str, version: u32) -> (Arc<DreamModule>, LoadedM
 /// generation slots.
 #[test]
 fn reload_same_module_replaces_curr_no_duplication() {
-    let mut cs = CodeServer::new();
+    let mut cs = support::code_server();
 
     // --- First load (v1) ---
     let (dm_v1, repr_v1) = make_versioned_module("hot_module", 1);
-    let dm_v1_ptr = Arc::as_ptr(&dm_v1);
-    let r1 = cs.load_module(dm_v1, repr_v1);
+    let r1 = support::publish_module(&mut cs, dm_v1, repr_v1);
     assert_eq!(
         r1,
         LoadResult::Loaded,
@@ -122,8 +97,9 @@ fn reload_same_module_replaces_curr_no_duplication() {
 
     // --- Second load (v2, different content) ---
     let (dm_v2, repr_v2) = make_versioned_module("hot_module", 2);
-    let dm_v2_ptr = Arc::as_ptr(&dm_v2);
-    let r2 = cs.load_module(dm_v2, repr_v2);
+    let name_atom = support::atom("hot_module");
+    let dm_v1_ptr = std::ptr::from_ref(support::current_module(&cs, &name_atom));
+    let r2 = support::publish_module(&mut cs, dm_v2, repr_v2);
     assert_eq!(
         r2,
         LoadResult::Upgraded,
@@ -139,26 +115,19 @@ fn reload_same_module_replaces_curr_no_duplication() {
     );
 
     // --- Invariant 2: curr resolves to v2 ---
-    let name_atom = make_atom("hot_module");
-    let current = cs
-        .lookup_current(&name_atom)
-        .expect("hot_module must be registered as curr after second load");
-    assert_eq!(
-        Arc::as_ptr(&current),
-        dm_v2_ptr,
-        "lookup_current must return v2 (the new version), not v1 (the old version)"
-    );
+    let current = support::current_module(&cs, &name_atom);
+    let dm_v2_ptr = std::ptr::from_ref(current);
+    assert_eq!(current.module().functions[0].arity, 2);
 
     // --- Invariant 3: old retains v1 ---
     let entry = cs
         .entry(&name_atom)
         .expect("hot_module entry must exist in registry");
     let old = entry
-        .old
-        .as_ref()
+        .old_module()
         .expect("old slot must hold v1 after upgrade (single-generation model)");
     assert_eq!(
-        Arc::as_ptr(old),
+        std::ptr::from_ref(old),
         dm_v1_ptr,
         "old slot must hold v1 (the prior curr), not be lost or point to v2"
     );
@@ -190,9 +159,9 @@ fn raw_source_identity_stays_with_pending_current_and_old_executable_generations
     let name = first_info.name.clone();
     let first_identity = first_module.metadata.source_identity;
     let second_identity = second_module.metadata.source_identity;
-    let mut server = CodeServer::new();
+    let mut server = support::code_server();
     assert_eq!(
-        server.load_module(first_module, first_info),
+        support::publish_module(&mut server, first_module, first_info),
         LoadResult::Loaded
     );
 
@@ -202,11 +171,15 @@ fn raw_source_identity_stays_with_pending_current_and_old_executable_generations
     let pending = server
         .pending_module(&name)
         .expect("candidate remains pending");
-    assert_eq!(pending.module().metadata.source_identity, second_identity);
+    assert_eq!(
+        pending.module().module().metadata.source_identity,
+        second_identity
+    );
     assert_eq!(
         server
-            .lookup_current(&name)
+            .current_module(&name)
             .expect("first generation remains current")
+            .module()
             .metadata
             .source_identity,
         first_identity
@@ -217,11 +190,21 @@ fn raw_source_identity_stays_with_pending_current_and_old_executable_generations
         .entry(&name)
         .expect("committed generations remain paired");
     assert_eq!(
-        entry.curr.as_ref().unwrap().metadata.source_identity,
+        entry
+            .current_module()
+            .unwrap()
+            .module()
+            .metadata
+            .source_identity,
         second_identity
     );
     assert_eq!(
-        entry.old.as_ref().unwrap().metadata.source_identity,
+        entry
+            .old_module()
+            .unwrap()
+            .module()
+            .metadata
+            .source_identity,
         first_identity
     );
 }
@@ -236,19 +219,22 @@ fn raw_source_identity_stays_with_pending_current_and_old_executable_generations
 /// `old` slots are occupied.
 #[test]
 fn third_load_without_purge_is_rejected_not_duplicated() {
-    let mut cs = CodeServer::new();
+    let mut cs = support::code_server();
 
     for v in 1..=2 {
         let (dm, repr) = make_versioned_module("hot_module", v);
-        cs.load_module(dm, repr);
+        support::publish_module(&mut cs, dm, repr);
     }
 
     // third load: both slots occupied
     let (dm_v3, repr_v3) = make_versioned_module("hot_module", 3);
-    let r3 = cs.load_module(dm_v3, repr_v3);
+    let r3 = support::stage_module(&mut cs, dm_v3, repr_v3, None)
+        .expect_err("a third generation is rejected before staging");
     assert_eq!(
         r3,
-        LoadResult::NotPurged,
+        StageModuleError::NotPurged {
+            module: support::atom("hot_module")
+        },
         "third load must return NotPurged; old must be purged before another upgrade"
     );
 
@@ -264,12 +250,12 @@ fn third_load_without_purge_is_rejected_not_duplicated() {
 /// own entry (no cross-contamination from the replace logic).
 #[test]
 fn distinct_module_names_each_get_their_own_entry() {
-    let mut cs = CodeServer::new();
+    let mut cs = support::code_server();
 
     let (dm_a, repr_a) = make_versioned_module("module_alpha", 1);
     let (dm_b, repr_b) = make_versioned_module("module_beta", 1);
-    cs.load_module(dm_a, repr_a);
-    cs.load_module(dm_b, repr_b);
+    support::publish_module(&mut cs, dm_a, repr_a);
+    support::publish_module(&mut cs, dm_b, repr_b);
 
     assert_eq!(
         cs.len(),
@@ -278,11 +264,11 @@ fn distinct_module_names_each_get_their_own_entry() {
     );
 
     assert!(
-        cs.lookup_current(&make_atom("module_alpha")).is_some(),
+        cs.current_module(&support::atom("module_alpha")).is_some(),
         "module_alpha must be present"
     );
     assert!(
-        cs.lookup_current(&make_atom("module_beta")).is_some(),
+        cs.current_module(&support::atom("module_beta")).is_some(),
         "module_beta must be present"
     );
 }

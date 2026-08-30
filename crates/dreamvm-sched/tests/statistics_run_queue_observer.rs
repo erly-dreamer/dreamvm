@@ -16,15 +16,20 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
+};
 use dreamvm_sched::{EntryPoint, Scheduler, SchedulerSet, SpawnOpts};
 
 /// A process that never runs here (we only enqueue it): a single `Jump` self
 /// loop is enough to make it a valid runnable entry sitting in the run queue.
 fn idle_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let mod_name = atoms
-        .intern(&format!("rq_{suffix}"))
-        .expect("intern module");
+    let module_atom: erly_symbols::Atom = format!("rq_{suffix}").parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "loop".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let func_name = atoms.intern("loop").expect("intern function");
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -33,9 +38,10 @@ fn idle_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::A
     let mut label_offsets = LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -50,7 +56,10 @@ fn idle_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::A
 fn seed_runnable(sched: &mut Scheduler, count: usize) {
     for i in 0..count {
         let (module, func) = idle_module(sched.atom_table(), &format!("s{i}"));
-        sched.spawn(
+        let module = sched
+            .activate_portable_module(std::sync::Arc::new(module))
+            .expect("activate exact idle owner");
+        sched.spawn_activated_module(
             module,
             EntryPoint {
                 function: func,

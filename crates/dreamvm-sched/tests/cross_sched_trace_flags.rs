@@ -62,10 +62,14 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
 /// A module whose single 0-arity function parks forever in `receive`, giving a
 /// live resident to trace without it running to completion.
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let mod_name = atoms
-        .intern(&format!("trace_recv_{suffix}"))
-        .expect("intern module name");
-    let func_name = atoms.intern("loop").expect("intern function name");
+    let module_atom: erly_symbols::Atom =
+        format!("trace_recv_{suffix}").parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "loop".parse().expect("function atom");
+    let atom_image =
+        dreamvm_ir::PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+            .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let func_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::LoopRec {
@@ -83,21 +87,25 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
         }
     }
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: func_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    (module, func_name)
+    (module, atoms.intern("loop").expect("entry atom"))
 }
 
 fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = recv_loop_module(sched.atom_table(), suffix);
-    let pid = sched.spawn(
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate parked receiver module");
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func,

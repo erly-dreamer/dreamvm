@@ -353,11 +353,13 @@ fn rebar3_cliff4_post_compile() {
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse rebar3_cliff4_probe.beam");
     let module: DreamModule =
         lower(&repr, &dreamvm::build_bif_table()).expect("lower rebar3_cliff4_probe module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     // Spawn the probe: rebar3_cliff4_probe:run/0.
     let run_atom = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_atom,

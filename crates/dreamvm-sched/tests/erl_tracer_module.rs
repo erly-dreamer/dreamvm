@@ -139,7 +139,9 @@ fn scheduler_with_probe(dir: &Path, erlc: &Path) -> Scheduler {
     let bytes = std::fs::read(dir.join("erl_tracer_probe.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(module));
+    sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact tracer fixture owner");
     sched
 }
 

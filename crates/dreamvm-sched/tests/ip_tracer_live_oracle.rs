@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
@@ -44,14 +45,16 @@ use dreamvm_trace::flags as trace_flags;
 // Harness
 // ---------------------------------------------------------------------------
 
-fn build_sched_with_trace_events() -> (Scheduler, DreamModule) {
+fn build_sched_with_trace_events() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("trace_events");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table);
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
     (sched, module)
 }
 
@@ -139,8 +142,8 @@ fn send_trace_streams_to_ip_tracer_client() {
     // `To ! Msg` requires a pid/port/atom destination; an integer raises badarg.
     // The sink parks in `recv_one/0`'s receive and is the destination pid.
     let sink_fn = sched.atom_table().intern("recv_one").expect("intern");
-    let sink = sched.spawn(
-        module.clone(),
+    let sink = sched.spawn_activated_module(
+        Arc::clone(&module),
         EntryPoint {
             function: sink_fn,
             args: vec![],
@@ -151,7 +154,7 @@ fn send_trace_streams_to_ip_tracer_client() {
 
     // --- worker spawn + TRACE_SEND ---
     let send_fn = sched.atom_table().intern("send_msg").expect("intern");
-    let worker = sched.spawn(
+    let worker = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: send_fn,

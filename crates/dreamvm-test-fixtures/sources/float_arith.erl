@@ -58,7 +58,8 @@
     %% v0.5 Z3 oracle-coverage pass: the carried A3 bignum-fconv entry.
     bignum_fconv_roundtrip/1,
     bignum_fconv_arith/1,
-    fconv_bits/1
+    fconv_bits/1,
+    select_float/1
 ]).
 
 %% 1.5 + 2.5 = 4.0
@@ -194,3 +195,14 @@ fconv_bits(N) ->
     F = N + 0.0,
     <<Bits:64/unsigned-big>> = <<F:64/float-big>>,
     Bits.
+
+%% Keep the selector in an argument so the compiler emits a real `select_val`
+%% table whose activated literals are boxed floats. This catches dispatch paths
+%% that handle only the small-integer index and reject the exact activated
+%% owner needed for the linear literal comparison.
+select_float(X) ->
+    case X of
+        1.5 -> one_point_five;
+        2.5 -> two_point_five;
+        _ -> other
+    end.

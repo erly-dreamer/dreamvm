@@ -59,12 +59,20 @@ const SCHED_B: usize = 1; // the arming scheduler (its wheel holds the timer)
 /// the BIF result (remaining-ms integer or `false`) becomes the process's exit
 /// value, so the cross-scheduler round-trip's answer is directly observable.
 fn access_module(atoms: &AtomTable, suffix: &str, op: &str) -> (DreamModule, AtomIndex) {
-    let mod_name = atoms
-        .intern(&format!("xta_{suffix}"))
-        .expect("intern module name");
-    let func_name = atoms.intern("do_op").expect("intern do_op");
-    let erlang = atoms.intern("erlang").expect("intern erlang");
-    let op_atom = atoms.intern(op).expect("intern op");
+    let canonical = [
+        format!("xta_{suffix}"),
+        "do_op".into(),
+        "erlang".into(),
+        op.into(),
+    ]
+    .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
+    let atom_image = dreamvm_ir::PortableModuleAtomImage::deduplicated(canonical.clone())
+        .expect("portable atom image");
+    let [module_atom, function_atom, erlang_atom, op_atom] = &canonical;
+    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
+    let func_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let erlang = atom_image.locus_of(erlang_atom).expect("erlang locus");
+    let op_locus = atom_image.locus_of(op_atom).expect("operation locus");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -73,7 +81,7 @@ fn access_module(atoms: &AtomTable, suffix: &str, op: &str) -> (DreamModule, Ato
             arity: 1,
             dest: ExtFunc {
                 module: erlang,
-                function: op_atom,
+                function: op_locus,
                 arity: 1,
                 bif_slot: None,
             },
@@ -82,16 +90,17 @@ fn access_module(atoms: &AtomTable, suffix: &str, op: &str) -> (DreamModule, Ato
     let mut label_offsets = LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: func_locus,
             arity: 1,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    (module, func_name)
+    (module, atoms.intern("do_op").expect("entry atom"))
 }
 
 /// A module `do_async/2` that calls `erlang:cancel_timer(X0, X1)` NON-tail (X1 is
@@ -99,12 +108,22 @@ fn access_module(atoms: &AtomTable, suffix: &str, op: &str) -> (DreamModule, Ato
 /// parks in a receive loop so the process stays ALIVE to receive the async
 /// `{cancel_timer, Ref, Result}` info message the owner later delivers.
 fn async_cancel_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let mod_name = atoms
-        .intern(&format!("xtaa_{suffix}"))
-        .expect("intern module name");
-    let func_name = atoms.intern("do_async").expect("intern do_async");
-    let erlang = atoms.intern("erlang").expect("intern erlang");
-    let cancel = atoms.intern("cancel_timer").expect("intern cancel_timer");
+    let canonical = [
+        format!("xtaa_{suffix}"),
+        "do_async".into(),
+        "erlang".into(),
+        "cancel_timer".into(),
+    ]
+    .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
+    let atom_image =
+        dreamvm_ir::PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
+    let [module_atom, function_atom, erlang_atom, cancel_atom] = &canonical;
+    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
+    let func_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let erlang = atom_image.locus_of(erlang_atom).expect("erlang locus");
+    let cancel = atom_image
+        .locus_of(cancel_atom)
+        .expect("cancel_timer locus");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -135,16 +154,17 @@ fn async_cancel_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomInd
         }
     }
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: func_locus,
             arity: 2,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    (module, func_name)
+    (module, atoms.intern("do_async").expect("entry atom"))
 }
 
 fn two_scheds() -> (Vec<Scheduler>, Arc<Mutex<HashMap<LocalPidKey, usize>>>) {
@@ -192,7 +212,10 @@ fn arm_on_b(scheds: &mut [Scheduler], delay_ms: u64) -> DreamRef {
 fn run_access(scheds: &mut [Scheduler], op: &str, suffix: &str, timer_ref: &DreamRef) -> Term {
     let (module, func) = access_module(scheds[SCHED_A].atom_table(), suffix, op);
     let ref_arg = Term::reference(timer_ref.clone());
-    let a = scheds[SCHED_A].spawn(
+    let module = scheds[SCHED_A]
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate timer access module");
+    let a = scheds[SCHED_A].spawn_activated_module(
         module,
         EntryPoint {
             function: func,
@@ -345,7 +368,10 @@ fn async_cancel_timer_of_sibling_delivers_info_message() {
     let ref_arg = Term::reference(timer_ref.clone());
 
     let (module, func) = async_cancel_module(scheds[SCHED_A].atom_table(), "async");
-    let a = scheds[SCHED_A].spawn(
+    let module = scheds[SCHED_A]
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate async timer module");
+    let a = scheds[SCHED_A].spawn_activated_module(
         module,
         EntryPoint {
             function: func,

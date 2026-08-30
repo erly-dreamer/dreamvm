@@ -43,7 +43,9 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
+};
 use dreamvm_process::{RegName, SpawnOpts};
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
@@ -63,9 +65,13 @@ const SCHED_1: usize = 1;
 /// A module whose single 0-arity function parks forever in `receive`, leaving a
 /// live resident that can hold a registered name without self-consuming.
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let mod_name = atoms
-        .intern(&format!("nreg_recv_{suffix}"))
-        .expect("intern module name");
+    let module_atom: Atom = format!("nreg_recv_{suffix}").parse().expect("module atom");
+    let function_atom: Atom = "loop".parse().expect("function atom");
+    let atom_image =
+        PortableModuleAtomImage::deduplicated([module_atom.clone(), function_atom.clone()])
+            .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let func_name = atoms.intern("loop").expect("intern function name");
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -84,9 +90,10 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
         }
     }
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -99,7 +106,10 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
 /// Spawn a parked receiver on `sched` and drive until it parks.
 fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = recv_loop_module(sched.atom_table(), suffix);
-    let pid = sched.spawn(
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate parked receiver module");
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func,

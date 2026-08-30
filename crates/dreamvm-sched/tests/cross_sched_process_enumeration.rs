@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_ir::{
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
+};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term, VmIdentityDomain};
@@ -54,16 +56,37 @@ fn call_module(
     function: &str,
     arity: u32,
 ) -> (DreamModule, AtomIndex) {
-    let module_name = atoms
-        .intern(&format!("cross_sched_enumeration_{suffix}"))
-        .expect("intern module name");
+    let canonical = [
+        format!("cross_sched_enumeration_{suffix}"),
+        "run".into(),
+        module.into(),
+        function.into(),
+    ]
+    .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
+    let atom_image =
+        PortableModuleAtomImage::deduplicated(canonical.clone()).expect("portable atom image");
+    let [
+        module_atom,
+        entry_atom,
+        target_module_atom,
+        target_function_atom,
+    ] = &canonical;
+    let module_name = atom_image.locus_of(module_atom).expect("module locus");
+    let entry_locus = atom_image.locus_of(entry_atom).expect("entry locus");
+    let target_module = atom_image
+        .locus_of(target_module_atom)
+        .expect("target module locus");
+    let target_function = atom_image
+        .locus_of(target_function_atom)
+        .expect("target function locus");
     let entry_name = atoms.intern("run").expect("intern entry name");
     let mut label_offsets = LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         module_name,
         vec![FunctionIr {
-            name: entry_name.clone(),
+            name: entry_locus,
             arity,
             entry: Label(1),
         }],
@@ -72,8 +95,8 @@ fn call_module(
             Instruction::CallExtOnly {
                 arity,
                 dest: ExtFunc {
-                    module: atoms.intern(module).expect("intern BIF module"),
-                    function: atoms.intern(function).expect("intern BIF name"),
+                    module: target_module,
+                    function: target_function,
                     arity,
                     bif_slot: None,
                 },
@@ -94,7 +117,10 @@ fn run_call(
 ) -> Term {
     let arity = u32::try_from(args.len()).expect("test arity fits u32");
     let (module_ir, entry) = call_module(scheduler.atom_table(), suffix, module, function, arity);
-    let caller = scheduler.spawn(
+    let module_ir = scheduler
+        .activate_portable_module(Arc::new(module_ir))
+        .expect("activate exact caller owner");
+    let caller = scheduler.spawn_activated_module(
         module_ir,
         EntryPoint {
             function: entry,

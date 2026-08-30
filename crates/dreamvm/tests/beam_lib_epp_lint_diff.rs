@@ -238,9 +238,11 @@ fn make_sched_with_kernel(ebins: &[PathBuf], extra_dirs: &[PathBuf]) -> Schedule
 fn load_and_spawn_with_arg(sched: &mut Scheduler, beam_bytes: &[u8], arg: Term) -> Term {
     let repr = dreamvm_loader::parse_beam(beam_bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -254,9 +256,11 @@ fn load_and_spawn_with_arg(sched: &mut Scheduler, beam_bytes: &[u8], arg: Term) 
 fn load_and_spawn_with_args(sched: &mut Scheduler, beam_bytes: &[u8], args: Vec<Term>) -> Term {
     let repr = dreamvm_loader::parse_beam(beam_bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

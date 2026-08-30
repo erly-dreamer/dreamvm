@@ -97,10 +97,12 @@ fn run_fixture_entry(function: &str, expected: &str) {
         std::fs::read(dir.join("monitor_link_signal_battery.beam")).expect("read fixture .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse fixture");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower fixture");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
 
     let run_fn = sched.atom_table().intern(function).expect("intern entry");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

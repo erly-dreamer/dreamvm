@@ -72,7 +72,9 @@ fn active_once_idle_owner_wakes_on_late_send() {
             "tcp_active_idle_park_liveness",
             dreamvm_test_fixtures::fixture_bytes("tcp_active_idle_park_liveness"),
         );
-        sched.register_module(Arc::new(module.clone()));
+        let module = sched
+            .activate_portable_module(Arc::new(module))
+            .expect("portable test module activates");
 
         // gen_tcp:listen/connect/accept/send spawn async trap tasks via
         // Handle::try_current() inside the BIF body; an entered multi-thread
@@ -84,7 +86,7 @@ fn active_once_idle_owner_wakes_on_late_send() {
         let _guard = runtime.handle().enter();
 
         let run_fn = sched.atom_table().intern("run").expect("intern run");
-        let entry = sched.spawn(
+        let entry = sched.spawn_activated_module(
             module,
             EntryPoint {
                 function: run_fn,

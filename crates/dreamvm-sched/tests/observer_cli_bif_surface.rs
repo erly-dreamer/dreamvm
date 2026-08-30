@@ -122,10 +122,12 @@ fn drive(dir: &Path, name: &str, max_slots: usize) -> Term {
         std::fs::read(&beam_path).unwrap_or_else(|e| panic!("read {}: {e}", beam_path.display()));
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse probe beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower probe beam");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact probe owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

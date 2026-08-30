@@ -1,3 +1,5 @@
+#![cfg(feature = "runtime")]
+
 //! Exact scheduled replay for every higher-order entry in `lists_oracle.toml`.
 //!
 //! The layer-6 direct runner cannot invoke a real BEAM closure, so it keeps

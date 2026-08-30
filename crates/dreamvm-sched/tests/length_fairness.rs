@@ -23,23 +23,26 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::Term;
 
 /// One slice is 4,000 reductions x 16 cells = 64,000 cells, so 200,000 cells
 /// takes four slices and the walk must cross at least three slot boundaries.
 const CELLS: i64 = 200_000;
 
-fn build_scheduler() -> (Scheduler, DreamModule) {
+fn build_scheduler() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let bif_table = BifTable::new();
     let atom_table = AtomTable::default();
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fairness_length"))
         .expect("parse fairness_length beam");
     let module = lower(&repr, &bif_table).expect("lower fairness_length");
     let mut sched = Scheduler::new(atom_table, bif_table);
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
     (sched, module)
 }
 
@@ -57,15 +60,15 @@ fn length_over_a_long_list_does_not_starve_a_co_scheduled_process() {
     let tick = sched.atom_table().intern("tick").expect("intern tick");
 
     // The walker is spawned first, so it holds the head of the run queue.
-    let walker = sched.spawn(
-        module.clone(),
+    let walker = sched.spawn_activated_module(
+        Arc::clone(&module),
         EntryPoint {
             function: measure,
             args: vec![long_list(CELLS)],
         },
         SpawnOpts::default(),
     );
-    let worker = sched.spawn(
+    let worker = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: tick,

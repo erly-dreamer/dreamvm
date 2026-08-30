@@ -47,7 +47,9 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
     let module: DreamModule = dreamvm_ir::lower(&repr, &BifTable::new())
         .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"));
-    sched.register_module(Arc::new(module));
+    let _module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 }
 
 /// Drive `sched` until `entry` reaches a terminal state, polling the readiness
@@ -115,13 +117,11 @@ fn tcp_client_active_probe() {
         .intern("tcp_client_active_probe")
         .expect("atom table cap");
     let module = sched
-        .module_table()
-        .get(&module_idx)
-        .map(Arc::clone)
+        .acquire_current_dispatch_module(&module_idx)
         .expect("tcp_client_active_probe module registered");
 
-    let entry = sched.spawn(
-        (*module).clone(),
+    let entry = sched.spawn_activated_module(
+        module,
         EntryPoint {
             function: run_fn,
             args: vec![],

@@ -24,10 +24,24 @@ use std::net::TcpStream as StdTcpStream;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifFn, BifTable};
 use dreamvm_error::NativeOutcome;
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_ir::{
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, ModuleValue, Operand,
+    PortableModuleAtomImage, Register,
+};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term};
+
+fn spawn_portable(
+    scheduler: &mut Scheduler,
+    module: DreamModule,
+    entry: EntryPoint,
+) -> dreamvm_term::Pid {
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate async BIF fixture module");
+    scheduler.spawn_activated_module(module, entry, SpawnOpts::default())
+}
 
 /// Extract a `Term` from `NativeOutcome::Return`, panicking on `Trap`.
 ///
@@ -91,10 +105,26 @@ fn call_bif_module(
     callee_fun: &str,
     call_arity: u32,
 ) -> (DreamModule, AtomIndex) {
-    let name_idx = atom_table.intern(mod_name).unwrap();
-    let fun_idx = atom_table.intern(fun_name).unwrap();
-    let callee_mod_idx = atom_table.intern(callee_mod).unwrap();
-    let callee_fun_idx = atom_table.intern(callee_fun).unwrap();
+    let module_atom: erly_symbols::Atom = mod_name.parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = fun_name.parse().expect("function atom");
+    let callee_module_atom: erly_symbols::Atom = callee_mod.parse().expect("callee module atom");
+    let callee_function_atom: erly_symbols::Atom =
+        callee_fun.parse().expect("callee function atom");
+    let atom_image = PortableModuleAtomImage::deduplicated([
+        module_atom.clone(),
+        function_atom.clone(),
+        callee_module_atom.clone(),
+        callee_function_atom.clone(),
+    ])
+    .expect("portable atom image");
+    let name_idx = atom_image.locus_of(&module_atom).expect("module locus");
+    let fun_locus = atom_image.locus_of(&function_atom).expect("function locus");
+    let callee_mod_idx = atom_image
+        .locus_of(&callee_module_atom)
+        .expect("callee module locus");
+    let callee_fun_idx = atom_image
+        .locus_of(&callee_function_atom)
+        .expect("callee function locus");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -112,28 +142,33 @@ fn call_bif_module(
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         name_idx,
         vec![FunctionIr {
-            name: fun_idx.clone(),
+            name: fun_locus,
             arity,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    (module, fun_idx)
+    (module, atom_table.intern(fun_name).expect("entry atom"))
 }
 
 /// Build a "return a constant" module: a runnable process that exits cleanly in
 /// one slot. Used as the concurrent worker that must keep running while another
 /// process is parked on a trapping BIF.
 fn worker_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
-    let name_idx = atom_table.intern(name).unwrap();
-    let fun_idx = atom_table.intern("run").unwrap();
+    let module_atom: erly_symbols::Atom = name.parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let name_idx = atom_image.locus_of(&module_atom).expect("module locus");
+    let fun_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Move {
-            src: Operand::Literal(OffHeapTerm::detach(&Term::from(99i64))),
+            src: Operand::Literal(Box::new(ModuleValue::Small(99))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -141,16 +176,17 @@ fn worker_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex)
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         name_idx,
         vec![FunctionIr {
-            name: fun_idx.clone(),
+            name: fun_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    (module, fun_idx)
+    (module, atom_table.intern("run").expect("entry atom"))
 }
 
 /// Listen on an ephemeral port via the real `gen_tcp:listen/2` BIF and return
@@ -249,13 +285,13 @@ fn setup_recv_parked_with_mode(mode: &[u8]) -> (Scheduler, dreamvm_term::Pid, St
 
     let r_atoms = AtomTable::default();
     let (r_mod, r_fun) = call_bif_module(&r_atoms, "recv_proc", "do_recv", 2, "gen_tcp", "recv", 2);
-    let receiver = sched.spawn(
+    let receiver = spawn_portable(
+        &mut sched,
         r_mod,
         EntryPoint {
             function: r_fun,
             args: vec![server_sock, Term::from(0i64)],
         },
-        SpawnOpts::default(),
     );
 
     // One slot to reach + trap on the recv.
@@ -507,13 +543,13 @@ fn blocking_send_traps_and_resumes_ok() {
     let s_atoms = AtomTable::default();
     // do_send/2 receives (Socket, Data) and tail-calls gen_tcp:send/2.
     let (s_mod, s_fun) = call_bif_module(&s_atoms, "send_proc", "do_send", 2, "gen_tcp", "send", 2);
-    let sender = sched.spawn(
+    let sender = spawn_portable(
+        &mut sched,
         s_mod,
         EntryPoint {
             function: s_fun,
             args: vec![server_sock, Term::binary(b"hello-from-server".to_vec())],
         },
-        SpawnOpts::default(),
     );
 
     let result = drive_until_exit(&mut sched, &sender, 200).expect("send must resume + exit");
@@ -555,7 +591,8 @@ fn blocking_connect_traps_and_resumes_ok() {
         "connect",
         3,
     );
-    let connector = sched.spawn(
+    let connector = spawn_portable(
+        &mut sched,
         c_mod,
         EntryPoint {
             function: c_fun,
@@ -565,7 +602,6 @@ fn blocking_connect_traps_and_resumes_ok() {
                 Term::nil(),
             ],
         },
-        SpawnOpts::default(),
     );
 
     let result = drive_until_exit(&mut sched, &connector, 200).expect("connect must resume + exit");
@@ -925,12 +961,34 @@ fn tail_cross_process_info_module(
     atom_table: &AtomTable,
     target_arg: Term,
 ) -> (DreamModule, AtomIndex, Vec<Term>) {
-    let name_idx = atom_table.intern("pi_tail_proc").unwrap();
-    let outer_idx = atom_table.intern("outer").unwrap();
-    let helper_idx = atom_table.intern("helper").unwrap();
-    let erlang_idx = atom_table.intern("erlang").unwrap();
-    let pi_idx = atom_table.intern("process_info").unwrap();
-    let dictionary = Term::atom(erly_symbols::Atom::from_utf8(b"dictionary").expect("atom"));
+    let atoms = [
+        "pi_tail_proc",
+        "outer",
+        "helper",
+        "erlang",
+        "process_info",
+        "dictionary",
+    ]
+    .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
+    let atom_image = PortableModuleAtomImage::new(atoms.to_vec()).expect("portable atom image");
+    let [
+        module_atom,
+        outer_atom,
+        helper_atom,
+        erlang_atom,
+        process_info_atom,
+        dictionary_atom,
+    ] = &atoms;
+    let name_idx = atom_image.locus_of(module_atom).expect("module locus");
+    let outer_locus = atom_image.locus_of(outer_atom).expect("outer locus");
+    let helper_idx = atom_image.locus_of(helper_atom).expect("helper locus");
+    let erlang_idx = atom_image.locus_of(erlang_atom).expect("erlang locus");
+    let pi_idx = atom_image
+        .locus_of(process_info_atom)
+        .expect("process_info locus");
+    let dictionary = atom_image
+        .locus_of(dictionary_atom)
+        .expect("dictionary locus");
 
     // outer/1 @ L1: Call helper/1 (non-tail, pushes a return frame), then Return.
     // helper/1 @ L2: load `dictionary` into X[1], then CallExtOnly
@@ -946,7 +1004,7 @@ fn tail_cross_process_info_module(
         // --- helper/1 ---
         Instruction::Label { n: 2 },
         Instruction::Move {
-            src: Operand::Literal(OffHeapTerm::detach(&dictionary)),
+            src: Operand::Literal(Box::new(ModuleValue::Atom(dictionary))),
             dst: Register::X(1),
         },
         Instruction::CallExtOnly {
@@ -963,10 +1021,11 @@ fn tail_cross_process_info_module(
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 3);
     let module = DreamModule::with_defaults(
+        atom_image,
         name_idx,
         vec![
             FunctionIr {
-                name: outer_idx.clone(),
+                name: outer_locus,
                 arity: 1,
                 entry: Label(1),
             },
@@ -979,7 +1038,11 @@ fn tail_cross_process_info_module(
         instructions,
         label_offsets,
     );
-    (module, outer_idx, vec![target_arg])
+    (
+        module,
+        atom_table.intern("outer").expect("outer entry atom"),
+        vec![target_arg],
+    )
 }
 
 /// REGRESSION: a TAIL-position cross-process `erlang:process_info/2` trap reached
@@ -1007,9 +1070,16 @@ fn tail_cross_process_info_resumes_into_caller_frame() {
     // stays a live LOCAL target while the introspector traps on it. Reuse the
     // recv-on-socket parking shape is overkill; a simpler infinite-loop worker
     // suffices -- but it must NOT exit, so use a self-call loop.
-    let t_atoms = AtomTable::default();
-    let target_idx = t_atoms.intern("pi_target").unwrap();
-    let loop_fun = t_atoms.intern("spin").unwrap();
+    let target_atom: erly_symbols::Atom = "pi_target".parse().expect("module atom");
+    let loop_atom: erly_symbols::Atom = "spin".parse().expect("function atom");
+    let target_image = PortableModuleAtomImage::new(vec![target_atom.clone(), loop_atom.clone()])
+        .expect("portable atom image");
+    let target_idx = target_image
+        .locus_of(&target_atom)
+        .expect("target module locus");
+    let loop_locus = target_image
+        .locus_of(&loop_atom)
+        .expect("loop function locus");
     let target_mod = {
         // spin/0 @ L1: CallOnly spin/0 (infinite tail self-loop -> never exits,
         // stays a live target). Yields each iteration so the scheduler stays
@@ -1024,9 +1094,10 @@ fn tail_cross_process_info_resumes_into_caller_frame() {
         let mut lo = dreamvm_ir::LabelOffsets::new();
         lo.insert(Label(1), 0);
         DreamModule::with_defaults(
+            target_image,
             target_idx,
             vec![FunctionIr {
-                name: loop_fun.clone(),
+                name: loop_locus,
                 arity: 0,
                 entry: Label(1),
             }],
@@ -1034,13 +1105,14 @@ fn tail_cross_process_info_resumes_into_caller_frame() {
             lo,
         )
     };
-    let target = sched.spawn(
+    let loop_fun = sched.atom_table().intern("spin").expect("spin entry atom");
+    let target = spawn_portable(
+        &mut sched,
         target_mod,
         EntryPoint {
             function: loop_fun,
             args: vec![],
         },
-        SpawnOpts::default(),
     );
 
     // The introspector: outer(Target) -> helper(Target) -> process_info(Target,
@@ -1048,13 +1120,13 @@ fn tail_cross_process_info_resumes_into_caller_frame() {
     let i_atoms = AtomTable::default();
     let target_term = Term::pid(target.clone());
     let (i_mod, i_fun, i_args) = tail_cross_process_info_module(&i_atoms, target_term);
-    let introspector = sched.spawn(
+    let introspector = spawn_portable(
+        &mut sched,
         i_mod,
         EntryPoint {
             function: i_fun,
             args: i_args,
         },
-        SpawnOpts::default(),
     );
 
     // Drive until the introspector exits. With the bug, the scheduler thread
@@ -1110,25 +1182,25 @@ fn blocking_accept_parks_and_concurrent_process_runs() {
         "accept",
         1,
     );
-    let acceptor = sched.spawn(
+    let acceptor = spawn_portable(
+        &mut sched,
         acc_mod,
         EntryPoint {
             function: acc_fun,
             args: vec![listener],
         },
-        SpawnOpts::default(),
     );
 
     // The concurrent worker: exits cleanly in one slot.
     let w_atoms = AtomTable::default();
     let (w_mod, w_fun) = worker_module(&w_atoms, "worker");
-    let worker = sched.spawn(
+    let worker = spawn_portable(
+        &mut sched,
         w_mod,
         EntryPoint {
             function: w_fun,
             args: vec![],
         },
-        SpawnOpts::default(),
     );
 
     // Drive a bounded number of slots WITHOUT a client connected. The acceptor
@@ -1240,25 +1312,25 @@ fn blocking_recv_parks_until_data_arrives() {
     // gen_tcp:recv/2; the function arity must match its 2 entry args.
     let (r_mod, r_fun) = call_bif_module(&r_atoms, "recv_proc", "do_recv", 2, "gen_tcp", "recv", 2);
     // recv/2 takes (Socket, Length); load both as entry args.
-    let receiver = sched.spawn(
+    let receiver = spawn_portable(
+        &mut sched,
         r_mod,
         EntryPoint {
             function: r_fun,
             args: vec![server_sock, Term::from(0i64)],
         },
-        SpawnOpts::default(),
     );
 
     // The worker keeps the scheduler honest: it must run while recv is parked.
     let w_atoms = AtomTable::default();
     let (w_mod, w_fun) = worker_module(&w_atoms, "worker");
-    let worker = sched.spawn(
+    let worker = spawn_portable(
+        &mut sched,
         w_mod,
         EntryPoint {
             function: w_fun,
             args: vec![],
         },
-        SpawnOpts::default(),
     );
 
     // Drive without sending: recv parks, worker exits.
@@ -1343,13 +1415,13 @@ fn hundred_parked_acceptors_do_not_wedge_the_scheduler() {
             "accept",
             1,
         );
-        let pid = sched.spawn(
+        let pid = spawn_portable(
+            &mut sched,
             m,
             EntryPoint {
                 function: f,
                 args: vec![listener.clone()],
             },
-            SpawnOpts::default(),
         );
         acceptors.push(pid);
     }
@@ -1357,13 +1429,13 @@ fn hundred_parked_acceptors_do_not_wedge_the_scheduler() {
     // A worker that must still complete despite 100 parked acceptors.
     let w_atoms = AtomTable::default();
     let (w_mod, w_fun) = worker_module(&w_atoms, "worker");
-    let worker = sched.spawn(
+    let worker = spawn_portable(
+        &mut sched,
         w_mod,
         EntryPoint {
             function: w_fun,
             args: vec![],
         },
-        SpawnOpts::default(),
     );
 
     // Drive to Drained (all acceptors parked, worker exited). A wedge would hang
@@ -1475,13 +1547,13 @@ fn process_info_on_trap_parked_target_does_not_wedge() {
     ] {
         let i_atoms = AtomTable::default();
         let (i_mod, i_fun) = process_info_probe_module(&i_atoms);
-        let probe = sched.spawn(
+        let probe = spawn_portable(
+            &mut sched,
             i_mod,
             EntryPoint {
                 function: i_fun,
                 args: vec![target_term.clone(), atom(key)],
             },
-            SpawnOpts::default(),
         );
         let result = drive_until_exit(&mut sched, &probe, 500).unwrap_or_else(|| {
             panic!("process_info(TrapWaitingPid, {key}) WEDGED -- the caller never resumed")
@@ -1549,13 +1621,13 @@ fn process_info_list_form_on_trap_parked_target_does_not_wedge() {
 
     let i_atoms = AtomTable::default();
     let (i_mod, i_fun) = process_info_probe_module(&i_atoms);
-    let probe = sched.spawn(
+    let probe = spawn_portable(
+        &mut sched,
         i_mod,
         EntryPoint {
             function: i_fun,
             args: vec![target_term, key_list],
         },
-        SpawnOpts::default(),
     );
 
     let result = drive_until_exit(&mut sched, &probe, 500)

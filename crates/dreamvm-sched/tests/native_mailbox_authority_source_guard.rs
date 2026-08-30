@@ -181,7 +181,18 @@ fn selected_native_drain_uses_the_resident_publication_transaction() {
     assert!(!native.contains(".message.into_term()"));
 
     let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
-    let publication = rust_item(&kernel, "pub(crate) fn publish_selected_message_envelope(");
+    let envelope = rust_item(&kernel, "pub(crate) fn publish_selected_message_envelope(");
+    assert!(envelope.contains("message.into_parts()"));
+    assert!(envelope.contains("self.publish_selected_mailbox_payload("));
+    assert_eq!(
+        envelope.matches("publish_selected_mailbox_payload").count(),
+        1,
+        "the envelope adapter must delegate exactly once"
+    );
+    assert!(!envelope.contains("reserve_message_insertion"));
+    assert!(!envelope.contains("RunningRootInventory::new"));
+
+    let publication = rust_item(&kernel, "fn publish_selected_mailbox_payload(");
     for required in [
         "reserve_message_insertion",
         "RunningRootInventory::new",
@@ -192,6 +203,18 @@ fn selected_native_drain_uses_the_resident_publication_transaction() {
         assert!(
             publication.contains(required),
             "missing publication law: {required}"
+        );
+    }
+    for (required, count) in [
+        ("reserve_message_insertion", 2),
+        ("RunningRootInventory::new", 2),
+        ("publish_reserved_messages", 2),
+        ("cancel_message_insertion", 2),
+    ] {
+        assert_eq!(
+            publication.matches(required).count(),
+            count,
+            "running and taskless publication must each retain {required}"
         );
     }
     assert!(!publication.contains("deliver_to_mailbox"));

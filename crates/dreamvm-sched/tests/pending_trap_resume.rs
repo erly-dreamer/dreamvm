@@ -17,7 +17,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifFn, BifTable};
 use dreamvm_error::NativeOutcome;
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
+use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, PortableModuleAtomImage};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Pid, Term};
@@ -85,10 +85,16 @@ fn large_process_local_trapping_bif(_args: &[Term]) -> NativeOutcome {
 /// The `Return` is unreachable if the BIF traps successfully (the scheduler
 /// resumes at IP = the Return instruction, which then exits cleanly).
 fn trap_bif_module(atoms: &AtomTable) -> (DreamModule, AtomIndex) {
-    let mod_idx = atoms.intern("trap_test").unwrap();
-    let fun_idx = atoms.intern("run").unwrap();
-    let test_mod = atoms.intern("test").unwrap();
-    let trap_fun = atoms.intern("trap_bif").unwrap();
+    let canonical = ["trap_test", "run", "test", "trap_bif"]
+        .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
+    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
+    let [module_atom, function_atom, test_atom, trap_atom] = &canonical;
+    let mod_idx = atom_image.locus_of(module_atom).expect("module locus");
+    let fun_locus = atom_image.locus_of(function_atom).expect("function locus");
+    let test_mod = atom_image.locus_of(test_atom).expect("callee module locus");
+    let trap_fun = atom_image
+        .locus_of(trap_atom)
+        .expect("callee function locus");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -109,16 +115,17 @@ fn trap_bif_module(atoms: &AtomTable) -> (DreamModule, AtomIndex) {
     label_offsets.insert(Label(1), 0);
 
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_idx,
         vec![FunctionIr {
-            name: fun_idx.clone(),
+            name: fun_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    (module, fun_idx)
+    (module, atoms.intern("run").expect("entry atom"))
 }
 
 /// Drive `run_one` up to `max_slots` times; return the process exit value
@@ -149,7 +156,10 @@ fn scheduler_with_trap_bif(trap_bif: BifFn) -> (Scheduler, Pid) {
     )));
     let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
     let (module, entry_fun) = trap_bif_module(&atoms);
-    let pid = scheduler.spawn(
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate trap fixture module");
+    let pid = scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function: entry_fun,
@@ -188,7 +198,10 @@ fn bif_return_trap_parks_and_resumes_with_future_result() {
     let mut sched = Scheduler::new(AtomTable::default(), bif_table);
 
     let (module, entry_fun) = trap_bif_module(&atoms);
-    let pid = sched.spawn(
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate trap fixture module");
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: entry_fun,

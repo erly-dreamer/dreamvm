@@ -237,11 +237,13 @@ fn application_get_env_via_real_ac() {
         std::fs::read(dir.join("application_get_env_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse probe .beam");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower probe .beam");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     // Step 4: spawn probe:run/0 and drive the scheduler to completion.
     let run_fn = sched.atom_table().intern("run").expect("intern atom `run`");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RootRustHostConfig, RunResult, Scheduler};
@@ -41,14 +42,16 @@ use dreamvm_trace::flags as trace_flags;
 /// Build a scheduler with the `trace_events` fixture loaded.
 ///
 /// Returns `(sched, trace_events_module)`.
-fn build_sched_with_trace_events() -> (Scheduler, DreamModule) {
+fn build_sched_with_trace_events() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("trace_events");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table);
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
     (sched, module)
 }
 
@@ -59,12 +62,14 @@ fn build_sched_with_trace_events() -> (Scheduler, DreamModule) {
 ///   LoopRec -> RemoveMessage -> Return
 /// so it accepts any message once and exits.
 fn spawn_tracer_process(sched: &mut Scheduler) -> dreamvm_term::Pid {
-    use dreamvm_ir::{FunctionIr, Instruction, Label, Register};
+    use dreamvm_ir::{FunctionIr, Instruction, Label, PortableModuleAtomImage, Register};
 
-    let atom_table = sched.atom_table();
-    let mod_name = atom_table.intern("tracer_process").expect("intern");
-    let func_name = atom_table.intern("run").expect("intern");
-    let ok_idx = atom_table.intern("ok").expect("intern");
+    let module_atom: erly_symbols::Atom = "tracer_process".parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let func_name = atom_image.locus_of(&function_atom).expect("function locus");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -85,9 +90,8 @@ fn spawn_tracer_process(sched: &mut Scheduler) -> dreamvm_term::Pid {
         }
     }
 
-    let _ = ok_idx;
-
     let tracer_module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
             name: func_name.clone(),
@@ -98,11 +102,14 @@ fn spawn_tracer_process(sched: &mut Scheduler) -> dreamvm_term::Pid {
         label_offsets,
     );
 
-    sched.register_module(Arc::new(tracer_module.clone()));
-    sched.spawn(
+    let tracer_module = sched
+        .activate_portable_module(Arc::new(tracer_module))
+        .expect("activate exact tracer owner");
+    let function = sched.atom_table().intern("run").expect("intern run");
+    sched.spawn_activated_module(
         tracer_module,
         EntryPoint {
-            function: func_name,
+            function,
             args: vec![],
         },
         SpawnOpts::default(),
@@ -181,7 +188,7 @@ fn send_trace_event_emitted() {
 
     // Spawn the tracee and set TRACE_SEND before its first slot.
     let send_fn = sched.atom_table().intern("send_msg").expect("intern");
-    let target_pid = sched.spawn(
+    let target_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: send_fn,
@@ -262,7 +269,7 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
 
     // The bytecode sender targets the NATIVE pid.
     let send_fn = sched.atom_table().intern("send_msg").expect("intern");
-    let sender_pid = sched.spawn(
+    let sender_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: send_fn,
@@ -347,7 +354,7 @@ fn recv_trace_event_emitted() {
     let tracer_pid = spawn_tracer_process(&mut sched);
 
     let recv_fn = sched.atom_table().intern("recv_one").expect("intern");
-    let receiver_pid = sched.spawn(
+    let receiver_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: recv_fn,
@@ -581,7 +588,7 @@ fn spawn_trace_event_emitted() {
     let tracer_pid = spawn_tracer_process(&mut sched);
 
     let spawn_fn = sched.atom_table().intern("spawn_child").expect("intern");
-    let spawner_pid = sched.spawn(
+    let spawner_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: spawn_fn,
@@ -646,7 +653,7 @@ fn exit_trace_event_emitted() {
     let tracer_pid = spawn_tracer_process(&mut sched);
 
     let do_gc_fn = sched.atom_table().intern("do_gc").expect("intern");
-    let target_pid = sched.spawn(
+    let target_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: do_gc_fn,
@@ -709,7 +716,7 @@ fn gc_trace_event_emitted() {
     let tracer_pid = spawn_tracer_process(&mut sched);
 
     let do_gc_fn = sched.atom_table().intern("do_gc").expect("intern");
-    let target_pid = sched.spawn(
+    let target_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: do_gc_fn,
@@ -776,7 +783,7 @@ fn gc_trace_start_emitted_before_end() {
     let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
 
     let do_gc_fn = sched.atom_table().intern("do_gc").expect("intern");
-    let target_pid = sched.spawn(
+    let target_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: do_gc_fn,
@@ -889,7 +896,7 @@ fn return_to_trace_event_emitted() {
     }
 
     let call_add_fn = sched.atom_table().intern("call_add").expect("intern");
-    let target_pid = sched.spawn(
+    let target_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: call_add_fn,
@@ -1041,7 +1048,7 @@ fn stacked_tail_return_to_collapses_to_one() {
     }
 
     let run_chain_fn = sched.atom_table().intern("run_chain").expect("intern");
-    let target_pid = sched.spawn(
+    let target_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_chain_fn,

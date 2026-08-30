@@ -21,7 +21,11 @@ fn boot() -> SchedulerRuntime {
         .expect("load Argon2 NIF wrapper stub");
     vm.load_bytes(fixture_bytes("password_fairness_probe"))
         .expect("load password fairness probe");
-    SchedulerRuntime::spawn(vm.build_persistent_scheduler()).expect("scheduler runtime starts")
+    SchedulerRuntime::spawn(
+        vm.build_persistent_scheduler()
+            .expect("scheduler seed activation"),
+    )
+    .expect("scheduler runtime starts")
 }
 
 #[test]

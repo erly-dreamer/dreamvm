@@ -1,0 +1,250 @@
+//! Source guard for the selected Rust-host reply ownership boundary.
+//!
+//! These checks stay standalone while the selected scheduler composition is
+//! deliberately stricter than the default graph. They pin the exact keyed
+//! owner, complete resident scope, and source-conserving build split without
+//! granting a generic taskless or raw-word escape hatch.
+
+use std::fs;
+use std::path::PathBuf;
+
+fn source(path: &str) -> String {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    fs::read_to_string(manifest.join(path)).expect("guard source must be readable")
+}
+
+fn item_body<'a>(source: &'a str, marker: &str) -> &'a str {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing source marker {marker:?}"));
+    let open = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .unwrap_or_else(|| panic!("source marker {marker:?} has no body"));
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[open..].iter().copied().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("source marker {marker:?} has an unterminated body")
+}
+
+#[test]
+fn rust_host_scope_is_exact_keyed_and_receive_trace_gated() {
+    let attachments = source("src/host_attachment.rs");
+    let resident_store = source("src/resident_store.rs");
+    let kernel = source("src/process_kernel.rs");
+
+    let attachment = item_body(
+        &attachments,
+        "pub(crate) struct RustHostAttachmentRootAuthority",
+    );
+    assert!(attachment.contains("entry: &'scope HostAttachmentEntry"));
+    assert!(!attachment.contains("ExecutionWord"));
+    assert!(!attachment.contains("OwnedTerm"));
+
+    let exact_entry = item_body(&attachments, "pub(crate) fn exact_active_root_authority(");
+    assert!(exact_entry.contains("self.key_for(pid, directory)?"));
+    assert!(exact_entry.contains("Self::entry_matches(entry, pid, key)"));
+    assert!(exact_entry.contains("HostAttachmentPhase::Active(_)"));
+
+    let trace_gate = item_body(
+        &attachments,
+        "pub(crate) fn receive_trace_pending(&self) -> bool",
+    );
+    assert!(trace_gate.contains("self.entry.pending_receive_trace.is_some()"));
+
+    let lease = item_body(&resident_store, "pub(crate) fn with_rust_host_gc_scope<R>(");
+    assert!(lease.contains("impl for<'scope> FnOnce("));
+    assert!(lease.contains("ActiveExecution::RustHost(installed)"));
+    assert!(lease.contains("if *installed != expected"));
+    assert!(lease.contains("ProcessTermScope<'scope>"));
+
+    let split = item_body(&kernel, "fn split_rust_host_gc_owner<'scope>(");
+    assert!(split.contains("if fibers.contains(pid)"));
+    assert!(split.contains(".exact_active_root_authority(pid, directory)"));
+    assert!(split.contains("RustHostGcBlock::MissingAttachment"));
+    assert!(!split.contains("split_resident_gc_owner"));
+}
+
+#[test]
+fn rust_host_build_separates_recoverable_source_from_postcommit_incident() {
+    let inventory = source("src/root_inventory.rs");
+
+    let outcome = item_body(&inventory, "pub(crate) enum RustHostOwnedBuildOutcome");
+    assert!(outcome.contains("Ready {"));
+    assert!(outcome.contains("source: dreamvm_term::OwnedTerm"));
+    assert!(outcome.contains("Precommit {"));
+    assert!(outcome.contains("owned: Vec<dreamvm_term::OwnedTerm>"));
+    assert!(outcome.contains("plan: dreamvm_term::PreparedTermBuildPlan"));
+    assert!(outcome.contains("Postcommit {"));
+    assert!(outcome.contains("retirement_incident: bool"));
+
+    let build = item_body(&inventory, "pub(crate) fn build_owned_plan(");
+    assert!(build.contains("ProcessRecoverableOwnedTermBuildFailure::Install"));
+    assert!(build.contains("RustHostOwnedBuildOutcome::Precommit"));
+    assert!(build.contains("ProcessRecoverableOwnedTermBuildFailure::Detach"));
+    assert!(build.contains("ProcessRecoverableOwnedTermBuildFailure::Publication"));
+    assert!(build.contains("RustHostOwnedBuildOutcome::Postcommit"));
+    assert!(build.contains("retirement_incident"));
+    assert!(!build.contains("mem::forget"));
+}
+
+#[test]
+fn taskless_and_rust_host_lifecycles_prove_pending_exception_class_absence() {
+    let inventory = source("src/root_inventory.rs");
+    let zero_contract = item_body(&inventory, "fn categories(&self) -> RootZeroCategorySet");
+
+    let taskless = zero_contract
+        .find("ExecutionZeroRoots::Taskless(native_owner)")
+        .expect("taskless zero-root arm");
+    let rust_host = zero_contract
+        .find("ExecutionZeroRoots::RustHost(native_owner)")
+        .expect("Rust-host zero-root arm");
+    let taskless_arm = &zero_contract[taskless..rust_host];
+    assert!(taskless_arm.contains("categories.insert(RootCategory::PendingExceptionClass)"));
+
+    let rust_host_arm = &zero_contract[rust_host..];
+    assert!(rust_host_arm.contains("categories.insert(RootCategory::PendingExceptionClass)"));
+    assert!(rust_host_arm.contains("native_owner.retain()"));
+}
+
+#[test]
+fn node_host_op_carries_only_a_send_semantic_reply_source() {
+    let host_ops = source("../dreamvm-node-substrate/src/host_op.rs");
+    let substrate = source("../dreamvm-node-substrate/src/lib.rs");
+    let messaging = source("../dreamvm-messaging/src/selected_reply.rs");
+    let nif = source("../dreamvm-nif/src/selected.rs");
+
+    let resident_op = item_body(&host_ops, "pub enum ResidentHostOp");
+    assert!(resident_op.contains("ReplySource {"));
+    assert!(resident_op.contains("source: SelectedNodeReplySource"));
+    assert!(!resident_op.contains("SelectedEncodeRecipe"));
+    assert!(!resident_op.contains("PreparedTermBuildPlan"));
+    assert!(!resident_op.contains("ExecutionWord"));
+
+    let reply = item_body(
+        &substrate,
+        "pub fn reply_term<T: dreamvm_messaging::runtime::Encode + Send + 'static>(",
+    );
+    assert!(reply.contains("into_unscoped_node_reply_source(reply_to, reply)"));
+    assert!(reply.contains(".send_reply_source(target, source)"));
+    assert!(!reply.contains("into_unscoped_reply_term"));
+    assert!(!reply.contains("SelectedEncodeRecipe"));
+
+    let recover = item_body(
+        &host_ops,
+        "pub(crate) fn send_recover(&self, op: ResidentHostOp)",
+    );
+    assert!(recover.contains("return Err(op)"));
+    assert!(recover.contains("self.sender.send_recover(wrapped)"));
+
+    let reject = item_body(&host_ops, "pub fn reject_process_gone(self)");
+    assert!(reject.contains("Self::ReplySource { source, .. }"));
+    assert!(reject.contains("retire_selected_node_reply_source(source)"));
+
+    let source_trait = item_body(&messaging, "trait PrepareSelectedNodeReply: Send");
+    assert!(source_trait.contains("fn prepare(&mut self)"));
+    assert!(source_trait.contains("fn retire(self: Box<Self>)"));
+
+    let prepare = item_body(
+        &messaging,
+        "impl<T: Encode + Send + 'static> PrepareSelectedNodeReply",
+    );
+    assert!(prepare.contains("SelectedEncodeRecipe::try_from_borrowed(source)"));
+    assert!(prepare.contains("SelectedNodeReplyPreparation::Retry("));
+    assert!(prepare.contains("failure.into_parts()"));
+    assert!(prepare.contains("merge_incident(&mut incident, retire_roles_contained(owned_roles))"));
+    assert!(prepare.contains("self.source.take()"));
+
+    let retire = item_body(
+        &messaging,
+        "pub fn retire_with_incident(mut self) -> Option<SelectedNodeReplyPanic>",
+    );
+    assert!(retire.contains("self.source.take()"));
+    assert!(retire.contains("source.retire()"));
+
+    let borrowed = item_body(&nif, "pub fn try_from_borrowed<T: Encode + ?Sized>(");
+    assert!(borrowed.contains("value: &T"));
+    assert!(borrowed.contains("SelectedEncodeBorrowFailure"));
+    assert!(borrowed.contains("catch_unwind(AssertUnwindSafe"));
+    assert!(borrowed.contains("&mut owned_roles"));
+    assert!(!borrowed.contains("source: value"));
+}
+
+#[test]
+fn selected_host_op_ingress_stops_at_the_retained_reply_head() {
+    let kernel = source("src/process_kernel.rs");
+    let run_loop = source("src/run_loop/drain.rs");
+    let attachments = source("src/host_attachment.rs");
+
+    let trusted = item_body(&kernel, "pub(crate) fn take_one_trusted_host_op(");
+    assert!(trusted.contains("self.selected_host_op_cutoff_active()"));
+    assert!(trusted.contains("self.host_op_rx.try_recv().ok()"));
+    assert!(!trusted.contains("try_iter"));
+    assert!(!trusted.contains("collect"));
+
+    let bounded = item_body(&kernel, "pub(crate) fn take_one_bounded_host_op(");
+    assert!(bounded.contains("self.selected_host_op_cutoff_active()"));
+    assert!(bounded.contains("self.bounded_rx.try_recv().ok()"));
+    assert!(!bounded.contains("try_iter"));
+
+    let accept = item_body(
+        &kernel,
+        "pub(crate) fn accept_selected_rust_host_reply_source(",
+    );
+    assert!(accept.contains("PendingSelectedRustHostSend::unprepared"));
+    assert!(accept.contains("directory_generation(&subject)"));
+    assert!(accept.contains("install_selected_send(&subject, generation, pending)"));
+    assert!(accept.contains("pending.retire_with_incident()"));
+
+    let loop_drain = item_body(&run_loop, "pub(super) fn drain_host_ops(&mut self)");
+    let trusted_take = loop_drain
+        .find("take_one_trusted_host_op")
+        .expect("selected drain takes one trusted HostOp");
+    let first_cutoff = loop_drain[trusted_take..]
+        .find("selected_host_op_cutoff_active")
+        .map(|offset| trusted_take + offset)
+        .expect("selected drain rechecks the cutoff after applying trusted ingress");
+    let bounded_take = loop_drain
+        .find("take_one_bounded_host_op")
+        .expect("selected drain takes one bounded HostOp");
+    assert!(trusted_take < first_cutoff && first_cutoff < bounded_take);
+    assert!(loop_drain.contains("#[cfg(feature = \"term-heap-kernel-migration\")]"));
+
+    let install = item_body(&attachments, "pub(crate) fn install_selected_send(");
+    assert!(install.contains("if self.selected_send_pending()"));
+    assert!(install.contains("entry.pending_send.is_some()"));
+    assert!(install.contains("entry.pending_send = Some(pending)"));
+
+    let identity = item_body(&attachments, "pub(crate) fn selected_send_identity(");
+    assert!(identity.contains("entry.pending_send.is_some()"));
+    assert!(identity.contains("entry.key.directory_generation()"));
+    assert!(!identity.contains("pending_send.take()"));
+    assert!(!identity.contains("ExecutionWord"));
+    assert!(!identity.contains("OwnedTerm"));
+
+    let drive = item_body(&attachments, "pub(crate) fn drive_selected_with(");
+    assert!(drive.contains("if entry.pending_send.is_some()"));
+    assert!(drive.contains("continue;"));
+
+    let runtime = item_body(
+        &kernel,
+        "fn selected_host_op_reply_head_blocks_later_ingress_and_callback()",
+    );
+    assert!(runtime.contains("op: ResidentHostOp::ReplySource { target, source }"));
+    assert!(runtime.contains("op: ResidentHostOp::TerminateSelf { reason: None }"));
+    assert!(runtime.contains("assert!(kernel.selected_host_op_cutoff_active())"));
+    assert!(runtime.contains("assert_eq!(callbacks.load(Ordering::SeqCst), 0)"));
+    assert!(runtime.contains("kernel.host_op_rx.try_recv()"));
+    assert!(runtime.contains("kernel.exit_process(&pid, ExitReason::Kill)"));
+    assert!(runtime.contains("assert_eq!(retired_messages.load(Ordering::SeqCst), 1)"));
+}

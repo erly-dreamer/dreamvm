@@ -19,7 +19,9 @@ fn load_fixture(scheduler: &mut Scheduler) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("purge_live_frame"))
         .expect("parse purge_live_frame.beam");
     let module = lower(&repr, &BifTable::new()).expect("lower purge live-frame fixture");
-    scheduler.register_module(Arc::new(module.clone()));
+    scheduler
+        .activate_portable_module(Arc::new(module.clone()))
+        .expect("publish the fixture through joined activation");
     module
 }
 

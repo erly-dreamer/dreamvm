@@ -2,10 +2,9 @@
 
 use std::sync::Arc;
 
-use dreamvm_ir::{DreamModule, LabelOffsets};
+use dreamvm_ir::{DreamModule, LabelOffsets, PortableModuleAtomImage};
 use dreamvm_nif::imports::{BeamImportRegistration, ImportTargetStatus};
-use dreamvm_sched::Scheduler;
-use dreamvm_term::AtomIndex;
+use dreamvm_sched::{PortableModuleBatchActivationError, Scheduler};
 
 dreamvm_nif::inventory::submit! {
     BeamImportRegistration {
@@ -23,13 +22,21 @@ fn scheduler() -> Scheduler {
     )
 }
 
-fn import_target_module(scheduler: &Scheduler, exports_required: bool) -> DreamModule {
-    let module = scheduler
-        .atom_table()
-        .intern("isolation_import_target")
-        .unwrap();
-    let required = scheduler.atom_table().intern("required").unwrap();
-    let mut module = DreamModule::with_defaults(module, vec![], vec![], LabelOffsets::default());
+fn import_target_module(exports_required: bool) -> DreamModule {
+    let module_atom: erly_symbols::Atom = "isolation_import_target".parse().unwrap();
+    let required_atom: erly_symbols::Atom = "required".parse().unwrap();
+    let atom_image =
+        PortableModuleAtomImage::deduplicated([module_atom.clone(), required_atom.clone()])
+            .unwrap();
+    let module_name = atom_image.locus_of(&module_atom).unwrap();
+    let required = atom_image.locus_of(&required_atom).unwrap();
+    let mut module = DreamModule::with_defaults(
+        atom_image,
+        module_name,
+        vec![],
+        vec![],
+        LabelOffsets::default(),
+    );
     if exports_required {
         module.metadata.exports = vec![(required, 1)];
     }
@@ -83,11 +90,13 @@ fn registering_a_new_generation_revalidates_only_its_vm() {
     vm_a.native_import_state().set_strict_imports(false);
     vm_b.native_import_state().set_strict_imports(false);
 
-    vm_a.register_module(Arc::new(import_target_module(&vm_a, false)));
+    vm_a.activate_portable_module(Arc::new(import_target_module(false)))
+        .expect("non-strict missing export publishes");
     assert_eq!(vm_a.native_import_state().dangling_imports().len(), 1);
     assert!(vm_b.native_import_state().dangling_imports().is_empty());
 
-    vm_a.register_module(Arc::new(import_target_module(&vm_a, true)));
+    vm_a.activate_portable_module(Arc::new(import_target_module(true)))
+        .expect("replacement export publishes");
     assert!(vm_a.native_import_state().dangling_imports().is_empty());
 }
 
@@ -99,9 +108,12 @@ fn strict_registration_returns_actionable_context_without_overwriting_peer_state
     vm_b.native_import_state().set_strict_imports(false);
 
     let error = vm_a
-        .try_register_module(Arc::new(import_target_module(&vm_a, false)))
+        .activate_portable_module(Arc::new(import_target_module(false)))
         .expect_err("strict mode rejects a generation missing required/1");
-    let dreamvm_sched::SchedulerModuleRegistrationError::StrictImport(error) = error else {
+    let PortableModuleBatchActivationError::Registration(
+        dreamvm_sched::SchedulerModuleRegistrationError::StrictImport(error),
+    ) = error
+    else {
         panic!("strict native import validation must precede callable admission");
     };
     assert_eq!(error.module, "isolation_import_target");
@@ -115,6 +127,9 @@ fn strict_registration_returns_actionable_context_without_overwriting_peer_state
     assert!(vm_a.native_import_state().dangling_imports().is_empty());
     assert!(vm_b.native_import_state().dangling_imports().is_empty());
 
-    let module_idx = AtomIndex::pack(erly_symbols::Atom::known("isolation_import_target"), 0, 0);
-    assert!(vm_a.module_table().get(&module_idx).is_none());
+    let module_idx = vm_a
+        .atom_table()
+        .existing("isolation_import_target")
+        .expect("rejected activation still admitted the canonical atom");
+    assert!(!vm_a.is_module_dispatchable(&module_idx));
 }

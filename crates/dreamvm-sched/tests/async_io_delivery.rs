@@ -20,21 +20,33 @@ use std::sync::mpsc::channel;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, ModuleValue, Operand, PortableModuleAtomImage,
+    Register,
+};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
 use dreamvm_sched::{EntryPoint, Scheduler};
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, ReprOwned, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid, ReprOwned, ReprView, Term};
 
 /// Build a "return a constant" module so the scheduler has a runnable process
 /// to slot (driving the per-slot async-IO drain).
-fn trivial_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
-    let name_idx = atom_table.intern(name).unwrap();
-    let func_idx = atom_table.intern("run").unwrap();
+fn trivial_module(
+    scheduler: &mut Scheduler,
+    name: &str,
+) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
+    let module_atom: erly_symbols::Atom = name.parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let name_idx = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
+    let func_idx = scheduler.atom_table().intern("run").unwrap();
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Move {
-            src: Operand::Literal(OffHeapTerm::detach(&Term::from(1i64))),
+            src: Operand::Literal(Box::new(ModuleValue::Small(1))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -46,15 +58,19 @@ fn trivial_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex
         }
     }
     let module = DreamModule::with_defaults(
+        atom_image,
         name_idx,
         vec![FunctionIr {
-            name: func_idx.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact worker owner");
     (module, func_idx)
 }
 
@@ -63,9 +79,17 @@ fn trivial_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex
 /// Label(1)` is the self tail call `run() -> run().` compiles to; reductions
 /// are charged per call, so the tail call is what ends each slot on the
 /// reduction boundary rather than on the interpreter's step-count safety valve.
-fn spinner_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
-    let name_idx = atom_table.intern(name).unwrap();
-    let func_idx = atom_table.intern("run").unwrap();
+fn spinner_module(
+    scheduler: &mut Scheduler,
+    name: &str,
+) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
+    let module_atom: erly_symbols::Atom = name.parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let name_idx = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
+    let func_idx = scheduler.atom_table().intern("run").unwrap();
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::CallOnly {
@@ -76,15 +100,19 @@ fn spinner_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         name_idx,
         vec![FunctionIr {
-            name: func_idx.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact spinner owner");
     (module, func_idx)
 }
 
@@ -178,9 +206,8 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
     tx.send(SocketMessage::Data(b"ping".to_vec())).unwrap();
 
     // A trivial worker keeps run() slotting so the drain runs.
-    let atom_table = AtomTable::default();
-    let (module, func) = trivial_module(&atom_table, "worker");
-    sched.spawn(
+    let (module, func) = trivial_module(&mut sched, "worker");
+    sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func,
@@ -240,9 +267,8 @@ fn active_once_delivers_exactly_one_then_reverts_to_passive() {
     tx.send(SocketMessage::Data(b"a".to_vec())).unwrap();
     tx.send(SocketMessage::Data(b"b".to_vec())).unwrap();
 
-    let atom_table = AtomTable::default();
-    let (module, func) = trivial_module(&atom_table, "worker");
-    sched.spawn(
+    let (module, func) = trivial_module(&mut sched, "worker");
+    sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func,
@@ -280,9 +306,8 @@ fn active_multi_emits_passive_after_n_messages() {
     tx.send(SocketMessage::Data(b"2".to_vec())).unwrap();
     tx.send(SocketMessage::Data(b"3".to_vec())).unwrap();
 
-    let atom_table = AtomTable::default();
-    let (module, func) = trivial_module(&atom_table, "worker");
-    sched.spawn(
+    let (module, func) = trivial_module(&mut sched, "worker");
+    sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func,
@@ -326,9 +351,8 @@ fn closed_delivered_as_tcp_closed_tuple() {
     reg.arm(id, ActiveMode::True, owner.clone(), Some(rx));
     tx.send(SocketMessage::Closed).unwrap();
 
-    let atom_table = AtomTable::default();
-    let (module, func) = trivial_module(&atom_table, "worker");
-    sched.spawn(
+    let (module, func) = trivial_module(&mut sched, "worker");
+    sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func,
@@ -371,9 +395,8 @@ fn ssl_socket_data_delivered_as_ssl_tuple() {
     reg.arm(id, ActiveMode::Once, owner.clone(), Some(rx));
     tx.send(SocketMessage::Data(b"tls".to_vec())).unwrap();
 
-    let atom_table = AtomTable::default();
-    let (module, func) = trivial_module(&atom_table, "worker");
-    sched.spawn(
+    let (module, func) = trivial_module(&mut sched, "worker");
+    sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func,
@@ -429,9 +452,8 @@ fn port_stdout_delivered_to_owner_mailbox() {
         .expect("open /bin/echo port");
 
     // A spinner keeps run_one slotting while the reader task fills the channel.
-    let atom_table = AtomTable::default();
-    let (module, func) = spinner_module(&atom_table, "spinner");
-    let spinner = sched.spawn(
+    let (module, func) = spinner_module(&mut sched, "spinner");
+    let spinner = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func,
@@ -500,9 +522,8 @@ fn port_line_mode_delivers_eol_wrapped_data() {
         .open_port(&cfg, owner.clone(), &handle)
         .expect("open line-mode port");
 
-    let atom_table = AtomTable::default();
-    let (module, func) = spinner_module(&atom_table, "spinner_line_mode");
-    let spinner = sched.spawn(
+    let (module, func) = spinner_module(&mut sched, "spinner_line_mode");
+    let spinner = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func,
@@ -574,9 +595,8 @@ fn port_stdout_default_mode_delivered_as_byte_list() {
         .open_port(&cfg, owner.clone(), &handle)
         .expect("open /bin/echo port");
 
-    let atom_table = AtomTable::default();
-    let (module, func) = spinner_module(&atom_table, "spinner_list_mode");
-    let spinner = sched.spawn(
+    let (module, func) = spinner_module(&mut sched, "spinner_list_mode");
+    let spinner = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func,
@@ -653,9 +673,8 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
         .expect("register live port");
 
     // A spinner keeps run_one slotting while the reader task observes EOF.
-    let atom_table = AtomTable::default();
-    let (module, func) = spinner_module(&atom_table, "spinner_eof");
-    let spinner = sched.spawn(
+    let (module, func) = spinner_module(&mut sched, "spinner_eof");
+    let spinner = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func,

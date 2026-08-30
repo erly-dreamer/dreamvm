@@ -40,11 +40,12 @@ fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> Term {
     } else {
         assert_eq!(sched.max_message_queue_len(), 0, "cap defaults OFF");
     }
-    let arc_mod = Arc::new(module.clone());
-    sched.register_module(Arc::clone(&arc_mod));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry_pid = sched.spawn(
+    let entry_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

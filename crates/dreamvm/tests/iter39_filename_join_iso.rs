@@ -134,7 +134,9 @@ fn filename_join_isolated_does_not_crash() {
     let caller_bytes = std::fs::read(dir.join("iter39_caller.beam")).unwrap();
     let caller_repr = dreamvm_loader::parse_beam(&caller_bytes).expect("parse caller");
     let caller_module: DreamModule = lower(&caller_repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(std::sync::Arc::new(caller_module.clone()));
+    let caller_module = sched
+        .activate_portable_module(std::sync::Arc::new(caller_module))
+        .expect("portable test caller activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     // Pass the same FIRST THREE ebin paths code_server's strip_path would
@@ -167,7 +169,7 @@ fn filename_join_isolated_does_not_crash() {
     for p in paths.iter().rev() {
         list = Term::cons(charlist(p), list);
     }
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         caller_module,
         EntryPoint {
             function: run_fn,

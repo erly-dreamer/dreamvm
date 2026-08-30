@@ -212,13 +212,17 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     Err("entry process did not reach a terminal state in 2000000 slots".into())
 }
 
-fn encode(sched: &mut Scheduler, module: &DreamModule, selector: &str) -> Result<Vec<u8>, String> {
+fn encode(
+    sched: &mut Scheduler,
+    module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    selector: &str,
+) -> Result<Vec<u8>, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let sel_atom = sched
         .atom_table()
         .intern(selector)
         .expect("intern selector");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module.clone(),
         EntryPoint {
             function: run_fn,
@@ -303,6 +307,7 @@ fn deep_der_codec_encodes_byte_identical_to_otp() {
         .expect("kernel boot must succeed before asn1 probe");
 
     // Load the generated codec + the driver onto DREAM.
+    let mut driver = None;
     for name in ["DeepCodec", "deep_codec_probe"] {
         let beam = std::fs::read(dir.join(format!("{name}.beam")))
             .unwrap_or_else(|e| panic!("read {name}.beam: {e}"));
@@ -310,14 +315,15 @@ fn deep_der_codec_encodes_byte_identical_to_otp() {
             .unwrap_or_else(|e| panic!("parse {name}.beam: {e:?}"));
         let module: DreamModule = lower(&repr, &dreamvm::build_bif_table())
             .unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
-        sched.register_module(Arc::new(module));
+        let module = sched
+            .activate_portable_module(Arc::new(module))
+            .expect("portable test module activates");
+        if name == "deep_codec_probe" {
+            driver = Some(module);
+        }
     }
 
-    // The driver module is the entry point for spawns.
-    let driver_beam = std::fs::read(dir.join("deep_codec_probe.beam")).expect("read driver beam");
-    let driver_repr = dreamvm_loader::parse_beam(&driver_beam).expect("parse driver beam");
-    let driver: DreamModule =
-        lower(&driver_repr, &dreamvm::build_bif_table()).expect("lower driver");
+    let driver = driver.expect("the committed batch includes its exact driver owner");
 
     let mut failures = Vec::new();
     for (selector, expected_hex) in REFERENCE {

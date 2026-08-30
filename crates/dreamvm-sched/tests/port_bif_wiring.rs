@@ -90,10 +90,12 @@ fn drive_with_tokio(dir: &Path, caller: &str) -> Term {
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower .beam");
-    sched.register_module(std::sync::Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -624,9 +626,11 @@ fn malformed_port_send_stops_self_owner_and_revokes_resources_once() {
         std::fs::read(dir.join("send2_port_badsig_fatal_owner_test.beam")).expect("read beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse beam");
     let module = lower(&repr, &BifTable::new()).expect("lower beam");
-    sched.register_module(std::sync::Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact caller owner");
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

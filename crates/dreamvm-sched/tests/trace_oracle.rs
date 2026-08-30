@@ -44,7 +44,8 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_ir::{DreamModule, PortableModuleAtomImage, lower};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
@@ -182,15 +183,17 @@ fn list_elems(t: &Term) -> Vec<Term> {
 // ---------------------------------------------------------------------------
 
 /// Build a scheduler with the named fixture loaded.
-fn build_sched(fixture: &str) -> (Scheduler, DreamModule) {
+fn build_sched(fixture: &str) -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table);
-    sched.register_module(Arc::new(module.clone()));
-    (sched, module)
+    let owner = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
+    (sched, owner)
 }
 
 /// Spawn a process that parks immediately (waits forever) so its mailbox
@@ -199,9 +202,20 @@ fn build_sched(fixture: &str) -> (Scheduler, DreamModule) {
 fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
     use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Register};
 
-    let at = sched.atom_table();
-    let mod_name = at.intern("parked_proc").expect("intern");
-    let func_name = at.intern("run").expect("intern");
+    let mod_name = "parked_proc"
+        .parse::<erly_symbols::Atom>()
+        .expect("fixed parked module atom");
+    let func_name = "run"
+        .parse::<erly_symbols::Atom>()
+        .expect("fixed parked function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![mod_name.clone(), func_name.clone()])
+        .expect("parked module atom image is unique");
+    let module_locus = atom_image
+        .locus_of(&mod_name)
+        .expect("parked module name belongs to its image");
+    let function_locus = atom_image
+        .locus_of(&func_name)
+        .expect("parked function name belongs to its image");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -219,20 +233,24 @@ fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
         }
     }
     let m = DreamModule::with_defaults(
-        mod_name,
+        atom_image,
+        module_locus,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    sched.register_module(Arc::new(m.clone()));
-    sched.spawn(
-        m,
+    let owner = sched
+        .activate_portable_module(Arc::new(m))
+        .expect("activate exact parked-process owner");
+    let entry_function = sched.atom_table().intern("run").expect("intern run/0");
+    sched.spawn_activated_module(
+        owner,
         EntryPoint {
-            function: func_name,
+            function: entry_function,
             args: vec![],
         },
         SpawnOpts::default(),
@@ -310,7 +328,7 @@ fn run_matchspec(ms_term: Term) -> Vec<String> {
     }
 
     let run_fn = sched.atom_table().intern("run_classify").expect("intern");
-    let tracee = sched.spawn(
+    let tracee = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -337,7 +355,7 @@ fn run_procs(extra_flags: u32) -> Vec<String> {
 
     let run_fn = sched.atom_table().intern("run").expect("intern");
     let other_term = Term::pid(other.clone());
-    let tracee = sched.spawn(
+    let tracee = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -374,7 +392,7 @@ fn run_procs(extra_flags: u32) -> Vec<String> {
 fn run_dbg_smoke() -> Vec<String> {
     let (mut sched, module) = build_sched("dbg_trace_smoke");
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -426,7 +444,7 @@ fn run_seq_trace(entry_fn: &str) -> Vec<String> {
     }
 
     let run_fn = sched.atom_table().intern(entry_fn).expect("intern run");
-    let tracee = sched.spawn(
+    let tracee = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -454,7 +472,7 @@ fn run_fixture_result(fixture: &str, entry_fn: &str) -> Vec<String> {
         .atom_table()
         .intern(entry_fn)
         .unwrap_or_else(|_| panic!("intern {entry_fn}"));
-    let tracee = sched.spawn(
+    let tracee = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

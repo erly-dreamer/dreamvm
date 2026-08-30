@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_fiber::{
     CallError, DEFAULT_STACK_BYTES, EvalError as FiberEvalError, Fiber, FiberBuild, FiberFuture,
     FiberOutcome, Timeout, normal_result_term,
@@ -56,11 +57,11 @@ impl Request for Ping {
 
 /// A scheduler with `fairness_balanced:spin/1` loaded as the co-runner. The
 /// fiber tier is baked into every `Scheduler` at construction.
-fn build_fiber_sched() -> (Scheduler, DreamModule) {
+fn build_fiber_sched() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     build_fiber_sched_on(None)
 }
 
-fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, DreamModule) {
+fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let bif_table = BifTable::new();
     let atom_table = AtomTable::default();
     let bytes = dreamvm_test_fixtures::fixture_bytes("fairness_balanced");
@@ -86,15 +87,23 @@ fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, DreamModule) {
             .activate_distribution(&token, &mut reservation)
             .expect("activate distribution");
     }
-    sched.register_module(Arc::new(sibling.clone()));
-    sched.register_module(Arc::new(eval_probe));
+    let sibling = sched
+        .activate_portable_module(Arc::new(sibling))
+        .expect("activate exact sibling owner");
+    sched
+        .activate_portable_module(Arc::new(eval_probe))
+        .expect("activate exact eval owner");
     (sched, sibling)
 }
 
-fn spawn_sibling(sched: &mut Scheduler, sibling: &DreamModule, count: i64) -> DreamPid {
+fn spawn_sibling(
+    sched: &mut Scheduler,
+    sibling: &Arc<ActivatedExecutionModule>,
+    count: i64,
+) -> DreamPid {
     let spin = sched.atom_table().intern("spin").expect("intern spin");
-    sched.spawn(
-        sibling.clone(),
+    sched.spawn_activated_module(
+        Arc::clone(sibling),
         EntryPoint {
             function: spin,
             args: vec![Term::int(count)],

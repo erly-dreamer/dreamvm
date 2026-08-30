@@ -42,10 +42,226 @@ fn rust_item<'source>(source: &'source str, marker: &str) -> &'source str {
     panic!("unterminated Rust item: {marker}")
 }
 
+fn cfg_prefix<'source>(source: &'source str, marker: &str) -> &'source str {
+    let position = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing selected exception marker: {marker}"));
+    &source[position.saturating_sub(512)..position]
+}
+
 fn position(source: &str, needle: &str) -> usize {
     source
         .find(needle)
         .unwrap_or_else(|| panic!("missing selected exception step: {needle}"))
+}
+
+#[test]
+fn selected_unwind_moves_prearmed_marks_only_after_fallible_work() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let prepare = rust_item(&interp, "pub fn request_resident_exception_unwind(");
+
+    let count = position(prepare, "trace_mark_count");
+    let reserve = position(prepare, ".try_reserve_exact(trace_mark_count)");
+    let destination_preflight = position(prepare, "self.x_regs.len() < 4");
+    let role_reserve = position(prepare, ".try_reserve_exact(root_count)");
+    let plan = position(prepare, "PreparedTermBuildPlan::build");
+    let move_marks = position(prepare, "mark.exception_from.take()");
+    assert!(destination_preflight < count);
+    assert!(count < reserve);
+    assert!(reserve < role_reserve);
+    assert!(role_reserve < plan);
+    assert!(reserve < plan);
+    assert!(plan < move_marks);
+    assert!(!prepare.contains("collect::<Vec"));
+    assert!(!prepare.contains("built_frames"));
+
+    let finish = rust_item(&interp, "pub fn finish_resident_exception_unwind(");
+    assert!(finish.contains("ResidentExceptionUnwindDisposition::Caught(exception_from)"));
+    assert!(finish.contains("ResidentExceptionUncaughtTerminal::new("));
+    assert!(finish.contains("exception_trace_marks"));
+    let postvalidation = finish
+        .split_once("The checks above are the last fallible part of this terminal")
+        .map(|(_, suffix)| suffix)
+        .expect("exception unwind retains an explicit postvalidation boundary");
+    assert!(!postvalidation.contains("return Err"));
+    assert!(!postvalidation.contains(".ok_or("));
+    assert!(!postvalidation.contains("?;"));
+}
+
+#[test]
+fn scheduler_sequences_events_before_handler_or_owner_exit() {
+    let root = workspace_root();
+    let task = read(root.join("crates/dreamvm-sched/src/task.rs"));
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+
+    let holder = rust_item(
+        &task,
+        "pub(crate) struct PendingResidentExceptionFromSequence",
+    );
+    for authority in [
+        "value: dreamvm_term::OwnedTerm",
+        "marks: std::vec::IntoIter<dreamvm_interp::ResidentExceptionFromMark>",
+        "current: Option<PendingResidentExceptionFromEvent>",
+        "first_incident: Option<crate::host_attachment::HostPanic>",
+    ] {
+        assert!(holder.contains(authority));
+    }
+    for forbidden in [
+        "ExecutionWord",
+        "dreamvm_term::Term,",
+        "ProcessTermContext",
+        "RunLease",
+    ] {
+        assert!(!holder.contains(forbidden));
+    }
+
+    let settle = rust_item(
+        &kernel,
+        "pub(crate) fn settle_running_exception_from_sequence(",
+    );
+    assert!(settle.contains("pending.restore_event(event)"));
+    assert!(settle.contains("pending.retain_incident(incident)"));
+    assert!(settle.contains("pending.finish()"));
+    assert_eq!(
+        settle
+            .matches("settle_running_exception_from_event(")
+            .count(),
+        1,
+        "one resumed slot attempts at most one trace event",
+    );
+
+    let install_sequence = position(&run_loop, "PendingResidentExceptionFromSequence::caught(");
+    assert!(install_sequence > 0);
+    assert!(run_loop.contains("PendingResidentExceptionContinuation::Caught"));
+    assert!(run_loop.contains("PendingResidentExceptionFromSequence::uncaught("));
+    assert!(run_loop.contains("select_active_uncaught_exception("));
+    assert!(run_loop.contains("retain_active_terminal_contained_incident(incident)"));
+}
+
+#[test]
+fn selected_postclose_terminal_has_no_trace_mark_or_legacy_term_escape() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+
+    for marker in [
+        "Exception(dreamvm_error::Exception),",
+        "fn stage_exception_from<P: SchedulingPolicy>(",
+        "fn raise_exception<P: SchedulingPolicy>(",
+    ] {
+        assert!(
+            cfg_prefix(&interp, marker).contains("not(feature = \"term-heap-kernel-migration\")"),
+            "legacy exception authority must be default-only: {marker}",
+        );
+    }
+
+    let post_effect = rust_item(&run_loop, "pub(crate) enum PostBeamSlotEffect");
+    assert!(!post_effect.contains("ResidentExceptionFromMark"));
+    let completion = rust_item(&run_loop, "pub(crate) struct PendingActiveBeamCompletion");
+    assert!(!completion.contains("Term"));
+    assert!(completion.contains("PendingActiveBeamOutcome"));
+}
+
+#[test]
+fn selected_exception_sources_join_exact_resident_or_activated_authority() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let inventory = read(root.join("crates/dreamvm-sched/src/root_inventory.rs"));
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+
+    let selection = rust_item(&interp, "enum ResidentExceptionRootSelectionKind");
+    for authority in [
+        "XPrefix(usize)",
+        "Register(Register)",
+        "owner: ExecutionModuleDispatchBorrow",
+        "value: ModuleValue",
+    ] {
+        assert!(selection.contains(authority));
+    }
+    for forbidden in ["ExecutionWord", "Term,", "OffHeapTerm", "Arc<DreamModule>"] {
+        assert!(!selection.contains(forbidden));
+    }
+
+    let map = rust_item(
+        &inventory,
+        "pub(crate) fn resident_exception_term_build_root_map(",
+    );
+    assert!(map.contains("selection.x_prefix_count()"));
+    assert!(map.contains("selection.register_coordinate()"));
+    assert!(map.contains("RootCategory::XRegister"));
+    assert!(map.contains("RootCategory::YStack, self.y_extent - 1 - logical"));
+
+    let install = rust_item(
+        &kernel,
+        "pub(crate) fn install_running_resident_exception_materialization(",
+    );
+    let prepare_literal = position(install, ".prepare_activated_literal_batch(term_lease)");
+    let literal_install = position(install, "prepare_same_vm_module_literal_term_build(");
+    let resident_map = position(
+        install,
+        ".resident_exception_term_build_root_map(root_selection)",
+    );
+    let resident_install = position(install, "heap_scope.prepare_term_build(");
+    assert!(prepare_literal < literal_install);
+    assert!(prepare_literal < resident_map);
+    assert!(resident_map < resident_install);
+}
+
+#[test]
+fn selected_reraises_and_timeout_faults_use_resident_authority() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+
+    let raise = rust_item(&interp, "fn op_raise(");
+    let raise_default = position(
+        raise,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    let selected_raise = &raise[..raise_default];
+    assert!(
+        selected_raise
+            .contains("ResidentExceptionInstallMetadata::reraised_with_provided_stacktrace")
+    );
+    assert!(selected_raise.contains("install_resident_exception(exception)"));
+    assert!(selected_raise.contains("InterpError::ResidentExceptionReady"));
+    assert!(!selected_raise.contains("InterpError::Exception("));
+
+    let raw_raise = rust_item(&interp, "fn op_raw_raise(");
+    let raw_raise_default = position(
+        raw_raise,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    let selected_raw_raise = &raw_raise[..raw_raise_default];
+    for authority in [
+        ".with_term_ref(class_word",
+        ".atom_word(&badarg)",
+        "ResidentExceptionInstallMetadata::reraised_with_provided_stacktrace(class)",
+        "install_resident_exception(",
+        "InterpError::ResidentExceptionReady",
+    ] {
+        assert!(selected_raw_raise.contains(authority));
+    }
+    for forbidden in ["InterpError::Exception(", "Term::", "OffHeapTerm"] {
+        assert!(!selected_raw_raise.contains(forbidden));
+    }
+
+    let wait = rust_item(&interp, "fn op_wait_timeout(");
+    let timeout_default = position(
+        wait,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            let timeout_val",
+    );
+    let selected_timeout = &wait[..timeout_default];
+    let classify = position(selected_timeout, "with_lexical_operand(");
+    let reset = position(selected_timeout, "reset_receive_save(&caller)");
+    let request = position(
+        selected_timeout,
+        "request_error_atom_materialization(\"timeout_value\")",
+    );
+    assert!(classify < reset);
+    assert!(reset < request);
+    assert!(!selected_timeout.contains("InterpError::Exception("));
 }
 
 #[test]
@@ -104,4 +320,124 @@ fn selected_float_and_callable_opcodes_use_scalar_lexical_projections() {
     let selected = &function2[..default];
     assert!(selected.contains("LexicalFunctionArityArgument::Exact(arity)"));
     assert_eq!(selected.matches("with_lexical_operand(").count(), 2);
+}
+
+#[test]
+fn selected_fresh_opcode_faults_keep_their_exact_operand_coordinate() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+
+    for (marker, reason) in [
+        ("fn op_case_end(", "case_clause"),
+        ("fn op_badmatch(", "badmatch"),
+        ("fn op_try_case_end(", "try_clause"),
+    ] {
+        let opcode = rust_item(&interp, marker);
+        let default = position(
+            opcode,
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+        );
+        let selected = &opcode[..default];
+        assert!(selected.contains("request_tagged_operand_error_materialization("));
+        assert!(selected.contains("self.cur_module.owner().dispatch_borrow()"));
+        assert!(selected.contains(reason));
+        assert!(!selected.contains("InterpError::Exception("));
+        assert!(!selected.contains("eval_operand("));
+    }
+
+    let if_end = rust_item(&interp, "fn op_if_end(");
+    let default = position(
+        if_end,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    let selected = &if_end[..default];
+    assert!(selected.contains("request_error_atom_materialization(\"if_clause\")"));
+    assert!(!selected.contains("InterpError::Exception("));
+}
+
+#[test]
+fn selected_func_info_builds_one_resident_function_clause_transaction() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let error = read(root.join("crates/dreamvm-error/src/exception.rs"));
+
+    let request = rust_item(&interp, "fn request_function_clause_materialization(");
+    assert!(request.contains("ResidentExceptionRootSelection::x_prefix(arity)"));
+    assert!(request.contains("builder.atom(Atom::known(\"function_clause\"))"));
+    assert!(request.contains("builder.tuple(&[reason, args])"));
+    assert!(
+        request.contains("ResidentExceptionInstallMetadata::function_clause_with_top_frame_args()")
+    );
+    for forbidden in ["Term::", "OffHeapTerm", "ExecutionWord"] {
+        assert!(!request.contains(forbidden));
+    }
+
+    let opcode = rust_item(&interp, "fn op_func_info(");
+    let default = position(
+        opcode,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    let selected = &opcode[..default];
+    assert!(selected.contains("request_function_clause_materialization(arity)"));
+    assert!(!selected.contains("Term::"));
+    assert!(!selected.contains("InterpError::Exception("));
+
+    let metadata = rust_item(&error, "pub fn function_clause_with_top_frame_args(");
+    assert!(metadata.contains("with_reason_code(6)"));
+    assert!(
+        metadata.contains("OwnedExceptionTermLayout::new(true, false, false, false, false, false)")
+    );
+}
+
+#[test]
+fn selected_exact_atom_word_stays_inside_the_live_process_scope() {
+    let root = workspace_root();
+    let process = read(root.join("crates/dreamvm-process/src/resident_ops.rs"));
+
+    let backend = rust_item(
+        &process,
+        "impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_>",
+    );
+    let context = rust_item(&process, "pub fn atom_word(");
+    assert!(backend.contains("self.atom(atom)"));
+    assert!(context.contains("self.heap.borrow().atom_word(atom)"));
+    for forbidden in ["RegionSetOwner", "Term::", "OffHeapTerm"] {
+        assert!(!context.contains(forbidden));
+    }
+}
+
+#[test]
+fn real_exception_trace_fixture_pins_caught_and_uncaught_ordering() {
+    let root = workspace_root();
+    let fixture =
+        read(root.join("crates/dreamvm-test-fixtures/sources/selected_exception_trace.erl"));
+    let oracle = read(root.join("crates/dreamvm-sched/tests/selected_exception_trace_oracle.rs"));
+
+    assert!(fixture.contains("Match = [{'_', [], [{exception_trace}]}]"));
+    let classify = fixture
+        .split_once("classify([")
+        .map(|(_, suffix)| suffix)
+        .expect("selected exception fixture retains its exact event classifier");
+    let caught_inner = position(classify, "caught_inner, 0");
+    let caught_outer = position(classify, "caught_outer, 0");
+    let caught_continuation = position(classify, "{continued, Caught, nested}");
+    let uncaught_inner = position(classify, "uncaught_inner, 0");
+    let uncaught_outer = position(classify, "uncaught_outer, 0");
+    let uncaught_terminal = position(classify, "{down, Uncaught, _Reason}");
+    assert!(caught_inner < caught_outer);
+    assert!(caught_outer < caught_continuation);
+    assert!(uncaught_inner < uncaught_outer);
+    assert!(uncaught_outer < uncaught_terminal);
+
+    for class_reason in [
+        "{error, class_error}",
+        "{throw, class_throw}",
+        "{exit, class_exit}",
+    ] {
+        assert!(classify.contains(class_reason));
+    }
+    assert!(oracle.contains("fn run_dream()"));
+    assert!(oracle.contains("fn run_pinned_otp()"));
+    assert!(oracle.contains("assert_eq!(dream, otp.trim())"));
+    assert!(!oracle.contains("#[ignore]"));
 }

@@ -50,12 +50,18 @@ use dreamvm_test_toolchain::OtpInstallation;
 
 /// Load a module from raw bytes and register it; return the lowered module so
 /// the caller can spawn its entry point.
-fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
+fn preload_bytes(
+    sched: &mut Scheduler,
+    label: &str,
+    bytes: &[u8],
+) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
     let module: DreamModule = dreamvm_ir::lower(&repr, &BifTable::new())
         .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"));
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
     module
 }
 
@@ -142,7 +148,7 @@ fn run_driver(driver: &str, extra_fixtures: &[&str]) -> Result<Term, String> {
                     );
                 }
                 let run_fn = sched.atom_table().intern("run").expect("intern run");
-                let entry = sched.spawn(
+                let entry = sched.spawn_activated_module(
                     driver_mod,
                     EntryPoint {
                         function: run_fn,

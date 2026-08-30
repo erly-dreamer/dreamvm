@@ -1,8 +1,12 @@
 //! Graceful-shutdown liveness follows exact process publication.
 
+use std::sync::Arc;
+
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
+};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term};
@@ -64,22 +68,29 @@ fn graceful_shutdown_tracks_exact_live_set_publication() {
 
     // Exercise the runnable case with a real BEAM Task rather than fabricating
     // an impossible Taskless Runnable/Exiting state.
-    let module_name = scheduler
-        .atom_table()
-        .intern("shutdown_live_set_runnable")
-        .expect("intern module name");
-    let function = scheduler.atom_table().intern("run").expect("intern run");
+    let module_atom: erly_symbols::Atom =
+        "shutdown_live_set_runnable".parse().expect("module atom");
+    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let module_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let module = DreamModule::with_defaults(
+        atom_image,
         module_name,
         vec![FunctionIr {
-            name: function.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
         vec![Instruction::Label { n: 1 }, Instruction::Return],
         LabelOffsets::from_iter([(Label(1), 0)]),
     );
-    let runnable_pid = scheduler.spawn(
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact runnable owner");
+    let function = scheduler.atom_table().intern("run").expect("intern run");
+    let runnable_pid = scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function,

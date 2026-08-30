@@ -37,8 +37,10 @@ fn spawn_burst_children_stay_local_with_coherent_routing() {
     );
     let mut schedulers = set.into_schedulers();
     let (module, run) = spawn_burst_module(&schedulers[0]);
-    schedulers[0].register_module(Arc::new(module.clone()));
-    let parent = schedulers[0].spawn(
+    let module = schedulers[0]
+        .activate_portable_module(Arc::new(module))
+        .expect("activate spawn-burst module");
+    let parent = schedulers[0].spawn_activated_module(
         module,
         EntryPoint {
             function: run,
@@ -112,7 +114,10 @@ fn spawn_burst_children_stay_local_with_coherent_routing() {
 fn one_scheduler_admission_needs_no_placement_override() {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     let (module, run) = spawn_burst_module(&scheduler);
-    scheduler.spawn(
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate one-scheduler burst module");
+    scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function: run,

@@ -57,11 +57,13 @@ fn run_arm(fixture_dir: &Path, extra_ebins: &[PathBuf], arm: &str) -> Term {
     let bytes = std::fs::read(fixture_dir.join("cs_mgmt_caller.beam")).expect("read fixture .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let f = sched.atom_table().intern("f").expect("intern f");
     let arg = Term::atom(erly_symbols::Atom::from_utf8(arm.as_bytes()).expect("atom"));
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: f,

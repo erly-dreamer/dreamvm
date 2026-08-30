@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ProcessExecutionRootKind, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
@@ -64,7 +65,7 @@ fn lower_fixture(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
 struct Scenario {
     schedulers: Vec<Scheduler>,
     placement: Placement,
-    module: DreamModule,
+    module: Arc<ActivatedExecutionModule>,
 }
 
 impl Scenario {
@@ -73,7 +74,9 @@ impl Scenario {
         let bifs = BifTable::new();
         let module = lower_fixture(&atoms, &bifs);
         let mut primary = Scheduler::new(atoms, bifs);
-        primary.register_module(Arc::new(module.clone()));
+        let module = primary
+            .activate_portable_module(Arc::new(module))
+            .expect("publish the fixture through joined activation");
 
         let placement: Placement = Arc::new(Mutex::new(HashMap::new()));
         let resolver_placement = Arc::clone(&placement);
@@ -110,13 +113,13 @@ impl Scenario {
         }
     }
 
-    fn spawn(&mut self, home: usize, function: &str, args: Vec<Term>) -> DreamPid {
+    fn spawn_fixture(&mut self, home: usize, function: &str, args: Vec<Term>) -> DreamPid {
         let function = self.schedulers[home]
             .atom_table()
             .intern(function)
             .expect("intern fixture function");
-        let pid = self.schedulers[home].spawn(
-            self.module.clone(),
+        let pid = self.schedulers[home].spawn_activated_module(
+            Arc::clone(&self.module),
             EntryPoint { function, args },
             SpawnOpts::default(),
         );
@@ -131,14 +134,14 @@ impl Scenario {
     }
 
     fn spawn_observer(&mut self) -> DreamPid {
-        let observer = self.spawn(CALLER_HOME, "await_one", vec![]);
+        let observer = self.spawn_fixture(CALLER_HOME, "await_one", vec![]);
         self.drive_until_status(CALLER_HOME, &observer, ProcessStatus::Waiting);
         observer
     }
 
     fn spawn_target(&mut self) -> DreamPid {
         let ready_observer = self.spawn_observer();
-        let target = self.spawn(
+        let target = self.spawn_fixture(
             TARGET_HOME,
             "target",
             vec![Term::pid(ready_observer.clone())],
@@ -158,7 +161,7 @@ impl Scenario {
 
     fn spawn_hibernated_target(&mut self) -> DreamPid {
         let ready_observer = self.spawn_observer();
-        let target = self.spawn(
+        let target = self.spawn_fixture(
             TARGET_HOME,
             "hibernated_target",
             vec![Term::pid(ready_observer.clone())],
@@ -177,7 +180,7 @@ impl Scenario {
 
     fn spawn_sensitive_target(&mut self) -> DreamPid {
         let ready_observer = self.spawn_observer();
-        let target = self.spawn(
+        let target = self.spawn_fixture(
             TARGET_HOME,
             "sensitive_target",
             vec![Term::pid(ready_observer.clone())],
@@ -460,7 +463,7 @@ fn info_items() -> Term {
 
 fn run_probe(scenario: &mut Scenario, target: &DreamPid, items: Term) -> Value {
     let observer = scenario.spawn_observer();
-    let requester = scenario.spawn(
+    let requester = scenario.spawn_fixture(
         CALLER_HOME,
         "probe",
         vec![
@@ -479,7 +482,7 @@ fn run_probe(scenario: &mut Scenario, target: &DreamPid, items: Term) -> Value {
 fn self_status_is_running_in_singleton_and_list_forms() {
     let mut scenario = Scenario::new();
     let observer = scenario.spawn_observer();
-    let requester = scenario.spawn(
+    let requester = scenario.spawn_fixture(
         CALLER_HOME,
         "self_status",
         vec![Term::pid(observer.clone())],
@@ -503,7 +506,7 @@ fn request_cutoff_excludes_later_ordinary_suffix_and_reports_waiting() {
     let mut scenario = Scenario::new();
     let target = scenario.spawn_target();
     let reply_observer = scenario.spawn_observer();
-    let requester = scenario.spawn(
+    let requester = scenario.spawn_fixture(
         CALLER_HOME,
         "probe",
         vec![
@@ -516,7 +519,7 @@ fn request_cutoff_excludes_later_ordinary_suffix_and_reports_waiting() {
 
     let marker_observer = scenario.spawn_observer();
     let marker = atom("after_request_cutoff");
-    let marker_sender = scenario.spawn(
+    let marker_sender = scenario.spawn_fixture(
         CALLER_HOME,
         "marker",
         vec![
@@ -556,7 +559,7 @@ fn caller_ingress_reply_preserves_an_earlier_caller_mailbox_message() {
     let mut scenario = Scenario::new();
     let target = scenario.spawn_target();
     let observer = scenario.spawn_observer();
-    let requester = scenario.spawn(
+    let requester = scenario.spawn_fixture(
         CALLER_HOME,
         "probe_with_prequeued_marker",
         vec![
@@ -587,7 +590,7 @@ fn same_sender_request_and_kill_order_is_observable_in_both_directions() {
     let mut request_first = Scenario::new();
     let target = request_first.spawn_target();
     let observer = request_first.spawn_observer();
-    let requester = request_first.spawn(
+    let requester = request_first.spawn_fixture(
         CALLER_HOME,
         "request_then_kill",
         vec![
@@ -609,7 +612,7 @@ fn same_sender_request_and_kill_order_is_observable_in_both_directions() {
     let mut kill_first = Scenario::new();
     let target = kill_first.spawn_target();
     let observer = kill_first.spawn_observer();
-    let requester = kill_first.spawn(
+    let requester = kill_first.spawn_fixture(
         CALLER_HOME,
         "kill_then_request",
         vec![
@@ -634,7 +637,7 @@ fn dead_target_returns_undefined_and_dead_requester_leaves_no_reply_root() {
     let mut dead_target = Scenario::new();
     let target = dead_target.spawn_target();
     let kill_observer = dead_target.spawn_observer();
-    let killer = dead_target.spawn(
+    let killer = dead_target.spawn_fixture(
         CALLER_HOME,
         "killer",
         vec![Term::pid(kill_observer.clone()), Term::pid(target.clone())],
@@ -643,7 +646,7 @@ fn dead_target_returns_undefined_and_dead_requester_leaves_no_reply_root() {
     dead_target.drive_until_absent(TARGET_HOME, &target);
 
     let reply_observer = dead_target.spawn_observer();
-    let requester = dead_target.spawn(
+    let requester = dead_target.spawn_fixture(
         CALLER_HOME,
         "probe",
         vec![
@@ -662,7 +665,7 @@ fn dead_target_returns_undefined_and_dead_requester_leaves_no_reply_root() {
     let mut dead_requester = Scenario::new();
     let target = dead_requester.spawn_target();
     let abandoned_reply = dead_requester.spawn_observer();
-    let requester = dead_requester.spawn(
+    let requester = dead_requester.spawn_fixture(
         CALLER_HOME,
         "probe",
         vec![
@@ -674,7 +677,7 @@ fn dead_target_returns_undefined_and_dead_requester_leaves_no_reply_root() {
     dead_requester.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
 
     let kill_observer = dead_requester.spawn_observer();
-    let killer = dead_requester.spawn(
+    let killer = dead_requester.spawn_fixture(
         CALLER_HOME,
         "killer",
         vec![
@@ -757,7 +760,7 @@ fn hibernated_and_suspended_targets_serve_without_running_user_code() {
     let mut suspended = Scenario::new();
     let target = suspended.spawn_target();
     let observer = suspended.spawn_observer();
-    let requester = suspended.spawn(
+    let requester = suspended.spawn_fixture(
         CALLER_HOME,
         "suspend_then_probe",
         vec![

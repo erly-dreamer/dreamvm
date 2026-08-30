@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_logging::crashdump::{CrashDump, read_crashdump, write_crashdump};
 use dreamvm_process::SpawnOpts;
@@ -54,12 +55,13 @@ fn run_factorial_and_keep_scheduler() -> Scheduler {
     let module: DreamModule = lower(&repr, &bif_table).expect("lower factorial");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
-    let arc_mod = Arc::new(module.clone());
-    sched.register_module(Arc::clone(&arc_mod));
+    let arc_mod = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact factorial owner");
 
     let fact_fn = sched.atom_table().intern("fact").expect("intern fact");
-    let entry_pid = sched.spawn(
-        module,
+    let entry_pid = sched.spawn_activated_module(
+        arc_mod,
         EntryPoint {
             function: fact_fn,
             args: vec![Term::int(10)],
@@ -82,14 +84,20 @@ fn run_factorial_and_keep_scheduler() -> Scheduler {
     panic!("factorial did not exit in 2000 slots")
 }
 
-fn scheduler_with_park_entry() -> (Scheduler, DreamModule, dreamvm_term::AtomIndex) {
+fn scheduler_with_park_entry() -> (
+    Scheduler,
+    Arc<ActivatedExecutionModule>,
+    dreamvm_term::AtomIndex,
+) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse purge_live_frame.beam");
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
     let module = lower(&repr, &bif_table).expect("lower purge_live_frame");
     let mut scheduler = Scheduler::new(atom_table, bif_table);
-    scheduler.register_module(Arc::new(module.clone()));
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact parked owner");
     let park = scheduler.atom_table().intern("park").expect("intern park");
     (scheduler, module, park)
 }
@@ -475,7 +483,7 @@ fn crashdump_run_queue_excludes_a_parked_task() {
     let mut scheduler = set.into_schedulers().remove(0);
     let (parked_tx, parked_rx) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::spawn(move || {
-        let parked_pid = scheduler.spawn(
+        let parked_pid = scheduler.spawn_activated_module(
             module,
             EntryPoint {
                 function: park,

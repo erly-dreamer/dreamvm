@@ -88,7 +88,10 @@ fn materialization_retries_inside_the_withdrawn_slot() {
         run_slot,
         "Err(InterpError::OperandMaterializationRequested { request })",
     );
-    let install = position(run_slot, ".install_running_operand_materialization(");
+    let install = position(
+        &run_slot[request..],
+        ".install_running_operand_materialization(",
+    ) + request;
     let retry = position(&run_slot[install..], "Ok(()) => continue") + install;
     let terminal = position(
         run_slot,
@@ -101,8 +104,8 @@ fn materialization_retries_inside_the_withdrawn_slot() {
     let request_arm = &run_slot[request..retry];
     assert!(request_arm.contains("slot.wakeups_scratch"));
     assert!(request_arm.contains("slot.signal_wakeups_scratch"));
-    assert!(request_arm.contains("slot.loaded_modules_scratch"));
     assert!(request_arm.contains("slot.deleted_modules_scratch"));
+    assert!(!request_arm.contains("slot.loaded_modules_scratch"));
     assert!(!request_arm.contains("RunResult::Waiting"));
     assert!(!request_arm.contains("ProcessStatus::"));
 }

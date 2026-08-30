@@ -60,12 +60,13 @@ fn run_fixture(fixture_name: &str) -> Term {
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
-    let arc_mod = Arc::new(module.clone());
-    sched.register_module(Arc::clone(&arc_mod));
+    let arc_mod = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry_pid = sched.spawn(
-        module,
+    let entry_pid = sched.spawn_activated_module(
+        arc_mod,
         EntryPoint {
             function: run_fn,
             args: vec![],

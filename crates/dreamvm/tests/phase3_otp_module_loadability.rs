@@ -15,7 +15,7 @@ use dreamvm_test_toolchain::OtpInstallation;
 
 /// Modules that MUST load cleanly for Phase 3's empirical boot loop to make
 /// progress. Each entry is `(name, expected_outcome)` where `Ok` means
-/// `ensure_module_loaded` returns `Ok(true)`; `KnownGap(reason)` is a
+/// portable resolution and lowering succeeds; `KnownGap(reason)` is a
 /// documented IR-lowering gap surfaced by the current loader (the loader is
 /// expected to fail on these until the named opcode/feature lands).
 ///
@@ -146,8 +146,23 @@ fn phase3_otp_boot_modules_lower_cleanly() {
 
     let mut failures: Vec<String> = Vec::new();
     for (name, expect) in BOOT_CRITICAL_MODULES {
-        let atom = sched.atom_table().intern(name).expect("intern");
-        let outcome = sched.ensure_module_loaded(&atom);
+        let atom = erly_symbols::Atom::from_utf8(name.as_bytes()).expect("module atom");
+        let outcome = sched
+            .code_path()
+            .resolve_module(&atom)
+            .map_err(|error| error.to_string())
+            .and_then(|resolved| {
+                resolved.ok_or_else(|| format!("module {name} was not found on the OTP code path"))
+            })
+            .and_then(|resolved| {
+                dreamvm_code_server::prepare_resolved_module(
+                    &atom,
+                    &resolved,
+                    &dreamvm::build_bif_table(),
+                )
+                .map(|_| true)
+                .map_err(|error| error.to_string())
+            });
         match (expect, &outcome) {
             (Expect::Ok, Ok(true)) => {}
             (Expect::Ok, other) => {

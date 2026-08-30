@@ -212,10 +212,12 @@ fn run_probe_module(
         std::fs::read(probe_dir.join(format!("{module_name}.beam"))).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse probe .beam");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower probe .beam");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("portable test module activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern atom `run`");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,

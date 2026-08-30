@@ -42,7 +42,9 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
+};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term, VmIdentityDomain};
@@ -68,9 +70,14 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
 ///   Wait { start: Label(1) }                 <- park on a BARE receive if empty
 /// ```
 fn receive_return_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let mod_name = atoms
-        .intern(&format!("xs_wake_recv_{suffix}"))
-        .expect("intern module name");
+    let module_atom: Atom = format!("xs_wake_recv_{suffix}")
+        .parse()
+        .expect("module atom");
+    let function_atom: Atom = "run".parse().expect("function atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
     let func = atoms.intern("run").expect("intern function name");
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -90,9 +97,10 @@ fn receive_return_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomI
         }
     }
     let module = DreamModule::with_defaults(
+        atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
@@ -106,7 +114,10 @@ fn receive_return_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomI
 /// bare `receive` (run queue drained, process `Waiting`, mailbox empty).
 fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = receive_return_module(sched.atom_table(), suffix);
-    let pid = sched.spawn(
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact receive owner");
+    let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: func,

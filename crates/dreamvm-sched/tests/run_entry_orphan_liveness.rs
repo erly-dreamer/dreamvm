@@ -81,7 +81,9 @@ fn run_entry_returns_while_a_spinning_orphan_is_still_runnable() {
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
 
         let spinner = lower_fixture(&sched, "fairness_balanced");
-        sched.register_module(Arc::new(spinner.clone()));
+        let spinner = sched
+            .activate_portable_module(Arc::new(spinner))
+            .expect("activate exact spinner owner");
         let spin = sched
             .atom_table()
             .intern("spin")
@@ -89,7 +91,7 @@ fn run_entry_returns_while_a_spinning_orphan_is_still_runnable() {
         // Larger than the number of reductions this test can burn through
         // inside its cap, so the orphan is still counting down when the
         // assertion runs.
-        sched.spawn(
+        sched.spawn_activated_module(
             spinner,
             EntryPoint {
                 function: spin,
@@ -99,9 +101,11 @@ fn run_entry_returns_while_a_spinning_orphan_is_still_runnable() {
         );
 
         let arith = lower_fixture(&sched, "arith");
-        sched.register_module(Arc::new(arith.clone()));
+        let arith = sched
+            .activate_portable_module(Arc::new(arith))
+            .expect("activate exact arithmetic owner");
         let add = sched.atom_table().intern("add").expect("intern add/2 name");
-        let entry = sched.spawn(
+        let entry = sched.spawn_activated_module(
             arith,
             EntryPoint {
                 function: add,
