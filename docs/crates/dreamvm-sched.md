@@ -1564,6 +1564,12 @@ one-backing `OwnedException` roles through the same heap and inventory before
 installing `ResidentException`. Recipe code receives no Process, heap, root
 slice, register, atom-table, or resident Store handle.
 
+The explicit code service follows that same boundary. Its selected reply and
+retained `load_binary` purge terminal both move one `TrapCompletion`; named
+host DTOs build atoms, paths, module lists, status rows, and native-import MFAs
+only after the destination resumes. Cancellation and worker errors use the
+same one-shot raise recipe, so no selected reply detaches a legacy term.
+
 An owned return uses the same fused transaction. It either installs the exact
 owner as X0 or admits that owner as the sole retained role of a prepared
 destination envelope, such as `{ok, PositiveInteger}`. Source retirement and

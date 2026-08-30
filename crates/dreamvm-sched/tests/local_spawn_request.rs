@@ -94,10 +94,12 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
-    sched.register_module(std::sync::Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("spawn request fixture activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -111,7 +113,12 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
             }
-            RunResult::Drained => panic!("scheduler drained with no exit"),
+            // A missing or mismatched child MFA can leave every BEAM task
+            // parked while the code-path worker settles the exact autoload
+            // request. The production loop waits for that wake; this bounded
+            // fixture must do the same rather than treating a quiet slot as a
+            // terminal scheduler state.
+            RunResult::Drained => std::thread::sleep(std::time::Duration::from_millis(1)),
             _ => {}
         }
     }

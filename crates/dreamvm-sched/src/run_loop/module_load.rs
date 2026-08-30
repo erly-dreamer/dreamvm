@@ -339,6 +339,7 @@ impl Scheduler {
             .collect::<Vec<_>>();
         let mut host_applies = Vec::new();
         let mut dead_spawns = Vec::new();
+        let mut ready_spawns = Vec::new();
         for intent in intents {
             let completion = self
                 .env
@@ -382,6 +383,8 @@ impl Scheduler {
                                 .local_parts(self.kernel.state().identity_domain())
                                 .expect("a retained spawn intent belongs to this VM");
                             dead_spawns.push((intent, key));
+                        } else {
+                            ready_spawns.push(pid.clone());
                         }
                     }
                 }
@@ -390,6 +393,9 @@ impl Scheduler {
         for (intent, key) in dead_spawns {
             self.io.spawn_module_load_intents.remove(&key);
             self.io.module_load_intents.remove(&intent);
+        }
+        for pid in ready_spawns {
+            self.kernel.publish_spawn_intent(&pid);
         }
         for (operation, completion) in host_applies {
             self.resume_host_apply_after_autoload(operation, completion);

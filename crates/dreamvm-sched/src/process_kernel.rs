@@ -13314,6 +13314,472 @@ impl ProcessKernel {
         }
     }
 
+    /// Build and publish one rootless return into the exact parked resident.
+    ///
+    /// The complete running inventory, including the old X0 value, joins the
+    /// destination build. The opaque result publishes only after the inventory
+    /// borrow ends, while the process remains `TrapWaiting`; the outer
+    /// [`dreamvm_error::ResumeContext`] terminal performs the sole runnable
+    /// transition.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_parked_trap_return(
+        &mut self,
+        pid: &DreamPid,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        use dreamvm_error::{ResumeFailure, ResumeFailureKind};
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+
+        let atom_table = Arc::clone(&self.atom_table);
+        let (state, residents, absence) = self
+            .split_resident_gc_owner(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+        else {
+            return Err(ResumeFailure::new(
+                ResumeFailureKind::DestinationUnavailable,
+                false,
+            ));
+        };
+        let term_lease = state.term_domain_lease();
+        let state_roots = state.gc_root_authorities();
+        let native_owner = TaskNativeOwnerAuthority { absence };
+        let transaction = lease.with_active_beam(|scope| {
+            let (task, mut heap_scope, store, mut resident) = scope.into_parts();
+            if resident.process().status != ProcessStatus::TrapWaiting
+                || resident.process().pending_trap.is_some()
+                || task.interp.has_resident_exception()
+            {
+                return Err(ResumeFailure::new(
+                    ResumeFailureKind::DestinationUnavailable,
+                    false,
+                ));
+            }
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
+            let root_map = root_plan
+                .terminal_term_build_root_map()
+                .map_err(|_| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?;
+            let authorities = BeamResidentRootAuthorities {
+                state: state_roots,
+                store,
+            };
+            let mut task_roots = task.split_gc_roots();
+            let scope = RootScope::split_running(
+                resident.process_mut(),
+                &mut task_roots,
+                native_owner,
+                x_extent,
+                y_extent,
+                authorities,
+            );
+            let inventory = RunningRootInventory::new(scope, root_plan);
+            let mut retained_zero_roots = None;
+            let prepared = heap_scope.prepare_term_build(
+                term_lease,
+                plan,
+                root_map,
+                |atom| atom_table.intern(atom.as_str()),
+                |admission| {
+                    let inventory = inventory.admit(admission)?;
+                    let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                    retained_zero_roots = Some(zero_roots);
+                    Ok(roots)
+                },
+            );
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(PreparationFailure::Inventory(_)) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
+                }
+                Err(PreparationFailure::Plan(
+                    dreamvm_term::TermBuildPlanPreparationRejection::AtomResolution(_),
+                )) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::AtomResolution, false));
+                }
+                Err(PreparationFailure::Plan(_) | PreparationFailure::Pins(_)) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+                }
+                Err(
+                    PreparationFailure::TermDomain(_)
+                    | PreparationFailure::RootScratchAllocationFailure,
+                ) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+                }
+            };
+            let retained_zero_roots = retained_zero_roots
+                .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?;
+            let commit = prepared
+                .build()
+                .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
+            let (built, _objects, _words, retirement_incident) = commit.into_parts();
+            drop(retained_zero_roots);
+            task.interp.trap_resume_result_partition().publish(built);
+            if retirement_incident {
+                tracing::error!(
+                    target: "dreamvm_sched::trap_resume",
+                    "rootless trap result committed after contained owner retirement panic"
+                );
+            }
+            Ok(())
+        });
+        let restored = lease.restore_origin();
+        match transaction {
+            Ok(result) => {
+                restored.expect("a rootless trap transaction restores its exact origin");
+                result
+            }
+            Err(_) => {
+                restored.expect("a rejected rootless trap destination restores its exact origin");
+                Err(ResumeFailure::new(
+                    ResumeFailureKind::DestinationUnavailable,
+                    false,
+                ))
+            }
+        }
+    }
+
+    /// Build one fresh exception reason into the exact parked resident.
+    ///
+    /// The reason build commits with the complete running inventory. Its
+    /// opaque output fills one private fixed-capacity exception cohort only
+    /// after root admission has ended, so no partially installed exception is
+    /// observable on rejection.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_parked_trap_fresh_exception(
+        &mut self,
+        pid: &DreamPid,
+        class: dreamvm_error::Class,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        use dreamvm_error::{
+            RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentExceptionInstallMetadata, ResumeFailure,
+            ResumeFailureKind,
+        };
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+
+        let metadata = ResidentExceptionInstallMetadata::fresh_reason(class);
+        let atom_table = Arc::clone(&self.atom_table);
+        let (state, residents, absence) = self
+            .split_resident_gc_owner(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+        else {
+            return Err(ResumeFailure::new(
+                ResumeFailureKind::DestinationUnavailable,
+                false,
+            ));
+        };
+        let term_lease = state.term_domain_lease();
+        let state_roots = state.gc_root_authorities();
+        let native_owner = TaskNativeOwnerAuthority { absence };
+        let transaction = lease.with_active_beam(|scope| {
+            let (task, mut heap_scope, store, mut resident) = scope.into_parts();
+            if resident.process().status != ProcessStatus::TrapWaiting
+                || resident.process().pending_trap.is_some()
+                || task.interp.has_resident_exception()
+            {
+                return Err(ResumeFailure::new(
+                    ResumeFailureKind::DestinationUnavailable,
+                    false,
+                ));
+            }
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
+            let root_map = root_plan
+                .terminal_term_build_root_map()
+                .map_err(|_| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?;
+            let authorities = BeamResidentRootAuthorities {
+                state: state_roots,
+                store,
+            };
+            let mut task_roots = task.split_gc_roots();
+            let scope = RootScope::split_running(
+                resident.process_mut(),
+                &mut task_roots,
+                native_owner,
+                x_extent,
+                y_extent,
+                authorities,
+            );
+            let inventory = RunningRootInventory::new(scope, root_plan);
+            let mut retained_zero_roots = None;
+            let prepared = heap_scope.prepare_term_build(
+                term_lease,
+                plan,
+                root_map,
+                |atom| atom_table.intern(atom.as_str()),
+                |admission| {
+                    let inventory = inventory.admit(admission)?;
+                    let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                    retained_zero_roots = Some(zero_roots);
+                    Ok(roots)
+                },
+            );
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(PreparationFailure::Inventory(_)) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
+                }
+                Err(PreparationFailure::Plan(
+                    dreamvm_term::TermBuildPlanPreparationRejection::AtomResolution(_),
+                )) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::AtomResolution, false));
+                }
+                Err(PreparationFailure::Plan(_) | PreparationFailure::Pins(_)) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+                }
+                Err(
+                    PreparationFailure::TermDomain(_)
+                    | PreparationFailure::RootScratchAllocationFailure,
+                ) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+                }
+            };
+            let retained_zero_roots = retained_zero_roots
+                .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?;
+            let commit = prepared
+                .build()
+                .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
+            let (built, _objects, _words, retirement_incident) = commit.into_parts();
+            let owner_nil = heap_scope.nil();
+            let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+            built.publish_into(&mut installed[0]);
+            drop(retained_zero_roots);
+            task.interp
+                .install_resident_exception(metadata.finish_installed(installed, owner_nil));
+            if retirement_incident {
+                tracing::error!(
+                    target: "dreamvm_sched::trap_resume",
+                    "fresh trap exception committed after contained owner retirement panic"
+                );
+            }
+            Ok(())
+        });
+        let restored = lease.restore_origin();
+        match transaction {
+            Ok(result) => {
+                restored.expect("a fresh trap exception restores its exact origin");
+                result
+            }
+            Err(_) => {
+                restored.expect("a rejected fresh trap exception restores its exact origin");
+                Err(ResumeFailure::new(
+                    ResumeFailureKind::DestinationUnavailable,
+                    false,
+                ))
+            }
+        }
+    }
+
+    /// Atomically install one owned exception into a parked trap resident.
+    ///
+    /// All exception roles enter the destination as one same-backing cohort.
+    /// The complete suspended root inventory and the unpublished fixed output
+    /// array join the preparation before the process heap changes. Publication
+    /// of the resident exception is therefore infallible after cohort commit.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_parked_trap_exception(
+        &mut self,
+        pid: &DreamPid,
+        exception: dreamvm_error::OwnedException,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        use dreamvm_error::{RESIDENT_EXCEPTION_TERM_CAPACITY, ResumeFailure, ResumeFailureKind};
+        use dreamvm_gc::ProcessRegionOwnedTermCohortInstallPreparationFailure as PreparationFailure;
+
+        let (metadata, terms) = exception.into_resident_install_parts().into_parts();
+        let atom_table = Arc::clone(&self.atom_table);
+        let (state, residents, absence) = self
+            .split_resident_gc_owner(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+        else {
+            return Err(ResumeFailure::new(
+                ResumeFailureKind::DestinationUnavailable,
+                false,
+            ));
+        };
+        let term_lease = state.term_domain_lease();
+        let state_roots = state.gc_root_authorities();
+        let native_owner = TaskNativeOwnerAuthority { absence };
+        let transaction = lease.with_active_beam(|scope| {
+            let (task, mut heap_scope, store, mut resident) = scope.into_parts();
+            if resident.process().status != ProcessStatus::TrapWaiting
+                || resident.process().pending_trap.is_some()
+                || task.interp.has_resident_exception()
+            {
+                return Err(ResumeFailure::new(
+                    ResumeFailureKind::DestinationUnavailable,
+                    false,
+                ));
+            }
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
+            let authorities = BeamResidentRootAuthorities {
+                state: state_roots,
+                store,
+            };
+            let mut task_roots = task.split_gc_roots();
+            let scope = RootScope::split_running(
+                resident.process_mut(),
+                &mut task_roots,
+                native_owner,
+                x_extent,
+                y_extent,
+                authorities,
+            );
+            let inventory = RunningRootInventory::new(scope, root_plan);
+            let owner_nil = heap_scope.nil();
+            let mut outputs = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+            let term_count = metadata.term_count();
+            let mut retained_zero_roots = None;
+            let prepared = heap_scope.prepare_same_vm_owned_term_cohort_install(
+                term_lease,
+                terms,
+                |atom| atom_table.intern(atom.as_str()),
+                &mut outputs[..term_count],
+                |admission| {
+                    let inventory = inventory.admit(admission)?;
+                    let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                    retained_zero_roots = Some(zero_roots);
+                    Ok(roots)
+                },
+            );
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(PreparationFailure::OwnedTerm(
+                    dreamvm_term::OwnedTermCohortPreparationRejection::AtomResolution(_),
+                )) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::AtomResolution, false));
+                }
+                Err(PreparationFailure::OwnedTerm(_) | PreparationFailure::OutputArity { .. }) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+                }
+                Err(PreparationFailure::Inventory(_)) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
+                }
+                Err(
+                    PreparationFailure::TermDomain(_)
+                    | PreparationFailure::RootScratchAllocationFailure,
+                ) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+                }
+            };
+            let retained_zero_roots = retained_zero_roots
+                .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?;
+            let commit = prepared.install().map_err(|failure| {
+                ResumeFailure::new(ResumeFailureKind::Install, failure.retirement_incident)
+            })?;
+            drop(retained_zero_roots);
+            task.interp
+                .install_resident_exception(metadata.finish_installed(outputs, owner_nil));
+            if commit.retirement_incident {
+                tracing::error!(
+                    target: "dreamvm_sched::trap_resume",
+                    "owned trap exception committed after contained owner retirement panic"
+                );
+            }
+            Ok(())
+        });
+        let restored = lease.restore_origin();
+        match transaction {
+            Ok(result) => {
+                restored.expect("an owned trap exception restores its exact origin");
+                result
+            }
+            Err(_) => {
+                restored.expect("a rejected owned trap exception restores its exact origin");
+                Err(ResumeFailure::new(
+                    ResumeFailureKind::DestinationUnavailable,
+                    false,
+                ))
+            }
+        }
+    }
+
+    /// Publish the sole scheduling terminal selected by one resume latch.
+    ///
+    /// Return and raise terminals validate the destination publication already
+    /// performed by the recipe. Failed and unattempted recipes receive an
+    /// owner-minted `system_limit` exception, with nil as the allocation-free
+    /// fallback when atom admission is unavailable. Runnable publication and
+    /// run-queue insertion occur only after one complete terminal exists.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn finish_parked_trap_resume(
+        &mut self,
+        pid: &DreamPid,
+        terminal: dreamvm_error::ResumeContextTerminal,
+    ) -> bool {
+        use dreamvm_error::{ResidentExceptionInstallMetadata, ResumeContextTerminal};
+
+        let system_limit = self.atom_table.intern("system_limit").ok();
+        let Ok(Some(mut lease)) = self.residents.lease_pid(pid) else {
+            return false;
+        };
+        let settled = lease.with_active_beam(|scope| {
+            let (task, heap_scope, _store, mut resident) = scope.into_parts();
+            if resident.process().status != ProcessStatus::TrapWaiting
+                || resident.process().pending_trap.is_some()
+            {
+                return false;
+            }
+            match terminal {
+                ResumeContextTerminal::Returned => {
+                    if task.interp.has_resident_exception() {
+                        return false;
+                    }
+                }
+                ResumeContextTerminal::Raised => {
+                    if !task.interp.has_resident_exception() {
+                        return false;
+                    }
+                }
+                ResumeContextTerminal::Failed | ResumeContextTerminal::Unattempted => {
+                    if task.interp.has_resident_exception() {
+                        return false;
+                    }
+                    let owner_nil = heap_scope.nil();
+                    let (metadata, value) = match system_limit
+                        .as_ref()
+                        .and_then(|atom| heap_scope.atom(atom).ok())
+                    {
+                        Some(value) => (
+                            ResidentExceptionInstallMetadata::resume_system_limit(),
+                            value,
+                        ),
+                        None => (
+                            ResidentExceptionInstallMetadata::resume_emergency_nil(),
+                            owner_nil,
+                        ),
+                    };
+                    task.interp.install_resident_exception(
+                        metadata.finish_owner_minted_value(value, owner_nil),
+                    );
+                }
+            }
+            resident.process_mut().status = ProcessStatus::Runnable;
+            true
+        });
+        match settled {
+            Ok(true) => lease.finish_queued(false),
+            Ok(false) | Err(_) => {
+                lease
+                    .restore_origin()
+                    .expect("an unsettled trap terminal restores its exact origin");
+                false
+            }
+        }
+    }
+
     /// Number of native-owner absence proofs requested from this kernel.
     ///
     /// The counter exists only in scheduler unit tests. Production builds have
@@ -19863,6 +20329,17 @@ impl ProcessKernel {
         self.with_resident_owner(|owner| ResidentOwner::pids_with_spawn_intents(owner))
     }
 
+    /// Re-publish one pending child after an asynchronous module-load terminal.
+    ///
+    /// The spawn drain consumes the candidate publication before it starts an
+    /// autoload flight. The resident retains the exact intent while parked, so
+    /// the completion event owes one new candidate publication. Without it an
+    /// unresolved child remains `Created` forever after the load worker settles.
+    #[cfg(feature = "beam")]
+    pub(crate) fn publish_spawn_intent(&mut self, pid: &DreamPid) {
+        self.with_resident_owner(|owner| ResidentOwner::publish_spawn_intent(owner, pid));
+    }
+
     // -----------------------------------------------------------------------
     // Timers
     //
@@ -25592,6 +26069,174 @@ mod tests {
                 module,
             ))),
         )
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn selected_parked_trap_kernel() -> (ProcessKernel, DreamPid) {
+        let mut kernel = claimed_kernel();
+        let pid = kernel.spawn_resident(SpawnOpts::default());
+        let mut lease = kernel
+            .residents
+            .lease_pid(&pid)
+            .expect("the trap fixture Store remains coherent")
+            .expect("the trap fixture resident remains seated");
+        install_test_beam_execution(&mut lease, &kernel.state);
+        lease.process_mut().status = ProcessStatus::TrapWaiting;
+        lease.finish_parked();
+        (kernel, pid)
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn selected_trap_resident_snapshot(
+        kernel: &mut ProcessKernel,
+        pid: &DreamPid,
+    ) -> (ProcessStatus, bool, usize, Option<i64>) {
+        let mut lease = kernel
+            .residents
+            .lease_pid(pid)
+            .expect("the trap snapshot Store remains coherent")
+            .expect("the trap snapshot resident remains seated");
+        let snapshot = lease
+            .with_active_beam(|scope| {
+                let (task, mut heap_scope, _store, resident) = scope.into_parts();
+                let x0 = task.interp.x_regs[0];
+                let value = if heap_scope
+                    .is_non_value(x0)
+                    .expect("X0 remains in the exact resident owner")
+                {
+                    None
+                } else {
+                    heap_scope
+                        .with_term_ref(x0, |value| value.as_small())
+                        .expect("X0 remains an exact resident value")
+                };
+                (
+                    resident.process().status.clone(),
+                    resident.process().pending_trap.is_some(),
+                    task.interp.resident_exception_root_count(),
+                    value,
+                )
+            })
+            .expect("the trap snapshot names a BEAM resident");
+        lease
+            .restore_origin()
+            .expect("the trap snapshot restores exact resident membership");
+        snapshot
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_trap_return_publishes_before_one_runnable_terminal() {
+        let (mut kernel, pid) = selected_parked_trap_kernel();
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let result = builder.small(73)?;
+            builder.select_result(result)
+        })
+        .expect("the rootless return plan is valid");
+
+        kernel
+            .install_parked_trap_return(&pid, plan)
+            .expect("the exact trap destination accepts its return");
+        assert_eq!(
+            selected_trap_resident_snapshot(&mut kernel, &pid),
+            (ProcessStatus::TrapWaiting, false, 0, Some(73)),
+            "destination publication does not expose a runnable resident"
+        );
+        assert!(
+            kernel.finish_parked_trap_resume(&pid, dreamvm_error::ResumeContextTerminal::Returned)
+        );
+        assert_eq!(
+            selected_trap_resident_snapshot(&mut kernel, &pid).0,
+            ProcessStatus::Runnable
+        );
+        assert!(
+            !kernel.finish_parked_trap_resume(&pid, dreamvm_error::ResumeContextTerminal::Returned),
+            "a consumed latch cannot queue the resident or advance its body twice"
+        );
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_trap_rejection_preserves_the_unpublished_destination() {
+        let (mut kernel, pid) = selected_parked_trap_kernel();
+        kernel
+            .with_resident_mut(&pid, |process| process.status = ProcessStatus::Waiting)
+            .expect("the fixture resident remains live");
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let result = builder.small(91)?;
+            builder.select_result(result)
+        })
+        .expect("the rejected rootless plan is valid");
+
+        let failure = kernel
+            .install_parked_trap_return(&pid, plan)
+            .expect_err("a non-trap resident rejects the destination");
+        assert_eq!(
+            failure.kind(),
+            dreamvm_error::ResumeFailureKind::DestinationUnavailable
+        );
+        assert_eq!(
+            selected_trap_resident_snapshot(&mut kernel, &pid),
+            (ProcessStatus::Waiting, false, 0, None),
+            "prepublication rejection preserves status, roots, and X0"
+        );
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_trap_exception_cohorts_retain_one_exact_resident_owner() {
+        use dreamvm_error::{
+            Class, ExceptionFlags, OwnedException, OwnedExceptionTermLayout, StackTrace,
+        };
+        use dreamvm_term::OwnedTermCohort;
+
+        let (mut kernel, pid) = selected_parked_trap_kernel();
+        let layout = OwnedExceptionTermLayout::new(false, false, false, false, false, false)
+            .expect("one value role is a valid exception layout");
+        let exception = OwnedException::from_term_cohort(
+            Class::Throw,
+            ExceptionFlags::new(),
+            StackTrace::empty(),
+            false,
+            layout,
+            OwnedTermCohort::new(vec![OwnedTerm::portable_small(29).unwrap()])
+                .expect("one owned value forms one cohort"),
+        )
+        .expect("the owned exception matches its scalar layout");
+
+        kernel
+            .install_parked_trap_exception(&pid, exception)
+            .expect("the same-VM exception cohort installs atomically");
+        assert_eq!(
+            selected_trap_resident_snapshot(&mut kernel, &pid),
+            (ProcessStatus::TrapWaiting, false, 1, None),
+            "the parked interpreter is the sole published exception owner"
+        );
+        assert!(
+            kernel.finish_parked_trap_resume(&pid, dreamvm_error::ResumeContextTerminal::Raised)
+        );
+        assert_eq!(
+            selected_trap_resident_snapshot(&mut kernel, &pid).0,
+            ProcessStatus::Runnable
+        );
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_failed_trap_receives_one_owner_minted_exception_terminal() {
+        let (mut kernel, pid) = selected_parked_trap_kernel();
+        assert!(
+            kernel.finish_parked_trap_resume(&pid, dreamvm_error::ResumeContextTerminal::Failed)
+        );
+        let snapshot = selected_trap_resident_snapshot(&mut kernel, &pid);
+        assert_eq!(snapshot.0, ProcessStatus::Runnable);
+        assert_eq!(snapshot.2, 1);
+        assert!(
+            !kernel.finish_parked_trap_resume(&pid, dreamvm_error::ResumeContextTerminal::Failed),
+            "failure settlement remains body-once"
+        );
     }
 
     #[test]
