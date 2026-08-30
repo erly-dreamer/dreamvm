@@ -2298,6 +2298,7 @@ enum ResidentSignalRecipeKind {
     Down {
         ref_id: Ref,
         object: MonitorObject,
+        tagged: bool,
     },
     SystemTask {
         requester: dreamvm_term::Pid,
@@ -2380,6 +2381,10 @@ enum PreparedScalarMessageToken {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 enum PreparedTwoRootSignal {
+    DownTagAndReason {
+        ref_id: Ref,
+        object: MonitorObject,
+    },
     ExitReasonAndTrace {
         from: dreamvm_term::Pid,
         link_exit: bool,
@@ -2518,9 +2523,11 @@ impl PreparedSignalTarget {
                         reason: ResidentSignalExitKind::Abnormal,
                     }
                 }
-                PreparedOneRootSignal::Down { ref_id, object } => {
-                    ResidentSignalRecipeKind::Down { ref_id, object }
-                }
+                PreparedOneRootSignal::Down { ref_id, object } => ResidentSignalRecipeKind::Down {
+                    ref_id,
+                    object,
+                    tagged: false,
+                },
                 PreparedOneRootSignal::SystemTask { requester, kind } => {
                     ResidentSignalRecipeKind::SystemTask { requester, kind }
                 }
@@ -2541,6 +2548,13 @@ impl PreparedSignalTarget {
                 storage: _,
                 purpose,
             } => match purpose {
+                PreparedTwoRootSignal::DownTagAndReason { ref_id, object } => {
+                    ResidentSignalRecipeKind::Down {
+                        ref_id,
+                        object,
+                        tagged: true,
+                    }
+                }
                 PreparedTwoRootSignal::ExitReasonAndTrace {
                     from,
                     link_exit,
@@ -2620,6 +2634,7 @@ impl PreparedOneRootSignal {
                 ref_id,
                 object,
                 reason: crate::signal_queue::ResidentSignalRoot::unpublished(root),
+                tag: None,
             },
             Self::SystemTask { requester, kind } => Signal::SystemTask {
                 request_id: crate::signal_queue::ResidentSignalRoot::unpublished(root),
@@ -2654,6 +2669,12 @@ impl PreparedOneRootSignal {
 impl PreparedTwoRootSignal {
     fn install(self, first: ExecutionWord, second: ExecutionWord) -> Signal {
         match self {
+            Self::DownTagAndReason { ref_id, object } => Signal::Down {
+                ref_id,
+                object,
+                tag: Some(crate::signal_queue::ResidentSignalRoot::unpublished(first)),
+                reason: crate::signal_queue::ResidentSignalRoot::unpublished(second),
+            },
             Self::ExitReasonAndTrace {
                 from,
                 link_exit,
@@ -2932,8 +2953,55 @@ impl ResidentSignalPublicationRecipe {
         Self::exact(
             Some(roots),
             1,
-            ResidentSignalRecipeKind::Down { ref_id, object },
+            ResidentSignalRecipeKind::Down {
+                ref_id,
+                object,
+                tagged: false,
+            },
         )
+    }
+
+    /// Prepare one custom-tag monitor DOWN. Roots are ordered as tag, reason.
+    #[doc(hidden)]
+    pub fn tagged_down(
+        ref_id: Ref,
+        object: MonitorObject,
+        roots: Vec<OwnedTerm>,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::exact_owned_roots(
+            Some(ResidentSignalOwnedRoots::Batch(roots)),
+            2,
+            ResidentSignalRecipeKind::Down {
+                ref_id,
+                object,
+                tagged: true,
+            },
+        )
+    }
+
+    /// Recover one rejected custom-tag DOWN into its exact tag and reason.
+    ///
+    /// Destination batch admission is the only caller. Returning the tag first
+    /// lets the monitor origin reinstall it before the newly-built reason is
+    /// retired and the durable distribution event retries.
+    #[doc(hidden)]
+    pub fn into_tagged_down_sources(self) -> Result<(OwnedTerm, OwnedTerm), Self> {
+        let Self { roots, kind } = self;
+        if !matches!(kind, ResidentSignalRecipeKind::Down { tagged: true, .. }) {
+            return Err(Self { roots, kind });
+        }
+        let Some(ResidentSignalOwnedRoots::Batch(mut roots)) = roots else {
+            return Err(Self { roots, kind });
+        };
+        if roots.len() != 2 {
+            return Err(Self {
+                roots: Some(ResidentSignalOwnedRoots::Batch(roots)),
+                kind,
+            });
+        }
+        let reason = roots.pop().expect("a tagged DOWN retains its reason");
+        let tag = roots.pop().expect("a tagged DOWN retains its custom tag");
+        Ok((tag, reason))
     }
 
     /// Prepare one system-task request identifier.
@@ -3219,10 +3287,23 @@ impl ResidentSignalPublicationRecipe {
                     purpose: PreparedOneRootSignal::PortExitReason { from },
                 },
             },
-            ResidentSignalRecipeKind::Down { ref_id, object } => PreparedSignalTarget::One {
-                storage,
-                purpose: PreparedOneRootSignal::Down { ref_id, object },
-            },
+            ResidentSignalRecipeKind::Down {
+                ref_id,
+                object,
+                tagged,
+            } => {
+                if tagged {
+                    PreparedSignalTarget::Two {
+                        storage,
+                        purpose: PreparedTwoRootSignal::DownTagAndReason { ref_id, object },
+                    }
+                } else {
+                    PreparedSignalTarget::One {
+                        storage,
+                        purpose: PreparedOneRootSignal::Down { ref_id, object },
+                    }
+                }
+            }
             ResidentSignalRecipeKind::SystemTask { requester, kind } => PreparedSignalTarget::One {
                 storage,
                 purpose: PreparedOneRootSignal::SystemTask { requester, kind },
@@ -3282,9 +3363,14 @@ impl ResidentSignalPublicationRecipe {
                 let _: &dreamvm_term::Port = from;
                 let _: &ResidentSignalExitKind = reason;
             }
-            ResidentSignalRecipeKind::Down { ref_id, object } => {
+            ResidentSignalRecipeKind::Down {
+                ref_id,
+                object,
+                tagged,
+            } => {
                 let _: &Ref = ref_id;
                 let _: &MonitorObject = object;
+                let _: &bool = tagged;
             }
             ResidentSignalRecipeKind::SystemTask { requester, kind } => {
                 let _: &dreamvm_term::Pid = requester;
@@ -5643,6 +5729,9 @@ pub enum InboxRootKind {
     /// Sequential-trace label retained by an accepted exit signal.
     #[cfg(feature = "term-heap-kernel-migration")]
     SignalSeqTraceLabel,
+    /// Custom first element retained by an accepted monitor-down signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SignalDownTag,
     /// Monitor-down reason retained by an accepted signal.
     #[cfg(feature = "term-heap-kernel-migration")]
     SignalDownReason,
@@ -5662,6 +5751,7 @@ const fn inbox_signal_root_kind(kind: SignalExecutionRootKind) -> InboxRootKind 
     match kind {
         SignalExecutionRootKind::ExitReason => InboxRootKind::SignalExitReason,
         SignalExecutionRootKind::SeqTraceLabel => InboxRootKind::SignalSeqTraceLabel,
+        SignalExecutionRootKind::DownTag => InboxRootKind::SignalDownTag,
         SignalExecutionRootKind::DownReason => InboxRootKind::SignalDownReason,
         SignalExecutionRootKind::SystemTaskRequestId => InboxRootKind::SignalSystemTaskRequestId,
         SignalExecutionRootKind::AliasMessage => InboxRootKind::SignalAliasMessage,

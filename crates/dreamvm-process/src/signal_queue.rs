@@ -279,6 +279,9 @@ pub enum Signal {
         /// Resident monitor-down reason.
         #[cfg(feature = "term-heap-kernel-migration")]
         reason: ResidentSignalRoot,
+        /// Optional selected custom first element for this one-shot DOWN.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        tag: Option<ResidentSignalRoot>,
     },
 
     /// An incoming monitor request: another process wants to monitor this one.
@@ -525,6 +528,7 @@ pub enum Signal {
 pub(crate) enum SignalExecutionRootKind {
     ExitReason,
     SeqTraceLabel,
+    DownTag,
     DownReason,
     SystemTaskRequestId,
     AliasMessage,
@@ -563,6 +567,8 @@ impl Signal {
                 ref_id,
                 object,
                 reason,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                tag,
             } => {
                 let _: &Ref = ref_id;
                 let _: &MonitorObject = object;
@@ -570,6 +576,8 @@ impl Signal {
                 let _: &Term = reason;
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &ResidentSignalRoot = reason;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &Option<ResidentSignalRoot> = tag;
             }
             Self::Monitor {
                 ref_id,
@@ -685,7 +693,12 @@ impl Signal {
                     count(SignalExecutionRootKind::ExitReason);
                 }
             }
-            Self::Down { .. } => count(SignalExecutionRootKind::DownReason),
+            Self::Down { tag, .. } => {
+                if tag.is_some() {
+                    count(SignalExecutionRootKind::DownTag);
+                }
+                count(SignalExecutionRootKind::DownReason);
+            }
             Self::SystemTask { .. } => count(SignalExecutionRootKind::SystemTaskRequestId),
             Self::AliasMsg { token, .. } => {
                 count(SignalExecutionRootKind::AliasMessage);
@@ -733,7 +746,10 @@ impl Signal {
                     visit(SignalExecutionRootKind::ExitReason, reason.word_mut());
                 }
             }
-            Self::Down { reason, .. } => {
+            Self::Down { reason, tag, .. } => {
+                if let Some(tag) = tag {
+                    visit(SignalExecutionRootKind::DownTag, tag.word_mut());
+                }
                 visit(SignalExecutionRootKind::DownReason, reason.word_mut());
             }
             Self::SystemTask { request_id, .. } => {

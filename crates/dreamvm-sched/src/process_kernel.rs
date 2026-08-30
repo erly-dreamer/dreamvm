@@ -2266,6 +2266,21 @@ impl ResidentCallbackContext<'_, '_> {
         self.state.record_demonitor();
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn retire_selected_monitor_tag(&mut self, observer: &DreamPid, monitor_ref: &DreamRef) {
+        let tag = self.write_process(observer, |process| {
+            process?
+                .rare_opt_mut()?
+                .selected_monitor_tags
+                .remove(monitor_ref)
+        });
+        if let Some(tag) = tag
+            && let Some(incident) = retire_selected_send_values(tag)
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+
     fn read_process<R>(
         &self,
         pid: &DreamPid,
@@ -4167,6 +4182,8 @@ impl ResidentCallbackContext<'_, '_> {
                 if tag_on_current {
                     self.residents.remove_monitor_tag(&monitor_ref.0);
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.retire_selected_monitor_tag(observer, &monitor_ref.0);
                 self.record_demonitor();
             }
             return accepted;
@@ -4205,6 +4222,8 @@ impl ResidentCallbackContext<'_, '_> {
                     .is_some(),
             };
             if accepted {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.retire_selected_monitor_tag(observer, &monitor_ref.0);
                 self.record_demonitor();
             }
             return accepted;
@@ -4256,6 +4275,8 @@ impl ResidentCallbackContext<'_, '_> {
             if tag_on_current {
                 self.residents.remove_monitor_tag(&monitor_ref.0);
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.retire_selected_monitor_tag(observer, &monitor_ref.0);
             self.record_demonitor();
         }
         accepted
@@ -4304,6 +4325,8 @@ impl ResidentCallbackContext<'_, '_> {
             if tag_on_current {
                 self.residents.remove_monitor_tag(&monitor_ref.0);
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.retire_selected_monitor_tag(observer, &monitor_ref.0);
             self.record_demonitor();
         }
         accepted
@@ -6210,6 +6233,28 @@ pub(crate) enum SelectedInboundRelationshipPublication {
     },
     /// Capacity rejected before any relationship effect became visible.
     Retry,
+}
+
+/// Result of one selected initiator-side distributed-spawn reply.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum SelectedDistSpawnReplyPublication {
+    /// The reply state was absent or its relationship and message effects
+    /// committed exactly once.
+    Settled {
+        /// First contained destination or source-retirement panic.
+        incident: Option<crate::host_attachment::HostPanic>,
+        /// A temporary immutable owner retired a contained payload.
+        retirement_incident: bool,
+    },
+    /// Every process-owned role and the original FIFO event remain unchanged.
+    Retry,
+    /// A source-qualified terminal failed after replay was no longer lawful.
+    Fatal {
+        /// First contained destination or source-retirement panic.
+        incident: Option<crate::host_attachment::HostPanic>,
+        /// A temporary immutable owner retired a contained payload.
+        retirement_incident: bool,
+    },
 }
 
 /// Move-only completion of one installed selected stable-producer front.
@@ -22795,12 +22840,14 @@ impl ProcessKernel {
     ) -> SelectedInboundMonitorExitPublication {
         let origin = self
             .with_resident(target, |process| {
-                process
-                    .rare_opt()
-                    .and_then(|rare| rare.monitors_out.get(ref_).cloned())
+                let rare = process.rare_opt()?;
+                Some((
+                    rare.monitors_out.get(ref_)?.clone(),
+                    rare.selected_monitor_tags.contains_key(ref_),
+                ))
             })
             .flatten();
-        let Some(origin) = origin else {
+        let Some((origin, tagged)) = origin else {
             return SelectedInboundMonitorExitPublication::Settled {
                 retirement_incident: false,
                 incident: None,
@@ -22824,7 +22871,7 @@ impl ProcessKernel {
                 };
             }
         };
-        self.publish_selected_dist_monitor_exit_object(target, ref_, object, reason)
+        self.publish_selected_dist_monitor_exit_object(target, ref_, object, reason, tagged)
     }
 
     /// Complete one monitor that was still waiting for distribution
@@ -22841,12 +22888,14 @@ impl ProcessKernel {
     ) -> SelectedInboundMonitorExitPublication {
         let origin = self
             .with_resident(&pending.watcher, |process| {
-                process
-                    .rare_opt()
-                    .and_then(|rare| rare.monitors_out.get(&pending.ref_).cloned())
+                let rare = process.rare_opt()?;
+                Some((
+                    rare.monitors_out.get(&pending.ref_)?.clone(),
+                    rare.selected_monitor_tags.contains_key(&pending.ref_),
+                ))
             })
             .flatten();
-        let Some(origin) = origin else {
+        let Some((origin, tagged)) = origin else {
             return SelectedInboundMonitorExitPublication::Settled {
                 retirement_incident: false,
                 incident: None,
@@ -22878,6 +22927,7 @@ impl ProcessKernel {
             &pending.ref_,
             object,
             reason,
+            tagged,
         )
     }
 
@@ -22888,6 +22938,7 @@ impl ProcessKernel {
         ref_: &DreamRef,
         object: dreamvm_process::signal_queue::MonitorObject,
         reason: dreamvm_resources::SelectedEtfExitReason,
+        tagged: bool,
     ) -> SelectedInboundMonitorExitPublication {
         let route = match self.state.prepare_resident_delivery_route(target) {
             Ok(Some(route)) => route,
@@ -22899,9 +22950,18 @@ impl ProcessKernel {
             }
             Err(()) => return SelectedInboundMonitorExitPublication::Retry,
         };
-        let mut roots = match dreamvm_term::OwnedTermCohort::reserve_exact_storage(1) {
-            Ok(roots) => roots,
-            Err(_) => return SelectedInboundMonitorExitPublication::Retry,
+        let root_count = 1 + usize::from(tagged);
+        let mut roots = Vec::new();
+        if roots.try_reserve_exact(root_count).is_err() || roots.capacity() != root_count {
+            return SelectedInboundMonitorExitPublication::Retry;
+        }
+        let cohort = if tagged {
+            None
+        } else {
+            match dreamvm_term::OwnedTermCohort::reserve_exact_storage(1) {
+                Ok(roots) => Some(roots),
+                Err(_) => return SelectedInboundMonitorExitPublication::Retry,
+            }
         };
         let (reason, retirement_incident) = match self.build_selected_inbound_monitor_reason(reason)
         {
@@ -22916,15 +22976,82 @@ impl ProcessKernel {
                 };
             }
         };
-        roots.push(reason);
-        let roots = dreamvm_term::OwnedTermCohort::from_preallocated(roots)
-            .expect("one preallocated monitor reason forms one exact cohort");
-        let recipe =
+        let recipe = if tagged {
+            let tag = self
+                .with_resident_mut(target, |process| {
+                    process.rare_opt_mut()?.selected_monitor_tags.remove(ref_)
+                })
+                .flatten();
+            let Some(tag) = tag else {
+                let incident = retire_selected_send_values(reason);
+                return SelectedInboundMonitorExitPublication::Fatal {
+                    retirement_incident,
+                    incident,
+                };
+            };
+            roots.push(tag);
+            roots.push(reason);
+            dreamvm_process::ResidentSignalPublicationRecipe::tagged_down(
+                ref_.clone(),
+                object,
+                roots,
+            )
+            .expect("one tagged monitor completion retains tag then reason")
+        } else {
+            let mut roots = cohort.expect("one untagged DOWN reserves cohort storage");
+            roots.push(reason);
+            let roots = dreamvm_term::OwnedTermCohort::from_preallocated(roots)
+                .expect("one preallocated monitor reason forms one exact cohort");
             dreamvm_process::ResidentSignalPublicationRecipe::down(ref_.clone(), object, roots)
-                .expect("one monitor completion retains one exact reason owner");
+                .expect("one monitor completion retains one exact reason owner")
+        };
         let delivery = match route.prepare_signal_recipe_recover(recipe) {
             Ok(delivery) => delivery,
             Err((route, recipe)) => {
+                if tagged {
+                    let (tag, reason) = recipe
+                        .into_tagged_down_sources()
+                        .expect("one rejected tagged DOWN retains its exact two roles");
+                    let restored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.with_resident_mut(target, |process| {
+                            process
+                                .rare_mut()
+                                .selected_monitor_tags
+                                .insert(ref_.clone(), tag)
+                        })
+                    }));
+                    drop(route);
+                    let mut incident = retire_selected_send_values(reason);
+                    let restored_exact = match restored {
+                        Ok(Some(None)) => true,
+                        Ok(Some(Some(replaced))) => {
+                            if let Some(later) = retire_selected_send_values(replaced) {
+                                if incident.is_none() {
+                                    incident = Some(later);
+                                } else {
+                                    crate::host_attachment::retire_panic_contained(later);
+                                }
+                            }
+                            false
+                        }
+                        Ok(None) => false,
+                        Err(later) => {
+                            if incident.is_none() {
+                                incident = Some(later);
+                            } else {
+                                crate::host_attachment::retire_panic_contained(later);
+                            }
+                            false
+                        }
+                    };
+                    if restored_exact && !retirement_incident && incident.is_none() {
+                        return SelectedInboundMonitorExitPublication::Retry;
+                    }
+                    return SelectedInboundMonitorExitPublication::Fatal {
+                        retirement_incident,
+                        incident,
+                    };
+                }
                 let incident = retire_selected_send_values((route, recipe));
                 if retirement_incident || incident.is_some() {
                     return SelectedInboundMonitorExitPublication::Fatal {
@@ -23483,6 +23610,619 @@ impl ProcessKernel {
             false,
             wake_target,
         )
+    }
+
+    /// Apply one initiator-side distributed-spawn reply under its requester.
+    ///
+    /// The exact reply state remains installed while every destination,
+    /// relationship, output, and root-scratch reservation runs. Only the
+    /// fused owned-tag build consumes that state. Inventory and scratch
+    /// refusal restore the original state before the resident lease returns,
+    /// so the unchanged distribution FIFO head may retry without replaying a
+    /// link, monitor, custom tag, or mailbox publication.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_dist_spawn_reply(
+        &mut self,
+        requester: &DreamPid,
+        request_ref: &DreamRef,
+        result: &dreamvm_process::DistSpawnReplyResult,
+        link_confirmed: bool,
+        monitor_confirmed: bool,
+    ) -> SelectedDistSpawnReplyPublication {
+        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_process::{DistSpawnLinkOutcome, OutgoingMonitorTarget};
+
+        struct Snapshot {
+            no_smsg: bool,
+            no_emsg: bool,
+            link: bool,
+            monitor: bool,
+            tagged_monitor: bool,
+        }
+
+        let accepted_child = match result {
+            dreamvm_process::DistSpawnReplyResult::Accepted(child) => Some(child),
+            dreamvm_process::DistSpawnReplyResult::Refused(_) => None,
+        };
+        let snapshot = self
+            .with_resident(requester, |process| {
+                process
+                    .rare_opt()?
+                    .dist_spawn_reply_state
+                    .get(request_ref)
+                    .map(|state| Snapshot {
+                        no_smsg: state.no_smsg,
+                        no_emsg: state.no_emsg,
+                        link: state.link,
+                        monitor: state.monitor,
+                        tagged_monitor: state.monitor_tag.is_some(),
+                    })
+            })
+            .flatten();
+        let Some(snapshot) = snapshot else {
+            let prepared = match self.state.prepare_selected_dist_spawn_late_reply(
+                requester,
+                request_ref,
+                accepted_child,
+                link_confirmed,
+                monitor_confirmed,
+            ) {
+                Ok(prepared) => prepared,
+                Err(()) => return SelectedDistSpawnReplyPublication::Retry,
+            };
+            let Some(prepared) = prepared else {
+                return SelectedDistSpawnReplyPublication::Settled {
+                    incident: None,
+                    retirement_incident: false,
+                };
+            };
+            let (cleanup, demonitor) = prepared.into_parts();
+            if let Some(demonitor) = demonitor {
+                self.state.commit_selected_dist_demonitor(demonitor);
+            }
+            let dreamvm_process::DistSpawnCleanupState {
+                peer_node,
+                link,
+                monitor: _,
+                abandoned,
+                mut exit_reason,
+            } = cleanup;
+            if let Some(child) = accepted_child
+                && link_confirmed
+                && link
+            {
+                let reason = if abandoned {
+                    dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("abandoned"))
+                } else {
+                    exit_reason
+                        .take()
+                        .expect("requester-exit cleanup retains its exact reason")
+                };
+                self.state
+                    .pending_dist_spawn_links
+                    .push(dreamvm_process::PendingDistSpawnLink {
+                        peer_node,
+                        requester: requester.clone(),
+                        child: child.clone(),
+                        outcome: DistSpawnLinkOutcome::Exit(reason),
+                    });
+            }
+            let incident = retire_selected_send_values(exit_reason);
+            return SelectedDistSpawnReplyPublication::Settled {
+                incident,
+                retirement_incident: false,
+            };
+        };
+        let install_link = accepted_child.is_some() && link_confirmed && snapshot.link;
+        let install_monitor = accepted_child.is_some() && monitor_confirmed && snapshot.monitor;
+        let suppressed = match result {
+            dreamvm_process::DistSpawnReplyResult::Accepted(_) => snapshot.no_smsg,
+            dreamvm_process::DistSpawnReplyResult::Refused(_) => snapshot.no_emsg,
+        };
+
+        if install_link && self.state.pending_dist_spawn_links.try_reserve(1).is_err() {
+            return SelectedDistSpawnReplyPublication::Retry;
+        }
+        if install_monitor
+            && self
+                .state
+                .pending_dist_spawn_monitors
+                .try_reserve(1)
+                .is_err()
+        {
+            return SelectedDistSpawnReplyPublication::Retry;
+        }
+        let relationship_ready = self.with_resident_mut(requester, |process| {
+            if install_link && process.try_reserve_selected_process_link().is_err() {
+                return false;
+            }
+            if install_monitor
+                && process
+                    .try_reserve_selected_process_monitor_origin()
+                    .is_err()
+            {
+                return false;
+            }
+            if install_monitor
+                && snapshot.tagged_monitor
+                && process.try_reserve_selected_monitor_tag().is_err()
+            {
+                return false;
+            }
+            true
+        });
+        if relationship_ready != Some(true) {
+            return SelectedDistSpawnReplyPublication::Retry;
+        }
+
+        let plan = if suppressed {
+            None
+        } else {
+            let request_ref = request_ref.clone();
+            let result = match result {
+                dreamvm_process::DistSpawnReplyResult::Accepted(child) => {
+                    Ok::<_, erly_symbols::Atom>(child.clone())
+                }
+                dreamvm_process::DistSpawnReplyResult::Refused(reason) => {
+                    Err(erly_symbols::Atom::from_utf8(reason.as_bytes())
+                        .unwrap_or_else(|_| erly_symbols::Atom::known("system_limit")))
+                }
+            };
+            match PreparedTermBuildPlan::build(1, move |builder, roots| {
+                let tag = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let request_ref = builder.reference(request_ref)?;
+                let (status, value) = match result {
+                    Ok(child) => (
+                        builder.atom(erly_symbols::Atom::known("ok"))?,
+                        builder.pid(child)?,
+                    ),
+                    Err(reason) => (
+                        builder.atom(erly_symbols::Atom::known("error"))?,
+                        builder.atom(reason)?,
+                    ),
+                };
+                let reply = builder.tuple(&[tag, request_ref, status, value])?;
+                builder.select_result(reply)
+            }) {
+                Ok(plan) => Some(plan),
+                Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                    return SelectedDistSpawnReplyPublication::Retry;
+                }
+                Err(_) => {
+                    return SelectedDistSpawnReplyPublication::Fatal {
+                        incident: None,
+                        retirement_incident: false,
+                    };
+                }
+            }
+        };
+
+        let mut role_storage = Vec::new();
+        if !suppressed
+            && (role_storage.try_reserve_exact(1).is_err() || role_storage.capacity() != 1)
+        {
+            return SelectedDistSpawnReplyPublication::Retry;
+        }
+
+        // A suppressed reply has no heap transaction. Every capacity gate has
+        // already completed, so state removal and relationship publication are
+        // infallible apart from contained OwnedTerm retirement.
+        if suppressed {
+            let Some(reply_state) = self
+                .with_resident_mut(requester, |process| {
+                    process
+                        .rare_opt_mut()?
+                        .dist_spawn_reply_state
+                        .remove(request_ref)
+                })
+                .flatten()
+            else {
+                return SelectedDistSpawnReplyPublication::Settled {
+                    incident: None,
+                    retirement_incident: false,
+                };
+            };
+            let dreamvm_process::DistSpawnReplyState {
+                peer_node,
+                reply_tag,
+                no_smsg: _,
+                no_emsg: _,
+                link: _,
+                monitor: _,
+                monitor_tag,
+            } = reply_state;
+            let mut unused_tag = monitor_tag;
+            if let Some(child) = accepted_child {
+                self.with_resident_mut(requester, |process| {
+                    let rare = process.rare_mut();
+                    if install_link {
+                        rare.links.insert(child.clone());
+                    }
+                    if install_monitor {
+                        rare.monitors_out.insert(
+                            request_ref.clone(),
+                            OutgoingMonitorTarget::Pid(child.clone()),
+                        );
+                        if let Some(tag) = unused_tag.take() {
+                            rare.selected_monitor_tags.insert(request_ref.clone(), tag);
+                        }
+                    }
+                });
+                if install_link {
+                    self.state.pending_dist_spawn_links.push(
+                        dreamvm_process::PendingDistSpawnLink {
+                            peer_node: peer_node.clone(),
+                            requester: requester.clone(),
+                            child: child.clone(),
+                            outcome: DistSpawnLinkOutcome::Bind,
+                        },
+                    );
+                }
+                if install_monitor {
+                    self.state.pending_dist_spawn_monitors.push(
+                        dreamvm_process::PendingDistSpawnMonitor {
+                            peer_node,
+                            watcher: requester.clone(),
+                            child: child.clone(),
+                            ref_: request_ref.clone(),
+                        },
+                    );
+                }
+            }
+            let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop((reply_tag, unused_tag))
+            }))
+            .err();
+            return SelectedDistSpawnReplyPublication::Settled {
+                incident,
+                retirement_incident: false,
+            };
+        }
+
+        enum Transaction {
+            Retry,
+            Installed {
+                target: DreamPid,
+                wake: ResidentDeliveryWake,
+                disposition: PeerDisposition,
+                retirement_incident: bool,
+                link: Option<dreamvm_process::PendingDistSpawnLink>,
+                monitor: Option<dreamvm_process::PendingDistSpawnMonitor>,
+                unused_tag: Option<OwnedTerm>,
+            },
+            Fatal {
+                disposition: PeerDisposition,
+                incident: Option<crate::host_attachment::HostPanic>,
+                retirement_incident: bool,
+            },
+        }
+
+        let atom_table = Arc::clone(&self.atom_table);
+        let (state, residents, absence) = match self.split_resident_gc_owner(requester) {
+            Ok(parts) => parts,
+            Err(_) => return SelectedDistSpawnReplyPublication::Retry,
+        };
+        let Some(mut lease) = (match residents.lease_pid(requester) {
+            Ok(lease) => lease,
+            Err(_) => return SelectedDistSpawnReplyPublication::Retry,
+        }) else {
+            return SelectedDistSpawnReplyPublication::Retry;
+        };
+        let kind = lease.execution_kind();
+        if kind != ResidentExecutionKind::Beam {
+            lease
+                .restore_origin()
+                .expect("an unsupported spawn requester restores its exact seat");
+            return SelectedDistSpawnReplyPublication::Fatal {
+                incident: None,
+                retirement_incident: false,
+            };
+        }
+        let term_lease = state.term_domain_lease();
+        let state_roots = state.gc_root_authorities();
+        let native_owner = TaskNativeOwnerAuthority { absence };
+        let mut plan = plan;
+        let transaction = lease
+            .with_active_beam(|scope| {
+                let (task, mut heap_scope, store, mut resident) = scope.into_parts();
+                let mut output = Vec::new();
+                if output.try_reserve_exact(1).is_err() || output.capacity() != 1 {
+                    return Transaction::Retry;
+                }
+                output.push(heap_scope.non_value());
+                let mut output = output.into_boxed_slice();
+                let reservation = match resident.process_mut().inbox.reserve_message_insertion(
+                    dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                    false,
+                    1,
+                ) {
+                    Ok(reservation) => reservation,
+                    Err(_) => return Transaction::Retry,
+                };
+                let Some(reply_state) = resident
+                    .process_mut()
+                    .rare_opt_mut()
+                    .and_then(|rare| rare.dist_spawn_reply_state.remove(request_ref))
+                else {
+                    let _ = resident
+                        .process_mut()
+                        .inbox
+                        .cancel_message_insertion(reservation);
+                    return Transaction::Fatal {
+                        disposition: PeerDisposition::Restore,
+                        incident: None,
+                        retirement_incident: false,
+                    };
+                };
+                let dreamvm_process::DistSpawnReplyState {
+                    peer_node,
+                    reply_tag,
+                    no_smsg,
+                    no_emsg,
+                    link,
+                    monitor,
+                    monitor_tag,
+                } = reply_state;
+                role_storage.push(reply_tag);
+                let mut owned = Some(role_storage);
+                let x_extent = task.interp.x_regs.len();
+                let y_extent = task.interp.y_stack.len();
+                let root_plan =
+                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
+                let authorities = BeamResidentRootAuthorities {
+                    state: state_roots,
+                    store,
+                };
+                let mut task_roots = task.split_gc_roots();
+                let scope = RootScope::split_running(
+                    resident.process_mut(),
+                    &mut task_roots,
+                    native_owner,
+                    x_extent,
+                    y_extent,
+                    authorities,
+                );
+                let inventory = RunningRootInventory::new(scope, root_plan);
+                let mut retained_zero_roots = None;
+                let installer = heap_scope.prepare_guarded_owned_term_term_build(
+                    &term_lease,
+                    &mut owned,
+                    &mut plan,
+                    |atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        retained_zero_roots = Some(zero_roots);
+                        Ok(roots)
+                    },
+                );
+                let installer = match installer {
+                    Ok(installer) => installer,
+                    Err(
+                        PreparationFailure::Inventory(_)
+                        | PreparationFailure::RootScratchAllocationFailure,
+                    ) => {
+                        let mut roles = owned.expect("retry retains the custom reply tag");
+                        let reply_tag = roles
+                            .pop()
+                            .expect("one spawn reply retains exactly one owned role");
+                        debug_assert!(roles.is_empty());
+                        resident
+                            .process_mut()
+                            .rare_mut()
+                            .dist_spawn_reply_state
+                            .insert(
+                                request_ref.clone(),
+                                dreamvm_process::DistSpawnReplyState {
+                                    peer_node,
+                                    reply_tag,
+                                    no_smsg,
+                                    no_emsg,
+                                    link,
+                                    monitor,
+                                    monitor_tag,
+                                },
+                            );
+                        let _ = resident
+                            .process_mut()
+                            .inbox
+                            .cancel_message_insertion(reservation);
+                        return Transaction::Retry;
+                    }
+                    Err(PreparationFailure::TermDomain(_) | PreparationFailure::Build(_)) => {
+                        let _ = resident
+                            .process_mut()
+                            .inbox
+                            .cancel_message_insertion(reservation);
+                        let mut incident = None;
+                        if let Some(roles) = owned {
+                            incident = retire_selected_send_values(roles);
+                        }
+                        if let Some(plan) = plan.take()
+                            && let Some(later) = retire_selected_send_values(plan)
+                        {
+                            if incident.is_none() {
+                                incident = Some(later);
+                            } else {
+                                crate::host_attachment::retire_panic_contained(later);
+                            }
+                        }
+                        if let Some(tag) = monitor_tag
+                            && let Some(later) = retire_selected_send_values(tag)
+                        {
+                            if incident.is_none() {
+                                incident = Some(later);
+                            } else {
+                                crate::host_attachment::retire_panic_contained(later);
+                            }
+                        }
+                        return Transaction::Fatal {
+                            disposition: PeerDisposition::Restore,
+                            incident,
+                            retirement_incident: false,
+                        };
+                    }
+                };
+                let retained_zero_roots = retained_zero_roots
+                    .expect("a selected spawn reply admitted every requester root");
+                let commit = match installer.install_recoverable() {
+                    Ok(commit) => commit,
+                    Err(failure) => {
+                        let dreamvm_gc::ProcessRecoverableOwnedTermInstallFailure {
+                            mut owned,
+                            plan: retry_plan,
+                            failure: _,
+                        } = failure;
+                        let reply_tag = owned
+                            .pop()
+                            .expect("one rejected spawn reply install retains its tag");
+                        debug_assert!(owned.is_empty());
+                        resident
+                            .process_mut()
+                            .rare_mut()
+                            .dist_spawn_reply_state
+                            .insert(
+                                request_ref.clone(),
+                                dreamvm_process::DistSpawnReplyState {
+                                    peer_node,
+                                    reply_tag,
+                                    no_smsg,
+                                    no_emsg,
+                                    link,
+                                    monitor,
+                                    monitor_tag,
+                                },
+                            );
+                        let _ = resident
+                            .process_mut()
+                            .inbox
+                            .cancel_message_insertion(reservation);
+                        drop(retry_plan);
+                        return Transaction::Retry;
+                    }
+                };
+                let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                built.publish_into(&mut output[0]);
+                drop(retained_zero_roots);
+
+                let rare = resident.process_mut().rare_mut();
+                let link_action = install_link.then(|| {
+                    let child = accepted_child
+                        .expect("one confirmed selected spawn link retains its child");
+                    rare.links.insert(child.clone());
+                    dreamvm_process::PendingDistSpawnLink {
+                        peer_node: peer_node.clone(),
+                        requester: requester.clone(),
+                        child: child.clone(),
+                        outcome: DistSpawnLinkOutcome::Bind,
+                    }
+                });
+                let mut unused_tag = monitor_tag;
+                let monitor_action = install_monitor.then(|| {
+                    let child = accepted_child
+                        .expect("one confirmed selected spawn monitor retains its child");
+                    rare.monitors_out.insert(
+                        request_ref.clone(),
+                        OutgoingMonitorTarget::Pid(child.clone()),
+                    );
+                    if let Some(tag) = unused_tag.take() {
+                        rare.selected_monitor_tags.insert(request_ref.clone(), tag);
+                    }
+                    dreamvm_process::PendingDistSpawnMonitor {
+                        peer_node,
+                        watcher: requester.clone(),
+                        child: child.clone(),
+                        ref_: request_ref.clone(),
+                    }
+                });
+                resident
+                    .process_mut()
+                    .inbox
+                    .publish_reserved_messages(reservation, output, None);
+                let target = resident.process().pid.clone();
+                let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
+                    kind,
+                    resident.process_mut(),
+                    true,
+                );
+                Transaction::Installed {
+                    target,
+                    wake,
+                    disposition,
+                    retirement_incident,
+                    link: link_action,
+                    monitor: monitor_action,
+                    unused_tag,
+                }
+            })
+            .unwrap_or(Transaction::Fatal {
+                disposition: PeerDisposition::Restore,
+                incident: None,
+                retirement_incident: false,
+            });
+
+        let disposition = match &transaction {
+            Transaction::Retry => PeerDisposition::Restore,
+            Transaction::Installed { disposition, .. } | Transaction::Fatal { disposition, .. } => {
+                *disposition
+            }
+        };
+        match disposition {
+            PeerDisposition::Restore => {
+                if lease.restore_origin().is_err() {
+                    return SelectedDistSpawnReplyPublication::Fatal {
+                        incident: None,
+                        retirement_incident: false,
+                    };
+                }
+            }
+            PeerDisposition::Parked => lease.finish_parked(),
+            PeerDisposition::Queued { front } => {
+                let _ = lease.finish_queued(front);
+            }
+        }
+
+        match transaction {
+            Transaction::Retry => SelectedDistSpawnReplyPublication::Retry,
+            Transaction::Fatal {
+                incident,
+                retirement_incident,
+                ..
+            } => SelectedDistSpawnReplyPublication::Fatal {
+                incident,
+                retirement_incident,
+            },
+            Transaction::Installed {
+                target,
+                wake,
+                retirement_incident,
+                link,
+                monitor,
+                unused_tag,
+                ..
+            } => {
+                if let Some(link) = link {
+                    state.pending_dist_spawn_links.push(link);
+                }
+                if let Some(monitor) = monitor {
+                    state.pending_dist_spawn_monitors.push(monitor);
+                }
+                let incident =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused_tag)))
+                        .err();
+                if wake == ResidentDeliveryWake::Owner {
+                    residents.queue_wakeup(target);
+                }
+                SelectedDistSpawnReplyPublication::Settled {
+                    incident,
+                    retirement_incident,
+                }
+            }
+        }
     }
 
     /// Prepare a natural port-exit route while its guarded EOF source remains

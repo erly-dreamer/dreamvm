@@ -4256,6 +4256,15 @@ pub struct ProcessRareState {
     /// contract (two-half invariant) documented on the former inline field.
     pub monitors_out: RefRegistryMap<OutgoingMonitorTarget>,
 
+    /// Selected custom DOWN tags owned by this monitor origin.
+    ///
+    /// The default runtime keeps detached compatibility terms in the physical
+    /// resident store. Selected distributed spawn retains the exact immutable
+    /// tag beside its canonical monitor origin until the matching DOWN builds
+    /// under this process's destination owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub selected_monitor_tags: RefRegistryMap<OwnedTerm>,
+
     /// Monitor refs placed with the `[priority]` option (OTP 28+). A subset of
     /// [`Self::monitors_out`]'s keys. Hoisted twin of the former inline
     /// `priority_monitors_out`.
@@ -4453,6 +4462,8 @@ impl ProcessRareState {
             links,
             priority_links,
             monitors_out,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_monitor_tags,
             priority_monitors_out,
             alias_monitors_out,
             port_monitors_out,
@@ -4495,6 +4506,8 @@ impl ProcessRareState {
         let _: &PidRegistrySet = links;
         let _: &PidRegistrySet = priority_links;
         let _: &RefRegistryMap<OutgoingMonitorTarget> = monitors_out;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &RefRegistryMap<OwnedTerm> = selected_monitor_tags;
         let _: &RefRegistrySet = priority_monitors_out;
         let _: &RefRegistryMap<AliasMonitorMode> = alias_monitors_out;
         let _: &RefRegistryMap<PortMonitorOut> = port_monitors_out;
@@ -4539,6 +4552,9 @@ impl ProcessRareState {
         let _: fn(&PidRegistrySet) = PidRegistrySet::assert_gc_field_contract;
         let _: fn(&RefRegistryMap<OutgoingMonitorTarget>) =
             RefRegistryMap::<OutgoingMonitorTarget>::assert_gc_storage_contract;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: fn(&RefRegistryMap<OwnedTerm>) =
+            RefRegistryMap::<OwnedTerm>::assert_gc_storage_contract;
         let _: fn(&OutgoingMonitorTarget) = OutgoingMonitorTarget::assert_gc_field_contract;
         let _: fn(&RefRegistrySet) = RefRegistrySet::assert_gc_field_contract;
         let _: fn(&RefRegistryMap<AliasMonitorMode>) =
@@ -4580,6 +4596,8 @@ impl ProcessRareState {
             links: PidRegistrySet::new(identity_domain.clone()),
             priority_links: PidRegistrySet::new(identity_domain.clone()),
             monitors_out: RefRegistryMap::new(identity_domain.clone()),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_monitor_tags: RefRegistryMap::new(identity_domain.clone()),
             priority_monitors_out: RefRegistrySet::new(identity_domain.clone()),
             alias_monitors_out: RefRegistryMap::new(identity_domain.clone()),
             port_monitors_out: RefRegistryMap::new(identity_domain.clone()),
@@ -5057,6 +5075,8 @@ pub enum ProcessExecutionRootKind {
     InboxSignalExitReason,
     /// Sequential-trace label retained by a resident exit signal.
     InboxSignalSeqTraceLabel,
+    /// Custom first element retained by a resident monitor-down signal.
+    InboxSignalDownTag,
     /// Monitor-down reason retained by a resident signal.
     InboxSignalDownReason,
     /// Opaque request identifier retained by a resident system task.
@@ -5085,7 +5105,7 @@ pub enum ProcessExecutionRootKind {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessExecutionRootKind {
-    const COUNT: usize = 17;
+    const COUNT: usize = 18;
 
     const fn ordinal(self) -> usize {
         match self {
@@ -5094,18 +5114,19 @@ impl ProcessExecutionRootKind {
             Self::InboxSeqTraceLabel => 2,
             Self::InboxSignalExitReason => 3,
             Self::InboxSignalSeqTraceLabel => 4,
-            Self::InboxSignalDownReason => 5,
-            Self::InboxSignalSystemTaskRequestId => 6,
-            Self::PendingSystemGcRequestId => 7,
-            Self::PendingSystemCodeCheckRequestId => 8,
-            Self::InboxSignalAliasMessage => 9,
-            Self::InboxSignalAliasSeqTraceLabel => 10,
-            Self::DeferredMessage => 11,
-            Self::PendingProcessDictionaryKey => 12,
-            Self::PendingProcessDictionaryValue => 13,
-            Self::IoOption => 14,
-            Self::PendingOwnerExitReason => 15,
-            Self::ResidentIntrospectSource => 16,
+            Self::InboxSignalDownTag => 5,
+            Self::InboxSignalDownReason => 6,
+            Self::InboxSignalSystemTaskRequestId => 7,
+            Self::PendingSystemGcRequestId => 8,
+            Self::PendingSystemCodeCheckRequestId => 9,
+            Self::InboxSignalAliasMessage => 10,
+            Self::InboxSignalAliasSeqTraceLabel => 11,
+            Self::DeferredMessage => 12,
+            Self::PendingProcessDictionaryKey => 13,
+            Self::PendingProcessDictionaryValue => 14,
+            Self::IoOption => 15,
+            Self::PendingOwnerExitReason => 16,
+            Self::ResidentIntrospectSource => 17,
         }
     }
 }
@@ -5119,6 +5140,7 @@ const fn process_inbox_root_kind(kind: crate::InboxRootKind) -> ProcessExecution
         crate::InboxRootKind::SignalSeqTraceLabel => {
             ProcessExecutionRootKind::InboxSignalSeqTraceLabel
         }
+        crate::InboxRootKind::SignalDownTag => ProcessExecutionRootKind::InboxSignalDownTag,
         crate::InboxRootKind::SignalDownReason => ProcessExecutionRootKind::InboxSignalDownReason,
         crate::InboxRootKind::SignalSystemTaskRequestId => {
             ProcessExecutionRootKind::InboxSignalSystemTaskRequestId
@@ -6765,13 +6787,31 @@ impl Process {
     #[doc(hidden)]
     pub fn try_reserve_selected_dist_spawn_reply_state(&mut self) -> Result<(), ()> {
         if self.rare.is_none() {
-            let rare = ProcessRareStateBox::try_new(self.identity_domain.clone()).map_err(|_| ())?;
+            let rare =
+                ProcessRareStateBox::try_new(self.identity_domain.clone()).map_err(|_| ())?;
             self.rare = Some(rare);
         }
         self.rare
             .as_deref_mut()
             .expect("a selected dist-spawn reservation materialized cold state")
             .dist_spawn_reply_state
+            .try_reserve(1)
+            .map_err(|_| ())
+    }
+
+    /// Reserve one custom selected monitor tag before publishing its origin.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_monitor_tag(&mut self) -> Result<(), ()> {
+        if self.rare.is_none() {
+            let rare =
+                ProcessRareStateBox::try_new(self.identity_domain.clone()).map_err(|_| ())?;
+            self.rare = Some(rare);
+        }
+        self.rare
+            .as_deref_mut()
+            .expect("a selected monitor-tag reservation materialized cold state")
+            .selected_monitor_tags
             .try_reserve(1)
             .map_err(|_| ())
     }

@@ -1792,7 +1792,8 @@ impl PendingDistSpawnRequest {
 /// A normal reply establishes the connection-side `(requester, child)` link.
 /// An abandoned link request instead sends the newly-created child a link exit
 /// with reason `abandoned`, matching OTP's delayed abandoned-link cleanup.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
 pub struct PendingDistSpawnLink {
     /// Remote peer that owns the spawned child.
     pub peer_node: NodeName,
@@ -1850,7 +1851,8 @@ impl PendingDistSpawnMonitor {
 }
 
 /// Connection action for a successful distributed-spawn link reply.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
 pub enum DistSpawnLinkOutcome {
     /// Retain the confirmed initiator-side link.
     Bind,
@@ -1860,7 +1862,10 @@ pub enum DistSpawnLinkOutcome {
     /// The daemon can claim this record after the requester's process heap has
     /// collected or disappeared. The reason therefore owns an independent
     /// graph rather than borrowing the heap that produced it.
-    Exit(dreamvm_term::OffHeapTerm),
+    Exit(
+        #[cfg(not(feature = "term-heap-kernel-migration"))] dreamvm_term::OffHeapTerm,
+        #[cfg(feature = "term-heap-kernel-migration")] dreamvm_term::OwnedTerm,
+    ),
 }
 
 impl DistSpawnLinkOutcome {
@@ -1868,14 +1873,18 @@ impl DistSpawnLinkOutcome {
         match self {
             Self::Bind => {}
             Self::Exit(reason) => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &dreamvm_term::OffHeapTerm = reason;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &dreamvm_term::OwnedTerm = reason;
             }
         }
     }
 }
 
 /// Connection work produced by an initiator-side distributed-spawn reply.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
 pub enum DistSpawnReplyAction {
     /// Tear down a monitor confirmed after its requester abandoned or exited.
     Demonitor(PendingDistDemonitor),
@@ -1940,7 +1949,8 @@ impl PendingDistSpawnLink {
 
 /// Cleanup retained after a spawn requester abandons or exits while its wire
 /// request can still produce a successful linked/monitored child.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
 pub struct DistSpawnCleanupState {
     /// Peer that owns the possible child and pending relationship.
     pub peer_node: NodeName,
@@ -1952,7 +1962,11 @@ pub struct DistSpawnCleanupState {
     pub abandoned: bool,
     /// Requester process-exit reason. `None` while the requester remains alive
     /// after explicit abandonment.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub exit_reason: Option<dreamvm_term::OffHeapTerm>,
+    /// Move-only selected requester-exit reason retained for a late child.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub exit_reason: Option<dreamvm_term::OwnedTerm>,
 }
 
 impl DistSpawnCleanupState {
@@ -1968,7 +1982,62 @@ impl DistSpawnCleanupState {
         let _: &bool = link;
         let _: &bool = monitor;
         let _: &bool = abandoned;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Option<dreamvm_term::OffHeapTerm> = exit_reason;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<dreamvm_term::OwnedTerm> = exit_reason;
+    }
+}
+
+/// Allocation-complete selected claim of one late distributed-spawn reply.
+///
+/// The VM-shared cleanup entry is removed only after every required scheduler
+/// queue has admitted its exact action. Dropping the claim before commit owns
+/// and retires the cleanup sources without recreating the registry entry.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a claimed late spawn reply must publish or retire"]
+pub struct PreparedSelectedDistSpawnLateReply {
+    cleanup: DistSpawnCleanupState,
+    demonitor: Option<PreparedSelectedDistDemonitorAdmission>,
+}
+
+/// Capacity held across selected owner-exit mutation for late-spawn cleanup.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PreparedSelectedDistSpawnCleanupReservation {
+    registry: Arc<DistSpawnCleanupRegistry>,
+    remaining: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PreparedSelectedDistSpawnCleanupReservation {
+    fn drop(&mut self) {
+        if self.remaining == 0 {
+            return;
+        }
+        let mut registry = self
+            .registry
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.selected_reserved_entries = registry
+            .selected_reserved_entries
+            .checked_sub(self.remaining)
+            .expect("one selected cleanup reservation releases its exact remainder");
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSelectedDistSpawnLateReply {
+    /// Split the claimed cleanup and its allocation-complete demonitor action.
+    #[doc(hidden)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        DistSpawnCleanupState,
+        Option<PreparedSelectedDistDemonitorAdmission>,
+    ) {
+        (self.cleanup, self.demonitor)
     }
 }
 
@@ -1982,6 +2051,8 @@ struct DistSpawnCleanupRegistryState {
     scheduler_shards: usize,
     quarantined_peers: HashMap<NodeName, HashSet<usize>>,
     pending_quarantines: HashSet<NodeName>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_reserved_entries: usize,
 }
 
 impl DistSpawnCleanupRegistryState {
@@ -1991,12 +2062,16 @@ impl DistSpawnCleanupRegistryState {
             scheduler_shards,
             quarantined_peers,
             pending_quarantines,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_reserved_entries,
         } = self;
         let _: &HashMap<(LocalPidIdentityKey, LocalRefIdentityKey), DistSpawnCleanupState> =
             entries;
         let _: &usize = scheduler_shards;
         let _: &HashMap<NodeName, HashSet<usize>> = quarantined_peers;
         let _: &HashSet<NodeName> = pending_quarantines;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &usize = selected_reserved_entries;
         let _: fn(&DistSpawnCleanupState) = DistSpawnCleanupState::assert_detached_root_contract;
     }
 }
@@ -2008,6 +2083,8 @@ impl Default for DistSpawnCleanupRegistryState {
             scheduler_shards: 1,
             quarantined_peers: HashMap::new(),
             pending_quarantines: HashSet::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_reserved_entries: 0,
         }
     }
 }
@@ -3215,6 +3292,7 @@ enum SelectedOwnerExitDestination {
         object: crate::MonitorObject,
     },
     Distribution,
+    DistSpawnCleanup(usize),
     OffVm,
 }
 
@@ -3978,6 +4056,26 @@ struct SelectedOwnerExitSnapshot {
     pending_system_code_check_count: usize,
     pending_internal_system_code_check_count: usize,
     pending_system_code_check_offset: usize,
+    pending_dist_spawn_request_refs: Vec<DreamRef>,
+    dist_spawn_replies: Vec<SelectedOwnerExitDistSpawnReplySnapshot>,
+    selected_monitor_tag_refs: Vec<DreamRef>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+struct SelectedOwnerExitDistSpawnReplySnapshot {
+    request_ref: DreamRef,
+    peer_node: NodeName,
+    link: bool,
+    monitor: bool,
+    unsent: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedOwnerExitDistSpawnReply {
+    snapshot: SelectedOwnerExitDistSpawnReplySnapshot,
+    cleanup: Option<DistSpawnCleanupState>,
+    state: Option<DistSpawnReplyState>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3999,6 +4097,7 @@ struct SelectedOwnerExitDetached {
     dist_relationship_noprocs: PreparedOwnedBatch<PendingDistRelationshipNoproc>,
     dist_link_exit_batch: PreparedOwnedBatch<PendingDistLinkExit>,
     dist_demonitors: PreparedOwnedBatch<PendingDistDemonitor>,
+    dist_spawn_replies: Vec<SelectedOwnerExitDistSpawnReply>,
     queued_system_task_failures: Vec<Option<PreparedResidentSignalDelivery>>,
     system_task_failures: Vec<PreparedResidentSignalDelivery>,
     pending_system_code_check_failures: Vec<Option<PreparedResidentSignalDelivery>>,
@@ -4070,6 +4169,7 @@ fn replace_selected_owner_exit_reason_owners(
     publications: &mut [SelectedOwnerExitPublication],
     dist_link_exit: &mut Option<PendingDistLinkExit>,
     off_vm_reasons: &mut [OwnedTerm],
+    dist_spawn_replies: &mut [SelectedOwnerExitDistSpawnReply],
     exit_trace: Option<&mut PreparedResidentSignalDelivery>,
 ) -> Result<(), SelectedOwnerExitReasonReplacementFailure> {
     let recipe_count = publications
@@ -4089,6 +4189,14 @@ fn replace_selected_owner_exit_reason_owners(
         .and_then(|count| count.checked_add(recipe_count))
         .and_then(|count| count.checked_add(usize::from(dist_link_exit.is_some())))
         .and_then(|count| count.checked_add(off_vm_reasons.len()))
+        .and_then(|count| {
+            count.checked_add(
+                dist_spawn_replies
+                    .iter()
+                    .filter(|reply| reply.cleanup.is_some())
+                    .count(),
+            )
+        })
         .and_then(|count| count.checked_add(usize::from(exit_trace.is_some())))
         .expect("one resident exit destination census fits usize");
     let mut arities = Vec::new();
@@ -4175,6 +4283,23 @@ fn replace_selected_owner_exit_reason_owners(
             ),
         ));
     }
+    for reply in dist_spawn_replies {
+        let Some(cleanup) = reply.cleanup.as_mut() else {
+            continue;
+        };
+        let reason = cleanup
+            .exit_reason
+            .as_mut()
+            .expect("requester-exit cleanup retains one replacement reason");
+        drop(core::mem::replace(
+            reason,
+            one_owned_role(
+                replacements
+                    .next()
+                    .expect("each late spawn cleanup has one replacement reason"),
+            ),
+        ));
+    }
     if let Some(exit_trace) = exit_trace {
         debug_assert!(exit_trace.owns_selected_exit_trace_reason());
         exit_trace.replace_selected_exit_trace_reason(one_owned_role(
@@ -4237,6 +4362,11 @@ struct PreparedSelectedOwnerExitLifecycle {
     pending_introspect_count: usize,
     pending_system_gc_count: usize,
     pending_system_code_check_count: usize,
+    pending_dist_spawn_request_refs: Vec<DreamRef>,
+    dist_spawn_replies: Vec<SelectedOwnerExitDistSpawnReply>,
+    selected_monitor_tag_refs: Vec<DreamRef>,
+    selected_monitor_tags: Vec<OwnedTerm>,
+    dist_spawn_cleanup_reservation: PreparedSelectedDistSpawnCleanupReservation,
 }
 
 /// Recoverable failure before a deferred terminal adopts a new reason.
@@ -4330,6 +4460,11 @@ impl PreparedSelectedOwnerExit {
         let attachment = include_supplemental
             .then_some(&mut self.rust_host_attachment_reason)
             .and_then(Option::as_mut);
+        let dist_spawn_replies = &mut self
+            .lifecycle
+            .as_mut()
+            .expect("reason replacement precedes selected lifecycle commit")
+            .dist_spawn_replies;
         replace_selected_owner_exit_reason_owners(
             replacement,
             external,
@@ -4339,6 +4474,7 @@ impl PreparedSelectedOwnerExit {
             &mut self.publications,
             &mut self.dist_link_exit,
             &mut self.off_vm_reasons,
+            dist_spawn_replies,
             self.exit_trace.as_mut(),
         )
     }
@@ -4534,6 +4670,24 @@ pub fn prepare_selected_owner_exit<DetachError>(
         Some(pid) => pid,
         None => return Ok(false),
     };
+    let pending_dist_spawn_request_count = owner
+        .state()
+        .pending_dist_spawn_requests
+        .iter()
+        .filter(|request| request.from == exact_pid)
+        .count();
+    let mut pending_dist_spawn_request_refs = Vec::new();
+    pending_dist_spawn_request_refs
+        .try_reserve_exact(pending_dist_spawn_request_count)
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
+    pending_dist_spawn_request_refs.extend(
+        owner
+            .state()
+            .pending_dist_spawn_requests
+            .iter()
+            .filter(|request| request.from == exact_pid)
+            .map(|request| request.request_ref.clone()),
+    );
     let status_reason = preselection_status.unwrap_or_else(|| reason.as_exit_status());
     let (kind, abnormal_reason) = match &reason {
         ExitReason::Normal => (SelectedOwnerExitReasonKind::Normal, None),
@@ -4655,6 +4809,34 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 }
                 _ => None,
             });
+            let dist_spawn_reply_count = process
+                .rare_opt()
+                .map_or(0, |rare| rare.dist_spawn_reply_state.len());
+            let mut dist_spawn_replies = Vec::new();
+            dist_spawn_replies.try_reserve_exact(dist_spawn_reply_count)?;
+            if let Some(rare) = process.rare_opt() {
+                dist_spawn_replies.extend(rare.dist_spawn_reply_state.iter().map(
+                    |(request_ref, state)| SelectedOwnerExitDistSpawnReplySnapshot {
+                        request_ref: request_ref.clone(),
+                        peer_node: state.peer_node.clone(),
+                        link: state.link,
+                        monitor: state.monitor,
+                        unsent: pending_dist_spawn_request_refs.contains(request_ref),
+                    },
+                ));
+            }
+            let selected_monitor_tag_count = process
+                .rare_opt()
+                .map_or(0, |rare| rare.selected_monitor_tags.len());
+            let mut selected_monitor_tag_refs = Vec::new();
+            selected_monitor_tag_refs.try_reserve_exact(selected_monitor_tag_count)?;
+            if let Some(rare) = process.rare_opt() {
+                selected_monitor_tag_refs.extend(
+                    rare.selected_monitor_tags
+                        .iter()
+                        .map(|(reference, _)| reference.clone()),
+                );
+            }
             Ok::<_, std::collections::TryReserveError>(SelectedOwnerExitSnapshot {
                 links,
                 monitors_in,
@@ -4677,6 +4859,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 pending_system_code_check_count,
                 pending_internal_system_code_check_count,
                 pending_system_code_check_offset,
+                pending_dist_spawn_request_refs,
+                dist_spawn_replies,
+                selected_monitor_tag_refs,
             })
         })
         .expect("the exact selected resident remains present during preflight");
@@ -4796,6 +4981,15 @@ pub fn prepare_selected_owner_exit<DetachError>(
     if let Some(runner) = snapshot.fiber_apply_runner.as_ref() {
         fiber_apply_cancel.push_prepared(runner.clone());
     }
+    let dist_spawn_cleanup_count = snapshot
+        .dist_spawn_replies
+        .iter()
+        .filter(|reply| !reply.unsent && (reply.link || reply.monitor))
+        .count();
+    let dist_spawn_cleanup_reservation = owner
+        .state()
+        .try_reserve_selected_dist_spawn_cleanup(dist_spawn_cleanup_count)
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
     let distributed = owner.state().has_distribution_identity();
     let dist_wire_identity = distributed
         .then(|| owner.state().identity_domain.active_wire_identity().ok())
@@ -4839,6 +5033,32 @@ pub fn prepare_selected_owner_exit<DetachError>(
             off_vm_reasons
                 .try_reserve_exact(off_vm_count)
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            let mut dist_spawn_replies = Vec::new();
+            dist_spawn_replies
+                .try_reserve_exact(snapshot.dist_spawn_replies.len())
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            for reply in &snapshot.dist_spawn_replies {
+                let needs_cleanup = !reply.unsent && (reply.link || reply.monitor);
+                let cleanup = if needs_cleanup && kind != SelectedOwnerExitReasonKind::Abnormal {
+                    Some(DistSpawnCleanupState {
+                        peer_node: reply.peer_node.clone(),
+                        link: reply.link,
+                        monitor: reply.monitor,
+                        abandoned: false,
+                        exit_reason: Some(
+                            kind.portable()
+                                .ok_or(SelectedOwnerExitPrepareCause::Storage)?,
+                        ),
+                    })
+                } else {
+                    None
+                };
+                dist_spawn_replies.push(SelectedOwnerExitDistSpawnReply {
+                    snapshot: reply.clone(),
+                    cleanup,
+                    state: None,
+                });
+            }
 
             let noproc_cohort = || {
                 let mut roles = OwnedTermCohort::reserve_exact_storage(1)
@@ -4956,6 +5176,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                     .and_then(|count| count.checked_add(snapshot.links.len()))
                     .and_then(|count| count.checked_add(snapshot.monitors_in.len()))
                     .and_then(|count| count.checked_add(usize::from(distributed)))
+                    .and_then(|count| count.checked_add(dist_spawn_cleanup_count))
                     .and_then(|count| count.checked_add(off_vm_count))
                     .ok_or(SelectedOwnerExitPrepareCause::Storage)?
             } else if trace_parts.is_some() {
@@ -5001,6 +5222,16 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 if distributed {
                     destinations.push(SelectedOwnerExitDestination::Distribution);
                 }
+                destinations.extend(
+                    dist_spawn_replies
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, reply)| {
+                            !reply.snapshot.unsent
+                                && (reply.snapshot.link || reply.snapshot.monitor)
+                        })
+                        .map(|(index, _)| SelectedOwnerExitDestination::DistSpawnCleanup(index)),
+                );
                 destinations.extend(
                     std::iter::repeat_with(|| SelectedOwnerExitDestination::OffVm)
                         .take(off_vm_count),
@@ -5271,6 +5502,19 @@ pub fn prepare_selected_owner_exit<DetachError>(
                             trace_token,
                         });
                     }
+                    SelectedOwnerExitDestination::DistSpawnCleanup(index) => {
+                        let reply = dist_spawn_replies
+                            .get_mut(index)
+                            .expect("each cleanup destination retains its reply census entry");
+                        debug_assert!(reply.cleanup.is_none());
+                        reply.cleanup = Some(DistSpawnCleanupState {
+                            peer_node: reply.snapshot.peer_node.clone(),
+                            link: reply.snapshot.link,
+                            monitor: reply.snapshot.monitor,
+                            abandoned: false,
+                            exit_reason: Some(one_owned_role(cohort)),
+                        });
+                    }
                     SelectedOwnerExitDestination::OffVm => {
                         off_vm_reasons.push(one_owned_role(cohort));
                     }
@@ -5347,6 +5591,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 dist_relationship_noprocs,
                 dist_link_exit_batch,
                 dist_demonitors,
+                dist_spawn_replies,
                 queued_system_task_failures,
                 system_task_failures,
                 pending_system_code_check_failures,
@@ -5365,6 +5610,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                     &mut detached.publications,
                     &mut detached.dist_link_exit,
                     &mut detached.off_vm_reasons,
+                    &mut detached.dist_spawn_replies,
                     detached.exit_trace.as_mut(),
                 ) {
                     let retryable = failure.is_retryable_storage();
@@ -5392,6 +5638,10 @@ pub fn prepare_selected_owner_exit<DetachError>(
         }
     };
     *exit_trace = None;
+    let mut selected_monitor_tags = Vec::new();
+    selected_monitor_tags
+        .try_reserve_exact(snapshot.selected_monitor_tag_refs.len())
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
 
     handoff(PreparedSelectedOwnerExit {
         pid: exact_pid,
@@ -5435,6 +5685,11 @@ pub fn prepare_selected_owner_exit<DetachError>(
             pending_system_code_check_count: snapshot.pending_system_code_check_count,
             pending_internal_system_code_check_count: snapshot
                 .pending_internal_system_code_check_count,
+            pending_dist_spawn_request_refs: snapshot.pending_dist_spawn_request_refs,
+            dist_spawn_replies: detached.dist_spawn_replies,
+            selected_monitor_tag_refs: snapshot.selected_monitor_tag_refs,
+            selected_monitor_tags,
+            dist_spawn_cleanup_reservation,
         }),
     });
     Ok(true)
@@ -5464,6 +5719,23 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
     let lifecycle = lifecycle_slot
         .as_mut()
         .expect("one prepared owner exit commits lifecycle once");
+    let mut first = None;
+    for request_ref in &lifecycle.pending_dist_spawn_request_refs {
+        let position = owner
+            .state()
+            .pending_dist_spawn_requests
+            .iter()
+            .position(|request| request.from == *pid && request.request_ref == *request_ref)
+            .expect("the selected owner-exit request census remains exact until commit");
+        let request = owner
+            .state_mut()
+            .pending_dist_spawn_requests
+            .remove(position);
+        retain_first_selected_incident(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request))),
+            &mut first,
+        );
+    }
     owner
         .with_resident_mut(pid, |process| {
             process.commit_selected_exit_process_liveness(
@@ -5513,10 +5785,62 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
             if let Some(trace) = lifecycle.trace.take() {
                 process.commit_resident_seq_trace_for_exit(trace);
             }
+            if !lifecycle.dist_spawn_replies.is_empty()
+                || !lifecycle.selected_monitor_tag_refs.is_empty()
+            {
+                let rare = process
+                    .rare_opt_mut()
+                    .expect("the selected owner-exit cold-state census remains resident");
+                for reply in &mut lifecycle.dist_spawn_replies {
+                    let state = rare
+                        .dist_spawn_reply_state
+                        .remove(&reply.snapshot.request_ref)
+                        .expect("the selected owner-exit reply-state census remains exact");
+                    assert_eq!(state.peer_node, reply.snapshot.peer_node);
+                    assert_eq!(state.link, reply.snapshot.link);
+                    assert_eq!(state.monitor, reply.snapshot.monitor);
+                    reply.state = Some(state);
+                }
+                for reference in &lifecycle.selected_monitor_tag_refs {
+                    lifecycle.selected_monitor_tags.push(
+                        rare.selected_monitor_tags
+                            .remove(reference)
+                            .expect("the selected owner-exit monitor-tag census remains exact"),
+                    );
+                }
+            }
             process.transition_to_exiting(lifecycle.status_reason.clone());
         })
         .expect("the selected resident remains seated until lifecycle commit");
-    let mut first = None;
+    for reply in &mut lifecycle.dist_spawn_replies {
+        let state = reply
+            .state
+            .take()
+            .expect("the selected owner-exit commit withdraws every reply owner once");
+        retain_first_selected_incident(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state))),
+            &mut first,
+        );
+        if let Some(cleanup) = reply.cleanup.take()
+            && let Err(cleanup) = owner.state().commit_selected_dist_spawn_cleanup(
+                &mut lifecycle.dist_spawn_cleanup_reservation,
+                pid.clone(),
+                reply.snapshot.request_ref.clone(),
+                cleanup,
+            )
+        {
+            retain_first_selected_incident(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cleanup))),
+                &mut first,
+            );
+        }
+    }
+    for tag in lifecycle.selected_monitor_tags.drain(..) {
+        retain_first_selected_incident(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(tag))),
+            &mut first,
+        );
+    }
     for retired in introspect_retirements.drain(..) {
         let (reply, source_drop) = retired.into_parts();
         introspect_failures.push(reply);
@@ -7250,8 +7574,16 @@ impl ProcessState {
             *existing = state;
             return true;
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_reserved_entries = registry.selected_reserved_entries;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let selected_reserved_entries = 0usize;
         if registry.quarantined_peers.contains_key(&state.peer_node)
-            || registry.entries.len() >= self.dist_spawn_cleanup.limit().get() as usize
+            || registry
+                .entries
+                .len()
+                .checked_add(selected_reserved_entries)
+                .is_none_or(|needed| needed >= self.dist_spawn_cleanup.limit().get() as usize)
         {
             registry
                 .quarantined_peers
@@ -7260,8 +7592,97 @@ impl ProcessState {
             registry.pending_quarantines.insert(state.peer_node);
             return false;
         }
+        if registry
+            .entries
+            .try_reserve(selected_reserved_entries.saturating_add(1))
+            .is_err()
+        {
+            return false;
+        }
         registry.entries.insert(key, state);
         true
+    }
+
+    /// Retain one selected cleanup record without erasing its owned reason.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    fn commit_selected_dist_spawn_cleanup(
+        &self,
+        reservation: &mut PreparedSelectedDistSpawnCleanupReservation,
+        requester: Pid,
+        request_ref: DreamRef,
+        state: DistSpawnCleanupState,
+    ) -> Result<(), DistSpawnCleanupState> {
+        if requester.local_parts(&self.identity_domain).is_none()
+            || request_ref.local_parts(&self.identity_domain).is_none()
+        {
+            return Err(state);
+        }
+        let Some(requester_key) = requester.exact_local_identity_key() else {
+            return Err(state);
+        };
+        let Some(request_ref_key) = request_ref.exact_local_identity_key() else {
+            return Err(state);
+        };
+        let mut registry = self
+            .dist_spawn_cleanup
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            Arc::ptr_eq(&reservation.registry, &self.dist_spawn_cleanup),
+            "one selected cleanup consumes its originating registry reservation"
+        );
+        assert!(
+            reservation.remaining > 0,
+            "one cleanup consumes one reserved slot"
+        );
+        reservation.remaining -= 1;
+        registry.selected_reserved_entries = registry
+            .selected_reserved_entries
+            .checked_sub(1)
+            .expect("one selected cleanup consumes one global reservation");
+        let key = (requester_key, request_ref_key);
+        if registry.entries.contains_key(&key)
+            || registry.quarantined_peers.contains_key(&state.peer_node)
+            || registry.entries.len() >= self.dist_spawn_cleanup.limit().get() as usize
+        {
+            return Err(state);
+        }
+        registry.entries.insert(key, state);
+        Ok(())
+    }
+
+    /// Reserve late-reply cleanup storage before selected owner-exit mutation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    fn try_reserve_selected_dist_spawn_cleanup(
+        &self,
+        additional: usize,
+    ) -> Result<PreparedSelectedDistSpawnCleanupReservation, ()> {
+        let mut registry = self
+            .dist_spawn_cleanup
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let needed = registry
+            .entries
+            .len()
+            .checked_add(registry.selected_reserved_entries)
+            .and_then(|needed| needed.checked_add(additional))
+            .ok_or(())?;
+        if needed > self.dist_spawn_cleanup.limit().get() as usize {
+            return Err(());
+        }
+        let reserve = registry
+            .selected_reserved_entries
+            .saturating_add(additional);
+        registry.entries.try_reserve(reserve).map_err(|_| ())?;
+        registry.selected_reserved_entries += additional;
+        Ok(PreparedSelectedDistSpawnCleanupReservation {
+            registry: Arc::clone(&self.dist_spawn_cleanup),
+            remaining: additional,
+        })
     }
 
     #[doc(hidden)]
@@ -9665,6 +10086,83 @@ impl ProcessState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .remove(&key)
+    }
+
+    /// Claim one late selected spawn reply after reserving every action queue.
+    ///
+    /// `Ok(None)` means another terminal already consumed the cleanup. `Err`
+    /// leaves the registry entry unchanged so the exact distribution FIFO
+    /// event can retry without losing a confirmed relationship teardown.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_dist_spawn_late_reply(
+        &mut self,
+        requester: &Pid,
+        request_ref: &DreamRef,
+        child: Option<&Pid>,
+        link_confirmed: bool,
+        monitor_confirmed: bool,
+    ) -> Result<Option<PreparedSelectedDistSpawnLateReply>, ()> {
+        requester.local_parts(&self.identity_domain).ok_or(())?;
+        request_ref.local_parts(&self.identity_domain).ok_or(())?;
+        let key = (
+            requester.exact_local_identity_key().ok_or(())?,
+            request_ref.exact_local_identity_key().ok_or(())?,
+        );
+        let (need_link, need_demonitor) = {
+            let registry = self
+                .dist_spawn_cleanup
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(cleanup) = registry.entries.get(&key) else {
+                return Ok(None);
+            };
+            (
+                child.is_some() && link_confirmed && cleanup.link,
+                child.is_some() && monitor_confirmed && cleanup.monitor,
+            )
+        };
+        if need_link && self.pending_dist_spawn_links.try_reserve(1).is_err() {
+            return Err(());
+        }
+        let demonitor = if need_demonitor {
+            let child = child.expect("one late monitor cleanup retains its accepted child");
+            Some(
+                self.prepare_selected_dist_demonitor(PendingDistDemonitor {
+                    watcher: requester.clone(),
+                    target: DistMonitorTarget::Pid(child.clone()),
+                    ref_: request_ref.clone(),
+                })
+                .map_err(|_| ())?,
+            )
+        } else {
+            None
+        };
+        let cleanup = self
+            .dist_spawn_cleanup
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .remove(&key);
+        let Some(cleanup) = cleanup else {
+            return Ok(None);
+        };
+        debug_assert_eq!(
+            need_link,
+            child.is_some() && link_confirmed && cleanup.link,
+            "one spawn ref retains immutable late-link cleanup"
+        );
+        debug_assert_eq!(
+            need_demonitor,
+            child.is_some() && monitor_confirmed && cleanup.monitor,
+            "one spawn ref retains immutable late-monitor cleanup"
+        );
+        Ok(Some(PreparedSelectedDistSpawnLateReply {
+            cleanup,
+            demonitor,
+        }))
     }
 
     /// Record that `sender` is parked on the busy distribution port.

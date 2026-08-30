@@ -1543,7 +1543,10 @@ pub(crate) enum DetachedDistSpawnLinkOutcome {
     /// Reconcile the successful remote child with the requester's local link.
     Bind,
     /// Tear down the remote relationship with this detached exit reason.
-    Exit(dreamvm_term::OffHeapTerm),
+    Exit(
+        #[cfg(not(feature = "term-heap-kernel-migration"))] dreamvm_term::OffHeapTerm,
+        #[cfg(feature = "term-heap-kernel-migration")] dreamvm_term::OwnedTerm,
+    ),
 }
 
 /// One scheduler-independent outbound operation from a sibling worker.
@@ -3244,6 +3247,7 @@ async fn flush_dist_spawn_link(
 ) {
     match entry.outcome {
         DetachedDistSpawnLinkOutcome::Exit(reason) => {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             match node
                 .send_spawn_link_exit(
                     &entry.peer_node,
@@ -3259,6 +3263,24 @@ async fn flush_dist_spawn_link(
                     peer_node = %entry.peer_node,
                     %error,
                     "spawn link cleanup exit could not be sent"
+                ),
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            match node
+                .send_spawn_link_exit_owned(
+                    &entry.peer_node,
+                    &entry.requester,
+                    &entry.child,
+                    reason,
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(error) => tracing::debug!(
+                    target: "dreamvm_node::dist_spawn_link",
+                    peer_node = %entry.peer_node,
+                    %error,
+                    "selected spawn link cleanup exit could not be sent"
                 ),
             }
         }

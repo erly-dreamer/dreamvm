@@ -8358,6 +8358,59 @@ impl Scheduler {
                     }
                 }
             }
+            DistEvent::SpawnReply {
+                to,
+                request_id,
+                ok,
+                pid,
+                error_reason,
+                link,
+                monitor,
+            } => {
+                if self.forward_dist_event_to_owner(&event, to) {
+                    return Ok(());
+                }
+                let result = if *ok {
+                    DistSpawnReplyResult::Accepted(pid.clone())
+                } else {
+                    DistSpawnReplyResult::Refused(error_reason.clone())
+                };
+                match self
+                    .kernel
+                    .publish_selected_dist_spawn_reply(to, request_id, &result, *link, *monitor)
+                {
+                    crate::process_kernel::SelectedDistSpawnReplyPublication::Settled {
+                        incident,
+                        retirement_incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "distributed-spawn reply build contained a retirement panic"
+                            );
+                        }
+                        Ok(())
+                    }
+                    crate::process_kernel::SelectedDistSpawnReplyPublication::Retry => Err(event),
+                    crate::process_kernel::SelectedDistSpawnReplyPublication::Fatal {
+                        incident,
+                        retirement_incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        tracing::error!(
+                            target: "dreamvm_sched::distribution",
+                            retirement_incident,
+                            "distributed-spawn reply failed after source qualification"
+                        );
+                        Ok(())
+                    }
+                }
+            }
             DistEvent::Unlink { to, from, id } => {
                 if self.forward_dist_event_to_owner(&event, to) {
                     return Ok(());
