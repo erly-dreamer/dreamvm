@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_ir::{
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
+};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, Scheduler};
 use dreamvm_term::{AtomIndex, Term};
@@ -67,11 +69,15 @@ impl SchedulerRuntimeService for BlockingSpawnService {
 }
 
 fn pending_work_module(atoms: &AtomTable, bifs: &BifTable) -> (DreamModule, AtomIndex) {
-    let module = atoms
-        .intern("shutdown_pending_work")
-        .expect("intern module");
+    let canonical = ["shutdown_pending_work", "run", "record"]
+        .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
+    let atom_image = PortableModuleAtomImage::new(canonical.to_vec())
+        .expect("build pending-work portable atom image");
+    let [module_atom, run_atom, record_atom] = &canonical;
+    let module = atom_image.locus_of(module_atom).expect("module locus");
+    let run_locus = atom_image.locus_of(run_atom).expect("run locus");
+    let record = atom_image.locus_of(record_atom).expect("record locus");
     let run = atoms.intern("run").expect("intern function");
-    let record = atoms.intern("record").expect("intern BIF");
     let record_bif = bifs
         .lookup("shutdown_pending_work", "record", 0)
         .expect("test BIF is registered");
@@ -87,9 +93,10 @@ fn pending_work_module(atoms: &AtomTable, bifs: &BifTable) -> (DreamModule, Atom
     labels.insert(Label(1), 0);
     (
         DreamModule::with_defaults(
+            atom_image,
             module,
             vec![FunctionIr {
-                name: run.clone(),
+                name: run_locus,
                 arity: 0,
                 entry: Label(1),
             }],
