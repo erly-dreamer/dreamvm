@@ -161,9 +161,11 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
     // arith:add(20, 22). This proves the binary is runnable bytecode.
     let repr = dreamvm_loader::parse_beam(&served_bytes).expect("parse served bytes");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower served");
-    sched.register_module(Arc::new(module.clone()));
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate served module owner");
     let add_fn = sched.atom_table().intern("add").expect("intern add");
-    let runner = sched.spawn(
+    let runner = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: add_fn,
