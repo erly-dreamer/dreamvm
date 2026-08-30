@@ -42,6 +42,11 @@ fn portable_defaults_do_not_recover_a_legacy_term_bridge() {
         .expect("native-record create helper remains delimited");
 
     assert!(!create.contains("default.as_term"));
+    assert!(create.contains("default_record_field_value(activation, default)"));
+    assert!(create.contains("RecordBuild::ResidentDefault"));
+
+    let default_value = rust_item(interp, "fn default_record_field_value(");
+    assert!(default_value.contains("activation.with_default_operand(value, Clone::clone)"));
 }
 
 fn rust_item<'source>(source: &'source str, marker: &str) -> &'source str {

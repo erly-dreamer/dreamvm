@@ -389,6 +389,22 @@ pub fn classify_record_id(
     }
 }
 
+#[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+fn default_record_field_value(
+    activation: &ActivatedExecutionModule,
+    value: &ModuleValue,
+) -> Option<Term> {
+    activation.with_default_operand(value, Clone::clone)
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+fn default_record_field_value(
+    _activation: &ActivatedExecutionModule,
+    _value: &ModuleValue,
+) -> Option<Term> {
+    None
+}
+
 /// CREATE-path core (`Src == nil`): fill each field of the already-resolved
 /// `def` in definition order from `supplied` or its default, detecting badfield
 /// (a supplied field not in the definition -- higher priority) and novalue (a
@@ -411,16 +427,9 @@ pub fn build_created_record(
         if let Some((_, v)) = supplied.iter().find(|(k, _)| k == field_name) {
             fields.push((field_name.clone(), v.clone()));
         } else if let Some(default) = &field_def.default {
-            let value = match default {
-                ModuleValue::Small(value) => Term::int(*value),
-                ModuleValue::Atom(atom) => {
-                    let Some(atom) = activation.atom(*atom) else {
-                        return RecordBuild::ResidentDefault;
-                    };
-                    Term::atom(atom.atom().clone())
-                }
-                ModuleValue::Nil => Term::nil(),
-                ModuleValue::Image(_) => return RecordBuild::ResidentDefault,
+            let value = match default_record_field_value(activation, default) {
+                Some(value) => value,
+                None => return RecordBuild::ResidentDefault,
             };
             fields.push((field_name.clone(), value));
         } else {
