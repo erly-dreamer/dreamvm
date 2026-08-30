@@ -125,6 +125,77 @@ fn breakpoint_taxonomy_uses_the_rootless_stateless_result_terminal() {
 }
 
 #[test]
+fn selected_erts_debug_breakpoint_commits_one_lexical_count_verdict() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let intercept = declaration_body(interp, "fn try_intercept_erts_debug_breakpoint(");
+    let selected = cfg_block(
+        intercept,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]",
+    );
+    for required in [
+        "with_selected_resident_term",
+        "spec.tuple_arity()",
+        ".with_tuple_element(0",
+        ".with_tuple_element(1",
+        ".with_tuple_element(2",
+        "request_error_atom_materialization(\"badarg\")",
+        "prepare_selected_erts_debug_breakpoint_verdict",
+        "finish_resident_stateless_bif_replay",
+    ] {
+        assert!(
+            selected.contains(required),
+            "selected erts_debug breakpoint lost {required}"
+        );
+    }
+    for old_authority in [
+        ".view()",
+        "Term::",
+        "finish_intercept_value",
+        "advance_after_intercept",
+        "InterpError::Exception",
+        "Vec<Term>",
+    ] {
+        assert!(
+            !selected.contains(old_authority),
+            "selected erts_debug breakpoint retains old authority: {old_authority}"
+        );
+    }
+
+    let prepare = declaration_body(
+        interp,
+        "fn prepare_selected_erts_debug_breakpoint_verdict(",
+    );
+    assert!(prepare.contains("ResidentBifTarget::ErlDebuggerBreakpointVerdict"));
+    assert!(prepare.contains("Register::X(0)"));
+    assert!(prepare.contains("Label::NO_FAIL"));
+    assert!(prepare.contains("erl_debugger_breakpoint = Some(verdict)"));
+
+    let verdict = declaration_body(interp, "impl ErlDebuggerBreakpointVerdict");
+    assert!(verdict.contains("Self::MatchCount { count, .. }"));
+    assert!(verdict.contains("builder.small(count)"));
+    assert!(verdict.contains("if *count == 0"));
+    assert!(verdict.contains("breakpoint::set_interpreted(module.clone())"));
+    assert!(verdict.contains("breakpoint::clear_interpreted(module)"));
+
+    let replay = declaration_body(interp, "fn finish_resident_stateless_bif_replay(");
+    let commit = replay
+        .find("verdict.commit();")
+        .expect("replay must commit the breakpoint registry verdict");
+    let publish = replay
+        .find(".write_process_word(holder.destination, holder.result)")
+        .expect("replay must publish the built count");
+    assert!(commit < publish, "registry commit must precede X0 publication");
+
+    let default = cfg_block(
+        intercept,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    assert!(default.contains("self.process.x_regs[0]"));
+    assert!(default.contains("Term::int(count as i64)"));
+    assert!(default.contains("self.advance_after_intercept(is_tail)"));
+}
+
+#[test]
 fn real_beam_and_pinned_otp_pin_every_breakpoint_outcome() {
     let breakpoints = include_str!("../../dreamvm-interp/tests/erl_debugger_breakpoints.rs");
     assert!(breakpoints.contains("OTP 29.0.5"));

@@ -5319,7 +5319,7 @@ pub enum ResidentBifTarget {
     InitGetArgument,
     /// DREAM's resident `release_handler:install_release/1,2` mismatch result.
     ReleaseInstallMismatch,
-    /// DREAM's resident `erl_debugger:breakpoint/3` taxonomy verdict.
+    /// DREAM's resident debugger breakpoint compatibility verdict.
     ErlDebuggerBreakpointVerdict,
 }
 
@@ -11699,7 +11699,15 @@ enum InitGetArgumentAnswer {
 #[derive(Clone)]
 enum ErlDebuggerBreakpointVerdict {
     ModuleMissing(erly_symbols::Atom),
-    LineRejected { unsupported: bool, line: u32 },
+    LineRejected {
+        unsupported: bool,
+        line: u32,
+    },
+    MatchCount {
+        module: erly_symbols::Atom,
+        install: bool,
+        count: u64,
+    },
 }
 
 fn resolve_init_get_argument_answer(
@@ -11781,7 +11789,26 @@ impl InitGetArgumentAnswer {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ErlDebuggerBreakpointVerdict {
+    fn is_line_verdict(&self) -> bool {
+        matches!(self, Self::ModuleMissing(_) | Self::LineRejected { .. })
+    }
+
+    fn is_match_count(&self) -> bool {
+        matches!(self, Self::MatchCount { .. })
+    }
+
     fn prepare_plan(self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        if let Self::MatchCount { count, .. } = &self {
+            let count =
+                i64::try_from(*count).map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            return PreparedTermBuildPlan::build(0, move |builder, roots| {
+                if !roots.is_empty() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let count = builder.small(count)?;
+                builder.select_result(count)
+            });
+        }
         PreparedTermBuildPlan::build(0, move |builder, roots| {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -11805,10 +11832,32 @@ impl ErlDebuggerBreakpointVerdict {
                     let line = builder.small(i64::from(line))?;
                     builder.tuple(&[reason, line])?
                 }
+                Self::MatchCount { .. } => {
+                    unreachable!("the debugger match count returns its scalar plan above")
+                }
             };
             let result = builder.tuple(&[error, reason])?;
             builder.select_result(result)
         })
+    }
+
+    fn commit(&self) {
+        let Self::MatchCount {
+            module,
+            install,
+            count,
+        } = self
+        else {
+            return;
+        };
+        if *count == 0 {
+            return;
+        }
+        if *install {
+            dreamvm_bif_erlang::breakpoint::set_interpreted(module.clone());
+        } else {
+            dreamvm_bif_erlang::breakpoint::clear_interpreted(module);
+        }
     }
 }
 
@@ -17863,6 +17912,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 && holder.tail == tail
                 && holder.owner.same_dispatch_owner(owner)
                 && holder.arguments.is_empty()
+                && holder
+                    .erl_debugger_breakpoint
+                    .as_ref()
+                    .is_some_and(ErlDebuggerBreakpointVerdict::is_line_verdict)
                 && holder.terminal.is_some()
         })
     }
@@ -17901,6 +17954,84 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     #[cfg(feature = "term-heap-kernel-migration")]
     fn replay_selected_erl_debugger_breakpoint_verdict(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+    ) -> Result<(), InterpError> {
+        self.reserve_resident_stateless_bif(
+            ResidentBifTarget::ErlDebuggerBreakpointVerdict,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_erts_debug_breakpoint_replay_ready(
+        &self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> bool {
+        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
+            holder.resume_ip == self.ip
+                && holder.target == ResidentBifTarget::ErlDebuggerBreakpointVerdict
+                && holder.site == site
+                && holder.destination == Register::X(0)
+                && holder.fail == Label::NO_FAIL
+                && holder.tail == tail
+                && holder.owner.same_dispatch_owner(owner)
+                && holder.arguments.is_empty()
+                && holder
+                    .erl_debugger_breakpoint
+                    .as_ref()
+                    .is_some_and(ErlDebuggerBreakpointVerdict::is_match_count)
+                && holder.terminal.is_some()
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_erts_debug_breakpoint_verdict(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        verdict: ErlDebuggerBreakpointVerdict,
+    ) -> Result<(), InterpError> {
+        debug_assert!(verdict.is_match_count());
+        let result = self.reserve_resident_stateless_bif(
+            ResidentBifTarget::ErlDebuggerBreakpointVerdict,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        if matches!(
+            &result,
+            Err(InterpError::StatelessBifDispatchRequested { .. })
+        ) {
+            self.resident_stateless_bif
+                .as_mut()
+                .expect("the debugger count request installs its holder")
+                .erl_debugger_breakpoint = Some(verdict);
+        }
+        result
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn replay_selected_erts_debug_breakpoint_verdict(
         &mut self,
         site: ResidentStatelessBifSite,
         tail: bool,
@@ -41560,83 +41691,189 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
 
-        let badarg = || InterpError::Exception(dreamvm_error::Exception::badarg_no_interner());
-
-        let spec = &self.process.x_regs[0];
-        let flag = &self.process.x_regs[1];
-
-        // Decode {Module, Function, Arity}.
-        let (mod_idx, want_func, want_arity) = match spec.view() {
-            ReprView::Tuple(elems) if elems.len() == 3 => {
-                let m = match elems[0].view() {
-                    ReprView::Atom(a) => a.clone(),
-                    _ => return Some(Err(badarg())),
-                };
-                // Function: an atom name, or '_' wildcard.
-                let f: Option<dreamvm_term::AtomIndex> = match elems[1].view() {
-                    ReprView::Atom(a) if a.atom().as_str() == "_" => None,
-                    ReprView::Atom(a) => Some(a.clone()),
-                    _ => return Some(Err(badarg())),
-                };
-                // Arity: a small integer, or '_' wildcard.
-                let ar: Option<u32> = match elems[2].view() {
-                    ReprView::Atom(a) if a.atom().as_str() == "_" => None,
-                    ReprView::Int(n) if n >= 0 => Some(n as u32),
-                    _ => return Some(Err(badarg())),
-                };
-                (m, f, ar)
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let site = if is_tail {
+                ResidentStatelessBifSite::CallExtOnly
+            } else {
+                ResidentStatelessBifSite::CallExt
+            };
+            let owner = self.cur_module.owner().dispatch_borrow();
+            if self
+                .process
+                .selected_erts_debug_breakpoint_replay_ready(site, is_tail, &owner)
+            {
+                return Some(
+                    self.process
+                        .replay_selected_erts_debug_breakpoint_verdict(site, is_tail, owner)
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
             }
-            _ => return Some(Err(badarg())),
-        };
 
-        // Decode the boolean flag (install / clear).
-        let install = match flag.view() {
-            ReprView::Atom(a) if a.atom().as_str() == "true" => true,
-            ReprView::Atom(a) if a.atom().as_str() == "false" => false,
-            _ => return Some(Err(badarg())),
-        };
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            let spec = with_selected_resident_term(terms, self.process.x_regs[0], |spec| {
+                if spec.tuple_arity().map_err(|_| ())? != Some(3) {
+                    return Err(());
+                }
+                let module = spec
+                    .with_tuple_element(0, |value| value.as_atom().map_err(|_| ()))
+                    .map_err(|_| ())?
+                    .ok_or(())??
+                    .ok_or(())?;
+                let function = spec
+                    .with_tuple_element(1, |value| value.as_atom().map_err(|_| ()))
+                    .map_err(|_| ())?
+                    .ok_or(())??
+                    .ok_or(())?;
+                let function = (function.as_str() != "_").then_some(function);
+                let function_arity = spec
+                    .with_tuple_element(2, |value| {
+                        if let Some(atom) = value.as_atom().map_err(|_| ())? {
+                            return (atom.as_str() == "_").then_some(None).ok_or(());
+                        }
+                        let value = value.as_small().ok_or(())?;
+                        u32::try_from(value).map(Some).map_err(|_| ())
+                    })
+                    .map_err(|_| ())?
+                    .ok_or(())??;
+                Ok((module, function, function_arity))
+            });
+            let (module, want_func, want_arity) = match spec {
+                Ok(spec) => spec,
+                Err(()) => {
+                    return Some(Err(self
+                        .process
+                        .request_error_atom_materialization("badarg")
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+            };
+            let install = with_selected_resident_term(terms, self.process.x_regs[1], |flag| {
+                match flag.as_atom().map_err(|_| ())? {
+                    Some(flag) if flag.as_str() == "true" => Ok(true),
+                    Some(flag) if flag.as_str() == "false" => Ok(false),
+                    _ => Err(()),
+                }
+            });
+            let install = match install {
+                Ok(install) => install,
+                Err(()) => {
+                    return Some(Err(self
+                        .process
+                        .request_error_atom_materialization("badarg")
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+            };
 
-        // Count the functions the spec matches against the loaded module. OTP
-        // counts every loaded function (including the auto-generated
-        // module_info/{0,1}); DREAM's module table carries exactly those
-        // entries, so a count over `functions` matches.
-        let count: u64 = {
-            let ctx = self.proc_ctx.as_ref();
-            let module = ctx
-                .and_then(|c| c.module_table.as_ref())
-                .and_then(|mt| mt.get(&mod_idx));
-            match module {
-                Some(m) => m
+            let count = self.debugger_loaded_module(&module).map_or(0, |module| {
+                module
                     .module()
                     .functions
                     .iter()
-                    .filter(|f| {
-                        want_func
-                            .as_ref()
-                            .is_none_or(|wf| m.atom(f.name).is_some_and(|name| name == wf))
-                            && want_arity.is_none_or(|wa| f.arity == wa)
+                    .filter(|function| {
+                        want_func.as_ref().is_none_or(|wanted| {
+                            module
+                                .atom(function.name)
+                                .is_some_and(|name| name.atom() == wanted)
+                        }) && want_arity.is_none_or(|wanted| function.arity == wanted)
                     })
-                    .count() as u64,
-                // Module not loaded -> nothing matched (OTP returns 0). `int:i/1`
-                // does `code:load_binary` before the `true` call, so the module
-                // is always present by then.
-                None => 0,
-            }
-        };
-
-        // Update the module-keyed reroute registry. Per the granularity note in
-        // `dreamvm_bif_erlang::breakpoint`, any matched function marks the whole
-        // module interpreted (the debugger never interprets a strict subset).
-        if count > 0 {
-            if install {
-                dreamvm_bif_erlang::breakpoint::set_interpreted(mod_idx.atom().clone());
-            } else {
-                dreamvm_bif_erlang::breakpoint::clear_interpreted(mod_idx.atom());
-            }
+                    .count() as u64
+            });
+            let verdict = ErlDebuggerBreakpointVerdict::MatchCount {
+                module,
+                install,
+                count,
+            };
+            return Some(
+                self.process
+                    .prepare_selected_erts_debug_breakpoint_verdict(site, is_tail, owner, verdict)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
         }
 
-        self.process.x_regs[0] = Term::int(count as i64);
-        Some(self.advance_after_intercept(is_tail))
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let badarg = || InterpError::Exception(dreamvm_error::Exception::badarg_no_interner());
+
+            let spec = &self.process.x_regs[0];
+            let flag = &self.process.x_regs[1];
+
+            // Decode {Module, Function, Arity}.
+            let (mod_idx, want_func, want_arity) = match spec.view() {
+                ReprView::Tuple(elems) if elems.len() == 3 => {
+                    let m = match elems[0].view() {
+                        ReprView::Atom(a) => a.clone(),
+                        _ => return Some(Err(badarg())),
+                    };
+                    // Function: an atom name, or '_' wildcard.
+                    let f: Option<dreamvm_term::AtomIndex> = match elems[1].view() {
+                        ReprView::Atom(a) if a.atom().as_str() == "_" => None,
+                        ReprView::Atom(a) => Some(a.clone()),
+                        _ => return Some(Err(badarg())),
+                    };
+                    // Arity: a small integer, or '_' wildcard.
+                    let ar: Option<u32> = match elems[2].view() {
+                        ReprView::Atom(a) if a.atom().as_str() == "_" => None,
+                        ReprView::Int(n) if n >= 0 => Some(n as u32),
+                        _ => return Some(Err(badarg())),
+                    };
+                    (m, f, ar)
+                }
+                _ => return Some(Err(badarg())),
+            };
+
+            // Decode the boolean flag (install / clear).
+            let install = match flag.view() {
+                ReprView::Atom(a) if a.atom().as_str() == "true" => true,
+                ReprView::Atom(a) if a.atom().as_str() == "false" => false,
+                _ => return Some(Err(badarg())),
+            };
+
+            // Count the functions the spec matches against the loaded module. OTP
+            // counts every loaded function (including the auto-generated
+            // module_info/{0,1}); DREAM's module table carries exactly those
+            // entries, so a count over `functions` matches.
+            let count: u64 = {
+                let ctx = self.proc_ctx.as_ref();
+                let module = ctx
+                    .and_then(|c| c.module_table.as_ref())
+                    .and_then(|mt| mt.get(&mod_idx));
+                match module {
+                    Some(m) => m
+                        .module()
+                        .functions
+                        .iter()
+                        .filter(|f| {
+                            want_func
+                                .as_ref()
+                                .is_none_or(|wf| m.atom(f.name).is_some_and(|name| name == wf))
+                                && want_arity.is_none_or(|wa| f.arity == wa)
+                        })
+                        .count() as u64,
+                    // Module not loaded -> nothing matched (OTP returns 0). `int:i/1`
+                    // does `code:load_binary` before the `true` call, so the module
+                    // is always present by then.
+                    None => 0,
+                }
+            };
+
+            // Update the module-keyed reroute registry. Per the granularity note in
+            // `dreamvm_bif_erlang::breakpoint`, any matched function marks the whole
+            // module interpreted (the debugger never interprets a strict subset).
+            if count > 0 {
+                if install {
+                    dreamvm_bif_erlang::breakpoint::set_interpreted(mod_idx.atom().clone());
+                } else {
+                    dreamvm_bif_erlang::breakpoint::clear_interpreted(mod_idx.atom());
+                }
+            }
+
+            self.process.x_regs[0] = Term::int(count as i64);
+            Some(self.advance_after_intercept(is_tail))
+        }
     }
 
     /// Resolve an MFA through the one shared dispatch chain: the ordered
@@ -42928,6 +43165,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         match terminal {
             ResidentStatelessBifTerminal::Return => {
+                if let Some(verdict) = holder.erl_debugger_breakpoint.as_ref() {
+                    verdict.commit();
+                }
                 self.process
                     .write_process_word(holder.destination, holder.result)?;
                 match holder.site {
