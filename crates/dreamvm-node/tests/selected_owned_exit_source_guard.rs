@@ -29,6 +29,7 @@ fn selected_node_excludes_every_raw_term_exit_authority() {
 
     let connection = include_str!("../../dreamvm-distribution/src/client.rs");
     for method in [
+        "fn select_exit_payload_variants(",
         "pub async fn send_spawn_link_exit(",
         "pub async fn send_exit2(",
         "pub async fn send_exit2_alias(",

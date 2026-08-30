@@ -135,6 +135,7 @@ fn spawn_options_from_term(options: &Term) -> Result<Vec<erly_erldist::SpawnOpti
 /// `erts_dsig_send_m_exit`, which consult dflags at the connection. With the
 /// flag clear (or for any non-exit reply) the message passes through
 /// unchanged.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn select_exit_payload_variants(msg: DistMessage, exit_payload: bool) -> DistMessage {
     if !exit_payload {
         return msg;
