@@ -106,6 +106,25 @@ fn element_lowering_retains_otps_register_atom_register_shape() {
 }
 
 #[test]
+fn field_lowering_retains_otps_register_constant_atom_register_shape() {
+    let root = workspace_root();
+    let lower = read(root.join("crates/dreamvm-ir/src/lower.rs"));
+    let start = lower
+        .find("\"get_record_field\" => {")
+        .expect("get_record_field lowering arm remains present");
+    let arm = &lower[start..];
+    let end = arm
+        .find("\"put_record\" => {")
+        .expect("the following native-record lowering arm remains present");
+    let arm = &arm[..end];
+
+    assert!(arm.contains("matches!(rec, Operand::Register(_))"));
+    assert!(arm.contains("matches!(id, Operand::Literal(_))"));
+    assert!(arm.contains("DisasmOperand::Atom(Some(field))"));
+    assert!(arm.contains("require_dst_reg(op, args, 4, \"dst\")"));
+}
+
+#[test]
 fn selected_guard_reads_once_before_branch_or_ip_mutation() {
     let root = workspace_root();
     let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
@@ -268,4 +287,78 @@ fn selected_element_batch_prearms_every_terminal_before_one_projection() {
     assert!(!operation[projection..].contains("try_reserve"));
     assert!(!operation.contains("eval_operand"));
     assert!(!operation.contains("store_register"));
+}
+
+#[test]
+fn selected_field_projection_is_atomic_before_success_branch_or_exception() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let operation = rust_item(&interp, "pub(crate) fn selected_native_record_field(");
+
+    let fail = position(operation, "Some(resolve_label(owner.module(), fail)?)");
+    let continuation = position(operation, "let continuation_ip = self");
+    let destination = position(operation, "self.reserve_operand_destination(destination)");
+    let projection = position(operation, ".project_native_record_field_into(");
+    let publication = position(
+        operation,
+        "*self.prepared_operand_destination_slot(prepared_destination)",
+    );
+    let badrecord = position(operation, ".request_tagged_operand_error_materialization(");
+    let badfield = position(
+        operation,
+        ".request_native_record_field_error_materialization(",
+    );
+    assert!(fail < continuation);
+    assert!(continuation < destination);
+    assert!(destination < projection);
+    assert!(projection < publication);
+    assert!(projection < badrecord);
+    assert!(projection < badfield);
+    assert_eq!(
+        operation
+            .matches(".project_native_record_field_into(")
+            .count(),
+        1
+    );
+    assert!(!operation[projection..].contains("try_reserve"));
+    assert!(!operation.contains("eval_operand"));
+    assert!(!operation.contains("store_register"));
+}
+
+#[test]
+fn resident_field_projection_validates_before_one_unpublished_write() {
+    let root = workspace_root();
+    let storage = read(root.join("crates/dreamvm-term/src/execution_word/region_set/storage.rs"));
+    let projection = rust_item(&storage, "pub fn project_owner_native_record_field_into(");
+
+    let identity = position(projection, "let identity_matches = match identity");
+    let field = position(
+        projection,
+        ".position(|candidate| candidate.atom() == field.atom())",
+    );
+    let validation = position(projection, "self.validate_owner_term_word(value)");
+    let publication = position(projection, "*output_slot = value;");
+    assert!(identity < field);
+    assert!(field < validation);
+    assert!(validation < publication);
+    assert_eq!(projection.matches("*output_slot =").count(), 1);
+    assert!(!projection.contains("Vec::"));
+    assert!(!projection.contains("try_reserve"));
+}
+
+#[test]
+fn selected_field_opcode_cfg_closes_the_legacy_term_path() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let opcode = rust_item(&interp, "fn op_get_record_field(");
+
+    let selected = position(opcode, ".selected_native_record_field(");
+    let default = position(
+        opcode,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    let legacy_read = position(opcode, "eval_operand(rec,");
+    assert!(selected < default);
+    assert!(default < legacy_read);
+    assert_eq!(opcode.matches(".selected_native_record_field(").count(), 1);
 }

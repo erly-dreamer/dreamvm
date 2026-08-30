@@ -220,6 +220,18 @@ fn error_badfield_on_unknown_field_update() {
 }
 
 #[test]
+fn error_badfield_on_unknown_field_read() {
+    let h = harness();
+    // OTP: err_badfield_read() => {badfield, {{native_records, pt3}, bad}}
+    assert_returns(
+        &h,
+        "err_badfield_read",
+        &[],
+        "{badfield, {{native_records, pt3}, bad}}",
+    );
+}
+
+#[test]
 fn error_badrecord_on_wrong_type_read() {
     let h = harness();
     // OTP: err_badrecord_read(notrec) => {badrecord, {a, b, c}}

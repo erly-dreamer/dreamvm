@@ -1808,6 +1808,16 @@ trait CurrentProcessHeapBackend {
         fields: &[AtomIndex],
         output_slots: &mut [ExecutionWord],
     ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection>;
+    fn project_native_record_field_into(
+        &mut self,
+        record: ExecutionWord,
+        identity: &dreamvm_term::RegionSetNativeRecordFieldIdentity,
+        field: &AtomIndex,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<
+        dreamvm_term::RegionSetNativeRecordFieldProjection,
+        dreamvm_term::RegionSetTermProjectionRejection,
+    >;
     fn observation(&self) -> ProcessHeapObservation;
     fn set_max_minor_gcs(&mut self, value: u16);
     fn set_min_bin_vheap_size(&mut self, value: usize);
@@ -1895,6 +1905,19 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         output_slots: &mut [ExecutionWord],
     ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection> {
         self.project_native_record_fields_into(record, fields, output_slots)
+    }
+
+    fn project_native_record_field_into(
+        &mut self,
+        record: ExecutionWord,
+        identity: &dreamvm_term::RegionSetNativeRecordFieldIdentity,
+        field: &AtomIndex,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<
+        dreamvm_term::RegionSetNativeRecordFieldProjection,
+        dreamvm_term::RegionSetTermProjectionRejection,
+    > {
+        self.project_native_record_field_into(record, identity, field, output_slot)
     }
 
     fn observation(&self) -> ProcessHeapObservation {
@@ -2101,6 +2124,29 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap
             .borrow_mut()
             .project_native_record_fields_into(record, fields, output_slots)
+    }
+
+    /// Classify and copy one native-record field into an unpublished slot.
+    ///
+    /// The exact identity, field presence, and child word are validated before
+    /// the output changes. Failure returns only rootless canonical metadata.
+    #[doc(hidden)]
+    pub fn project_native_record_field_into(
+        &self,
+        record: ExecutionWord,
+        identity: &dreamvm_term::RegionSetNativeRecordFieldIdentity,
+        field: &AtomIndex,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<
+        dreamvm_term::RegionSetNativeRecordFieldProjection,
+        dreamvm_term::RegionSetTermProjectionRejection,
+    > {
+        self.heap.borrow_mut().project_native_record_field_into(
+            record,
+            identity,
+            field,
+            output_slot,
+        )
     }
 
     fn observation(&self) -> ProcessHeapObservation {

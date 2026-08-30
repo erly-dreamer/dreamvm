@@ -2292,6 +2292,40 @@ pub enum RegionSetTermProjectionRejection {
     TraversalControlMismatch,
 }
 
+/// Exact record identity admitted by one selected field projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetNativeRecordFieldIdentity {
+    /// Accept any native record.
+    Any,
+    /// Match one local record name without an export check.
+    Local(AtomIndex),
+    /// Match one exported record by defining module and name.
+    External {
+        /// Defining module.
+        module: AtomIndex,
+        /// Record name.
+        name: AtomIndex,
+    },
+}
+
+/// Result of one atomic selected native-record field projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetNativeRecordFieldProjection {
+    /// The identity and field matched and the unpublished output was filled.
+    Matched,
+    /// The source is not the requested record identity.
+    BadRecord,
+    /// The record matched but does not declare the requested field.
+    Missing {
+        /// Actual defining module retained for the `badfield` reason.
+        module: AtomIndex,
+        /// Actual record name retained for the `badfield` reason.
+        name: AtomIndex,
+    },
+}
+
 /// Reusable host-only scratch for one operand-local semantic operation.
 ///
 /// One executable scheduler task materializes this workspace lazily. The
@@ -13447,6 +13481,64 @@ impl RegionSetOwner {
             })?
         else {
             return Ok(false);
+        };
+        projected
+    }
+
+    /// Atomically classify and copy one native-record field.
+    ///
+    /// Identity and field validation complete before the output changes. The
+    /// returned failure metadata is rootless canonical atom identity, so no
+    /// execution word escapes this owner.
+    #[doc(hidden)]
+    pub fn project_owner_native_record_field_into(
+        &self,
+        record: ExecutionWord,
+        identity: &RegionSetNativeRecordFieldIdentity,
+        field: &AtomIndex,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<RegionSetNativeRecordFieldProjection, RegionSetTermProjectionRejection> {
+        self.validate_owner_term_word(record)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let term = RegionSetTermRef {
+            owner: self,
+            word: record,
+            _thread_bound: PhantomData,
+        };
+        let Some(projected) = term.with_native_record(|record| {
+            let identity_matches = match identity {
+                RegionSetNativeRecordFieldIdentity::Any => true,
+                RegionSetNativeRecordFieldIdentity::Local(name) => {
+                    record.descriptor.name.atom() == name.atom()
+                }
+                RegionSetNativeRecordFieldIdentity::External { module, name } => {
+                    record.descriptor.module.atom() == module.atom()
+                        && record.descriptor.name.atom() == name.atom()
+                        && record.descriptor.is_exported
+                }
+            };
+            if !identity_matches {
+                return Ok(RegionSetNativeRecordFieldProjection::BadRecord);
+            }
+            let Some(index) = record
+                .descriptor
+                .field_names
+                .iter()
+                .position(|candidate| candidate.atom() == field.atom())
+            else {
+                return Ok(RegionSetNativeRecordFieldProjection::Missing {
+                    module: record.descriptor.module.clone(),
+                    name: record.descriptor.name.clone(),
+                });
+            };
+            let value = record.descriptor.children.slots[index];
+            self.validate_owner_term_word(value)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            *output_slot = value;
+            Ok(RegionSetNativeRecordFieldProjection::Matched)
+        })?
+        else {
+            return Ok(RegionSetNativeRecordFieldProjection::BadRecord);
         };
         projected
     }
@@ -32050,12 +32142,63 @@ mod tests {
             !owner
                 .project_owner_native_record_fields_into(
                     commit.exported_root,
-                    &[left, missing],
+                    &[left.clone(), missing.clone()],
                     &mut outputs,
                 )
                 .unwrap()
         );
         assert_eq!(outputs, unchanged);
+
+        let mut field_output = ExecutionWord::small(89).unwrap();
+        assert_eq!(
+            owner
+                .project_owner_native_record_field_into(
+                    commit.exported_root,
+                    &RegionSetNativeRecordFieldIdentity::Local(atom_registry::intern_atom(
+                        &Atom::known("record_projection_name"),
+                    )),
+                    &left,
+                    &mut field_output,
+                )
+                .unwrap(),
+            RegionSetNativeRecordFieldProjection::Matched,
+        );
+        assert_eq!(field_output, ExecutionWord::small(11).unwrap());
+
+        field_output = ExecutionWord::small(97).unwrap();
+        assert_eq!(
+            owner
+                .project_owner_native_record_field_into(
+                    commit.exported_root,
+                    &RegionSetNativeRecordFieldIdentity::Any,
+                    &missing,
+                    &mut field_output,
+                )
+                .unwrap(),
+            RegionSetNativeRecordFieldProjection::Missing {
+                module: atom_registry::intern_atom(&Atom::known("record_projection_module")),
+                name: atom_registry::intern_atom(&Atom::known("record_projection_name")),
+            },
+        );
+        assert_eq!(field_output, ExecutionWord::small(97).unwrap());
+
+        assert_eq!(
+            owner
+                .project_owner_native_record_field_into(
+                    commit.exported_root,
+                    &RegionSetNativeRecordFieldIdentity::External {
+                        module: atom_registry::intern_atom(&Atom::known(
+                            "record_projection_module",
+                        )),
+                        name: atom_registry::intern_atom(&Atom::known("record_projection_name")),
+                    },
+                    &right,
+                    &mut field_output,
+                )
+                .unwrap(),
+            RegionSetNativeRecordFieldProjection::BadRecord,
+        );
+        assert_eq!(field_output, ExecutionWord::small(97).unwrap());
         owner.close();
     }
 

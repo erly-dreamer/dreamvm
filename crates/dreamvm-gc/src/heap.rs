@@ -1107,6 +1107,23 @@ impl ProcessTermScope<'_> {
             .project_owner_native_record_fields_into(record, fields, output_slots)
     }
 
+    /// Classify and copy one resident native-record field atomically.
+    pub fn project_native_record_field_into(
+        &mut self,
+        record: ExecutionWord,
+        identity: &dreamvm_term::RegionSetNativeRecordFieldIdentity,
+        field: &AtomIndex,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<dreamvm_term::RegionSetNativeRecordFieldProjection, RegionSetTermProjectionRejection>
+    {
+        self.heap.region_set.project_owner_native_record_field_into(
+            record,
+            identity,
+            field,
+            output_slot,
+        )
+    }
+
     /// Atomically unpack one newly built tuple into caller-owned unpublished
     /// output slots.
     ///

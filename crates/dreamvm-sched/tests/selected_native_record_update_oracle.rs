@@ -129,7 +129,7 @@ fn run_pinned_otp() -> Option<String> {
     let fixture_stem = fixture.with_extension("");
     let eval = format!(
         "{{module,native_records}} = code:load_abs(\"{}\"), \
-         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
+         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
          [native_records:update(1,7), \
           native_records:err_badfield_update(1), \
           native_records:err_badrecord_update(notrec), \
@@ -138,7 +138,10 @@ fn run_pinned_otp() -> Option<String> {
           native_records:rname(other), \
           native_records:accessible(exported), \
           native_records:accessible(wrong), \
-          native_records:mk_get(5,6)]), halt().",
+          native_records:mk_get(5,6), \
+          native_records:ext_mk_get(5,6), \
+          native_records:err_badfield_read(), \
+          native_records:err_badrecord_read(notrec)]), halt().",
         fixture_stem.display()
     );
     let output = Command::new(erl)
@@ -247,6 +250,47 @@ fn selected_native_records_match_pinned_otp() {
             Token::End,
         ]
     );
+    assert_eq!(
+        scenario.run("ext_mk_get", vec![Term::int(5), Term::int(6)]),
+        vec![
+            Token::BeginTuple(3),
+            Token::Small(5),
+            Token::Small(6),
+            Token::Small(0),
+            Token::End,
+        ]
+    );
+    assert_eq!(
+        scenario.run("err_badfield_read", vec![]),
+        vec![
+            Token::BeginTuple(2),
+            Token::Atom("badfield".to_owned()),
+            Token::BeginTuple(2),
+            Token::BeginTuple(2),
+            Token::Atom("native_records".to_owned()),
+            Token::Atom("pt3".to_owned()),
+            Token::End,
+            Token::Atom("bad".to_owned()),
+            Token::End,
+            Token::End,
+        ]
+    );
+    assert_eq!(
+        scenario.run(
+            "err_badrecord_read",
+            vec![Term::atom(Atom::known("notrec"))],
+        ),
+        vec![
+            Token::BeginTuple(2),
+            Token::Atom("badrecord".to_owned()),
+            Token::BeginTuple(3),
+            Token::Atom("a".to_owned()),
+            Token::Atom("b".to_owned()),
+            Token::Atom("c".to_owned()),
+            Token::End,
+            Token::End,
+        ]
+    );
 
     let Some(otp) = run_pinned_otp() else {
         eprintln!("skipping OTP leg: pinned OTP 29.0.5 is unavailable");
@@ -254,6 +298,6 @@ fn selected_native_records_match_pinned_otp() {
     };
     assert_eq!(
         otp,
-        "{7,99}\n{badfield,{{native_records,pt3},bad}}\n{badrecord,{a,b,c}}\npoint\npt3\nother\n{ok,7}\n{error,{badrecord,#native_records:point{x = 1,y = 2}}}\n{5,6}\n"
+        "{7,99}\n{badfield,{{native_records,pt3},bad}}\n{badrecord,{a,b,c}}\npoint\npt3\nother\n{ok,7}\n{error,{badrecord,#native_records:point{x = 1,y = 2}}}\n{5,6}\n{5,6,0}\n{badfield,{{native_records,pt3},bad}}\n{badrecord,{a,b,c}}\n"
     );
 }

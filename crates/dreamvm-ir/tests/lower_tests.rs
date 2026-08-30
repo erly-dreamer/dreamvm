@@ -6723,11 +6723,87 @@ fn get_record_field_lowers_typed_operands() {
         .iter()
         .find(|i| matches!(i, Instruction::GetRecordField { .. }))
         .unwrap();
-    if let Instruction::GetRecordField { fail, rec, dst, .. } = found {
+    if let Instruction::GetRecordField {
+        fail,
+        rec,
+        id,
+        field,
+        dst,
+    } = found
+    {
         assert_eq!(*fail, Label(4));
         assert_eq!(*rec, Operand::Register(Register::X(0)));
+        assert!(
+            matches!(id, Operand::Literal(value) if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Small(1)))
+        );
+        assert!(
+            matches!(field, Operand::Literal(value) if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(_)))
+        );
         assert_eq!(*dst, Register::X(1));
     }
+}
+
+#[test]
+fn get_record_field_rejects_nonregister_source_dynamic_id_and_dynamic_field() {
+    use std::str::FromStr;
+
+    let build = |rec, id, field| {
+        one_function_module(
+            "m",
+            "f",
+            1,
+            2,
+            vec![
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+                instr(
+                    opcode("func_info", 2, 3),
+                    vec![
+                        DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                        DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                        DisasmOperand::U(1),
+                    ],
+                ),
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+                instr(
+                    opcode("get_record_field", 191, 5),
+                    vec![
+                        DisasmOperand::Label(4),
+                        rec,
+                        id,
+                        field,
+                        DisasmOperand::XReg(1),
+                    ],
+                ),
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(4)]),
+                instr(opcode("return", 19, 0), vec![]),
+            ],
+        )
+    };
+    let atom = || DisasmOperand::Atom(Some(Atom::from_str("point").unwrap()));
+
+    let error = lower(&build(atom(), atom(), atom()), &make_bif_table())
+        .expect_err("get_record_field source must retain an exact register");
+    assert!(
+        matches!(error, IrError::OperandMismatch { ref reason, .. } if reason.contains("operand rec"))
+    );
+
+    let error = lower(
+        &build(DisasmOperand::XReg(0), DisasmOperand::XReg(2), atom()),
+        &make_bif_table(),
+    )
+    .expect_err("get_record_field identity must retain one constant");
+    assert!(
+        matches!(error, IrError::OperandMismatch { ref reason, .. } if reason.contains("operand id"))
+    );
+
+    let error = lower(
+        &build(DisasmOperand::XReg(0), atom(), DisasmOperand::XReg(2)),
+        &make_bif_table(),
+    )
+    .expect_err("get_record_field field must retain one atom");
+    assert!(
+        matches!(error, IrError::OperandMismatch { ref reason, .. } if reason.contains("operand field"))
+    );
 }
 
 // ---------------------------------------------------------------------------

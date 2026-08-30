@@ -1784,8 +1784,36 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 5)?;
             let fail = require_label(op, args, 0, "fail")?;
             let rec = lower_operand(op, args, 1, "rec", atom_table)?;
+            if !matches!(rec, Operand::Register(_)) {
+                return Err(mismatch(
+                    op,
+                    "rec",
+                    "get_record_field source must be an X or Y register",
+                ));
+            }
             let id = lower_operand(op, args, 2, "id", atom_table)?;
-            let field = lower_operand(op, args, 3, "field", atom_table)?;
+            if !matches!(id, Operand::Literal(_)) {
+                return Err(mismatch(
+                    op,
+                    "id",
+                    "get_record_field identity must be a constant",
+                ));
+            }
+            let field = match get_arg(op, args, 3, "field")? {
+                DisasmOperand::Atom(Some(field)) => {
+                    portable_operand(portable_atom_value(atom_table, field)?)
+                }
+                DisasmOperand::Atom(None) => {
+                    return Err(mismatch(op, "field", "nil where named atom required"));
+                }
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "field",
+                        &format!("expected Atom, got {:?}", std::mem::discriminant(other)),
+                    ));
+                }
+            };
             let dst = require_dst_reg(op, args, 4, "dst")?;
             out.push(Instruction::GetRecordField {
                 fail,

@@ -16574,6 +16574,144 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Execute one selected `get_record_field` transaction.
+    ///
+    /// The destination and both control-flow outcomes are prepared before one
+    /// resident projection. A failed guard branches without mutation. A
+    /// raising form enters the existing resident exception transaction only
+    /// after the lexical read has ended.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn selected_native_record_field(
+        &mut self,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        owner: &ExecutionModuleDispatchBorrow,
+        fail: Label,
+        source: &Operand,
+        id: &Operand,
+        field: &Operand,
+        destination: Register,
+    ) -> Result<(), InterpError> {
+        let fail_ip = if fail == Label::NO_FAIL {
+            None
+        } else {
+            Some(resolve_label(owner.module(), fail)?)
+        };
+        let continuation_ip = self
+            .ip
+            .checked_add(1)
+            .ok_or(OperandMaterializationFailure::DestinationReservation)?;
+        let prepared_destination = self.reserve_operand_destination(destination)?;
+
+        let Operand::Literal(id) = id else {
+            return Err(InterpError::MalformedLexicalOperand);
+        };
+        let identity = match id.as_ref() {
+            ModuleValue::Atom(name) => {
+                let name = owner.atom(*name).clone();
+                if name.atom().as_str() == "_" {
+                    dreamvm_term::RegionSetNativeRecordFieldIdentity::Any
+                } else {
+                    dreamvm_term::RegionSetNativeRecordFieldIdentity::Local(name)
+                }
+            }
+            ModuleValue::Image(index) => match owner.module().literal_image.get(*index) {
+                Some(PortableModuleTermRef::Etf(erly_etf::Term::Tuple(pair)))
+                    if pair.len() == 2 =>
+                {
+                    match (&pair[0], &pair[1]) {
+                        (erly_etf::Term::Atom(module), erly_etf::Term::Atom(name)) => {
+                            dreamvm_term::RegionSetNativeRecordFieldIdentity::External {
+                                module: atom_table
+                                    .by_name(module.as_str())
+                                    .ok_or(InterpError::MalformedLexicalOperand)?,
+                                name: atom_table
+                                    .by_name(name.as_str())
+                                    .ok_or(InterpError::MalformedLexicalOperand)?,
+                            }
+                        }
+                        _ => return Err(InterpError::MalformedLexicalOperand),
+                    }
+                }
+                _ => return Err(InterpError::MalformedLexicalOperand),
+            },
+            ModuleValue::Small(_) | ModuleValue::Nil => {
+                return Err(InterpError::MalformedLexicalOperand);
+            }
+        };
+        let Operand::Literal(field) = field else {
+            return Err(InterpError::MalformedLexicalOperand);
+        };
+        let ModuleValue::Atom(field) = field.as_ref() else {
+            return Err(InterpError::MalformedLexicalOperand);
+        };
+        let field = owner.atom(*field).clone();
+        let source_word = match source {
+            Operand::Register(Register::X(index)) => {
+                let register = *index;
+                let index = usize::from(register);
+                if let Some(source) = self.x_regs.get(index) {
+                    *source
+                } else if index < X_REG_COUNT {
+                    self.nil_word
+                } else {
+                    return Err(InterpError::RegisterOutOfBounds {
+                        reg: Register::X(register),
+                    });
+                }
+            }
+            Operand::Register(Register::Y(index)) => {
+                let register = *index;
+                let index = usize::from(register);
+                if index >= self.y_top {
+                    return Err(InterpError::RegisterOutOfBounds {
+                        reg: Register::Y(register),
+                    });
+                }
+                self.y_stack[self.y_top - 1 - index]
+            }
+            Operand::Literal(_) => return Err(InterpError::MalformedLexicalOperand),
+        };
+        let mut output = self.nil_word;
+        let projection = terms
+            .project_native_record_field_into(source_word, &identity, &field, &mut output)
+            .map_err(|_| InterpError::MalformedLexicalOperand)?;
+        match projection {
+            dreamvm_term::RegionSetNativeRecordFieldProjection::Matched => {
+                *self.prepared_operand_destination_slot(prepared_destination) = output;
+                self.ip = continuation_ip;
+                Ok(())
+            }
+            dreamvm_term::RegionSetNativeRecordFieldProjection::BadRecord => {
+                if let Some(fail_ip) = fail_ip {
+                    self.ip = fail_ip;
+                    return Ok(());
+                }
+                Err(self
+                    .request_tagged_operand_error_materialization(
+                        source,
+                        owner.shared(),
+                        "badrecord",
+                    )
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
+            }
+            dreamvm_term::RegionSetNativeRecordFieldProjection::Missing { module, name } => {
+                if let Some(fail_ip) = fail_ip {
+                    self.ip = fail_ip;
+                    return Ok(());
+                }
+                Err(self
+                    .request_native_record_field_error_materialization(
+                        module.atom().clone(),
+                        name.atom().clone(),
+                        field.atom().clone(),
+                    )
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
+            }
+        }
+    }
+
     /// Prepare one selected shallow tuple update without exporting words.
     ///
     /// All allocation and coordinate canonicalization complete before the one
@@ -19036,6 +19174,35 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
         self.request_resident_exception_materialization(
             roots,
+            plan,
+            ResidentExceptionInstallMetadata::fresh_reason(dreamvm_error::Class::Error),
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_native_record_field_error_materialization(
+        &mut self,
+        module: Atom,
+        name: Atom,
+        field: Atom,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let module = builder.atom(module.clone())?;
+            let name = builder.atom(name.clone())?;
+            let identity = builder.tuple(&[module, name])?;
+            let field = builder.atom(field.clone())?;
+            let value = builder.tuple(&[identity, field])?;
+            let tag = builder.atom(Atom::known("badfield"))?;
+            let reason = builder.tuple(&[tag, value])?;
+            let roles = builder.tuple(&[reason])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
+        self.request_resident_exception_materialization(
+            ResidentExceptionRootSelection::x_prefix(0),
             plan,
             ResidentExceptionInstallMetadata::fresh_reason(dreamvm_error::Class::Error),
         )
@@ -44495,54 +44662,80 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         id: &Operand,
         field: &Operand,
         dst: &Register,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
-        let rec_term = eval_operand(rec, self.process, self.cur_module.as_ref())?;
-        let id_term = eval_operand(id, self.process, self.cur_module.as_ref())?;
-        let field_atom = self.operand_atom(field)?;
-
-        let Some(record) = rec_term.as_native_record() else {
-            return self.record_fail_or_raise(
-                fail,
-                dreamvm_error::Exception::badrecord_no_interner(rec_term.clone()),
-            );
-        };
-
-        // Identity check: local atom id (name match, no export check), external
-        // {Module, Name} id (module+name match AND exported), or `'_'` wildcard.
-        let id_ok = match id_term.view() {
-            ReprView::Atom(a) => a.atom().as_str() == "_" || *a == record.name,
-            ReprView::NativeRecord(_) | ReprView::Nil => false,
-            _ => match id_term.as_tuple() {
-                Some(pair) if pair.len() == 2 => {
-                    let mod_ok = pair[0].as_atom().is_some_and(|m| *m == record.module);
-                    let name_ok = pair[1].as_atom().is_some_and(|n| *n == record.name);
-                    mod_ok && name_ok && record.is_exported
-                }
-                _ => false,
-            },
-        };
-        if !id_ok {
-            return self.record_fail_or_raise(
-                fail,
-                dreamvm_error::Exception::badrecord_no_interner(rec_term.clone()),
-            );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let context = self
+                .proc_ctx
+                .as_ref()
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let terms = context
+                .term_context
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            self.process.selected_native_record_field(
+                terms,
+                context.atom_table,
+                module,
+                *fail,
+                rec,
+                id,
+                field,
+                *dst,
+            )?;
+            return Ok(DispatchStep::Continue);
         }
 
-        match record.field(&field_atom) {
-            Some(v) => {
-                let value = v.clone();
-                store_register(*dst, value, self.process)?;
-                self.process.ip += 1;
-                Ok(DispatchStep::Continue)
-            }
-            None => {
-                let fvalue = self.record_field_fvalue(&record.module, &record.name, &field_atom);
-                self.record_fail_or_raise(
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let _ = module;
+            let rec_term = eval_operand(rec, self.process, self.cur_module.as_ref())?;
+            let id_term = eval_operand(id, self.process, self.cur_module.as_ref())?;
+            let field_atom = self.operand_atom(field)?;
+
+            let Some(record) = rec_term.as_native_record() else {
+                return self.record_fail_or_raise(
                     fail,
-                    dreamvm_error::Exception::badfield_no_interner(fvalue),
-                )
+                    dreamvm_error::Exception::badrecord_no_interner(rec_term.clone()),
+                );
+            };
+
+            // Identity check: local atom id (name match, no export check), external
+            // {Module, Name} id (module+name match AND exported), or `'_'` wildcard.
+            let id_ok = match id_term.view() {
+                ReprView::Atom(a) => a.atom().as_str() == "_" || *a == record.name,
+                ReprView::NativeRecord(_) | ReprView::Nil => false,
+                _ => match id_term.as_tuple() {
+                    Some(pair) if pair.len() == 2 => {
+                        let mod_ok = pair[0].as_atom().is_some_and(|m| *m == record.module);
+                        let name_ok = pair[1].as_atom().is_some_and(|n| *n == record.name);
+                        mod_ok && name_ok && record.is_exported
+                    }
+                    _ => false,
+                },
+            };
+            if !id_ok {
+                return self.record_fail_or_raise(
+                    fail,
+                    dreamvm_error::Exception::badrecord_no_interner(rec_term.clone()),
+                );
+            }
+
+            match record.field(&field_atom) {
+                Some(v) => {
+                    let value = v.clone();
+                    store_register(*dst, value, self.process)?;
+                    self.process.ip += 1;
+                    Ok(DispatchStep::Continue)
+                }
+                None => {
+                    let fvalue =
+                        self.record_field_fvalue(&record.module, &record.name, &field_atom);
+                    self.record_fail_or_raise(
+                        fail,
+                        dreamvm_error::Exception::badfield_no_interner(fvalue),
+                    )
+                }
             }
         }
     }

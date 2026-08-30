@@ -15,7 +15,7 @@
          isrec1/1, isrec2/2, isrec3/3,
          ext_mk_get/2, accessible/1,
          err_novalue/0, err_badfield_create/0, err_badfield_update/1,
-         err_badrecord_read/1, err_badrecord_update/1,
+         err_badfield_read/0, err_badrecord_read/1, err_badrecord_update/1,
          gc_stress/1]).
 
 %% Local (unexported) records.
@@ -92,6 +92,11 @@ err_badfield_create() ->
 err_badfield_update(X) ->
     P = #pt3{x=X},
     try P#?MODULE:pt3{bad=id(9)} of _ -> ok catch error:E -> E end.
+
+%% badfield: external read naming a field pt3 does not have.
+err_badfield_read() ->
+    P = #pt3{x=1},
+    try P#?MODULE:pt3.bad of V -> {ok, V} catch error:E -> E end.
 
 %% badrecord: read a #point.x field from a term that is not a #point.
 err_badrecord_read(Sel) ->
