@@ -446,6 +446,23 @@ impl ResidentExceptionInstallMetadata {
         }
     }
 
+    /// Prepare OTP `error:undef` with one synthetic missing-MFA frame.
+    ///
+    /// The atomic transaction supplies the reason, module, function, and
+    /// argument-list roles. Unlike a BIF argument failure, undef carries no
+    /// EEP-54 `error_info` map.
+    #[must_use]
+    pub fn undef_with_synthetic_frame() -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::generic_error().with_reason_code(9),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, true, false, false, false, false)
+                .expect("an undef synthetic MFA frame cannot conflict"),
+        }
+    }
+
     /// Prepare metadata for one freshly built generic exception reason.
     ///
     /// This is the destination-resident equivalent of [`Exception::error`],
@@ -2064,6 +2081,26 @@ mod tests {
                 OwnedExceptionTermRole::TopFrameErrorInfo,
             ]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_undef_schema_keeps_the_missing_mfa_without_error_info() {
+        let metadata = ResidentExceptionInstallMetadata::undef_with_synthetic_frame();
+        assert_eq!(metadata.term_count(), 4);
+        assert_eq!(
+            metadata.roles().collect::<Vec<_>>(),
+            [
+                OwnedExceptionTermRole::Value,
+                OwnedExceptionTermRole::SyntheticModule,
+                OwnedExceptionTermRole::SyntheticFunction,
+                OwnedExceptionTermRole::SyntheticArgsOrArity,
+            ]
+        );
+        let nil = dreamvm_term::execution_word_proof().nil();
+        let resident = metadata.finish_installed([nil; RESIDENT_EXCEPTION_TERM_CAPACITY], nil);
+        assert_eq!(resident.flags().reason_code_index(), 9);
+        assert_eq!(resident.term_root_count(), 4);
     }
 
     #[test]

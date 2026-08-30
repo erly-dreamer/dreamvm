@@ -370,6 +370,9 @@ pub use resident_ops::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
+pub use resident_ops::{ResidentHibernate3ArgumentFailure, ResidentHibernate3ArgumentShape};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
 pub use resident_ops::{ResidentNativeMailboxTakeFailure, ResidentNativeMailboxTermScope};
 #[doc(hidden)]
 pub use resident_owner::ResidentOwner;

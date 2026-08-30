@@ -2032,6 +2032,63 @@ pub struct ProcessTermContext<'scope> {
     _thread_bound: PhantomData<Rc<()>>,
 }
 
+/// Rootless result of validating one selected `erlang:hibernate/3` request.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ResidentHibernate3ArgumentShape {
+    /// Canonical resume identity and the proper argument-list length.
+    Ready {
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: usize,
+    },
+    /// Module or function is not an atom, or Args is not a proper list.
+    Badarg,
+    /// Args exceeds OTP's caller-supplied argument limit.
+    SystemLimit,
+}
+
+/// Exact owner failure while reading or projecting hibernate arguments.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ResidentHibernate3ArgumentFailure {
+    /// One input word is not a live root of this exact process owner.
+    Source(RegionSetTermRefRejection),
+    /// Owner storage rejected a checked semantic projection.
+    Projection(RegionSetTermProjectionRejection),
+    /// The already classified list changed before purpose projection.
+    ShapeChanged,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentHibernate3ListShape {
+    Ready(usize),
+    Badarg,
+    SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn resident_hibernate3_list_arity(
+    value: RegionSetTermRef<'_>,
+    arity: usize,
+    max_arity: usize,
+) -> Result<ResidentHibernate3ListShape, RegionSetTermProjectionRejection> {
+    if value.is_nil() {
+        return Ok(ResidentHibernate3ListShape::Ready(arity));
+    }
+    let next = value.with_cons(|_, tail| {
+        if arity >= max_arity {
+            return Ok(ResidentHibernate3ListShape::SystemLimit);
+        }
+        resident_hibernate3_list_arity(tail, arity + 1, max_arity)
+    })?;
+    match next {
+        Some(result) => result,
+        None => Ok(ResidentHibernate3ListShape::Badarg),
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl<'scope> ProcessTermContext<'scope> {
     /// Bind one exact process term scope for this run slice.
@@ -2090,6 +2147,85 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap
             .borrow_mut()
             .project_list_cell_into(source_slot, head_slot)
+    }
+
+    /// Validate the complete selected `hibernate/3` source without exposing a
+    /// process word or owner capability.
+    #[doc(hidden)]
+    pub fn classify_hibernate3_arguments(
+        &self,
+        module: ExecutionWord,
+        function: ExecutionWord,
+        arguments: ExecutionWord,
+        max_arity: usize,
+    ) -> Result<ResidentHibernate3ArgumentShape, ResidentHibernate3ArgumentFailure> {
+        let mut identity = None;
+        self.with_term_ref_pair(module, function, &mut |module, function| {
+            identity = Some(match (module.as_atom(), function.as_atom()) {
+                (Ok(Some(module)), Ok(Some(function))) => Ok(Some((module, function))),
+                (Ok(_), Ok(_)) => Ok(None),
+                (Err(failure), _) | (_, Err(failure)) => Err(failure),
+            });
+        })
+        .map_err(ResidentHibernate3ArgumentFailure::Source)?;
+        let identity = identity
+            .expect("the exact pair lender invokes its callback once")
+            .map_err(ResidentHibernate3ArgumentFailure::Projection)?;
+        let Some((module, function)) = identity else {
+            return Ok(ResidentHibernate3ArgumentShape::Badarg);
+        };
+
+        let mut shape = None;
+        self.with_term_ref(arguments, &mut |arguments| {
+            shape = Some(resident_hibernate3_list_arity(arguments, 0, max_arity));
+        })
+        .map_err(ResidentHibernate3ArgumentFailure::Source)?;
+        let shape = shape
+            .expect("the exact term lender invokes its callback once")
+            .map_err(ResidentHibernate3ArgumentFailure::Projection)?;
+        Ok(match shape {
+            ResidentHibernate3ListShape::Ready(arity) => ResidentHibernate3ArgumentShape::Ready {
+                module,
+                function,
+                arity,
+            },
+            ResidentHibernate3ListShape::Badarg => ResidentHibernate3ArgumentShape::Badarg,
+            ResidentHibernate3ListShape::SystemLimit => {
+                ResidentHibernate3ArgumentShape::SystemLimit
+            }
+        })
+    }
+
+    /// Copy one already classified proper argument list into unpublished
+    /// caller slots under the same exact process owner.
+    #[doc(hidden)]
+    pub fn project_hibernate3_arguments_into(
+        &self,
+        arguments: ExecutionWord,
+        output: &mut [ExecutionWord],
+    ) -> Result<(), ResidentHibernate3ArgumentFailure> {
+        let mut cursor = arguments;
+        for slot in output {
+            match self
+                .project_list_cell_into(&mut cursor, slot)
+                .map_err(ResidentHibernate3ArgumentFailure::Projection)?
+            {
+                dreamvm_term::RegionSetResidentListCell::Cons => {}
+                dreamvm_term::RegionSetResidentListCell::Nil
+                | dreamvm_term::RegionSetResidentListCell::Improper => {
+                    return Err(ResidentHibernate3ArgumentFailure::ShapeChanged);
+                }
+            }
+        }
+        let mut terminal_is_nil = false;
+        self.with_term_ref(cursor, &mut |terminal| {
+            terminal_is_nil = terminal.is_nil();
+        })
+        .map_err(ResidentHibernate3ArgumentFailure::Source)?;
+        if !terminal_is_nil {
+            return Err(ResidentHibernate3ArgumentFailure::ShapeChanged);
+        }
+        Ok(())
     }
 
     /// Copy one resident tuple child into a caller-owned unpublished slot.
@@ -7617,7 +7753,40 @@ mod legacy_tests {
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod selected_term_context_tests {
     use super::*;
+    use core::convert::Infallible;
     use dreamvm_atom_table::AtomTable;
+
+    fn install_plan(
+        heap: &mut dreamvm_gc::ProcessHeap,
+        lease: &SchedulerTermLease,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> ExecutionWord {
+        let commit = heap
+            .with_term_scope(|mut scope| {
+                scope
+                    .prepare_term_build(
+                        lease,
+                        plan,
+                        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                            0,
+                            Box::new([]),
+                        )
+                        .expect("empty hibernate fixture root map"),
+                        |atom| {
+                            Ok::<AtomIndex, Infallible>(dreamvm_term::atom_registry::intern_atom(
+                                &atom,
+                            ))
+                        },
+                        |_admission| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                    )
+                    .expect("hibernate fixture build preparation")
+                    .build()
+            })
+            .expect("hibernate fixture build");
+        let mut output = heap.with_term_scope(|scope| scope.nil());
+        commit.into_parts().0.publish_into(&mut output);
+        output
+    }
 
     #[test]
     fn exact_process_term_context_mints_only_i61_immediates() {
@@ -7663,6 +7832,68 @@ mod selected_term_context_tests {
                 Err(dreamvm_term::ExecutionWordError::SmallOutOfRange(value))
                     if value == dreamvm_term::fixnum::FIXNUM_MAX + 1
             ));
+        });
+    }
+
+    #[test]
+    fn hibernate_three_classification_and_projection_preserve_argument_order() {
+        let atoms = Arc::new(AtomTable::default());
+        let module = atoms.intern("hibernate_owner").unwrap();
+        let function = atoms.intern("resume").unwrap();
+        let table = ProcessTable::new(Arc::clone(&atoms));
+        let identity_domain = table.identity_domain().clone();
+        let pid = identity_domain.mint_pid(71, 0).unwrap();
+        let admission = Process::new_in_term_domain(
+            identity_domain,
+            pid,
+            SpawnOpts::default(),
+            table.term_domain_lease(),
+        )
+        .expect("fixture process allocation");
+        let (_, mut heap) = admission.into_parts();
+        let args = install_plan(
+            &mut heap,
+            table.term_domain_lease(),
+            dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
+                assert!(roots.is_empty());
+                let mut list = builder.nil()?;
+                for value in [3, 2, 1] {
+                    let value = builder.small(value)?;
+                    list = builder.cons(value, list)?;
+                }
+                builder.select_result(list)
+            })
+            .unwrap(),
+        );
+
+        heap.with_term_scope(|mut scope| {
+            let context = ProcessTermContext::new(&mut scope);
+            let module_word = context.atom_word(&module).unwrap();
+            let function_word = context.atom_word(&function).unwrap();
+            assert!(matches!(
+                context
+                    .classify_hibernate3_arguments(module_word, function_word, args, 255)
+                    .unwrap(),
+                ResidentHibernate3ArgumentShape::Ready {
+                    module: observed_module,
+                    function: observed_function,
+                    arity: 3,
+                } if observed_module.as_str() == "hibernate_owner"
+                    && observed_function.as_str() == "resume"
+            ));
+
+            let nil = context.nil();
+            let mut projected = [nil; 3];
+            context
+                .project_hibernate3_arguments_into(args, &mut projected)
+                .unwrap();
+            let mut observed = Vec::new();
+            for word in projected {
+                context
+                    .with_term_ref(word, &mut |value| observed.push(value.as_small().unwrap()))
+                    .unwrap();
+            }
+            assert_eq!(observed, [1, 2, 3]);
         });
     }
 }

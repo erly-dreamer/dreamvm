@@ -26,7 +26,8 @@
 %% divergence is a value difference, not a silent pass.
 -module(hibernate_reclaim).
 
--export([probe/0, shrink0/1, shrink3/1, queued0/1, queued3/1, resume3/1, resume3_big/1]).
+-export([probe/0, probe3/0, shrink0/1, shrink3/1, queued0/1, queued3/1,
+         resume3/1, resume3_args/3, resume3_big/1]).
 
 %% How much garbage to make before hibernating. The cons spine is comfortably
 %% past any initial-heap floor on both VMs, so a heap that did NOT shrink is
@@ -98,6 +99,32 @@ probe() ->
     ok = resumes_with_queued_message(fun queued0/1, hibernate0),
     ok = resumes_with_queued_message(fun queued3/1, hibernate3),
     ok.
+
+%% Purpose-specific oracle for the selected hibernate/3 transaction. Keeping
+%% this separate from probe/0 lets DREAM prove the replacement-MFA cut without
+%% depending on the independently migrated hibernate/0 admission path.
+probe3() ->
+    ok = resumes_with_ordered_args(),
+    ok = resumes_with_queued_message(fun queued3/1, hibernate3),
+    ok.
+
+resumes_with_ordered_args() ->
+    Self = self(),
+    P = spawn(fun() ->
+                      receive go -> ok end,
+                      erlang:hibernate(?MODULE, resume3_args, [Self, ordered, 42])
+              end),
+    P ! go,
+    ok = await_parked(P, hibernate3_args, 500),
+    P ! wake,
+    receive
+        {resumed_args, P, ordered, 42} -> ok
+    after 5000 ->
+        erlang:error({lost_hibernate3_args, erlang:process_info(P, status)})
+    end.
+
+resume3_args(Parent, Tag, Value) ->
+    Parent ! {resumed_args, self(), Tag, Value}.
 
 %% A hibernating process's heap must be a small fraction of what it held when it
 %% went to sleep. The assertion is a RATIO, not an absolute word count: DREAM's

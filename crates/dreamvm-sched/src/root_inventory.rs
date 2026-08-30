@@ -2118,6 +2118,28 @@ pub(crate) struct RunningRootInventory<'roots> {
     plan: RootCountPlan,
 }
 
+/// Unadmitted selected hibernate scope retained until the exact collection
+/// supplies its owner-bound root validator.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct HibernateRootInventory<'roots> {
+    scope: RootScope<'roots>,
+    plan: RootCountPlan,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'roots> HibernateRootInventory<'roots> {
+    pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
+        Self { scope, plan }
+    }
+
+    pub(crate) fn admit(
+        self,
+        admission: &mut ProcessRegionRootAdmission<'_>,
+    ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError> {
+        RootInventory::admit(self.scope, self.plan, admission)
+    }
+}
+
 /// Complete selected process inventory retained by one exact Rust host.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct RustHostRootInventory<'roots> {
@@ -2335,6 +2357,49 @@ pub(crate) struct RunningResidentOwnedSendPreparationFailure {
 impl<'roots> RunningRootInventory<'roots> {
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
         Self { scope, plan }
+    }
+
+    /// Detach one exact yielding-root cohort while every running root remains
+    /// in the withdrawn resident inventory.
+    ///
+    /// The continuation supplies only opaque root identities. The task-owned
+    /// interpreter resolves them while its root slab is still part of this
+    /// complete scope, then releases the slots only after the immutable cohort
+    /// exists. No execution word or process owner crosses the terminal.
+    pub(crate) fn take_owned_yielding_roots(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        roots: &[dreamvm_error::YieldingRootId],
+    ) -> Result<Vec<dreamvm_term::OwnedTerm>, dreamvm_error::YieldingResumeFailure> {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a yielding detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a yielding detach retains its complete running root plan"
+        );
+        let detached = interp.take_resident_yielding_owned_roots(
+            heap_scope,
+            term_lease,
+            roots,
+        );
+        drop((zero, table));
+        detached
     }
 
     /// Prepare one exact selected receive without exposing a process word.

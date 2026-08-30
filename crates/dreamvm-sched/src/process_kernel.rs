@@ -95,7 +95,7 @@ use crate::resident_store::{
 #[cfg(feature = "beam")]
 use crate::resident_store::{BeamResidentStoreRootAuthority, TasklessResidentStoreRootAuthority};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use crate::root_inventory::RunningRootInventory;
+use crate::root_inventory::{HibernateRootInventory, RunningRootInventory};
 #[cfg(feature = "beam")]
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 #[cfg(feature = "beam")]
@@ -19187,6 +19187,60 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut inventory = RootInventory::collect(scope, plan)
             .expect("an exact hibernate root plan matches its inventory");
         Ok(run(heap, &mut inventory))
+    }
+
+    /// Lend one complete selected hibernate holder to its exact collection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn with_hibernate_root_inventory<R>(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        continuation: dreamvm_interp::HibernateContinuation,
+        plan: RootCountPlan,
+        run: impl for<'roots> FnOnce(
+            &dreamvm_term::SchedulerTermLease,
+            HibernateRootInventory<'roots>,
+        ) -> R,
+    ) -> Result<R, TasklessGcBlock> {
+        let Self {
+            context,
+            store_roots,
+            services: _,
+            hosts,
+            fibers,
+            resource_owners: _,
+            vm_registries: _,
+            terminal: _,
+        } = self;
+        let ResidentAccess::Current(resident) = &mut context.residents else {
+            unreachable!("an active BEAM hibernate inventory owns its current resident")
+        };
+        let pid = resident.process().pid.clone();
+        if fibers.contains(&pid) {
+            return Err(TasklessGcBlock::NativeFiber);
+        }
+        if hosts.contains(&pid) {
+            return Err(TasklessGcBlock::RustHost);
+        }
+        let native_owner = TaskNativeOwnerAuthority {
+            absence: NativeOwnerAbsence {
+                host_attachments: hosts,
+                fibers,
+            },
+        };
+        let lease = context.state.term_domain_lease();
+        let authorities = BeamResidentRootAuthorities {
+            state: context.state.gc_root_authorities(),
+            store: store_roots.reborrow(),
+        };
+        let mut task = task.split_gc_roots();
+        let scope = RootScope::split_hibernate(
+            resident.process_mut(),
+            &mut task,
+            native_owner,
+            continuation,
+            authorities,
+        );
+        Ok(run(lease, HibernateRootInventory::new(scope, plan)))
     }
 
     /// Lend the exact hibernate root scope to admission-policy unit tests.

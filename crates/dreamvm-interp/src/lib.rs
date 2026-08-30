@@ -10100,7 +10100,7 @@ enum HibernateSetup {
         /// Resume module (becomes `dispatch_module`).
         module: Arc<ActivatedExecutionModule>,
         /// Expanded `Args` (laid into `x_regs[0..arity]`; also GC roots).
-        args: Vec<Term>,
+        args: Vec<ProcessWord>,
     },
     /// `Module`/`Function` not an atom, or `Args` not a proper list -> `badarg`
     /// (OTP `bif.c` `hibernate_3`: `is_not_atom` / `is_not_nil` checks).
@@ -10116,11 +10116,19 @@ enum HibernateSetup {
     /// frame (BEAM-compat: OTP's apply/3 would surface
     /// `{Module, Function, Args, []}` as the top frame of the undef stack
     /// via `error_handler:undefined_function/3`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Undef {
         module: AtomIndex,
         function: AtomIndex,
         args: Vec<Term>,
     },
+    /// The selected process retains the missing MFA in X0, X1, and X2 until
+    /// the atomic resident exception transaction consumes that exact prefix.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Undef,
+    /// One admitted resident word failed its exact owner projection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    MalformedSource,
 }
 
 /// Validate and resolve an `erlang:hibernate(Module, Function, Args)` call.
@@ -10142,6 +10150,7 @@ enum HibernateSetup {
 /// `erlang:hibernate(erlang, error, [dont_wake_me])`, which
 /// `ets_SUITE:evil_rename` does 14 000 times, crashed the process on the spot
 /// with `{undefined, [{erlang, nif_error, ...}]}` rather than parking it.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn resolve_hibernate3(
     x_regs: &[Term],
     proc_ctx: &Option<&mut ProcessBifCtx<'_>>,
@@ -10224,6 +10233,90 @@ fn resolve_hibernate3(
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn resolve_hibernate3(
+    x_regs: &[ProcessWord],
+    proc_ctx: &Option<&mut ProcessBifCtx<'_>>,
+) -> HibernateSetup {
+    let [module_word, function_word, arguments_word, ..] = x_regs else {
+        return HibernateSetup::Badarg;
+    };
+    let Some(ctx) = proc_ctx.as_ref() else {
+        return HibernateSetup::MalformedSource;
+    };
+    let Some(terms) = ctx.term_context else {
+        return HibernateSetup::MalformedSource;
+    };
+    let shape = match terms.classify_hibernate3_arguments(
+        *module_word,
+        *function_word,
+        *arguments_word,
+        MAX_ARG,
+    ) {
+        Ok(shape) => shape,
+        Err(_) => return HibernateSetup::MalformedSource,
+    };
+    let (module, function, arity) = match shape {
+        dreamvm_process::ResidentHibernate3ArgumentShape::Ready {
+            module,
+            function,
+            arity,
+        } => (module, function, arity),
+        dreamvm_process::ResidentHibernate3ArgumentShape::Badarg => {
+            return HibernateSetup::Badarg;
+        }
+        dreamvm_process::ResidentHibernate3ArgumentShape::SystemLimit => {
+            return HibernateSetup::SystemLimit;
+        }
+    };
+    let Some(module_index) = ctx.atom_table.existing(module.as_str()) else {
+        return HibernateSetup::MalformedSource;
+    };
+    let Some(function_index) = ctx.atom_table.existing(function.as_str()) else {
+        return HibernateSetup::MalformedSource;
+    };
+
+    let mut args = Vec::new();
+    if args.try_reserve_exact(arity).is_err() {
+        return HibernateSetup::SystemLimit;
+    }
+    args.resize(arity, *arguments_word);
+    if terms
+        .project_hibernate3_arguments_into(*arguments_word, &mut args)
+        .is_err()
+    {
+        return HibernateSetup::MalformedSource;
+    }
+    let arity = u32::try_from(arity).expect("MAX_ARG always fits a BEAM arity");
+
+    if let Some((module, entry_ip)) = ctx.native_entry_lookup.and_then(|lookup| {
+        lookup.lookup_native_entry(module_index.atom(), function_index.atom(), arity)
+    }) {
+        return HibernateSetup::Ready {
+            entry_ip,
+            module,
+            args,
+        };
+    }
+    let Some(module_table) = ctx.module_table.as_ref() else {
+        return HibernateSetup::Undef;
+    };
+    let Some(target_module) = module_table.get(&module_index) else {
+        return HibernateSetup::Undef;
+    };
+    let Some(entry_ip) = target_module
+        .module()
+        .resolve_function(function_index.atom(), arity)
+    else {
+        return HibernateSetup::Undef;
+    };
+    HibernateSetup::Ready {
+        entry_ip,
+        module: Arc::clone(target_module),
+        args,
+    }
+}
+
 /// Perform the `erlang:hibernate/3` stack discard and resume-context setup.
 ///
 /// Mirrors OTP `erts_hibernate` (`beam_common.c`): the call stack is discarded
@@ -10243,7 +10336,7 @@ fn do_hibernate3<P: SchedulingPolicy>(
     cur_module: &mut ActiveExecutionModule,
     entry_ip: usize,
     target_mod: Arc<ActivatedExecutionModule>,
-    args: &[Term],
+    args: &[ProcessWord],
 ) -> HibernateContinuation {
     process.assert_hibernate_entry_quiescent();
 
@@ -10271,7 +10364,7 @@ fn do_hibernate3<P: SchedulingPolicy>(
 
     // Lay the expanded Args into X[0..arity] (OTP's `arg_reg`).
     if args.len() > process.x_regs.len() {
-        process.x_regs.resize(args.len(), Term::nil());
+        process.x_regs.resize(args.len(), process.nil_value());
     }
     for (i, arg) in args.iter().enumerate() {
         process.x_regs[i] = arg.clone();
@@ -19167,6 +19260,58 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentExceptionRootSelection::x_prefix(0),
             plan,
             ResidentExceptionInstallMetadata::fresh_reason(dreamvm_error::Class::Error),
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_system_limit_materialization(
+        &mut self,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let reason = builder.atom(Atom::known("system_limit"))?;
+            let roles = builder.tuple(&[reason])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
+        self.request_resident_exception_materialization(
+            ResidentExceptionRootSelection::x_prefix(0),
+            plan,
+            ResidentExceptionInstallMetadata::resume_system_limit(),
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_hibernate3_undef_materialization(
+        &mut self,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        let plan = PreparedTermBuildPlan::build(3, |builder, roots| {
+            let module = builder.existing(
+                roots
+                    .first()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let function = builder.existing(
+                roots
+                    .get(1)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let args = builder.existing(
+                roots
+                    .get(2)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let reason = builder.atom(Atom::known("undef"))?;
+            let roles = builder.tuple(&[reason, module, function, args])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
+        self.request_resident_exception_materialization(
+            ResidentExceptionRootSelection::x_prefix(3),
+            plan,
+            ResidentExceptionInstallMetadata::undef_with_synthetic_frame(),
         )
     }
 
@@ -39276,6 +39421,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         module: target_mod,
                         args,
                     } => {
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        if args.len() > self.process.x_regs.len()
+                            && self
+                                .process
+                                .x_regs
+                                .try_reserve_exact(args.len() - self.process.x_regs.len())
+                                .is_err()
+                        {
+                            return Some(Err(self
+                                .process
+                                .request_system_limit_materialization()
+                                .unwrap_or_else(
+                                    InterpError::ResidentExceptionMaterializationFailed,
+                                )));
+                        }
                         let continuation = do_hibernate3(
                             self.process,
                             &mut self.cur_module,
@@ -39293,12 +39453,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // finalize_step path.
                         Err(InterpError::Hibernate { continuation })
                     }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     HibernateSetup::Badarg => {
                         Err(InterpError::Exception(Exception::badarg_no_interner()))
                     }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    HibernateSetup::Badarg => Err(self
+                        .process
+                        .request_error_atom_materialization("badarg")
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     HibernateSetup::SystemLimit => {
                         Err(InterpError::Exception(system_limit_exception()))
                     }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    HibernateSetup::SystemLimit => Err(self
+                        .process
+                        .request_system_limit_materialization()
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     HibernateSetup::Undef {
                         module: m,
                         function: f,
@@ -39313,6 +39486,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ),
                         ))
                     }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    HibernateSetup::Undef => Err(self
+                        .process
+                        .request_hibernate3_undef_materialization()
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    HibernateSetup::MalformedSource => Err(InterpError::MalformedLexicalOperand),
                 })
             }
             _ => None,

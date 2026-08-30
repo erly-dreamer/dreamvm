@@ -865,31 +865,71 @@ impl BeamSlotDriver<'_> {
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
         task: &mut Task<LatencyPolicy>,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         continuation: HibernateContinuation,
     ) -> RunResult {
         let pid = active.process().pid.clone();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let live_x = continuation.live_x();
-        task.interp.assert_hibernate_handoff(continuation);
-        assert!(
-            live_x <= task.interp.x_regs.len(),
-            "hibernate live X-register prefix exceeds the allocated bank"
-        );
-        task.interp.ip = continuation.resume_ip();
-        for x in task.interp.x_regs.iter_mut().skip(live_x) {
-            *x = Term::nil();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            task.interp.assert_hibernate_handoff(continuation);
+            assert!(
+                live_x <= task.interp.x_regs.len(),
+                "hibernate live X-register prefix exceeds the allocated bank"
+            );
+            task.interp.ip = continuation.resume_ip();
+            for x in task.interp.x_regs.iter_mut().skip(live_x) {
+                *x = Term::nil();
+            }
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        task.interp.prepare_hibernate_collection(continuation);
         if !active.process().inbox.message_is_empty() || active.process().has_pending_signals() {
             active.process_mut().status = ProcessStatus::Runnable;
             return RunResult::Yielded(pid);
         }
 
         let plan = RootCountPlan::hibernate(active.process(), &task.interp, continuation);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let hook = ForceCloseResourceDropHook;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let stats = active
             .with_hibernate_root_inventory(task, continuation, plan, |heap, inventory| {
                 heap.hibernate_roots(inventory.rootset_mut(), Some(&hook))
             })
             .expect("an active interpreter task has no native execution owner");
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let stats = {
+            let mut retained_zero_roots = None;
+            let commit = active
+                .with_hibernate_root_inventory(
+                    task,
+                    continuation,
+                    plan,
+                    |term_lease, inventory| {
+                        heap_scope.collect_with_region_root_inventory(
+                            term_lease,
+                            dreamvm_term::RegionSetCollectionKind::Hibernate,
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            },
+                        )
+                    },
+                )
+                .expect("an active interpreter task has no native execution owner")
+                .expect("the exact hibernate inventory must collect");
+            drop(retained_zero_roots);
+            if commit.retirement_incident {
+                panic!("hibernate collection retired a contained destructor panic");
+            }
+            commit.stats
+        };
         self.env.vm_registries.gc_accounting.record(&stats);
         let hibernate_reductions = stats.hibernate_reduction_cost();
         if hibernate_reductions > 0 {
@@ -7408,7 +7448,13 @@ impl Scheduler {
                     // hibernate/0 retains the caller and implies one live `ok` X
                     // register; hibernate/3 has already discarded the complete
                     // caller and carries the target MFA arity.
-                    slot.hibernate_park(&mut active_kernel, task, continuation)
+                    slot.hibernate_park(
+                        &mut active_kernel,
+                        task,
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        &mut heap_scope,
+                        continuation,
+                    )
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 Err(InterpError::ResidentExceptionUncaughtReady { terminal }) => {
