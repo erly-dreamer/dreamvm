@@ -7376,6 +7376,50 @@ impl Scheduler {
                     }
                 }
             }
+            DistEvent::Unlink { to, from, id } => {
+                if self.forward_dist_event_to_owner(&event, to) {
+                    return Ok(());
+                }
+                match self.kernel.publish_selected_dist_unlink(to, from, *id) {
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Settled {
+                        incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "inbound unlink published with a contained wake incident"
+                            );
+                        }
+                        Ok(())
+                    }
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Retry => {
+                        Err(event)
+                    }
+                }
+            }
+            DistEvent::UnlinkAck { to, from, id } => {
+                if self.forward_dist_event_to_owner(&event, to) {
+                    return Ok(());
+                }
+                match self.kernel.publish_selected_dist_unlink_ack(to, from, *id) {
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Settled {
+                        incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "inbound unlink acknowledgement published with a contained wake incident"
+                            );
+                        }
+                        Ok(())
+                    }
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Retry => {
+                        Err(event)
+                    }
+                }
+            }
             _ => Err(event),
         }
     }

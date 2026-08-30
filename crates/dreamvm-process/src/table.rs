@@ -3388,6 +3388,46 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
+    /// Bind one allocation-complete inbound distribution unlink signal.
+    #[doc(hidden)]
+    pub fn prepare_dist_unlink(
+        self,
+        from: Pid,
+        id: u64,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
+        let batch =
+            match crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::Unlink {
+                from,
+                id,
+            }) {
+                Ok(batch) => batch,
+                Err(_) => return Err(self),
+            };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
+    /// Bind one allocation-complete inbound distribution unlink acknowledgement.
+    #[doc(hidden)]
+    pub fn prepare_dist_unlink_ack(
+        self,
+        from: Pid,
+        id: u64,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
+        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::UnlinkAck { from, id },
+        ) {
+            Ok(batch) => batch,
+            Err(_) => return Err(self),
+        };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Bind one source-conserving resident user message to this stable route.
     #[doc(hidden)]
     pub fn prepare_user_message(

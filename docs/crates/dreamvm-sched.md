@@ -1843,6 +1843,12 @@ stable signal route. Signal commit wins when the target is still live;
 otherwise the prebuilt response is queued without another allocation. A
 capacity failure restores the unchanged link event at the durable FIFO head.
 
+Inbound unlink and unlink-ack events likewise prepare one stable identity-only
+signal before publication. Missing destinations settle silently because the
+connection already completed its unlink half and acknowledgement duty. An
+allocation rejection restores the exact event and id at the FIFO head; a
+committed signal remains ordered with the target's other relationship effects.
+
 ## Garbage collection and limits
 
 GC runs at a scheduler boundary through one `RootInventory` schema with the

@@ -20515,6 +20515,72 @@ impl ProcessKernel {
         }
     }
 
+    /// Publish one inbound distribution unlink after exact route preparation.
+    ///
+    /// The connection removes its link half before FIFO admission and emits
+    /// the correlated wire acknowledgement before this resident effect. A
+    /// missing local target is therefore a settled no-op.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_dist_unlink(
+        &mut self,
+        target: &DreamPid,
+        remote: &DreamPid,
+        id: u64,
+    ) -> SelectedInboundRelationshipPublication {
+        let delivery = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => match route.prepare_dist_unlink(remote.clone(), id) {
+                Ok(delivery) => Some(delivery),
+                Err(_) => return SelectedInboundRelationshipPublication::Retry,
+            },
+            Ok(None) => None,
+            Err(()) => return SelectedInboundRelationshipPublication::Retry,
+        };
+        self.commit_selected_dist_relationship_delivery(delivery)
+    }
+
+    /// Publish one inbound distribution unlink acknowledgement.
+    ///
+    /// The signal's exact unlink id remains scalar and is interpreted only by
+    /// the destination process, which makes duplicates and stale ids no-ops.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_dist_unlink_ack(
+        &mut self,
+        target: &DreamPid,
+        remote: &DreamPid,
+        id: u64,
+    ) -> SelectedInboundRelationshipPublication {
+        let delivery = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => match route.prepare_dist_unlink_ack(remote.clone(), id) {
+                Ok(delivery) => Some(delivery),
+                Err(_) => return SelectedInboundRelationshipPublication::Retry,
+            },
+            Ok(None) => None,
+            Err(()) => return SelectedInboundRelationshipPublication::Retry,
+        };
+        self.commit_selected_dist_relationship_delivery(delivery)
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn commit_selected_dist_relationship_delivery(
+        &mut self,
+        delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    ) -> SelectedInboundRelationshipPublication {
+        let Some(delivery) = delivery else {
+            return SelectedInboundRelationshipPublication::Settled { incident: None };
+        };
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        match dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery) {
+            Ok(_) => SelectedInboundRelationshipPublication::Settled { incident: None },
+            Err(incident) => SelectedInboundRelationshipPublication::Settled {
+                incident: Some(incident),
+            },
+        }
+    }
+
     /// Build and publish one inbound value to an off-VM channel alias.
     ///
     /// The exact one-shot route stays reserved while the immutable ETF recipe

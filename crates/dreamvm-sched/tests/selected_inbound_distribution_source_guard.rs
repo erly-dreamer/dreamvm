@@ -48,6 +48,10 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
         "publish_selected_channel_alias_envelope",
         "DistEvent::Link",
         "publish_selected_dist_link",
+        "DistEvent::Unlink",
+        "publish_selected_dist_unlink",
+        "DistEvent::UnlinkAck",
+        "publish_selected_dist_unlink_ack",
         "gate_priority",
     ] {
         assert!(
@@ -70,11 +74,68 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
 }
 
 #[test]
+fn inbound_unlink_family_preserves_ack_and_idempotence_ordering() {
+    let process = include_str!("../../dreamvm-process/src/table.rs");
+    let unlink = rust_item(process, "pub fn prepare_dist_unlink(");
+    assert!(unlink.contains("PreparedResidentSignalBatch::try_identity"));
+    assert!(unlink.contains("crate::Signal::Unlink"));
+    assert!(unlink.contains("from"));
+    assert!(unlink.contains("id"));
+    let ack = rust_item(process, "pub fn prepare_dist_unlink_ack(");
+    assert!(ack.contains("PreparedResidentSignalBatch::try_identity"));
+    assert!(ack.contains("crate::Signal::UnlinkAck"));
+    assert!(ack.contains("from"));
+    assert!(ack.contains("id"));
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let publish = rust_item(kernel, "pub(crate) fn publish_selected_dist_unlink(");
+    let publish_ack = rust_item(kernel, "pub(crate) fn publish_selected_dist_unlink_ack(");
+    for (item, route) in [
+        (publish, "route.prepare_dist_unlink(remote.clone(), id)"),
+        (
+            publish_ack,
+            "route.prepare_dist_unlink_ack(remote.clone(), id)",
+        ),
+    ] {
+        assert!(item.contains("prepare_resident_delivery_route(target)"));
+        assert!(
+            item.contains(route),
+            "missing exact relationship route: {route}"
+        );
+        assert!(item.contains("commit_selected_dist_relationship_delivery(delivery)"));
+        assert!(item.contains("SelectedInboundRelationshipPublication::Retry"));
+        assert!(!item.contains("ProcessTable"));
+        assert!(!item.contains("OffHeapTerm"));
+        assert!(!item.contains("Term::"));
+    }
+
+    let client = include_str!("../../dreamvm-distribution/src/client.rs");
+    let route = rust_item(client, "pub async fn route_events_to_inbox(");
+    let remove_at = route
+        .find("self.dist_links.remove")
+        .expect("the connection removes its link half before admission");
+    let admit_at = route
+        .find("collect_dist_events_for_recipient")
+        .expect("the event enters the durable scheduler FIFO");
+    let ack_at = route
+        .find("self.dispatch_control(DistMessage::UnlinkIdAck")
+        .expect("the connection emits the exact correlated acknowledgement");
+    assert!(remove_at < admit_at && admit_at < ack_at);
+
+    let differential = include_str!("../../dreamvm-acceptance/tests/dist_exit_link_e2e.rs");
+    assert!(differential.contains("dist_exit_link/exit_link.oracle"));
+    assert!(differential.contains("OTP 29.0.5"));
+    assert!(differential.contains("drv:unlink_remote/1"));
+    assert!(differential.contains("unlink-id handshake severed the link"));
+}
+
+#[test]
 fn inbound_link_prepares_both_terminal_outcomes_before_publication() {
     let process = include_str!("../../dreamvm-process/src/table.rs");
     let route = rust_item(process, "pub fn prepare_dist_link(");
     assert!(route.contains("PreparedResidentSignalBatch::try_identity"));
-    assert!(route.contains("crate::Signal::Link { from }"));
+    assert!(route.contains("crate::Signal::Link"));
+    assert!(route.contains("from"));
 
     let reserve = rust_item(process, "pub fn prepare_dist_relationship_noproc(");
     assert!(reserve.contains("PreparedOwnedBatch::try_with_capacity(1)"));

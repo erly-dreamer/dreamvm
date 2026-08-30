@@ -515,6 +515,12 @@ allocation-complete `noproc` response. A liveness loss at commit selects the
 already prepared response, so the distribution front can retry on capacity
 without losing or duplicating either relationship half.
 
+Selected inbound unlink and unlink-ack signals use the same stable resident
+route but need no fallback message. The connection removes its link half and
+emits the correlated wire acknowledgement before the target observes the
+unlink. The target retains the scalar unlink id in arrival order; acknowledgments
+with a stale or repeated id are ordinary no-ops when the process drains them.
+
 Introspection requests follow the same lifecycle rule. Once the table accepts
 a request, either the target serves it or exit cleanup supplies the dead-target
 answer (`undefined`, or `false` for an old-code frame scan). A record in
