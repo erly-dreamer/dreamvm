@@ -16495,7 +16495,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if fail == Label::NO_FAIL {
             return Err(InterpError::GuardFailedNoBranch);
         }
-        let fail_ip = resolve_label(&self.cur_module, fail)?;
+        let fail_ip = resolve_label(owner.module(), fail)?;
         let continuation_ip = self
             .ip
             .checked_add(1)
@@ -16536,22 +16536,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
         let source = match source {
             Operand::Register(Register::X(index)) => {
-                let index = usize::from(*index);
+                let register = *index;
+                let index = usize::from(register);
                 if let Some(source) = self.x_regs.get(index) {
                     *source
                 } else if index < X_REG_COUNT {
                     self.nil_word
                 } else {
                     return Err(InterpError::RegisterOutOfBounds {
-                        reg: Register::X(*index),
+                        reg: Register::X(register),
                     });
                 }
             }
             Operand::Register(Register::Y(index)) => {
-                let index = usize::from(*index);
+                let register = *index;
+                let index = usize::from(register);
                 if index >= self.y_top {
                     return Err(InterpError::RegisterOutOfBounds {
-                        reg: Register::Y(*index),
+                        reg: Register::Y(register),
                     });
                 }
                 self.y_stack[self.y_top - 1 - index]
