@@ -19040,7 +19040,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<dreamvm_term::RegionSetPinnedTerm, ResidentStatelessBifFailure> {
         let word = self.direct_process_bif_argument_word(call, index)?;
         scope
-            .with_term_ref(word, dreamvm_gc::ProcessTermScope::pin_term_ref)
+            .with_term_ref(word, |value| {
+                dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+            })
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
@@ -19515,7 +19517,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .filter(|_| holder.generation == target.generation && holder.terminal.is_none())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         scope
-            .with_term_ref(word, dreamvm_gc::ProcessTermScope::pin_term_ref)
+            .with_term_ref(word, |value| {
+                dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+            })
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }

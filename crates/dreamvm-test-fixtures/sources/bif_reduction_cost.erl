@@ -40,6 +40,7 @@
 -export([slope/0, interleave/0, slope_trapping/0, slope_deep/0,
          subtract_interleave/2, subtract_tail/2, subtract_catch/2,
          reverse_interleave/1, reverse_tail/1, reverse_catch/1,
+         argument_pin_oracle/0,
          seq_interleave/3, seq_tail/3,
          suffix_interleave/2, suffix_tail/2, suffix_catch/2,
          keyfind_interleave/2, keyfind_tail/2, keyfind_catch/2,
@@ -327,6 +328,23 @@ reverse_catch(List) ->
         _ -> unexpected_success
     catch
         error:badarg -> caught
+    end.
+
+%% Pin the exact arguments retained in the synthetic exception frame for one
+%% stateless BIF and one process-aware BIF. The selected scheduler constructs
+%% both frames after the native body returns, so losing either lexical argument
+%% before terminal settlement changes these observable stack heads.
+argument_pin_oracle() ->
+    {caught_top(fun() -> lists:reverse([a | b]) end),
+     caught_top(fun() -> erlang:process_info(not_a_pid, status) end)}.
+
+caught_top(Fun) ->
+    try Fun() of
+        Value -> {unexpected_success, Value}
+    catch
+        error:Reason:Stack ->
+            [{Module, Function, Arguments, _} | _] = Stack,
+            {Reason, {Module, Function, Arguments}}
     end.
 
 %% Exercise lists:seq/3 beyond one native continuation slice. OTP's stdlib

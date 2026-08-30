@@ -587,6 +587,56 @@ fn yielding_reverse_preserves_tail_return_and_late_badarg() {
     }
 }
 
+/// The real fixture reaches one selected stateless-BIF exception and one
+/// selected process-BIF exception. Both scheduler terminals rebuild the
+/// synthetic frame after the native body returns, so the complete original
+/// argument list must remain available through the lexical pin callbacks.
+#[test]
+fn native_exception_argument_frames_match_pinned_otp() {
+    let otp = match dreamvm_test_toolchain::OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(error) => {
+            eprintln!("skipping native argument-frame differential: {error}");
+            return;
+        }
+    };
+    let erl = otp.executable("erl").expect("pinned OTP supplies erl");
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
+    let output = Command::new(erl)
+        .args(["+S", "1:1", "-noshell", "-pz"])
+        .arg(&fixture_dir)
+        .args([
+            "-eval",
+            "Bin = term_to_binary(bif_reduction_cost:argument_pin_oracle()), \
+             io:format(\"~s~n\", [binary:encode_hex(Bin)]), halt().",
+        ])
+        .output()
+        .expect("spawn pinned C BEAM argument-frame oracle");
+    assert!(
+        output.status.success(),
+        "pinned C BEAM argument-frame oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("OTP oracle stdout is UTF-8");
+    let hex = stdout
+        .lines()
+        .last()
+        .expect("OTP argument-frame oracle emitted ETF hex")
+        .trim();
+    assert!(hex.len().is_multiple_of(2), "OTP emitted even-length hex");
+    let etf = (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("valid OTP hex"))
+        .collect::<Vec<_>>();
+    let expected =
+        dreamvm_etf::binary_to_term(&etf).expect("decode pinned C BEAM argument-frame oracle ETF");
+
+    let mut vm = build_vm();
+    let actual = run(&mut vm, "argument_pin_oracle");
+    assert_eq!(actual, expected);
+}
+
 /// OTP's pure-Erlang sequence loop consumes four elements per recursive call.
 /// This real-bytecode probe verifies the native replacement resumes equivalent
 /// bounded work and permits a runnable sibling to progress before returning.
