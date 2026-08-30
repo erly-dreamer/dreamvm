@@ -1,3 +1,9 @@
+//! Default-backend legacy conversion coverage.
+#![cfg(all(
+    feature = "legacy-term-tests",
+    not(feature = "term-heap-kernel-migration")
+))]
+
 //! `#[beam_module]` / `#[import]` generation and validation.
 //!
 //! Proves the macro's generated surface against the runtime types WITHOUT a

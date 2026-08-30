@@ -1,3 +1,9 @@
+//! Default-backend legacy conversion coverage.
+#![cfg(all(
+    feature = "legacy-term-tests",
+    not(feature = "term-heap-kernel-migration")
+))]
+
 //! `#[derive(Inspect)]` and the `'$redacted'` / `'$opaque'` sentinels.
 //!
 //! Inspect renders a struct's state as a map-shaped term for

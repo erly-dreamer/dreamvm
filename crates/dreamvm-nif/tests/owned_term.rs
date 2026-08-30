@@ -1,3 +1,9 @@
+//! Default-backend legacy conversion coverage.
+#![cfg(all(
+    feature = "legacy-term-tests",
+    not(feature = "term-heap-kernel-migration")
+))]
+
 //! Public ownership and ordering contracts for arbitrary BEAM terms.
 
 use std::cmp::Ordering;

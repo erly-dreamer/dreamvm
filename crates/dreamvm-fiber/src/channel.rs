@@ -13,7 +13,13 @@ use std::cell::RefCell;
 
 use dreamvm_messaging::{ReplyScope, Sig};
 use dreamvm_nif::ExceptionClass;
-use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_nif::SelectedEncodeRecipe;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, Term};
+use dreamvm_term::{Pid, Ref};
 use erly_symbols::{Atom, NodeName};
 
 /// One scheduler-side result from a fiber multi-call.
@@ -25,9 +31,15 @@ use erly_symbols::{Atom, NodeName};
 #[derive(Debug)]
 pub enum MultiCallCompletion {
     /// The server returned this detached reply value.
-    Reply(OffHeapTerm),
+    Reply(
+        #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
+        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
+    ),
     /// The server could not be monitored or exited with this exact reason.
-    ServerDown(OffHeapTerm),
+    ServerDown(
+        #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
+        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
+    ),
     /// The shared deadline elapsed before this server answered.
     Timeout,
     /// The runtime cannot route this destination.
@@ -36,6 +48,7 @@ pub enum MultiCallCompletion {
 
 impl MultiCallCompletion {
     /// Compile-time proof that retained multi-call payloads are detached.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Reply(reply) | Self::ServerDown(reply) => {
@@ -57,7 +70,10 @@ pub enum Resume {
     /// A mailbox await resolved: the message the scheduler's slot-entry
     /// `take_matching` removed from the inbox, already detached (the fiber
     /// tier spawns with `message_queue_data = off_heap`).
-    Message(Term),
+    Message(
+        #[cfg(not(feature = "term-heap-kernel-migration"))] Term,
+        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
+    ),
     /// A deadline-bearing await expired with no match.
     TimedOut,
     /// A timer (`sleep`) fired.
@@ -86,15 +102,26 @@ pub enum Resume {
     /// Node monitoring was armed, with the subscribe-then-snapshot view.
     NodeSnapshot(Vec<NodeName>),
     /// A crash-isolated BEAM eval returned normally.
-    EvalReturn(Term),
+    EvalReturn(
+        #[cfg(not(feature = "term-heap-kernel-migration"))] Term,
+        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
+    ),
     /// A crash-isolated BEAM eval raised, preserving its exception parts.
     EvalRaised {
         /// Whether the runner raised an `error`, `exit`, or `throw`.
         class: ExceptionClass,
         /// The unmodified exception reason.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: Term,
+        /// Exact canonical owned exception reason.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        reason: OwnedTerm,
         /// The captured stacktrace, or `[]` when none was available.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         stacktrace: Term,
+        /// Exact canonical owned stacktrace.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        stacktrace: OwnedTerm,
     },
     /// The eval deadline elapsed and the transient runner was cancelled.
     EvalTimedOut,
@@ -106,7 +133,10 @@ pub enum Resume {
     /// A `call` failed before a reply arrived: the server was not monitorable
     /// (`noproc`) or died mid-call (a `DOWN` reason). The verb maps this to
     /// `CallError`.
-    CallFailed(Term),
+    CallFailed(
+        #[cfg(not(feature = "term-heap-kernel-migration"))] Term,
+        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
+    ),
     /// The runtime does not provide the routing mechanism required by the call
     /// destination (for example, a remote name in a native-only process kernel).
     CallUnroutable,
@@ -128,6 +158,7 @@ impl Resume {
     /// these slots or prove that no such owner is resident. The multi-call
     /// payload uses [`OffHeapTerm`] and is classified without traversal.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn visit_term_roots_mut(&mut self, mut visit: impl FnMut(&mut Term)) {
         match self {
             Self::Message(term) | Self::EvalReturn(term) | Self::CallFailed(term) => visit(term),
@@ -201,6 +232,10 @@ pub enum Desire {
     /// second fiber verb.
     #[doc(hidden)]
     StartupTerminal,
+    /// Yield one source-free selected decode slice. The exact session remains
+    /// on the coroutine stack and no resident process state is touched.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    DecodeYield,
     /// Park on the mailbox until any message arrives (head of queue).
     MailboxAny {
         /// Relative timeout in monotonic milliseconds, or `None` for an
@@ -244,7 +279,11 @@ pub enum Desire {
         /// Target function.
         function: Atom,
         /// Detached arguments retained across the suspension.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         args: Vec<OffHeapTerm>,
+        /// Destination-owned argument recipes retained across the suspension.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        args: Vec<SelectedEncodeRecipe>,
         /// Relative deadline in monotonic milliseconds.
         deadline_ms: u64,
     },
@@ -256,9 +295,17 @@ pub enum Desire {
     Send {
         /// The destination: a pid, process alias, registered-name atom, or
         /// `{Name, Node}` term.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dest: Term,
+        /// Canonical selected destination.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        dest: dreamvm_messaging::Dest,
         /// The already-encoded message term.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         msg: Term,
+        /// Destination-owned message recipe.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        msg: SelectedEncodeRecipe,
     },
     /// Resolve `module:whereis_name(name)` inside BEAM, then send `msg` to the
     /// returned pid. The scheduler parks the fiber until the callback runner
@@ -268,9 +315,17 @@ pub enum Desire {
         /// `global` or the module from a `{via, Module, Name}` destination.
         module: Atom,
         /// The owned name passed to `whereis_name/1`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         name: OffHeapTerm,
+        /// Destination-owned resolver-name recipe.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        name: SelectedEncodeRecipe,
         /// The already-encoded message retained while the callback runs.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         msg: OffHeapTerm,
+        /// Destination-owned message recipe.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        msg: SelectedEncodeRecipe,
     },
     /// Establish a bidirectional link to a pid.
     Link {
@@ -288,7 +343,11 @@ pub enum Desire {
         /// The process receiving the signal.
         target: Pid,
         /// The already-encoded exit reason.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: Term,
+        /// Destination-owned exit-reason recipe.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        reason: SelectedEncodeRecipe,
     },
     /// Establish a process monitor under an already-minted ref.
     Monitor {
@@ -314,11 +373,19 @@ pub enum Desire {
     /// timer already gone.
     ArmTimer {
         /// Local pid or registered-name destination.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dest: Term,
+        /// Canonical selected timer destination.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        dest: dreamvm_messaging::Dest,
         /// When the timer should fire.
         when: TimerDeadline,
         /// Already-encoded message.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         msg: Term,
+        /// Destination-owned timer payload recipe.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        msg: SelectedEncodeRecipe,
         /// Whether to deliver `{timeout, Ref, Msg}` instead of bare `Msg`.
         wrapped: bool,
     },
@@ -338,9 +405,17 @@ pub enum Desire {
     /// [`Resume::TimedOut`].
     GenCall {
         /// The server: a pid, registered-name atom, or local `{Name, Node}` term.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         server: Term,
+        /// Canonical selected server destination.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        server: dreamvm_messaging::Dest,
         /// The already-encoded request term (the `Req` of the envelope).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         req: Term,
+        /// Destination-owned request recipe.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        req: SelectedEncodeRecipe,
         /// Relative reply timeout in monotonic ms, or `None` for `infinity`.
         deadline_ms: Option<u64>,
     },
@@ -350,9 +425,17 @@ pub enum Desire {
         /// `global` or the module from a `{via, Module, Name}` destination.
         module: Atom,
         /// The owned name passed to `whereis_name/1`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         name: OffHeapTerm,
+        /// Destination-owned resolver-name recipe.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        name: SelectedEncodeRecipe,
         /// The already-encoded request retained while the callback runs.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         req: OffHeapTerm,
+        /// Destination-owned request recipe retained through resolution.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        req: SelectedEncodeRecipe,
         /// Relative reply timeout. It begins after destination resolution,
         /// matching the existing fiber call contract.
         deadline_ms: Option<u64>,
@@ -363,9 +446,17 @@ pub enum Desire {
     /// same selective mailbox machinery as `GenCall`, over the whole ref set.
     MultiCall {
         /// The servers: pid terms or registered-name atom terms.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         servers: Vec<Term>,
+        /// Canonical selected server destinations.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        servers: Vec<dreamvm_messaging::Dest>,
         /// The already-encoded request term, sent to every server.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         req: Term,
+        /// Destination-owned request recipe shared by the scheduler transaction.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        req: SelectedEncodeRecipe,
         /// Shared relative deadline in monotonic ms, or `None` for `infinity`.
         deadline_ms: Option<u64>,
     },
@@ -490,7 +581,7 @@ pub fn record_desire(desire: Desire) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
 

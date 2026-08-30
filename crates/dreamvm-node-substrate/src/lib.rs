@@ -212,6 +212,21 @@ pub enum SubstrateError {
     InvalidTimerDestination,
 }
 
+/// Source-preserving refusal to enqueue one selected resident reply.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[must_use = "a rejected reply value or recipe must be retried or retired"]
+pub enum SelectedSubstrateReplyFailure<T> {
+    /// Reply capability validation or semantic-plan construction failed.
+    Prepare(dreamvm_messaging::SelectedReplyFailure<T>),
+    /// The substrate was not resident-bound or its exact scheduler lane closed.
+    Submit {
+        /// Exact unconsumed pid or alias target.
+        target: dreamvm_messaging::runtime::ReplyTarget,
+        /// Exact unconsumed Send semantic reply source.
+        source: dreamvm_messaging::SelectedNodeReplySource,
+    },
+}
+
 /// Exit control for a composite native process.
 ///
 /// A composite host may need to release owned processes before its own pid
@@ -284,6 +299,31 @@ impl HostEffectLane {
             Self::Trusted(sender) => sender.send(op),
             Self::Resident(sender) => sender.send_substrate_op(op),
         }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn send_reply_source(
+        &self,
+        target: dreamvm_messaging::runtime::ReplyTarget,
+        source: dreamvm_messaging::SelectedNodeReplySource,
+    ) -> Result<
+        (),
+        (
+            dreamvm_messaging::runtime::ReplyTarget,
+            dreamvm_messaging::SelectedNodeReplySource,
+        ),
+    > {
+        let Self::Resident(sender) = self else {
+            return Err((target, source));
+        };
+        sender
+            .send_recover(ResidentHostOp::ReplySource { target, source })
+            .map_err(|rejected| {
+                let ResidentHostOp::ReplySource { target, source } = rejected else {
+                    unreachable!("the selected reply lane returns its exact source")
+                };
+                (target, source)
+            })
     }
 }
 
@@ -634,6 +674,7 @@ impl DreamSubstrateTx {
     /// Reply to a parsed gen_call capability with an already encoded DREAM
     /// term, preserving its complete reply tag and alias route.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn reply_term(
         &mut self,
         reply_to: ReplyTo,
@@ -674,6 +715,23 @@ impl DreamSubstrateTx {
         Err(SubstrateError::TermConversion(
             "gen_call reply target was neither a pid nor an alias".to_owned(),
         ))
+    }
+
+    /// Seal and enqueue one selected resident reply without constructing a
+    /// DREAM term off-slot.
+    #[doc(hidden)]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn reply_term<T: dreamvm_messaging::runtime::Encode + Send + 'static>(
+        &mut self,
+        reply_to: ReplyTo,
+        reply: T,
+    ) -> Result<(), SelectedSubstrateReplyFailure<T>> {
+        let (target, source) =
+            dreamvm_messaging::runtime::into_unscoped_node_reply_source(reply_to, reply)
+                .map_err(SelectedSubstrateReplyFailure::Prepare)?;
+        self.tx
+            .send_reply_source(target, source)
+            .map_err(|(target, source)| SelectedSubstrateReplyFailure::Submit { target, source })
     }
 
     /// Exit a process with an already encoded DREAM reason.

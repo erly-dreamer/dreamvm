@@ -59,7 +59,7 @@
 //! - [`Request`] and its derive associate a request type with its reply type.
 //! - [`Dest`] and [`IntoDest`] name the destination forms accepted by OTP
 //!   calls: pid, registered name, `{name, node}`, `global`, and `via`.
-//! - [`gen_call_send`] issues an OTP `$gen_call` from inside an in-scheduler
+//! - Default `gen_call_send` issues an OTP `$gen_call` from inside an in-scheduler
 //!   [`EnvOps`](dreamvm_bif_traits::EnvOps) and returns the ref to await.
 //! - [`ProcessMonitor`] wraps a monitor ref so it compares directly with the
 //!   one carried by [`Delivery::Down`].
@@ -92,25 +92,45 @@
 // pattern), letting the crate's own tests + examples use the derive.
 extern crate self as dreamvm_messaging;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+mod delivery;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[path = "selected_delivery.rs"]
 mod delivery;
 mod dest;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod env_import;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod gen_call;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+mod kernel;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[path = "selected_kernel.rs"]
 mod kernel;
 mod lifecycle;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+mod reply;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[path = "selected_reply.rs"]
 mod reply;
 mod request;
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests;
 
 pub use delivery::{Delivery, DownObject, classify, classify_scoped};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use delivery::{SelectedDeliveryProgress, SelectedDeliverySession};
 pub use dest::{Dest, DestError, IntoDest};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use env_import::EnvImportHost;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use gen_call::{GenCallError, GenCallRef, gen_call_send};
 pub use kernel::{NodeDownReason, NodeInfo, NodeType};
 pub use lifecycle::{ProcessEffectError, ProcessMonitor};
 pub use reply::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use reply::{SelectedNodeReplyPreparation, SelectedNodeReplySource, SelectedReplyFailure};
 pub use request::Request;
 
 /// The kernel-subscription vocabulary the `Env` verbs take and `ProcessFlags`
@@ -141,19 +161,28 @@ pub mod traits {
 /// encoded DREAM term.
 #[doc(hidden)]
 pub mod runtime {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use dreamvm_nif::Encode;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub use dreamvm_nif::{Encode, SelectedEncodeRecipe};
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use dreamvm_term::Term;
 
     pub use super::reply::ReplyTarget;
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use super::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};
+    #[cfg(feature = "term-heap-kernel-migration")]
+    use super::{ReplyScope, ReplyTo, SelectedNodeReplySource, SelectedReplyFailure};
 
     /// Parse an OTP `{FromPid, Tag}` gen_call reply capability.
     #[must_use]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn reply_to_from_wire(from: &Term) -> Option<ReplyTo> {
         ReplyTo::from_wire(from)
     }
 
     /// Build an unscoped reply around an already encoded DREAM term.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn into_unscoped_reply_term(
         reply_to: ReplyTo,
         value: Term,
@@ -161,12 +190,41 @@ pub mod runtime {
         reply_to.into_unscoped_reply_term(value)
     }
 
+    /// Seal one unscoped selected reply for resident scheduler settlement.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn into_unscoped_reply_recipe<T: Encode>(
+        reply_to: ReplyTo,
+        value: T,
+    ) -> Result<(ReplyTarget, SelectedEncodeRecipe), SelectedReplyFailure<T>> {
+        reply_to.into_unscoped_reply_recipe(value)
+    }
+
+    /// Seal one Send semantic reply source for the ordered Node HostOp lane.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn into_unscoped_node_reply_source<T: Encode + Send + 'static>(
+        reply_to: ReplyTo,
+        value: T,
+    ) -> Result<(ReplyTarget, SelectedNodeReplySource), SelectedReplyFailure<T>> {
+        reply_to.into_unscoped_node_reply_source(value)
+    }
+
     /// Verify the VM scope and build a typed reply target plus wire message.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn into_scoped_reply_parts(
         reply_to: ReplyTo,
         scope: &ReplyScope,
         value: impl Encode,
     ) -> Result<(ReplyTarget, Term), ReplyScopeError> {
+        reply_to.into_scoped_reply_parts(scope, value)
+    }
+
+    /// Verify one selected capability and seal its destination-owned reply.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn into_scoped_reply_parts<T: Encode>(
+        reply_to: ReplyTo,
+        scope: &ReplyScope,
+        value: T,
+    ) -> Result<(ReplyTarget, SelectedEncodeRecipe), SelectedReplyFailure<T>> {
         reply_to.into_scoped_reply_parts(scope, value)
     }
 }

@@ -11,6 +11,8 @@
 
 use dreamvm_bif_traits::Sig;
 use dreamvm_messaging::{ProcessEffectError, ReplyScope};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_messaging::{SelectedNodeReplySource, runtime::ReplyTarget};
 use dreamvm_process::{DirectoryGeneration, PidDirectory};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::RustPanicMessage;
@@ -18,6 +20,18 @@ use dreamvm_term::{OffHeapTerm, Pid, Ref, VmIdentityDomain};
 use erly_symbols::{Atom, NodeName};
 
 use crate::LiveNodeIdentity;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_node_reply_source(source: SelectedNodeReplySource) {
+    let Some(incident) = source.retire_with_incident() else {
+        return;
+    };
+    if let Err(replacement) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+    {
+        std::mem::forget(replacement);
+    }
+}
 
 /// A trusted host-effect sender that wakes the scheduler after queueing work.
 ///
@@ -167,6 +181,15 @@ impl HostOpSender {
     /// Returns [`HostOpSendError`] when the scheduler has dropped the receiver.
     pub fn send(&self, op: HostOp) -> Result<(), HostOpSendError> {
         self.tx.send(op).map_err(|_| HostOpSendError)?;
+        if let Some(notify) = &self.notify {
+            notify.notify_one();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn send_recover(&self, op: HostOp) -> Result<(), HostOp> {
+        self.tx.send(op).map_err(|failure| failure.0)?;
         if let Some(notify) = &self.notify {
             notify.notify_one();
         }
@@ -608,7 +631,11 @@ pub enum SendDest {
 /// stays off-thread, while authoritative reads use
 /// [`SubstrateQuery`](crate::SubstrateQuery). The variants also cover public
 /// process effects, off-VM calls and eval, and native callbacks into BEAM.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "term-heap-kernel-migration"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
+#[cfg_attr(feature = "term-heap-kernel-migration", derive(Debug))]
 pub enum HostOp {
     /// One generation-bound resident effect awaiting owner-side validation.
     Resident {
@@ -1225,8 +1252,20 @@ pub enum HostOp {
 /// stops being current. Registration and arbitrary local termination are
 /// intentionally absent: child admission owns initial publication, and a
 /// resident may terminate only itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "term-heap-kernel-migration"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
+#[cfg_attr(feature = "term-heap-kernel-migration", derive(Debug))]
 pub enum ResidentHostOp {
+    /// Settle one destination-owned reply through the resident sender.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ReplySource {
+        /// Complete pid or alias reply target.
+        target: ReplyTarget,
+        /// Move-only Send semantic source prepared only on the scheduler.
+        source: SelectedNodeReplySource,
+    },
     /// Reply from the resident to one caller.
     Reply {
         /// Caller PID.
@@ -1415,6 +1454,11 @@ impl ResidentHostOp {
     #[must_use]
     pub fn into_host_op(self, pid: Pid) -> HostOp {
         match self {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ReplySource { source, .. } => {
+                retire_selected_node_reply_source(source);
+                panic!("a selected reply source must enter its RustHost send terminal")
+            }
             Self::Reply { to, msg } => HostOp::Reply { from: pid, to, msg },
             Self::Send { dest, msg } => HostOp::Send {
                 from: pid,
@@ -1538,6 +1582,8 @@ impl ResidentHostOp {
             ack.complete(Err(ProcessEffectError::ProcessGone));
         };
         match self {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ReplySource { source, .. } => retire_selected_node_reply_source(source),
             Self::Monitor { ack: Some(ack), .. }
             | Self::Demonitor { ack: Some(ack), .. }
             | Self::Link { ack: Some(ack), .. }
@@ -1674,6 +1720,26 @@ impl ResidentHostEffects {
             subject: self.pid.clone(),
             generation: self.generation,
             op,
+        })
+    }
+
+    /// Queue one move-only selected resident effect, returning it unchanged on
+    /// a stale generation or closed scheduler lane.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn send_recover(&self, op: ResidentHostOp) -> Result<(), ResidentHostOp> {
+        if self.directory.directory_generation(&self.pid) != Some(self.generation) {
+            return Err(op);
+        }
+        let wrapped = HostOp::Resident {
+            subject: self.pid.clone(),
+            generation: self.generation,
+            op,
+        };
+        self.sender.send_recover(wrapped).map_err(|rejected| {
+            let HostOp::Resident { op, .. } = rejected else {
+                unreachable!("the resident recovery lane returns its exact wrapper")
+            };
+            op
         })
     }
 

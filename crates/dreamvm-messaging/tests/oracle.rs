@@ -5,6 +5,8 @@
 //! `gen`, process monitors, `gen_server:multi_call/4`, `pg`, and `net_kernel`;
 //! this test passes those messages directly to DREAM's classifier.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_traits::KernelMask;
 use dreamvm_messaging::{Delivery, DownObject, NodeDownReason, NodeType, classify};
 use dreamvm_nif::OwnedTerm;

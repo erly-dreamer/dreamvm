@@ -107,6 +107,7 @@ pub use channel::{Desire, Resume, TimerDeadline};
 pub use future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, FiberOutcome, TestCoroutine};
 pub use handle::{
     CallError, EvalError, Fiber, MultiCallOutcome, RecvTimeout, Timeout, UnroutableDest,
-    exit_outcome, normal_result_term,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use handle::{exit_outcome, normal_result_term};
 pub use registry::{deposit_pending_fiber, fiber_bootstrap, take_pending_fiber};

@@ -1,3 +1,9 @@
+//! Default-backend legacy conversion coverage.
+#![cfg(all(
+    feature = "legacy-term-tests",
+    not(feature = "term-heap-kernel-migration")
+))]
+
 //! v0.8 C6: the `#[app_env]` accessor end to end. The macro generates a typed,
 //! read-through accessor over a real `AppEnvHost`, submits its registration to
 //! the inventory, and the boot validator walks that inventory -- the config

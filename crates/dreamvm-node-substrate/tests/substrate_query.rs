@@ -28,7 +28,9 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
+};
 use dreamvm_node_substrate::{BreakInfoKind, DreamSubstrateTx, SubstrateQuery, query_kill_process};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
@@ -48,10 +50,16 @@ fn break_info_value(rendered: &str, label: &str) -> u64 {
 }
 
 fn spawn_parked_receiver(scheduler: &mut Scheduler) -> dreamvm_term::Pid {
-    let module_name = scheduler
-        .atom_table()
-        .intern("substrate_query_receiver")
-        .expect("intern module name");
+    let module_atom = Atom::known("substrate_query_receiver");
+    let function_atom = Atom::known("loop");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+        .expect("portable atom image");
+    let module_name = atom_image
+        .locus_of(&module_atom)
+        .expect("module atom belongs to its image");
+    let function_locus = atom_image
+        .locus_of(&function_atom)
+        .expect("function atom belongs to its image");
     let function_name = scheduler
         .atom_table()
         .intern("loop")
@@ -73,16 +81,20 @@ fn spawn_parked_receiver(scheduler: &mut Scheduler) -> dreamvm_term::Pid {
         }
     }
     let module = DreamModule::with_defaults(
+        atom_image,
         module_name,
         vec![FunctionIr {
-            name: function_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
     );
-    let pid = scheduler.spawn(
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact query-receiver owner");
+    let pid = scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function: function_name,

@@ -758,23 +758,246 @@ fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<Tok
         }
         Data::Union(_) => unreachable!("unions were rejected above"),
     };
+    let selected_count = selected_encode_role_count_body(&input.data)?;
+    let selected_body = match &input.data {
+        Data::Struct(data) => selected_encode_struct_body(&container, ident, &data.fields)?,
+        Data::Enum(data) => selected_encode_enum_body(data)?,
+        Data::Union(_) => unreachable!("unions were rejected above"),
+    };
 
     Ok(quote! {
         const _: () = {
             #[allow(unused_imports)]
             use #nif_path as dreamvm_nif;
 
-            impl #impl_generics dreamvm_nif::Encode for #ident #ty_generics #where_clause {
-                fn encode(&self, __b: &mut dreamvm_nif::TermBuilder) {
-                    #body
-                }
+            dreamvm_nif::__private::__dreamvm_nif_codec_boundary! {
+                default {
+                    impl #impl_generics dreamvm_nif::Encode for #ident #ty_generics #where_clause {
+                        fn encode(&self, __b: &mut dreamvm_nif::TermBuilder) {
+                            #body
+                        }
 
-                fn encode_owned(self, __b: &mut dreamvm_nif::TermBuilder) {
-                    #owned_body
+                        fn encode_owned(self, __b: &mut dreamvm_nif::TermBuilder) {
+                            #owned_body
+                        }
+                    }
+                }
+                selected {
+                    impl #impl_generics dreamvm_nif::Encode for #ident #ty_generics #where_clause {
+                        fn selected_owned_role_count(&self) -> usize {
+                            #selected_count
+                        }
+
+                        fn encode_selected<'__dreamvm_build>(
+                            &self,
+                            __context: &mut dreamvm_nif::SelectedEncodeContext<'__dreamvm_build, '_>,
+                        ) -> ::core::result::Result<
+                            dreamvm_nif::__private::BuiltTerm<'__dreamvm_build>,
+                            dreamvm_nif::__private::RegionSetTermBuildRejection,
+                        > {
+                            #selected_body
+                        }
+                    }
                 }
             }
         };
     })
+}
+
+fn selected_encode_role_count_body(data: &Data) -> syn::Result<TokenStream2> {
+    match data {
+        Data::Struct(data) => {
+            let counts = data.fields.iter().enumerate().map(|(index, field)| {
+                let access = match &field.ident {
+                    Some(ident) => quote!(&self.#ident),
+                    None => {
+                        let index = syn::Index::from(index);
+                        quote!(&self.#index)
+                    }
+                };
+                quote!(dreamvm_nif::Encode::selected_owned_role_count(#access))
+            });
+            Ok(quote!(0usize #(.saturating_add(#counts))*))
+        }
+        Data::Enum(data) => {
+            let arms = data.variants.iter().map(|variant| {
+                let ident = &variant.ident;
+                match &variant.fields {
+                    Fields::Unit => quote!(Self::#ident => 0usize),
+                    Fields::Unnamed(fields) => {
+                        let bindings = (0..fields.unnamed.len())
+                            .map(|index| format_ident!("__field_{index}"))
+                            .collect::<Vec<_>>();
+                        quote! {
+                            Self::#ident(#(#bindings),*) =>
+                                0usize #(.saturating_add(
+                                    dreamvm_nif::Encode::selected_owned_role_count(#bindings)
+                                ))*
+                        }
+                    }
+                    Fields::Named(fields) => {
+                        let bindings = fields
+                            .named
+                            .iter()
+                            .map(|field| field.ident.as_ref().expect("named field"))
+                            .collect::<Vec<_>>();
+                        quote! {
+                            Self::#ident { #(#bindings),* } =>
+                                0usize #(.saturating_add(
+                                    dreamvm_nif::Encode::selected_owned_role_count(#bindings)
+                                ))*
+                        }
+                    }
+                }
+            });
+            Ok(quote!(match self { #(#arms),* }))
+        }
+        Data::Union(_) => Err(syn::Error::new(Span::call_site(), "union encode")),
+    }
+}
+
+fn selected_encode_struct_body(
+    container: &TermAttrs,
+    ident: &Ident,
+    fields: &Fields,
+) -> syn::Result<TokenStream2> {
+    if is_tuple_shaped(container, fields) {
+        let tag = container
+            .tag
+            .clone()
+            .unwrap_or_else(|| inferred_wire_name(ident));
+        let values = fields.iter().enumerate().map(|(index, field)| {
+            let access = match &field.ident {
+                Some(ident) => quote!(&self.#ident),
+                None => {
+                    let index = syn::Index::from(index);
+                    quote!(&self.#index)
+                }
+            };
+            quote!(dreamvm_nif::Encode::encode_selected(#access, __context)?)
+        });
+        Ok(quote! {
+            let __tag = __context.atom(dreamvm_nif::__private::known_atom(#tag))?;
+            let __fields = [__tag, #(#values),*];
+            __context.tuple(&__fields)
+        })
+    } else {
+        let Fields::Named(named) = fields else {
+            unreachable!("non-tuple-shaped structs always have named fields")
+        };
+        validate_unique_map_fields(&named.named)?;
+        let mut pushes = Vec::new();
+        for field in &named.named {
+            let id = field.ident.as_ref().expect("named field");
+            let attrs = parse_term_attrs(&field.attrs)?;
+            let key = attrs.rename.unwrap_or_else(|| inferred_wire_name(id));
+            if option_inner(&field.ty).is_some() {
+                pushes.push(quote! {
+                    if let ::core::option::Option::Some(__value) = &self.#id {
+                        __pairs.push((
+                            dreamvm_nif::__private::known_atom(#key),
+                            dreamvm_nif::Encode::encode_selected(__value, __context)?,
+                        ));
+                    }
+                });
+            } else {
+                pushes.push(quote! {
+                    __pairs.push((
+                        dreamvm_nif::__private::known_atom(#key),
+                        dreamvm_nif::Encode::encode_selected(&self.#id, __context)?,
+                    ));
+                });
+            }
+        }
+        Ok(quote! {
+            let mut __pairs = ::std::vec::Vec::new();
+            #(#pushes)*
+            __pairs.sort_by(|left, right| left.0.cmp(&right.0));
+            __context.ordered_atom_map(&__pairs)
+        })
+    }
+}
+
+fn selected_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
+    let mut arms = Vec::new();
+    for variant in &data.variants {
+        let ident = &variant.ident;
+        let attrs = parse_term_attrs(&variant.attrs)?;
+        let tag = attrs
+            .rename
+            .clone()
+            .unwrap_or_else(|| inferred_wire_name(ident));
+        match &variant.fields {
+            Fields::Unit => arms.push(quote! {
+                Self::#ident => __context.atom(dreamvm_nif::__private::known_atom(#tag)),
+            }),
+            Fields::Unnamed(fields) => {
+                let bindings = (0..fields.unnamed.len())
+                    .map(|index| format_ident!("__field_{index}"))
+                    .collect::<Vec<_>>();
+                let values = bindings.iter().map(
+                    |binding| quote!(dreamvm_nif::Encode::encode_selected(#binding, __context)?),
+                );
+                arms.push(quote! {
+                    Self::#ident(#(#bindings),*) => {
+                        let __tag = __context.atom(dreamvm_nif::__private::known_atom(#tag))?;
+                        let __fields = [__tag, #(#values),*];
+                        __context.tuple(&__fields)
+                    }
+                });
+            }
+            Fields::Named(fields) if attrs.tuple => {
+                let bindings = fields
+                    .named
+                    .iter()
+                    .map(|field| field.ident.as_ref().expect("named field"))
+                    .collect::<Vec<_>>();
+                let values = bindings.iter().map(
+                    |binding| quote!(dreamvm_nif::Encode::encode_selected(#binding, __context)?),
+                );
+                arms.push(quote! {
+                    Self::#ident { #(#bindings),* } => {
+                        let __tag = __context.atom(dreamvm_nif::__private::known_atom(#tag))?;
+                        let __fields = [__tag, #(#values),*];
+                        __context.tuple(&__fields)
+                    }
+                });
+            }
+            Fields::Named(fields) => {
+                validate_unique_map_fields(&fields.named)?;
+                let bindings = fields
+                    .named
+                    .iter()
+                    .map(|field| field.ident.as_ref().expect("named field"))
+                    .collect::<Vec<_>>();
+                let mut pushes = Vec::new();
+                for field in &fields.named {
+                    let field_id = field.ident.as_ref().expect("named field");
+                    let field_attrs = parse_term_attrs(&field.attrs)?;
+                    let key = field_attrs
+                        .rename
+                        .unwrap_or_else(|| inferred_wire_name(field_id));
+                    pushes.push(quote! {
+                        __pairs.push((
+                            dreamvm_nif::__private::known_atom(#key),
+                            dreamvm_nif::Encode::encode_selected(#field_id, __context)?,
+                        ));
+                    });
+                }
+                arms.push(quote! {
+                    Self::#ident { #(#bindings),* } => {
+                        let mut __pairs = ::std::vec::Vec::new();
+                        #(#pushes)*
+                        __pairs.sort_by(|left, right| left.0.cmp(&right.0));
+                        let __payload = __context.ordered_atom_map(&__pairs)?;
+                        let __tag = __context.atom(dreamvm_nif::__private::known_atom(#tag))?;
+                        __context.tuple(&[__tag, __payload])
+                    }
+                });
+            }
+        }
+    }
+    Ok(quote!(match self { #(#arms)* }))
 }
 
 fn encode_struct_body(
@@ -1325,21 +1548,666 @@ fn expand_decode(
             ));
         }
     };
+    let selected_impl = if mode == Mode::Ref {
+        quote! {}
+    } else {
+        match &input.data {
+            Data::Struct(data) if is_tuple_shaped(&container, &data.fields) => {
+                selected_decode_tuple_struct_impl(
+                    &container,
+                    ident,
+                    &data.fields,
+                    quote!(#impl_generics),
+                    quote!(#ty_generics),
+                    quote!(#where_clause),
+                )?
+            }
+            Data::Struct(data) => selected_decode_map_struct_impl(
+                ident,
+                &data.fields,
+                quote!(#impl_generics),
+                quote!(#ty_generics),
+                quote!(#where_clause),
+            )?,
+            Data::Enum(data) => selected_decode_enum_impl(
+                data,
+                ident,
+                quote!(#impl_generics),
+                quote!(#ty_generics),
+                quote!(#where_clause),
+            )?,
+            Data::Union(_) => unreachable!("unions were rejected above"),
+        }
+    };
 
     Ok(quote! {
         const _: () = {
             #[allow(unused_imports)]
             use #nif_path as dreamvm_nif;
 
-            impl #impl_generics #trait_path for #ident #ty_generics #where_clause {
-                fn #method(
-                    __t: #arg_ty,
-                ) -> ::core::result::Result<Self, dreamvm_nif::ConvError> {
-                    let __term: &dreamvm_nif::__private::Term = __t.raw();
-                    #body
+            dreamvm_nif::__private::__dreamvm_nif_codec_boundary! {
+                default {
+                    impl #impl_generics #trait_path for #ident #ty_generics #where_clause {
+                        fn #method(
+                            __t: #arg_ty,
+                        ) -> ::core::result::Result<Self, dreamvm_nif::ConvError> {
+                            let __term: &dreamvm_nif::__private::Term = __t.raw();
+                            #body
+                        }
+                    }
+                }
+                selected {
+                    #selected_impl
                 }
             }
         };
+    })
+}
+
+fn selected_decode_enum_impl(
+    data: &syn::DataEnum,
+    ident: &Ident,
+    impl_generics: TokenStream2,
+    ty_generics: TokenStream2,
+    where_clause: TokenStream2,
+) -> syn::Result<TokenStream2> {
+    if data.variants.iter().any(|variant| {
+        matches!(variant.fields, Fields::Named(_))
+            && parse_term_attrs(&variant.attrs).is_ok_and(|attrs| !attrs.tuple)
+    }) {
+        return Ok(quote! {
+            compile_error!(
+                "selected Decode currently requires enum data variants to use #[term(tuple)]"
+            );
+        });
+    }
+    validate_unique_variant_tags(&data.variants)?;
+    let state_ident = format_ident!("__DreamvmSelectedEnumDecodeState");
+    let mut state_variants = Vec::new();
+    let mut begin_atom_arms = Vec::new();
+    let mut begin_tuple_arms = Vec::new();
+    let mut resume_arms = Vec::new();
+    let mut accepted = Vec::new();
+
+    for variant in &data.variants {
+        let variant_ident = &variant.ident;
+        let attrs = parse_term_attrs(&variant.attrs)?;
+        let tag = attrs
+            .rename
+            .clone()
+            .unwrap_or_else(|| inferred_wire_name(variant_ident));
+        accepted.push(tag.clone());
+        match &variant.fields {
+            Fields::Unit => {
+                begin_atom_arms.push(quote! {
+                    #tag => return ::core::result::Result::Ok(
+                        #state_ident::Ready(::core::option::Option::Some(Self::#variant_ident)),
+                    ),
+                });
+            }
+            Fields::Unnamed(fields) => {
+                let field_types = fields
+                    .unnamed
+                    .iter()
+                    .map(|field| &field.ty)
+                    .collect::<Vec<_>>();
+                let tuple_type = quote!((dreamvm_nif::__private::Atom, #(#field_types,)*));
+                let bindings = (0..field_types.len())
+                    .map(|index| format_ident!("__field_{index}"))
+                    .collect::<Vec<_>>();
+                state_variants.push(quote! {
+                    #variant_ident(<#tuple_type as dreamvm_nif::Decode>::State),
+                });
+                begin_tuple_arms.push(quote! {
+                    #tag => return <#tuple_type as dreamvm_nif::Decode>::begin_decode(
+                        __document,
+                        __node,
+                    ).map(#state_ident::#variant_ident),
+                });
+                resume_arms.push(quote! {
+                    #state_ident::#variant_ident(__child) => {
+                        match <#tuple_type as dreamvm_nif::Decode>::resume_decode(
+                            __child,
+                            __document,
+                            __work_budget,
+                        ) {
+                            dreamvm_nif::SelectedDecodeProgress::Pending { work_charged } =>
+                                dreamvm_nif::SelectedDecodeProgress::Pending { work_charged },
+                            dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
+                                work_charged,
+                                additional,
+                            } => dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
+                                work_charged,
+                                additional,
+                            },
+                            dreamvm_nif::SelectedDecodeProgress::Failed {
+                                error,
+                                work_charged,
+                            } => dreamvm_nif::SelectedDecodeProgress::Failed {
+                                error,
+                                work_charged,
+                            },
+                            dreamvm_nif::SelectedDecodeProgress::Ready {
+                                value: (__tag, #(#bindings,)*),
+                                work_charged,
+                            } => {
+                                if __tag.as_str() != #tag {
+                                    dreamvm_nif::SelectedDecodeProgress::Failed {
+                                        error: dreamvm_nif::ConvError::wrong_type(
+                                            concat!("tuple tagged ", #tag),
+                                            "different tuple tag",
+                                        ),
+                                        work_charged,
+                                    }
+                                } else {
+                                    dreamvm_nif::SelectedDecodeProgress::Ready {
+                                        value: Self::#variant_ident(#(#bindings),*),
+                                        work_charged,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            Fields::Named(fields) if attrs.tuple => {
+                let field_types = fields
+                    .named
+                    .iter()
+                    .map(|field| &field.ty)
+                    .collect::<Vec<_>>();
+                let field_names = fields
+                    .named
+                    .iter()
+                    .map(|field| field.ident.as_ref().expect("named enum field"))
+                    .collect::<Vec<_>>();
+                let bindings = (0..field_types.len())
+                    .map(|index| format_ident!("__field_{index}"))
+                    .collect::<Vec<_>>();
+                let tuple_type = quote!((dreamvm_nif::__private::Atom, #(#field_types,)*));
+                state_variants.push(quote! {
+                    #variant_ident(<#tuple_type as dreamvm_nif::Decode>::State),
+                });
+                begin_tuple_arms.push(quote! {
+                    #tag => return <#tuple_type as dreamvm_nif::Decode>::begin_decode(
+                        __document,
+                        __node,
+                    ).map(#state_ident::#variant_ident),
+                });
+                resume_arms.push(quote! {
+                    #state_ident::#variant_ident(__child) => {
+                        match <#tuple_type as dreamvm_nif::Decode>::resume_decode(
+                            __child,
+                            __document,
+                            __work_budget,
+                        ) {
+                            dreamvm_nif::SelectedDecodeProgress::Pending { work_charged } =>
+                                dreamvm_nif::SelectedDecodeProgress::Pending { work_charged },
+                            dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
+                                work_charged,
+                                additional,
+                            } => dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
+                                work_charged,
+                                additional,
+                            },
+                            dreamvm_nif::SelectedDecodeProgress::Failed {
+                                error,
+                                work_charged,
+                            } => dreamvm_nif::SelectedDecodeProgress::Failed {
+                                error,
+                                work_charged,
+                            },
+                            dreamvm_nif::SelectedDecodeProgress::Ready {
+                                value: (__tag, #(#bindings,)*),
+                                work_charged,
+                            } => {
+                                if __tag.as_str() != #tag {
+                                    dreamvm_nif::SelectedDecodeProgress::Failed {
+                                        error: dreamvm_nif::ConvError::wrong_type(
+                                            concat!("tuple tagged ", #tag),
+                                            "different tuple tag",
+                                        ),
+                                        work_charged,
+                                    }
+                                } else {
+                                    dreamvm_nif::SelectedDecodeProgress::Ready {
+                                        value: Self::#variant_ident {
+                                            #(#field_names: #bindings),*
+                                        },
+                                        work_charged,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            Fields::Named(_) => unreachable!("non-tuple named variants were rejected above"),
+        }
+    }
+
+    Ok(quote! {
+        enum #state_ident #impl_generics #where_clause {
+            Ready(::core::option::Option<#ident #ty_generics>),
+            #(#state_variants)*
+        }
+
+        impl #impl_generics dreamvm_nif::Decode for #ident #ty_generics #where_clause {
+            type State = #state_ident #ty_generics;
+
+            fn begin_decode(
+                __document: &dreamvm_nif::SelectedTermDocument,
+                __node: dreamvm_nif::SelectedNodeId,
+            ) -> ::core::result::Result<Self::State, dreamvm_nif::ConvError> {
+                if let ::core::option::Option::Some(__tag) = __document.atom_name(__node) {
+                    match __tag {
+                        #(#begin_atom_arms)*
+                        _ => {}
+                    }
+                }
+                if let ::core::option::Option::Some(__tag_node) =
+                    __document.child_at(__node, 0)
+                {
+                    if let ::core::option::Option::Some(__tag) =
+                        __document.atom_name(__tag_node)
+                    {
+                        match __tag {
+                            #(#begin_tuple_arms)*
+                            _ => {}
+                        }
+                    }
+                }
+                ::core::result::Result::Err(dreamvm_nif::ConvError::wrong_type(
+                    concat!("one of variants: ", #(#accepted, ", ",)*),
+                    "unknown variant",
+                ))
+            }
+
+            fn resume_decode(
+                __state: &mut Self::State,
+                __document: &dreamvm_nif::SelectedTermDocument,
+                __work_budget: usize,
+            ) -> dreamvm_nif::SelectedDecodeProgress<Self> {
+                match __state {
+                    #state_ident::Ready(__value) => match __value.take() {
+                        ::core::option::Option::Some(value) =>
+                            dreamvm_nif::SelectedDecodeProgress::Ready {
+                                value,
+                                work_charged: usize::from(__work_budget > 0),
+                            },
+                        ::core::option::Option::None =>
+                            dreamvm_nif::SelectedDecodeProgress::Pending {
+                                work_charged: 0,
+                            },
+                    },
+                    #(#resume_arms),*
+                }
+            }
+        }
+    })
+}
+
+fn selected_decode_tuple_struct_impl(
+    container: &TermAttrs,
+    ident: &Ident,
+    fields: &Fields,
+    impl_generics: TokenStream2,
+    ty_generics: TokenStream2,
+    where_clause: TokenStream2,
+) -> syn::Result<TokenStream2> {
+    let tag = container
+        .tag
+        .clone()
+        .unwrap_or_else(|| inferred_wire_name(ident));
+    let field_types = fields.iter().map(|field| &field.ty).collect::<Vec<_>>();
+    let tuple_type = quote!((dreamvm_nif::__private::Atom, #(#field_types,)*));
+    let value_bindings = (0..fields.len())
+        .map(|index| format_ident!("__value_{index}"))
+        .collect::<Vec<_>>();
+    let constructor = match fields {
+        Fields::Named(named) => {
+            let fields = named
+                .named
+                .iter()
+                .zip(&value_bindings)
+                .map(|(field, value)| {
+                    let name = field.ident.as_ref().expect("named field");
+                    quote!(#name: #value)
+                });
+            quote!(Self { #(#fields),* })
+        }
+        Fields::Unnamed(_) => quote!(Self(#(#value_bindings),*)),
+        Fields::Unit => quote!(Self),
+    };
+    Ok(quote! {
+        impl #impl_generics dreamvm_nif::Decode for #ident #ty_generics #where_clause {
+            type State = <#tuple_type as dreamvm_nif::Decode>::State;
+
+            fn begin_decode(
+                __document: &dreamvm_nif::SelectedTermDocument,
+                __node: dreamvm_nif::SelectedNodeId,
+            ) -> ::core::result::Result<Self::State, dreamvm_nif::ConvError> {
+                <#tuple_type as dreamvm_nif::Decode>::begin_decode(__document, __node)
+            }
+
+            fn resume_decode(
+                __state: &mut Self::State,
+                __document: &dreamvm_nif::SelectedTermDocument,
+                __work_budget: usize,
+            ) -> dreamvm_nif::SelectedDecodeProgress<Self> {
+                match <#tuple_type as dreamvm_nif::Decode>::resume_decode(
+                    __state,
+                    __document,
+                    __work_budget,
+                ) {
+                    dreamvm_nif::SelectedDecodeProgress::Pending { work_charged } =>
+                        dreamvm_nif::SelectedDecodeProgress::Pending { work_charged },
+                    dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
+                        work_charged,
+                        additional,
+                    } => dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
+                        work_charged,
+                        additional,
+                    },
+                    dreamvm_nif::SelectedDecodeProgress::Failed {
+                        error,
+                        work_charged,
+                    } => dreamvm_nif::SelectedDecodeProgress::Failed {
+                        error,
+                        work_charged,
+                    },
+                    dreamvm_nif::SelectedDecodeProgress::Ready {
+                        value: (__tag, #(#value_bindings,)*),
+                        work_charged,
+                    } => {
+                        if __tag.as_str() != #tag {
+                            return dreamvm_nif::SelectedDecodeProgress::Failed {
+                                error: dreamvm_nif::ConvError::wrong_type(
+                                    concat!("tuple tagged ", #tag),
+                                    "different tuple tag",
+                                ),
+                                work_charged,
+                            };
+                        }
+                        dreamvm_nif::SelectedDecodeProgress::Ready {
+                            value: #constructor,
+                            work_charged,
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn selected_decode_map_struct_impl(
+    ident: &Ident,
+    fields: &Fields,
+    impl_generics: TokenStream2,
+    ty_generics: TokenStream2,
+    where_clause: TokenStream2,
+) -> syn::Result<TokenStream2> {
+    let Fields::Named(named) = fields else {
+        unreachable!("map-shaped structs always have named fields")
+    };
+    validate_unique_map_fields(&named.named)?;
+    let state_ident = format_ident!("__DreamvmSelectedMapDecodeState");
+    let field_count = named.named.len();
+    let mut wire_names = Vec::new();
+    let mut decoder_types = Vec::new();
+    let mut field_types = Vec::new();
+    let mut field_idents = Vec::new();
+    let mut field_steps = Vec::new();
+
+    for (index, field) in named.named.iter().enumerate() {
+        let tuple_index = syn::Index::from(index);
+        let field_ident = field.ident.as_ref().expect("named field");
+        let attrs = parse_term_attrs(&field.attrs)?;
+        let wire_name = attrs
+            .rename
+            .unwrap_or_else(|| inferred_wire_name(field_ident));
+        let optional_inner = option_inner(&field.ty);
+        let decoder_ty = optional_inner.unwrap_or(&field.ty);
+        wire_names.push(wire_name.clone());
+        decoder_types.push(decoder_ty.clone());
+        field_types.push(field.ty.clone());
+        field_idents.push(field_ident.clone());
+
+        let missing = if optional_inner.is_some() {
+            quote! {
+                __state.values.#tuple_index = ::core::option::Option::Some(
+                    ::core::option::Option::None,
+                );
+                __state.phase += 1;
+                __work_charged += 1;
+                continue;
+            }
+        } else if attrs.default {
+            quote! {
+                __state.values.#tuple_index = ::core::option::Option::Some(
+                    ::core::default::Default::default(),
+                );
+                __state.phase += 1;
+                __work_charged += 1;
+                continue;
+            }
+        } else {
+            quote! {
+                return dreamvm_nif::SelectedDecodeProgress::Failed {
+                    error: dreamvm_nif::ConvError::wrong_type(
+                        concat!("map field ", #wire_name),
+                        "missing key",
+                    ),
+                    work_charged: __work_charged,
+                };
+            }
+        };
+        let ready_value = if optional_inner.is_some() {
+            quote!(::core::option::Option::Some(__value))
+        } else {
+            quote!(__value)
+        };
+        field_steps.push(quote! {
+            if __state.phase == #index {
+                let ::core::option::Option::Some(__node) = __state.nodes[#index] else {
+                    #missing
+                };
+                if __state.states.#tuple_index.is_none() {
+                    match <#decoder_ty as dreamvm_nif::Decode>::begin_decode(
+                        __document,
+                        __node,
+                    ) {
+                        ::core::result::Result::Ok(__child) => {
+                            __state.states.#tuple_index = ::core::option::Option::Some(__child);
+                        }
+                        ::core::result::Result::Err(__error) => {
+                            return dreamvm_nif::SelectedDecodeProgress::Failed {
+                                error: __error,
+                                work_charged: __work_charged,
+                            };
+                        }
+                    }
+                }
+                let __remaining = __work_budget - __work_charged;
+                match <#decoder_ty as dreamvm_nif::Decode>::resume_decode(
+                    __state.states.#tuple_index
+                        .as_mut()
+                        .expect("selected map field decoder"),
+                    __document,
+                    __remaining,
+                ) {
+                    dreamvm_nif::SelectedDecodeProgress::Pending { work_charged } => {
+                        __work_charged += work_charged;
+                        return dreamvm_nif::SelectedDecodeProgress::Pending {
+                            work_charged: __work_charged,
+                        };
+                    }
+                    dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
+                        work_charged,
+                        additional,
+                    } => {
+                        __work_charged += work_charged;
+                        return dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
+                            work_charged: __work_charged,
+                            additional,
+                        };
+                    }
+                    dreamvm_nif::SelectedDecodeProgress::Ready {
+                        value: __value,
+                        work_charged,
+                    } => {
+                        __work_charged += work_charged;
+                        __state.values.#tuple_index = ::core::option::Option::Some(#ready_value);
+                        __state.states.#tuple_index = ::core::option::Option::None;
+                        __state.phase += 1;
+                    }
+                    dreamvm_nif::SelectedDecodeProgress::Failed {
+                        error,
+                        work_charged,
+                    } => {
+                        __work_charged += work_charged;
+                        return dreamvm_nif::SelectedDecodeProgress::Failed {
+                            error,
+                            work_charged: __work_charged,
+                        };
+                    }
+                }
+            }
+        });
+    }
+
+    let scan_arms = wire_names.iter().enumerate().map(|(index, wire_name)| {
+        quote!(#wire_name => __state.nodes[#index] = ::core::option::Option::Some(__value_node),)
+    });
+    let value_fields = field_idents.iter().enumerate().map(|(index, field_ident)| {
+        let tuple_index = syn::Index::from(index);
+        quote!(#field_ident: __state.values.#tuple_index.take().expect("decoded map field"))
+    });
+    let state_tuple = if field_count == 0 {
+        quote!(())
+    } else {
+        quote!((#(::core::option::Option<<#decoder_types as dreamvm_nif::Decode>::State>,)*))
+    };
+    let value_tuple = if field_count == 0 {
+        quote!(())
+    } else {
+        quote!((#(::core::option::Option<#field_types>,)*))
+    };
+    let state_init = if field_count == 0 {
+        quote!(())
+    } else {
+        quote!((#(::core::option::Option::<
+            <#decoder_types as dreamvm_nif::Decode>::State
+        >::None,)*))
+    };
+    let value_init = if field_count == 0 {
+        quote!(())
+    } else {
+        quote!((#(::core::option::Option::<#field_types>::None,)*))
+    };
+
+    Ok(quote! {
+        struct #state_ident #impl_generics #where_clause {
+            node: dreamvm_nif::SelectedNodeId,
+            pair_count: usize,
+            pair_index: usize,
+            nodes: [::core::option::Option<dreamvm_nif::SelectedNodeId>; #field_count],
+            phase: usize,
+            states: #state_tuple,
+            values: #value_tuple,
+        }
+
+        impl #impl_generics dreamvm_nif::Decode for #ident #ty_generics #where_clause {
+            type State = #state_ident #ty_generics;
+
+            fn begin_decode(
+                __document: &dreamvm_nif::SelectedTermDocument,
+                __node: dreamvm_nif::SelectedNodeId,
+            ) -> ::core::result::Result<Self::State, dreamvm_nif::ConvError> {
+                let __pair_count = __document.map_pair_count(__node).ok_or_else(||
+                    dreamvm_nif::ConvError::wrong_type("map", "different term family")
+                )?;
+                ::core::result::Result::Ok(#state_ident {
+                    node: __node,
+                    pair_count: __pair_count,
+                    pair_index: 0,
+                    nodes: [::core::option::Option::None; #field_count],
+                    phase: 0,
+                    states: #state_init,
+                    values: #value_init,
+                })
+            }
+
+            fn resume_decode(
+                __state: &mut Self::State,
+                __document: &dreamvm_nif::SelectedTermDocument,
+                __work_budget: usize,
+            ) -> dreamvm_nif::SelectedDecodeProgress<Self> {
+                let mut __work_charged = 0usize;
+                while __work_charged < __work_budget {
+                    if __state.pair_index < __state.pair_count {
+                        let __key_node = match __document.child_at(
+                            __state.node,
+                            __state.pair_index * 2,
+                        ) {
+                            ::core::option::Option::Some(node) => node,
+                            ::core::option::Option::None => return
+                                dreamvm_nif::SelectedDecodeProgress::Failed {
+                                    error: dreamvm_nif::ConvError::wrong_type(
+                                        "complete map",
+                                        "missing key",
+                                    ),
+                                    work_charged: __work_charged,
+                                },
+                        };
+                        let __value_node = match __document.child_at(
+                            __state.node,
+                            __state.pair_index * 2 + 1,
+                        ) {
+                            ::core::option::Option::Some(node) => node,
+                            ::core::option::Option::None => return
+                                dreamvm_nif::SelectedDecodeProgress::Failed {
+                                    error: dreamvm_nif::ConvError::wrong_type(
+                                        "complete map",
+                                        "missing value",
+                                    ),
+                                    work_charged: __work_charged,
+                                },
+                        };
+                        let ::core::option::Option::Some(__key) =
+                            __document.atom_name(__key_node)
+                        else {
+                            return dreamvm_nif::SelectedDecodeProgress::Failed {
+                                error: dreamvm_nif::ConvError::wrong_type(
+                                    "atom map key",
+                                    "non-atom map key",
+                                ),
+                                work_charged: __work_charged,
+                            };
+                        };
+                        match __key {
+                            #(#scan_arms)*
+                            _ => {}
+                        }
+                        __state.pair_index += 1;
+                        __work_charged += 1;
+                        continue;
+                    }
+
+                    #(#field_steps)*
+
+                    if __state.phase == #field_count {
+                        return dreamvm_nif::SelectedDecodeProgress::Ready {
+                            value: Self { #(#value_fields),* },
+                            work_charged: __work_charged,
+                        };
+                    }
+                }
+                dreamvm_nif::SelectedDecodeProgress::Pending {
+                    work_charged: __work_charged,
+                }
+            }
+        }
     })
 }
 

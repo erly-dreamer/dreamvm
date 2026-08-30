@@ -44,6 +44,7 @@ use dreamvm_error::{
     Class, ExceptionFlags, OwnedException, OwnedExceptionTermLayout, ResumeContext,
     ResumeDisposition, ResumeFailure, ResumeFailureKind, ResumeRecipe, StackTrace, TrapCompletion,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_nif::OwnedTerm;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{OwnedBinaryBytes, OwnedTerm as ResidentOwnedTerm, OwnedTermCohort, ReprView};
@@ -57,6 +58,15 @@ use crate::handle::Fiber;
 /// `ProcessSpec::fiber` uses this value unless its `stack_size` builder
 /// overrides it.
 pub const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// Pre-initialization panic callback carrying the default detached reason.
+pub type FiberPreAckFault = Box<dyn FnOnce(OwnedTerm) + Send>;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+/// Pre-initialization panic callback carrying bounded reason bytes for later
+/// destination construction.
+pub type FiberPreAckFault = Box<dyn FnOnce(Vec<u8>) + Send>;
 
 /// The result produced when a fiber body finishes.
 ///
@@ -256,7 +266,7 @@ pub struct FiberFuture {
     label: String,
     /// Called when the body panics so the spawn handshake can report a failure
     /// before initialization. `None` for a fiber created without a handshake.
-    on_pre_ack_fault: Option<Box<dyn FnOnce(OwnedTerm) + Send>>,
+    on_pre_ack_fault: Option<FiberPreAckFault>,
     /// Filled by runtime assembly after the process pid is live and before the
     /// coroutine's first poll constructs its public `Fiber` handle.
     resource_owner: Arc<OnceLock<dreamvm_resources::ResourceOwner>>,
@@ -279,7 +289,7 @@ pub struct FiberBuild {
     pub on_init_ack: Option<Box<dyn FnOnce() + Send>>,
     /// Fired if the body ends by a caught panic before initialization is
     /// acknowledged.
-    pub on_pre_ack_fault: Option<Box<dyn FnOnce(OwnedTerm) + Send>>,
+    pub on_pre_ack_fault: Option<FiberPreAckFault>,
 }
 
 // SAFETY: the module-level safety section states the lifecycle invariants.
@@ -466,23 +476,21 @@ impl Future for FiberFuture {
                     .map(|s| (*s).to_owned())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "non-string panic payload".to_owned());
-                // Build the bounded reason once so the spawner and process exit
-                // observe the exact same structured value.
-                let reason = OwnedTerm::from_raw(&dreamvm_resources::rust_panic_reason(&msg));
-                // A pre-ack panic becomes a typed InitFailed to the spawner
-                // (idempotent by the latch, so a post-ack panic is a no-op here
-                // and reaches links/monitors via the abnormal exit instead).
-                if let Some(fault) = this.on_pre_ack_fault.take() {
-                    fault(reason.clone());
-                }
                 // Keep the bounded `{rust_panic, Message}` reason bare so links
                 // and monitors observe the same exit shape as other Rust homes.
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 {
+                    let reason = OwnedTerm::from_raw(&dreamvm_resources::rust_panic_reason(&msg));
+                    if let Some(fault) = this.on_pre_ack_fault.take() {
+                        fault(reason.clone());
+                    }
                     Poll::Ready(Err(Exception::exit(reason.into_raw())))
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
+                    if let Some(fault) = this.on_pre_ack_fault.take() {
+                        fault(msg.as_bytes().to_vec());
+                    }
                     Poll::Ready(TrapCompletion::Resume(Box::new(
                         FiberResumeRecipe::rust_panic(msg),
                     )))
@@ -510,7 +518,7 @@ impl Drop for FiberFuture {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use crate::channel::{self, Desire, Resume};

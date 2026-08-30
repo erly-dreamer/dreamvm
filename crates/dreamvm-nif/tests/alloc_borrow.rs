@@ -1,3 +1,9 @@
+//! Default-backend legacy conversion coverage.
+#![cfg(all(
+    feature = "legacy-term-tests",
+    not(feature = "term-heap-kernel-migration")
+))]
+
 //! Gate B2/B3: decoding the borrowing set (`&[u8]` / `&str`) is zero-copy --
 //! asserted mechanically, not eyeballed.
 //!

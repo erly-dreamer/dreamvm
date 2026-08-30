@@ -13,6 +13,8 @@ default = []
 # publishes only one consuming recipe across the process boundary.
 term-heap-kernel-migration = [
     "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-messaging/term-heap-kernel-migration",
+    "dreamvm-nif/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-term/term-heap-kernel-migration",
 ]

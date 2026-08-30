@@ -35,25 +35,41 @@
 //! scheduling point rather than depending on its current poll count.
 
 use corosensei::Yielder;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_messaging::ReplyScopeError;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_messaging::SelectedDeliveryProgress;
 use dreamvm_messaging::{
-    Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyScopeError,
-    ReplyTo, Request, Sig, classify, classify_scoped,
+    Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Request,
+    Sig, classify, classify_scoped,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_nif::imports::{
     BeamImportRegistration, FiberImportHost, ImportError, raised_import_error,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_nif::{
     BeamException, Decode, Encode, OwnedTerm, TermRef, encode_owned_to_term, encode_to_term,
 };
-use dreamvm_term::{OffHeapTerm, Pid, Ref, ReprView, Term, VmIdentityDomain};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_nif::{
+    Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeRejection,
+    OwnedDecodeSession, OwnedTerm, SelectedEncodeRecipe,
+};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_term::{Pid, Ref, VmIdentityDomain};
 use erly_symbols::{Atom, AtomError, Mfa, NodeName};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::channel::{self, Desire, MultiCallCompletion, Resume, TimerDeadline};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::future::FiberOutcome;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn node_name_atom(node: &NodeName) -> Atom {
     node.as_str()
         .parse()
@@ -142,6 +158,9 @@ impl std::error::Error for UnroutableDest {}
 pub enum CallError {
     /// The destination is not supported by the fiber call path.
     Unroutable(UnroutableDest),
+    /// The selected request could not be sealed as a destination-owned recipe.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    EncodingUnavailable,
     /// The server could not be monitored (`noproc` or `noconnection`), or it
     /// exited mid-call carrying `reason` (the gen_call `DOWN`).
     ServerDown(OwnedTerm),
@@ -158,6 +177,8 @@ impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unroutable(error) => write!(f, "call destination is not routable: {error}"),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::EncodingUnavailable => f.write_str("call request encoding could not be prepared"),
             Self::ServerDown(reason) => write!(f, "call server exited: {reason:?}"),
             Self::Decode(error) => write!(f, "call reply decode failed: {error}"),
             Self::InvalidReply => f.write_str("call reply had an invalid protocol shape"),
@@ -200,7 +221,8 @@ impl<T> MultiCallOutcome<T> {
     /// Borrows the [`CallError`] this outcome's originating
     /// [`Fiber::multi_call`] recorded for [`destination`](Self::destination):
     /// [`CallError::Unroutable`] for a destination the call path cannot
-    /// route, [`CallError::ServerDown`] if the server was unreachable or
+    /// route, selected `CallError::EncodingUnavailable` when the request
+    /// recipe could not be prepared, [`CallError::ServerDown`] if the server was unreachable or
     /// exited mid-call, [`CallError::Decode`] if the reply did not decode
     /// into `T`, [`CallError::InvalidReply`] if it lacked the expected reply
     /// shape, and [`CallError::Timeout`] if the deadline elapsed first.
@@ -242,9 +264,23 @@ pub enum EvalError {
     Unavailable,
     /// The caller-supplied deadline elapsed and the runner was cancelled.
     Timeout,
+    /// One argument could not be prepared for destination-owned encoding.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    EncodingUnavailable,
     /// The MFA raised. Class, reason, and stacktrace are preserved as detached
     /// BEAM values.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Raised(BeamException),
+    /// The MFA raised with canonical owned reason and stacktrace values.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Raised {
+        /// Whether the runner raised an error, exit, or throw.
+        class: dreamvm_nif::ExceptionClass,
+        /// Exact exception reason.
+        reason: OwnedTerm,
+        /// Exact stacktrace supplied by the runner.
+        stacktrace: OwnedTerm,
+    },
     /// The return value did not decode into the requested Rust type.
     Decode(dreamvm_nif::ConvError),
 }
@@ -268,7 +304,21 @@ impl std::fmt::Display for EvalError {
             ),
             Self::Unavailable => f.write_str("eval requires a BEAM-enabled runtime"),
             Self::Timeout => f.write_str("eval timed out (runner cancelled)"),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::EncodingUnavailable => {
+                f.write_str("eval argument encoding could not be prepared")
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Raised(exception) => write!(f, "eval raised {exception}"),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::Raised {
+                class,
+                reason,
+                stacktrace,
+            } => write!(
+                f,
+                "eval raised {class:?}: reason {reason:?}, stacktrace {stacktrace:?}"
+            ),
             Self::Decode(error) => write!(f, "eval reply decode failed: {error}"),
         }
     }
@@ -280,6 +330,7 @@ impl std::error::Error for EvalError {
             Self::InvalidModuleName { source, .. } | Self::InvalidFunctionName { source, .. } => {
                 Some(source)
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Raised(exception) => Some(exception),
             Self::Decode(error) => Some(error),
             _ => None,
@@ -322,11 +373,157 @@ pub struct Fiber<'y> {
 }
 
 impl<'y> Fiber<'y> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn classify<T: Decode>(&self, term: Term) -> Delivery<T> {
         let term = OwnedTerm::from_raw(&term);
         match channel::reply_scope() {
             Some(scope) => classify_scoped(term, self.kernel_mask, &scope),
             None => classify(term, self.kernel_mask),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn classify<T: Decode>(&mut self, term: OwnedTerm) -> Delivery<T> {
+        let mut session = match channel::reply_scope() {
+            Some(scope) => classify_scoped(term, self.kernel_mask, &scope),
+            None => classify(term, self.kernel_mask),
+        };
+        loop {
+            match session.resume(64) {
+                SelectedDeliveryProgress::Pending {
+                    session: pending, ..
+                } => {
+                    session = pending;
+                    self.yield_decode_slice();
+                }
+                SelectedDeliveryProgress::NeedCapacity {
+                    session: pending,
+                    request: OwnedDecodeCapacityRequest::CursorWork(required),
+                    ..
+                } => {
+                    session = pending.reserve_cursor_capacity(required);
+                    self.yield_decode_slice();
+                }
+                SelectedDeliveryProgress::NeedCapacity {
+                    session: pending, ..
+                } => {
+                    session = pending;
+                    self.yield_decode_slice();
+                }
+                SelectedDeliveryProgress::Ready {
+                    delivery,
+                    retired_source,
+                    ..
+                } => {
+                    if let Some(source) = retired_source {
+                        let _ =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)));
+                    }
+                    return delivery;
+                }
+                progress @ SelectedDeliveryProgress::RoleSelectionFailed { .. } => {
+                    let mut progress = progress;
+                    loop {
+                        let rejection = match &progress {
+                            SelectedDeliveryProgress::RoleSelectionFailed { failure, .. } => {
+                                failure.rejection
+                            }
+                            _ => unreachable!("selected role retry state"),
+                        };
+                        if rejection != dreamvm_term::OwnedTermRoleSelectionRejection::Storage {
+                            let SelectedDeliveryProgress::RoleSelectionFailed { failure, .. } =
+                                progress
+                            else {
+                                unreachable!("selected role retry state")
+                            };
+                            let source = failure.source;
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(source)
+                            }));
+                            panic!("selected mailbox role selection invariant failed")
+                        }
+                        self.yield_decode_slice();
+                        progress = progress.retry_role_selection();
+                        match progress {
+                            SelectedDeliveryProgress::Ready {
+                                delivery,
+                                retired_source,
+                                ..
+                            } => {
+                                if let Some(source) = retired_source {
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || drop(source),
+                                    ));
+                                }
+                                return delivery;
+                            }
+                            failed @ SelectedDeliveryProgress::RoleSelectionFailed { .. } => {
+                                progress = failed;
+                            }
+                            _ => unreachable!("role retry produces ready or exact failure"),
+                        }
+                    }
+                }
+                SelectedDeliveryProgress::Failed { source, .. } => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)));
+                    panic!("selected mailbox decode invariant failed")
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn yield_decode_slice(&self) {
+        channel::record_desire(Desire::DecodeYield);
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::EffectDone => {}
+            other => unreachable!("selected decode resumed with {other:?}, expected EffectDone"),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn decode_owned<T: Decode>(&mut self, source: OwnedTerm) -> Result<T, CallError> {
+        let mut session = OwnedDecodeSession::<T>::new(source);
+        loop {
+            match session.resume(64) {
+                OwnedDecodeProgress::Pending {
+                    session: pending, ..
+                } => {
+                    session = pending;
+                    self.yield_decode_slice();
+                }
+                OwnedDecodeProgress::NeedCapacity {
+                    session: pending,
+                    request: OwnedDecodeCapacityRequest::CursorWork(required),
+                    ..
+                } => {
+                    session = pending
+                        .reserve_cursor_capacity(required)
+                        .unwrap_or_else(|failure| failure.session);
+                    self.yield_decode_slice();
+                }
+                OwnedDecodeProgress::NeedCapacity {
+                    session: pending, ..
+                } => {
+                    session = pending;
+                    self.yield_decode_slice();
+                }
+                OwnedDecodeProgress::Ready { source, value, .. } => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)));
+                    return Ok(value);
+                }
+                OwnedDecodeProgress::Failed {
+                    source, rejection, ..
+                } => {
+                    let result = match rejection {
+                        OwnedDecodeRejection::Typed(error) => CallError::Decode(error),
+                        _ => CallError::InvalidReply,
+                    };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)));
+                    return Err(result);
+                }
+            }
         }
     }
 
@@ -539,6 +736,7 @@ impl<'y> Fiber<'y> {
     /// Returns [`ProcessEffectError::UnroutableDestination`] if the scheduler
     /// could not resolve `dest` to a routable target -- for a `global`/`via`
     /// destination, the `whereis_name/1` callback found no live pid.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn send(
         &mut self,
         dest: impl IntoDest,
@@ -564,6 +762,27 @@ impl<'y> Fiber<'y> {
         self.yield_send(desire)
     }
 
+    /// Send one selected destination-owned message through the common
+    /// scheduler send transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send<T: Encode>(
+        &mut self,
+        dest: impl IntoDest,
+        msg: T,
+    ) -> Result<(), ProcessEffectError> {
+        let msg = self.prepare_encode_recipe(msg)?;
+        let desire = match dest.into_dest() {
+            Dest::Global(name) => Desire::ResolveSend {
+                module: erly_symbols::Atom::known("global"),
+                name,
+                msg,
+            },
+            Dest::Via(module, name) => Desire::ResolveSend { module, name, msg },
+            dest => Desire::Send { dest, msg },
+        };
+        self.yield_send(desire)
+    }
+
     /// Answer a received gen call as this fiber process.
     ///
     /// The reply follows the caller's pid or alias route and has ordinary OTP
@@ -580,6 +799,7 @@ impl<'y> Fiber<'y> {
     /// rejected as [`ReplyScopeError::Unbound`]. The result uses the shared
     /// process-effect error type so reply code composes the same way across all
     /// process homes.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn reply(&mut self, to: ReplyTo, value: impl Encode) -> Result<(), ProcessEffectError> {
         let (dest, msg) = match channel::reply_scope() {
             Some(scope) => to
@@ -590,6 +810,46 @@ impl<'y> Fiber<'y> {
                 .map_err(|_| ProcessEffectError::ReplyScope(ReplyScopeError::Unbound))?,
         };
         self.yield_send(Desire::Send { dest, msg })
+    }
+
+    /// Answer a selected gen-call through one destination-owned recipe.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn reply<T: Encode>(&mut self, to: ReplyTo, value: T) -> Result<(), ProcessEffectError> {
+        let result = match channel::reply_scope() {
+            Some(scope) => dreamvm_messaging::runtime::into_scoped_reply_parts(to, &scope, value),
+            None => to.into_unscoped_reply_recipe(value),
+        };
+        let (target, msg) = match result {
+            Ok(parts) => parts,
+            Err(failure) => {
+                let effect = match &failure {
+                    dreamvm_messaging::SelectedReplyFailure::Scope { error, .. } => {
+                        ProcessEffectError::ReplyScope(*error)
+                    }
+                    dreamvm_messaging::SelectedReplyFailure::Encode { .. } => {
+                        ProcessEffectError::EncodingUnavailable
+                    }
+                };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure)));
+                return Err(effect);
+            }
+        };
+        let dest = match target {
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => Dest::Pid(pid),
+            dreamvm_messaging::runtime::ReplyTarget::Alias(alias) => Dest::Alias(alias),
+        };
+        self.yield_send(Desire::Send { dest, msg })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_encode_recipe<T: Encode>(
+        &self,
+        value: T,
+    ) -> Result<SelectedEncodeRecipe, ProcessEffectError> {
+        SelectedEncodeRecipe::try_from_owned(value).map_err(|failure| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure)));
+            ProcessEffectError::EncodingUnavailable
+        })
     }
 
     fn yield_send(&mut self, desire: Desire) -> Result<(), ProcessEffectError> {
@@ -712,6 +972,7 @@ impl<'y> Fiber<'y> {
         self.arm_timer(dest, TimerDeadline::At(deadline_ms), msg, false)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn arm_timer(
         &mut self,
         dest: impl IntoDest,
@@ -737,6 +998,35 @@ impl<'y> Fiber<'y> {
             other => unreachable!(
                 "arm timer resumed with {other:?}, expected TimerArmed | EffectRemoteUnsupported"
             ),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn arm_timer<T: Encode>(
+        &mut self,
+        dest: impl IntoDest,
+        when: TimerDeadline,
+        msg: T,
+        wrapped: bool,
+    ) -> Result<Ref, ProcessEffectError> {
+        let dest = match dest.into_dest() {
+            dest @ (Dest::Pid(_) | Dest::Name(_) | Dest::NameOnNode(..)) => dest,
+            Dest::Alias(_) | Dest::Global(_) | Dest::Via(..) => {
+                return Err(ProcessEffectError::UnroutableDestination);
+            }
+        };
+        let msg = self.prepare_encode_recipe(msg)?;
+        channel::record_desire(Desire::ArmTimer {
+            dest,
+            when,
+            msg,
+            wrapped,
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::TimerArmed(reference) => Ok(reference),
+            Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
+            other => unreachable!("selected arm timer resumed with {other:?}"),
         }
     }
 
@@ -831,6 +1121,7 @@ impl<'y> Fiber<'y> {
     ///
     /// Returns [`ProcessEffectError::RemoteUnsupported`] if `target` is a
     /// remote pid and this runtime cannot route a remote exit signal.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn exit(&mut self, target: Pid, reason: impl Encode) -> Result<(), ProcessEffectError> {
         channel::record_desire(Desire::Exit {
             target,
@@ -841,6 +1132,19 @@ impl<'y> Fiber<'y> {
             Resume::EffectDone => Ok(()),
             Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
             other => unreachable!("exit resumed with {other:?}"),
+        }
+    }
+
+    /// Send one selected destination-owned exit reason.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn exit<T: Encode>(&mut self, target: Pid, reason: T) -> Result<(), ProcessEffectError> {
+        let reason = self.prepare_encode_recipe(reason)?;
+        channel::record_desire(Desire::Exit { target, reason });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::EffectDone => Ok(()),
+            Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
+            other => unreachable!("selected exit resumed with {other:?}"),
         }
     }
 
@@ -926,6 +1230,7 @@ impl<'y> Fiber<'y> {
     /// If the containing fiber is dropped while parked, an unflushed monitor
     /// and request are removed together. After distribution has accepted the
     /// call, ordinary process-exit cleanup sends the remote demonitor.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn call<R: Request>(
         &mut self,
         dest: impl IntoDest,
@@ -956,6 +1261,32 @@ impl<'y> Fiber<'y> {
             .map_err(CallError::Decode)
     }
 
+    /// Issue one selected typed gen-call through the common send transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn call<R: Request>(
+        &mut self,
+        dest: impl IntoDest,
+        req: R,
+        timeout: impl Into<Timeout>,
+    ) -> Result<R::Reply, CallError> {
+        let req = self
+            .prepare_encode_recipe(req)
+            .map_err(|_| CallError::EncodingUnavailable)?;
+        let timeout = timeout.into();
+        let reply = match dest.into_dest() {
+            Dest::Global(name) => self.resolved_gen_call_owned(
+                erly_symbols::Atom::known("global"),
+                name,
+                req,
+                timeout,
+            )?,
+            Dest::Via(module, name) => self.resolved_gen_call_owned(module, name, req, timeout)?,
+            server => self.gen_call_owned(server, req, timeout)?,
+        };
+        self.decode_owned::<R::Reply>(reply).map_err(|error| error)
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn resolved_gen_call_raw(
         &mut self,
         module: erly_symbols::Atom,
@@ -973,12 +1304,31 @@ impl<'y> Fiber<'y> {
         self.gen_call_resume()
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resolved_gen_call_owned(
+        &mut self,
+        module: erly_symbols::Atom,
+        name: SelectedEncodeRecipe,
+        req: SelectedEncodeRecipe,
+        timeout: Timeout,
+    ) -> Result<OwnedTerm, CallError> {
+        channel::record_desire(Desire::ResolveGenCall {
+            module,
+            name,
+            req,
+            deadline_ms: timeout.as_relative_ms(),
+        });
+        self.yielder.suspend(());
+        self.gen_call_resume_owned()
+    }
+
     /// The raw gen_call: wire out to `server` (a pid, registered-name atom, or
     /// `{Name, Node}` term) and park for the reply term (the
     /// `{Mref, Reply}` unwrap already done scheduler-side). Shared by
     /// [`call`](Self::call) (which decodes it) and [`pg_monitor`](Self::pg_monitor)
     /// (which inspects the `{Ref, [Pids]}` snapshot). `server`/`req` are already
     /// lowered to terms.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn gen_call_raw(
         &mut self,
         server: Term,
@@ -994,6 +1344,23 @@ impl<'y> Fiber<'y> {
         self.gen_call_resume()
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn gen_call_owned(
+        &mut self,
+        server: Dest,
+        req: SelectedEncodeRecipe,
+        timeout: Timeout,
+    ) -> Result<OwnedTerm, CallError> {
+        channel::record_desire(Desire::GenCall {
+            server,
+            req,
+            deadline_ms: timeout.as_relative_ms(),
+        });
+        self.yielder.suspend(());
+        self.gen_call_resume_owned()
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn gen_call_resume(&mut self) -> Result<Term, CallError> {
         match channel::take_resume() {
             Resume::Message(reply) => Ok(reply),
@@ -1006,6 +1373,17 @@ impl<'y> Fiber<'y> {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn gen_call_resume_owned(&mut self) -> Result<OwnedTerm, CallError> {
+        match channel::take_resume() {
+            Resume::Message(reply) => Ok(reply),
+            Resume::CallFailed(reason) => Err(CallError::ServerDown(reason)),
+            Resume::CallUnroutable => Err(CallError::Unroutable(UnroutableDest)),
+            Resume::TimedOut => Err(CallError::Timeout),
+            other => unreachable!("selected call resumed with {other:?}"),
+        }
+    }
+
     /// Scatter `req` to every server and gather all replies under one shared
     /// timeout, following the `gen_server:multi_call` shape.
     ///
@@ -1014,6 +1392,7 @@ impl<'y> Fiber<'y> {
     /// demonitors each server as it answers. The returned outcomes follow
     /// `servers` in input order, including duplicates. A failure retains its
     /// exact server-down reason, timeout, routing, or reply-decoding error.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn multi_call<R: Request>(
         &mut self,
         servers: &[Pid],
@@ -1051,6 +1430,57 @@ impl<'y> Fiber<'y> {
                 })
                 .collect(),
             other => unreachable!("multi_call resumed with {other:?}, expected MultiCallDone"),
+        }
+    }
+
+    /// Scatter one selected request recipe and decode each owned reply.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn multi_call<R: Request>(
+        &mut self,
+        servers: &[Pid],
+        req: R,
+        timeout: impl Into<Timeout>,
+    ) -> Vec<MultiCallOutcome<R::Reply>> {
+        let req = match self.prepare_encode_recipe(req) {
+            Ok(req) => req,
+            Err(_) => {
+                return servers
+                    .iter()
+                    .cloned()
+                    .map(|destination| MultiCallOutcome {
+                        destination,
+                        result: Err(CallError::EncodingUnavailable),
+                    })
+                    .collect();
+            }
+        };
+        channel::record_desire(Desire::MultiCall {
+            servers: servers.iter().cloned().map(Dest::Pid).collect(),
+            req,
+            deadline_ms: timeout.into().as_relative_ms(),
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::MultiCallDone { outcomes } => outcomes
+                .into_iter()
+                .map(|(destination, completion)| {
+                    let result = match completion {
+                        MultiCallCompletion::Reply(reply) => self.decode_owned(reply),
+                        MultiCallCompletion::ServerDown(reason) => {
+                            Err(CallError::ServerDown(reason))
+                        }
+                        MultiCallCompletion::Timeout => Err(CallError::Timeout),
+                        MultiCallCompletion::Unroutable => {
+                            Err(CallError::Unroutable(UnroutableDest))
+                        }
+                    };
+                    MultiCallOutcome {
+                        destination,
+                        result,
+                    }
+                })
+                .collect(),
+            other => unreachable!("selected multi_call resumed with {other:?}"),
         }
     }
 
@@ -1116,6 +1546,7 @@ impl<'y> Fiber<'y> {
     ///
     /// If the containing fiber is dropped while parked, the transient runner is
     /// killed, so its abandoned work does not survive the owner.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn eval<T: Decode, A: Encode>(
         &mut self,
         module: &str,
@@ -1136,6 +1567,33 @@ impl<'y> Fiber<'y> {
             .map_err(EvalError::Decode)
     }
 
+    /// Selected counterpart of [`Self::eval`] using only destination-owned
+    /// argument recipes and one canonical owned result.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn eval<T: Decode, A: Encode>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<T, EvalError> {
+        let args = args
+            .iter()
+            .map(|arg| {
+                self.prepare_encode_recipe(arg)
+                    .map_err(|_| EvalError::EncodingUnavailable)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let outcome = self.eval_raw_owned(module, function, args, timeout)?;
+        self.decode_owned(outcome).map_err(|error| match error {
+            CallError::Decode(error) => EvalError::Decode(error),
+            _ => EvalError::Decode(dreamvm_nif::ConvError::wrong_type(
+                "typed eval result",
+                "undecodable selected term",
+            )),
+        })
+    }
+
     /// Run a pre-built [`Mfa`] and decode the result as `T`.
     ///
     /// This form avoids reparsing a target that is stored or shared across
@@ -1148,6 +1606,7 @@ impl<'y> Fiber<'y> {
     /// `args.len()`. Otherwise the same conditions as [`Self::eval`]:
     /// [`EvalError::Unavailable`], [`EvalError::Timeout`],
     /// [`EvalError::Raised`], [`EvalError::Decode`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn eval_mfa<T: Decode, A: Encode>(
         &mut self,
         target: &Mfa,
@@ -1168,6 +1627,37 @@ impl<'y> Fiber<'y> {
             .map_err(EvalError::Decode)
     }
 
+    /// Selected counterpart of [`Self::eval_mfa`] using destination recipes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn eval_mfa<T: Decode, A: Encode>(
+        &mut self,
+        target: &Mfa,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<T, EvalError> {
+        validate_mfa_arity(target, args.len())?;
+        let args = args
+            .iter()
+            .map(|arg| {
+                self.prepare_encode_recipe(arg)
+                    .map_err(|_| EvalError::EncodingUnavailable)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let outcome = self.eval_atoms_owned(
+            target.module.clone(),
+            target.function.clone(),
+            args,
+            timeout,
+        )?;
+        self.decode_owned(outcome).map_err(|error| match error {
+            CallError::Decode(error) => EvalError::Decode(error),
+            _ => EvalError::Decode(dreamvm_nif::ConvError::wrong_type(
+                "typed eval result",
+                "undecodable selected term",
+            )),
+        })
+    }
+
     /// Evaluate an MFA with heterogeneous owned term arguments.
     ///
     /// This is the open-term twin of [`Self::eval`]. It consumes the detached
@@ -1179,6 +1669,7 @@ impl<'y> Fiber<'y> {
     /// Same conditions as [`Self::eval`]: [`EvalError::InvalidModuleName`] /
     /// [`EvalError::InvalidFunctionName`], [`EvalError::Unavailable`],
     /// [`EvalError::Timeout`], [`EvalError::Raised`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn eval_terms(
         &mut self,
         module: &str,
@@ -1194,6 +1685,25 @@ impl<'y> Fiber<'y> {
             .map(|term| OwnedTerm::from_raw(&term))
     }
 
+    /// Selected open-term eval using canonical owners as recipe roles.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn eval_terms(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        let args = args
+            .into_iter()
+            .map(|arg| {
+                self.prepare_encode_recipe(arg)
+                    .map_err(|_| EvalError::EncodingUnavailable)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.eval_raw_owned(module, function, args, timeout)
+    }
+
     /// Run a pre-built [`Mfa`] with heterogeneous owned term arguments.
     ///
     /// This combines [`Self::eval_mfa`]'s reusable target with
@@ -1205,6 +1715,7 @@ impl<'y> Fiber<'y> {
     /// `args.len()`. Otherwise the same conditions as [`Self::eval_terms`]:
     /// [`EvalError::Unavailable`], [`EvalError::Timeout`],
     /// [`EvalError::Raised`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn eval_terms_mfa(
         &mut self,
         target: &Mfa,
@@ -1225,6 +1736,31 @@ impl<'y> Fiber<'y> {
         .map(|term| OwnedTerm::from_raw(&term))
     }
 
+    /// Selected open-term eval for a prevalidated MFA.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn eval_terms_mfa(
+        &mut self,
+        target: &Mfa,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        validate_mfa_arity(target, args.len())?;
+        let args = args
+            .into_iter()
+            .map(|arg| {
+                self.prepare_encode_recipe(arg)
+                    .map_err(|_| EvalError::EncodingUnavailable)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.eval_atoms_owned(
+            target.module.clone(),
+            target.function.clone(),
+            args,
+            timeout,
+        )
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn eval_raw(
         &mut self,
         module: &str,
@@ -1236,6 +1772,7 @@ impl<'y> Fiber<'y> {
         self.eval_atoms(module, function, args, timeout)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn eval_atoms(
         &mut self,
         module: Atom,
@@ -1268,6 +1805,50 @@ impl<'y> Fiber<'y> {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn eval_raw_owned(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: Vec<SelectedEncodeRecipe>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        let (module, function) = eval_mfa_atoms(module, function)?;
+        self.eval_atoms_owned(module, function, args, timeout)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn eval_atoms_owned(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Vec<SelectedEncodeRecipe>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        channel::record_desire(Desire::Eval {
+            module,
+            function,
+            args,
+            deadline_ms: duration_to_relative_ms(timeout),
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::EvalReturn(term) => Ok(term),
+            Resume::EvalRaised {
+                class,
+                reason,
+                stacktrace,
+            } => Err(EvalError::Raised {
+                class,
+                reason,
+                stacktrace,
+            }),
+            Resume::EvalTimedOut => Err(EvalError::Timeout),
+            Resume::EvalUnavailable => Err(EvalError::Unavailable),
+            other => unreachable!("selected eval resumed with {other:?}"),
+        }
+    }
+
     /// Subscribe to pg group membership (`pg:monitor(Scope, Group)`). Returns
     /// the subscription `Ref`, which correlates the delta stream, and the
     /// group's current members.
@@ -1290,6 +1871,7 @@ impl<'y> Fiber<'y> {
     /// [`CallError::ServerDown`], [`CallError::Timeout`]). Returns
     /// [`CallError::InvalidReply`] if the reply did not have pg's
     /// `{Ref, [Pids]}` subscribe-snapshot shape.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn pg_monitor(
         &mut self,
         scope: erly_symbols::Atom,
@@ -1308,6 +1890,26 @@ impl<'y> Fiber<'y> {
         pg_snapshot(&reply).ok_or(CallError::InvalidReply)
     }
 
+    /// Selected pg subscription over a destination recipe and typed owned
+    /// snapshot decode.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn pg_monitor(
+        &mut self,
+        scope: erly_symbols::Atom,
+        group: impl Encode,
+        timeout: impl Into<Timeout>,
+    ) -> Result<(Ref, Vec<Pid>), CallError> {
+        self.arm_pg_mask();
+        let request = self
+            .prepare_encode_recipe((
+                erly_symbols::Atom::known("subscribe"),
+                (erly_symbols::Atom::known("group"), group),
+            ))
+            .map_err(|_| CallError::Unroutable(UnroutableDest))?;
+        let reply = self.gen_call_owned(Dest::Name(scope), request, timeout.into())?;
+        self.decode_owned(reply)
+    }
+
     /// Arm the PG kernel-mask bit for this fiber (parks one slot). Private:
     /// [`pg_monitor`](Self::pg_monitor) is the only arming path today.
     fn arm_pg_mask(&mut self) {
@@ -1321,6 +1923,7 @@ impl<'y> Fiber<'y> {
 
     /// Lower a destination the fiber scheduler can route through the canonical
     /// send path today.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn send_dest_to_term(&self, dest: Dest) -> Result<Term, ProcessEffectError> {
         match dest {
             Dest::Pid(pid) => Ok(Term::pid(pid)),
@@ -1333,6 +1936,7 @@ impl<'y> Fiber<'y> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn timer_dest_to_term(&self, dest: Dest) -> Result<Term, ProcessEffectError> {
         match dest {
             Dest::Pid(pid) => Ok(Term::pid(pid)),
@@ -1345,6 +1949,7 @@ impl<'y> Fiber<'y> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn call_dest_to_term(&self, dest: Dest) -> Result<Term, UnroutableDest> {
         match dest {
             Dest::Pid(pid) => Ok(Term::pid(pid)),
@@ -1358,6 +1963,7 @@ impl<'y> Fiber<'y> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl FiberImportHost for Fiber<'_> {
     fn invoke_import_fiber(
         &mut self,
@@ -1411,6 +2017,7 @@ fn validate_mfa_arity(target: &Mfa, argument_count: usize) -> Result<(), EvalErr
 /// Extract pg's `{Ref, [Pids]}` subscribe snapshot into the subscription ref +
 /// the member pids. `None` on any unexpected shape (routes to
 /// [`CallError::InvalidReply`]).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn pg_snapshot(reply: &Term) -> Option<(Ref, Vec<Pid>)> {
     let ReprView::Tuple(elems) = reply.view() else {
         return None;
@@ -1442,6 +2049,7 @@ fn pg_snapshot(reply: &Term) -> Option<(Ref, Vec<Pid>)> {
 /// The normal-exit result term a fiber body's `Ok(())` maps to. A fiber's exit
 /// reason is `normal` regardless of the `X[0]` value the trap resolves to (a
 /// bytecode `Return` is a normal exit); this is the cosmetic placeholder.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn normal_result_term() -> Term {
     Term::atom(erly_symbols::Atom::known("normal"))
 }
@@ -1459,11 +2067,12 @@ pub fn normal_result_term() -> Term {
 /// Always returns `Err(Exception::exit(reason_term))`: this is a
 /// [`FiberOutcome`] constructor for the abnormal-exit case, not a fallible
 /// operation.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn exit_outcome(reason_term: Term) -> FiberOutcome {
     Err(Exception::exit(reason_term))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     //! The verbs, driven through the SAME channel protocol the scheduler poll
     //! wrap uses: install a resume, poll the future (which runs the coroutine
@@ -1852,5 +2461,131 @@ mod tests {
         assert!(matches!(desire, Some(Desire::SleepMs(1))));
         let (poll, _) = poll_once(&mut future, Resume::TimerFired);
         assert!(ready_completion(&poll));
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use dreamvm_error::TrapCompletion;
+    use dreamvm_term::Term;
+    use futures_util::task::noop_waker_ref;
+
+    use super::*;
+    use crate::future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, FiberFutureOutput};
+
+    struct RejectingRequest;
+
+    impl Encode for RejectingRequest {
+        fn encode_selected<'build>(
+            &self,
+            _context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        ) -> Result<
+            dreamvm_nif::__private::BuiltTerm<'build>,
+            dreamvm_nif::__private::RegionSetTermBuildRejection,
+        > {
+            Err(dreamvm_nif::__private::RegionSetTermBuildRejection::Capacity)
+        }
+    }
+
+    impl Request for RejectingRequest {
+        type Reply = i64;
+    }
+
+    fn build(label: &str) -> FiberBuild {
+        FiberBuild {
+            label: label.to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        }
+    }
+
+    fn poll_once(
+        future: &mut FiberFuture,
+        resume: Resume,
+    ) -> (Poll<FiberFutureOutput>, Option<Desire>) {
+        channel::install(resume);
+        let mut context = Context::from_waker(noop_waker_ref());
+        let polled = Pin::new(future).poll(&mut context);
+        (polled, channel::take_down())
+    }
+
+    #[test]
+    fn selected_send_parks_with_only_a_destination_recipe() {
+        let domain = VmIdentityDomain::new();
+        let target = domain.mint_pid(71, 0).unwrap();
+        let expected = target.clone();
+        let mut future = FiberFuture::from_body(build("selected-send"), move |fiber| {
+            assert_eq!(fiber.send(target, 73_i64), Ok(()));
+            Ok(Term::nil())
+        })
+        .unwrap();
+        future.identity_domain_setter()(domain);
+
+        let (poll, desire) = poll_once(&mut future, Resume::Start);
+        assert!(matches!(poll, Poll::Pending));
+        let Some(Desire::Send { dest, msg }) = desire else {
+            panic!("selected send must park with its semantic recipe")
+        };
+        assert!(matches!(dest, Dest::Pid(pid) if pid == expected));
+        let (roles, _plan) = msg.into_parts();
+        assert!(roles.is_empty());
+
+        let (poll, desire) = poll_once(&mut future, Resume::EffectDone);
+        assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
+        assert!(desire.is_none());
+    }
+
+    #[test]
+    fn selected_call_reports_recipe_rejection_without_publishing_a_desire() {
+        let domain = VmIdentityDomain::new();
+        let target = domain.mint_pid(72, 0).unwrap();
+        let mut future = FiberFuture::from_body(build("selected-call-rejection"), move |fiber| {
+            assert!(matches!(
+                fiber.call(target, RejectingRequest, Timeout::infinity()),
+                Err(CallError::EncodingUnavailable)
+            ));
+            Ok(Term::nil())
+        })
+        .unwrap();
+        future.identity_domain_setter()(domain);
+
+        let (poll, desire) = poll_once(&mut future, Resume::Start);
+        assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
+        assert!(desire.is_none());
+    }
+
+    #[test]
+    fn selected_receive_decodes_one_canonical_owner_after_resume() {
+        let domain = VmIdentityDomain::new();
+        let mut future = FiberFuture::from_body(build("selected-receive"), move |fiber| {
+            assert!(matches!(fiber.recv::<i64>(), Delivery::Info(79)));
+            Ok(Term::nil())
+        })
+        .unwrap();
+        future.identity_domain_setter()(domain);
+
+        let (poll, desire) = poll_once(&mut future, Resume::Start);
+        assert!(matches!(poll, Poll::Pending));
+        assert!(matches!(
+            desire,
+            Some(Desire::MailboxAny { deadline_ms: None })
+        ));
+
+        let source = OwnedTerm::portable_small(79).unwrap();
+        let (mut poll, mut desire) = poll_once(&mut future, Resume::Message(source));
+        let mut decode_yields = 0;
+        while matches!(poll, Poll::Pending) {
+            assert!(matches!(desire, Some(Desire::DecodeYield)));
+            decode_yields += 1;
+            (poll, desire) = poll_once(&mut future, Resume::EffectDone);
+        }
+        assert!(decode_yields > 0);
+        assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
+        assert!(desire.is_none());
     }
 }

@@ -71,6 +71,15 @@ Messages delivered to the body are detached values. This keeps a suspended
 coroutine from retaining a borrow into a process heap that may move or collect.
 Fiber processes also use off-heap message queues for the same ownership reason.
 
+Under the selected term-kernel composition, a resumed message is one canonical
+`OwnedTerm`. The fiber advances one bounded messaging decode session and yields
+`Desire::DecodeYield` between work slices without rereading or rebuilding the
+source. Outgoing send, call, timer, eval, and exit desires retain only
+`SelectedEncodeRecipe` values. The scheduler installs those recipes under the
+sender's exact term scope and routes the resulting owner through the common
+trace-aware send transaction. No selected desire or resume field retains a
+`Term`, `OffHeapTerm`, `TermRef`, execution word, or resident borrow.
+
 ## Body API
 
 `Fiber` currently provides:
@@ -124,12 +133,18 @@ scheduler and still find the wheel that holds the timer.
 
 `send` uses the resident owner's normal routing. Remote pids become distributed
 pid sends, and remote `{Name, Node}` destinations become `REG_SEND` operations.
+In the selected composition, encoding failure is reported before the desire is
+published and returns the source value to the fiber boundary. Once published,
+the move-only recipe stays with the parked effect until the scheduler either
+commits the common send transaction or settles a typed failure.
 `call` uses the same distributed monitor, send, reply-correlation, and
 demonitor paths as BEAM code. A remote registered name stays a name target on
 `MONITOR_P`, `REG_SEND`, and `DEMONITOR_P`; DREAM does not invent a pid for it.
 `multi_call` returns one ordered outcome per input pid, including duplicates,
 and retains the exact server-down reason, timeout, unroutable destination, or
-reply-decoding error for each slot.
+reply-decoding error for each slot. In the selected composition, a request
+recipe rejection produces `CallError::EncodingUnavailable` for every slot
+before the multi-call desire becomes visible.
 A peer disconnect or remote process exit returns `CallError::ServerDown` with
 the BEAM reason as an `OwnedTerm`; a deadline returns `CallError::Timeout`. A native-only
 runtime returns `CallError::Unroutable` for remote destinations because it has

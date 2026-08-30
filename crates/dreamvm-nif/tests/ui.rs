@@ -1,3 +1,9 @@
+//! Default-backend legacy conversion coverage.
+#![cfg(all(
+    feature = "legacy-term-tests",
+    not(feature = "term-heap-kernel-migration")
+))]
+
 //! Compile-fail coverage for codec and import diagnostics.
 //!
 //! Misusing a derive or import declaration should produce a message that

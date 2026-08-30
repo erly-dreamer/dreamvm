@@ -29,9 +29,15 @@ cannot depend on the SDK facade.
 
 ## Public API
 
-- `Encode` writes a Rust value through the opaque `TermBuilder` sink.
-- `Decode` produces an owned Rust value from `TermRef<'_>`.
-- `DecodeRef<'a>` borrows data such as `&'a str` or `&'a [u8]` without copying.
+- `Encode` writes a Rust value through the opaque default `TermBuilder` sink.
+  In the selected composition it seals a move-only `SelectedEncodeRecipe`
+  containing canonical owned roles and one destination-neutral build plan.
+- `Decode` produces an owned Rust value from `TermRef<'_>` in the default
+  composition. In the selected composition, `OwnedDecodeSession<T>` advances
+  source projection and typed decoding under an explicit work budget.
+- `DecodeRef<'a>` borrows data such as `&'a str` or `&'a [u8]` without copying
+  in the default composition. It is intentionally absent from the selected
+  surface because no process-heap borrow may escape a native call slot.
 - `ConvError` retains the nested field or element path, while `ConvErrorKind`
   provides the structured expected and received shapes for callers that need
   to inspect a failure. `ConvErrorPathSegment` makes each field, index, map-key,
@@ -99,24 +105,26 @@ decoded later. Its exact BEAM equality, ordering, and hashing make it usable as
 a Rust collection key. Cross-VM construction rebuilds through the destination
 factory and never reinterprets source storage.
 
-The selected V1a boundary removes ambient arena construction and the
-doc-hidden `from_raw`, `into_raw`, `from_off_heap`, and `into_off_heap` style
-escapes. Generated dispatch and derives use scoped copy, borrow,
-or `TermBuilder::install_owned`. A separately selected 5c attachment schema
-may add `TermBuilder::attach_owned`. Async and dirty code must own an
-`OwnedTerm`, `OwnedException`, resource, or plain
-`Send + 'static` data for a consuming resume recipe before the call ends. The
-current ambient arena remains only production behavior until that atomic
-migration lands; it is not the selected facade contract.
+The selected boundary removes ambient arena construction and the doc-hidden
+`from_raw`, `into_raw`, `from_off_heap`, and `into_off_heap` style escapes.
+`OwnedTerm` is the canonical source owner. `OwnedDecodeSession<T>` owns that
+source, an opaque bounded visit cursor, and generated decoder state. Every
+pending, capacity, or failure outcome returns the exact session or source, so
+a scheduler can retry without walking or rebuilding the graph again.
 
-The selected lower term kernel currently copies binary observations. That
-kernel seam cannot activate this crate's selected facade by itself because a
-temporary owned buffer does not satisfy `DecodeRef<'a>`. Activation requires
-the call adapter to borrow byte-aligned leased storage for the lexical scope
-and retain bounded fallback storage for inline packed binaries for the same
-scope. These mechanics remain hidden behind `TermRef`; native authors continue
-to use `DecodeRef`, `Decode`, `Encode`, and `OwnedTerm` rather than
-`ExecutionWord`, `NativeCall`, root identifiers, or prepared build plans.
+Selected encoding produces `SelectedEncodeRecipe { owned_roles, plan }`.
+`owned_roles` names immutable canonical graphs used by the value, while the
+sealed plan describes the enclosing result. The scheduler imports the roles
+and installs the plan under one exact destination term scope, then detaches the
+single result before publication. A preparation rejection returns the Rust
+source and every role already formed. No public selected codec signature
+contains `Term`, `OffHeapTerm`, `TermRef`, `ExecutionWord`, a root identifier,
+or a resident borrow.
+
+The default codec remains source-compatible and retains borrowed `DecodeRef`
+and its scoped builder. This split is deliberate: default native calls may
+borrow for one call, while selected async and fiber continuations retain only
+canonical owners, semantic decoder state, or destination-owned recipes.
 
 ## Wire shapes
 
@@ -136,6 +144,12 @@ The derives use these default shapes:
 | `Option<T>` | value or `nil` |
 | `HashMap` / `BTreeMap` | map |
 | Rust tuple | tuple |
+
+The blanket `HashMap` and `BTreeMap` rows are default-only. Selected derived
+struct maps use their compile-time atom keys. Purpose-specific selected maps
+must supply `CanonicalMapBuildBudget` to the doc-hidden canonical-map encoder,
+so an arbitrary key ordering cannot smuggle unbounded semantic comparison work
+into recipe preparation.
 
 Struct map decoding ignores extra fields. An optional struct field may be
 absent and decodes as `None`. Tuple protocols have a fixed arity and should be
@@ -203,8 +217,9 @@ unexpected value as an `OwnedTerm` rather than flattening it into display text.
 
 This crate depends on the term, error, and resource foundations. It does not
 depend on the scheduler, process table, or host runtime. The codec is pure
-apart from term construction through the explicit builder. Current production
-adapts that builder to the ambient arena until V1a removes the adapter.
+apart from term-plan construction. The default composition installs through
+its scoped builder, while the selected composition leaves installation to the
+consumer that owns the exact destination scope.
 
 `dreamvm-nif-derive` is a proc-macro crate and emits paths back through
 `dreamvm-nif`. Generated code used through the SDK facade must preserve the
@@ -217,6 +232,8 @@ Run the focused crate tests with:
 ```bash
 cargo test -p dreamvm-nif
 cargo test -p dreamvm-nif-derive
+cargo test -p dreamvm-nif --no-default-features \
+  --features derive,term-heap-kernel-migration
 ```
 
 The external SDK consumer and generated surface inventory run as part of

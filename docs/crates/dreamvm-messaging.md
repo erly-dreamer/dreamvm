@@ -81,10 +81,20 @@ values use the application-facing `OwnedTerm` rather than borrowing from a
 movable process heap. A native process can therefore keep a delivery across a
 cooperative suspension or move it to another task when `T` is `Send`.
 
-`Delivery::as_foreign_term()` returns a `TermRef` only for
-`Delivery::Foreign`. Down and exit reasons are already exposed as `OwnedTerm`
-fields; decoded variants contain `T`. Unknown node-down reasons use the same
-owner through `NodeDownReason::Foreign`.
+In the default composition, `Delivery::as_foreign_term()` returns a
+`TermRef` only for `Delivery::Foreign`. In the selected composition it returns
+the canonical `OwnedTerm` reference instead. Down and exit reasons are already
+owned fields; decoded variants contain `T`. Unknown node-down reasons use the
+same owner through `NodeDownReason::Foreign`.
+
+Selected classification is one bounded, move-only transaction. A
+`SelectedDeliverySession<T>` owns one canonical source and advances the NIF
+decode workspace under an explicit budget. The same semantic document both
+recognizes OTP envelopes and decodes `T`; a typed mismatch returns
+`Delivery::Foreign` with the untouched source rather than starting a second
+walk. Arbitrary nested reason, group, and reply-tag values are selected as
+ordered same-backing child owners only after classification succeeds. Every
+capacity or projection rejection returns the exact source or session.
 
 Do not change `Delivery` to borrow from an `Env` or process heap. Doing so
 would make the ordinary receive, match, suspend, and resume flow unsound or
@@ -128,8 +138,8 @@ process subscribed to that event source.
 
 The crate depends on:
 
-- `dreamvm-term` for terms and detached storage;
-- `dreamvm-nif` for `Encode`, `Decode`, and `TermRef`;
+- `dreamvm-term` for canonical owned terms and default detached storage;
+- `dreamvm-nif` for default scoped codecs and selected bounded owned codecs;
 - `dreamvm-bif-traits` for `EnvOps`, `KernelMask`, and signal vocabulary;
 - `dreamvm-error` for shared exception types;
 - `erly-symbols` for canonical atoms, pids, and references; and
@@ -160,3 +170,7 @@ refs, connection ids, and generated escript module names vary between runs,
 projection against a fresh OTP capture. Malformed node-info messages cannot be
 emitted by `net_kernel`; constructed unit tests cover that defensive input
 boundary and verify that malformed messages fall through as foreign terms.
+
+The selected unit suite additionally covers bounded classification, exact
+source conservation, same-backing `DOWN` reason selection, pg group selection,
+and kernel-mask fallthrough without a legacy term view.

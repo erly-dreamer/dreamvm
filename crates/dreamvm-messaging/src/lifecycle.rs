@@ -54,6 +54,10 @@ pub enum ProcessEffectError {
     UnroutableDestination,
     /// The VM stopped before applying the queued effect.
     VmStopped,
+    /// Host-only selected encoding storage could not be prepared before the
+    /// effect entered the scheduler.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    EncodingUnavailable,
     /// The reply capability did not originate in this VM.
     ReplyScope(ReplyScopeError),
 }
@@ -73,6 +77,10 @@ impl std::fmt::Display for ProcessEffectError {
                 f.write_str("destination requires a BEAM resolver callback")
             }
             Self::VmStopped => f.write_str("the VM stopped before applying the effect"),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::EncodingUnavailable => {
+                f.write_str("selected message encoding storage was unavailable")
+            }
             Self::ReplyScope(error) => error.fmt(f),
         }
     }

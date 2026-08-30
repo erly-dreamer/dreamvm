@@ -10,6 +10,14 @@ extern crate self as dreamvm_nif;
 
 use dreamvm_nif_derive::Decode;
 
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __dreamvm_nif_codec_boundary {
+    (default { $($default:tt)* } selected { $($selected:tt)* }) => {
+        $($default)*
+    };
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConvError {
     WrongType { expected: &'static str },
@@ -39,6 +47,7 @@ pub enum Term {
 }
 
 pub mod __private {
+    pub use super::__dreamvm_nif_codec_boundary;
     use super::ConvError;
     pub use super::Term;
 

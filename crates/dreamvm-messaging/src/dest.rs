@@ -1,7 +1,11 @@
 //! Destination forms used by native sends and calls.
 
 use dreamvm_bif_traits::EnvOps;
-use dreamvm_nif::{Encode, OwnedTerm};
+use dreamvm_nif::Encode;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_nif::OwnedTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_nif::{SelectedEncodeFailure, SelectedEncodeRecipe};
 use dreamvm_term::Pid;
 use erly_symbols::{Atom, NodeName};
 
@@ -14,19 +18,34 @@ use erly_symbols::{Atom, NodeName};
 ///
 /// The type is cloneable so a multi-call can retain each destination alongside
 /// its result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "term-heap-kernel-migration"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
+#[cfg_attr(feature = "term-heap-kernel-migration", derive(Debug))]
 pub enum Dest {
     /// A process id; resolves to itself.
     Pid(Pid),
+    /// A purpose-bound process alias used by a received reply capability.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    Alias(dreamvm_term::Ref),
     /// A locally registered name (`erlang:whereis/1`).
     Name(Atom),
     /// A name registered on a specific node (`{Name, Node}`).
     NameOnNode(Atom, NodeName),
     /// A `global`-registered name. A global name may be any BEAM value.
-    Global(OwnedTerm),
+    Global(
+        #[cfg(not(feature = "term-heap-kernel-migration"))] OwnedTerm,
+        #[cfg(feature = "term-heap-kernel-migration")] SelectedEncodeRecipe,
+    ),
     /// A `{via, Module, Name}` destination: `Module:whereis_name(Name)`
     /// resolves it. `Name` may be any BEAM value.
-    Via(Atom, OwnedTerm),
+    Via(
+        Atom,
+        #[cfg(not(feature = "term-heap-kernel-migration"))] OwnedTerm,
+        #[cfg(feature = "term-heap-kernel-migration")] SelectedEncodeRecipe,
+    ),
 }
 
 /// Convert a value into a [`Dest`]. Implemented for the unambiguous shapes
@@ -45,6 +64,7 @@ impl IntoDest for Dest {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl IntoDest for &Dest {
     #[inline]
     fn into_dest(self) -> Dest {
@@ -119,16 +139,30 @@ impl Dest {
     ///
     /// The name is encoded once into an owned BEAM value and may have any
     /// shape accepted by `global`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn global(name: impl Encode) -> Self {
         Self::Global(OwnedTerm::encode_owned(name))
+    }
+
+    /// Prepare a `global:whereis_name/1` name for destination-owned building.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn global<T: Encode>(name: T) -> Result<Self, SelectedEncodeFailure<T>> {
+        SelectedEncodeRecipe::try_from_owned(name).map(Self::Global)
     }
 
     /// Address a process through `module:whereis_name/1`.
     ///
     /// The registry name is encoded once into an owned BEAM value and may
     /// have any shape accepted by the registry module.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn via(module: Atom, name: impl Encode) -> Self {
         Self::Via(module, OwnedTerm::encode_owned(name))
+    }
+
+    /// Prepare a `via` registry name for destination-owned building.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn via<T: Encode>(module: Atom, name: T) -> Result<Self, SelectedEncodeFailure<T>> {
+        SelectedEncodeRecipe::try_from_owned(name).map(|name| Self::Via(module, name))
     }
 
     /// Resolve a directly addressable destination through the `Env` context.
@@ -154,6 +188,8 @@ impl Dest {
     pub fn resolve<E: EnvOps + ?Sized>(&self, env: &mut E) -> Result<Pid, DestError> {
         match self {
             Dest::Pid(pid) => Ok(pid.clone()),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Dest::Alias(_) => Err(DestError::NeedsResolver),
             Dest::Name(name) => env.whereis(name).ok_or(DestError::NotRegistered),
             Dest::NameOnNode(name, node) if is_this_node(env, node) => {
                 env.whereis(name).ok_or(DestError::NotRegistered)

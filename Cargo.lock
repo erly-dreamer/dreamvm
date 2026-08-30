@@ -2172,6 +2172,7 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-etf",
+ "dreamvm-gc",
  "dreamvm-nif",
  "dreamvm-nif-derive",
  "dreamvm-term",
@@ -2237,6 +2238,7 @@ version = "0.8.0-dev"
 dependencies = [
  "criterion",
  "dreamvm-error",
+ "dreamvm-gc",
  "dreamvm-nif-derive",
  "dreamvm-resources",
  "dreamvm-term",

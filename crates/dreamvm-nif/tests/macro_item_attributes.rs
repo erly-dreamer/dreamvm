@@ -1,4 +1,9 @@
+//! Default-backend legacy conversion coverage.
 #![deny(missing_docs)]
+#![cfg(all(
+    feature = "legacy-term-tests",
+    not(feature = "term-heap-kernel-migration")
+))]
 
 //! Visibility and documentation contracts for generated import and app-env items.
 

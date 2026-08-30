@@ -9,8 +9,17 @@ description = "Typed conversion layer of the native boundary: TermRef + Decode/D
 [features]
 # The default derives are compile-time only. Disable default features when a
 # lower-level consumer needs only the hand-written scalar codec.
-default = ["derive"]
+default = ["derive", "legacy-term-tests"]
 derive = ["dep:dreamvm-nif-derive"]
+# Legacy conversion tests exercise the default Term/TermRef ABI. The selected
+# boundary has purpose-specific owned tests in the library instead.
+legacy-term-tests = []
+term-heap-kernel-migration = [
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-gc/term-heap-kernel-migration",
+    "dreamvm-resources/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
@@ -25,6 +34,8 @@ num-traits = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
+# Selected codec tests materialize semantic plans in one real process heap.
+dreamvm-gc = { path = "../dreamvm-gc" }
 # Conversion benchmarks also check allocation counts for borrowed and owned paths.
 criterion = { workspace = true }
 # The benchmark uses this safe allocator wrapper without adding unsafe code here.
@@ -35,6 +46,7 @@ trybuild = { workspace = true }
 [[bench]]
 name = "b2b3_conversion"
 harness = false
+required-features = ["legacy-term-tests"]
 
 [lints]
 workspace = true

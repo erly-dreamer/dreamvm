@@ -1,3 +1,9 @@
+//! Default-backend legacy conversion coverage.
+#![cfg(all(
+    feature = "legacy-term-tests",
+    not(feature = "term-heap-kernel-migration")
+))]
+
 //! Scalar-matrix + derive round-trips for `dreamvm-nif`.
 //!
 //! Encode/decode agreement is checked against terms this crate builds; the
