@@ -225,6 +225,7 @@ fn selected_lexical_replacement_manifest_is_exact() {
         "erlang:process_info/1".to_owned(),
         "erlang:process_info/2".to_owned(),
         "erlang:self/0".to_owned(),
+        "erts_internal:dist_spawn_request/4".to_owned(),
         "erts_internal:request_system_task/3".to_owned(),
         "erts_internal:request_system_task/4".to_owned(),
     ]);
@@ -243,6 +244,25 @@ fn selected_provider_hides_default_resident_runtime_hooks() {
     let lib = read("crates/dreamvm-bif-erlang/src/lib.rs");
     let process = read("crates/dreamvm-bif-erlang/src/process.rs");
     let trace = read("crates/dreamvm-bif-erlang/src/trace.rs");
+    let interp = read("crates/dreamvm-interp/src/lib.rs");
+
+    let legacy_bif_process = interp
+        .split_once("impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {")
+        .expect("interpreter BifProcess implementation exists")
+        .1
+        .split_once("// ProcessImpl::setup_closure_entry")
+        .expect("legacy BifProcess implementation remains bounded")
+        .0;
+    for declaration in [
+        "fn nif_send(",
+        "fn send(&mut self, ctx: &mut ProcessBifCtx<'_>, to: &Term, msg: Term)",
+        "fn monitor_name(",
+        "fn demonitor(",
+        "fn send_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid, reason: Term)",
+        "fn arm_timer(",
+    ] {
+        assert_default_only(legacy_bif_process, declaration);
+    }
 
     assert!(lib.contains("pub mod seq_trace;"));
     assert_default_only(&lib, "pub mod system_profile;");

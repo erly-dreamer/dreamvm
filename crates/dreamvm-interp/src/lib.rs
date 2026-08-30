@@ -23263,6 +23263,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         ctx.services.local_pid_domain()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn nif_send(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
@@ -23275,6 +23276,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         dreamvm_bif_erlang::trace::execute_nif_send(&mut ctx.resident_ops, &self.pid, target, msg)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn send(&mut self, ctx: &mut ProcessBifCtx<'_>, to: &Term, msg: Term) -> Result<(), Exception> {
         // An UNREGISTERED name is `badarg` on BEAM (`RegName ! Msg` and
         // `erlang:send(RegName, Msg)` both raise; only DEAD PIDS drop
@@ -23360,6 +23362,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             .map(|dreamvm_process::MonitorRef(r)| r)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn monitor_name(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
@@ -23399,6 +23402,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         Ok(mref)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn demonitor(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
@@ -23417,6 +23421,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         )
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn send_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid, reason: Term) {
         // Native BIF code uses the same queued exit-signal path as
         // `erlang:exit/2`. Removing the target here would bypass the owning
@@ -23433,6 +23438,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         .expect("a pid-targeted exit signal is valid");
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn arm_timer(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
