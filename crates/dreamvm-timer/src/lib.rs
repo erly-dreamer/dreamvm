@@ -87,7 +87,13 @@ use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::OnceLock;
 
-use dreamvm_term::{OffHeapTerm, Ref, Term, VmIdentityDomain};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{OwnedTerm, Pid};
+use dreamvm_term::{Ref, VmIdentityDomain};
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_symbols::Atom;
 
 /// What the process runtime should do when a timer expires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +117,91 @@ pub enum DeliveryKind {
     FiberWake,
 }
 
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use super::*;
+
+    fn timer_wheel() -> TimerWheel {
+        TimerWheel::new_in_domain(VmIdentityDomain::new())
+    }
+
+    #[test]
+    fn selected_message_timer_preserves_deadline_order_and_exact_ref() {
+        let mut wheel = timer_wheel();
+        let destination = wheel.identity_domain.mint_pid(11, 0).unwrap();
+        let first = wheel.reserve_selected_ref();
+        wheel.reserve_selected_insertion().unwrap();
+        wheel
+            .commit_selected(
+                first.clone(),
+                17,
+                SelectedTimerDestination::Pid(destination.clone()),
+                OwnedTerm::portable_small(41).unwrap(),
+                DeliveryKind::Bare,
+            )
+            .unwrap();
+        let second = wheel.reserve_selected_ref();
+        wheel.reserve_selected_insertion().unwrap();
+        wheel
+            .commit_selected(
+                second.clone(),
+                17,
+                SelectedTimerDestination::Pid(destination),
+                OwnedTerm::portable_small(43).unwrap(),
+                DeliveryKind::Wrapped,
+            )
+            .unwrap();
+
+        assert!(wheel.take_next_expired(16).is_none());
+        let (_, first_payload, fired_first, first_kind) =
+            wheel.take_next_expired(17).unwrap().into_parts();
+        assert_eq!(fired_first, first);
+        assert_eq!(first_kind, DeliveryKind::Bare);
+        assert!(first_payload.is_some());
+        let (_, second_payload, fired_second, second_kind) =
+            wheel.take_next_expired(17).unwrap().into_parts();
+        assert_eq!(fired_second, second);
+        assert_eq!(second_kind, DeliveryKind::Wrapped);
+        assert!(second_payload.is_some());
+    }
+
+    #[test]
+    fn selected_cancel_removes_the_owned_timer_before_expiry() {
+        let mut wheel = timer_wheel();
+        let destination = wheel.identity_domain.mint_pid(13, 0).unwrap();
+        let timer_ref = wheel.reserve_selected_ref();
+        wheel.reserve_selected_insertion().unwrap();
+        wheel
+            .commit_selected(
+                timer_ref.clone(),
+                29,
+                SelectedTimerDestination::Pid(destination),
+                OwnedTerm::portable_small(47).unwrap(),
+                DeliveryKind::Bare,
+            )
+            .unwrap();
+
+        assert_eq!(wheel.read(&timer_ref, 19), Some(10));
+        assert_eq!(wheel.cancel(&timer_ref, 19), Some(10));
+        assert_eq!(wheel.read(&timer_ref, 19), None);
+        assert!(wheel.take_next_expired(29).is_none());
+    }
+
+    #[test]
+    fn selected_resident_deadline_carries_no_message_owner() {
+        let mut wheel = timer_wheel();
+        let resident = wheel.identity_domain.mint_pid(17, 0).unwrap();
+        let timer_ref =
+            wheel.start_selected_resident_deadline(31, resident.clone(), DeliveryKind::FiberWake);
+        let (destination, payload, fired_ref, kind) =
+            wheel.take_next_expired(31).unwrap().into_parts();
+        assert_eq!(destination, SelectedTimerDestination::Pid(resident));
+        assert!(payload.is_none());
+        assert_eq!(fired_ref, timer_ref);
+        assert_eq!(kind, DeliveryKind::FiberWake);
+    }
+}
+
 impl DeliveryKind {
     /// Compile-time proof that delivery policy carries no term payload.
     #[doc(hidden)]
@@ -130,6 +221,7 @@ impl DeliveryKind {
 /// The destination is left unresolved. For an atom destination, the process
 /// runtime performs registered-name lookup when it handles this value, matching
 /// BEAM's fire-time lookup behavior.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiredTimer {
     /// Destination supplied when the timer was armed.
@@ -140,6 +232,50 @@ pub struct FiredTimer {
     pub timer_ref: Ref,
     /// Delivery behavior selected when the timer was armed.
     pub kind: DeliveryKind,
+}
+
+/// Scalar selected destination retained by one scheduler-owned timer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedTimerDestination {
+    /// Exact local process identity.
+    Pid(Pid),
+    /// Registered process name, resolved only when the timer fires.
+    Name(Atom),
+}
+
+/// One selected timer removed from the wheel at its deadline.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "a fired selected timer must settle or retire"]
+pub struct FiredTimer {
+    destination: SelectedTimerDestination,
+    payload: Option<SelectedTimerPayload>,
+    timer_ref: Ref,
+    kind: DeliveryKind,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl FiredTimer {
+    /// Split one fired timer into its scalar route and optional canonical body.
+    #[doc(hidden)]
+    pub fn into_parts(
+        mut self,
+    ) -> (
+        SelectedTimerDestination,
+        Option<OwnedTerm>,
+        Ref,
+        DeliveryKind,
+    ) {
+        (
+            self.destination,
+            self.payload.take().map(SelectedTimerPayload::into_inner),
+            self.timer_ref,
+            self.kind,
+        )
+    }
 }
 
 /// Why a caller-supplied timer reference could not be installed.
@@ -157,6 +293,7 @@ impl std::fmt::Display for TimerRefError {
 
 impl std::error::Error for TimerRefError {}
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug, Clone)]
 struct LiveTimer {
     dest: OffHeapTerm,
@@ -166,6 +303,7 @@ struct LiveTimer {
     seq: u64,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl LiveTimer {
     /// Compile-time tripwire for timer payload ownership.
     ///
@@ -182,6 +320,72 @@ impl LiveTimer {
         } = self;
         let _: &OffHeapTerm = dest;
         let _: &OffHeapTerm = msg;
+        let _: &u64 = deadline;
+        let _: &DeliveryKind = kind;
+        let _: &u64 = seq;
+        let _: fn(DeliveryKind) = DeliveryKind::assert_detached_root_contract;
+    }
+}
+
+/// Contained canonical timer body outside every resident heap.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTimerPayload(Option<OwnedTerm>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for SelectedTimerPayload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedTimerPayload")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedTimerPayload {
+    fn new(source: OwnedTerm) -> Self {
+        Self(Some(source))
+    }
+
+    fn into_inner(mut self) -> OwnedTerm {
+        self.0
+            .take()
+            .expect("a selected timer payload remains installed")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedTimerPayload {
+    fn drop(&mut self) {
+        if let Err(replacement) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.0.take())))
+        {
+            std::mem::forget(replacement);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+struct LiveTimer {
+    destination: SelectedTimerDestination,
+    payload: Option<SelectedTimerPayload>,
+    deadline: u64,
+    kind: DeliveryKind,
+    seq: u64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl LiveTimer {
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            destination,
+            payload,
+            deadline,
+            kind,
+            seq,
+        } = self;
+        let _: &SelectedTimerDestination = destination;
+        let _: &Option<SelectedTimerPayload> = payload;
         let _: &u64 = deadline;
         let _: &DeliveryKind = kind;
         let _: &u64 = seq;
@@ -383,6 +587,7 @@ impl TimerWheel {
     /// shape); [`DeliveryKind::Bare`] delivers the raw `Msg` (`send_after`
     /// shape). A zero delay is due on the next [`TimerWheel::expire`] call.
     /// If `now + delay_ms` exceeds `u64`, the deadline is clamped to `u64::MAX`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn start(
         &mut self,
         now: u64,
@@ -400,6 +605,7 @@ impl TimerWheel {
     /// Backs `start_timer/4` and `send_after/4` with `{abs, true}`: the caller
     /// supplies the absolute deadline directly. A deadline already in the past
     /// fires on the next [`TimerWheel::expire`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn start_abs(
         &mut self,
         deadline: u64,
@@ -428,6 +634,7 @@ impl TimerWheel {
     /// this wheel's identity domain (`r.local_parts` returns `None`) -- a
     /// reference minted by another node or a stale incarnation of this one
     /// cannot key a local timer entry.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn start_with_ref(
         &mut self,
         r: Ref,
@@ -448,6 +655,7 @@ impl TimerWheel {
     /// Insert a timer entry keyed by `r` with an absolute deadline -- the shared
     /// body of [`start_abs`](Self::start_abs) (fresh ref) and
     /// [`start_with_ref`](Self::start_with_ref) (caller-supplied ref).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn start_abs_with_ref(
         &mut self,
         r: Ref,
@@ -479,6 +687,114 @@ impl TimerWheel {
         // A replacement registration supersedes the earlier slot, which stays on
         // the heap until its own deadline surfaces.
         self.compact_stale_slots();
+    }
+
+    /// Mint one selected timer reference before its payload build starts.
+    ///
+    /// Minting does not install a live wheel entry. A rejected payload build
+    /// may abandon the unique identity without leaving a readable timer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn reserve_selected_ref(&self) -> Ref {
+        self.fresh_timer_ref()
+    }
+
+    /// Reserve the host collections needed by one selected timer insertion.
+    ///
+    /// The scheduler calls this immediately before the final destination build
+    /// and performs no intervening timer operation. A successful reservation
+    /// therefore makes [`Self::commit_selected`] allocation-free.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn reserve_selected_insertion(&mut self) -> Result<(), ()> {
+        if self.seq == u64::MAX {
+            return Err(());
+        }
+        self.entries.try_reserve(1).map_err(|_| ())?;
+        self.heap.try_reserve(1).map_err(|_| ())?;
+        Ok(())
+    }
+
+    /// Install one fully built selected message timer without allocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected(
+        &mut self,
+        timer_ref: Ref,
+        deadline: u64,
+        destination: SelectedTimerDestination,
+        payload: OwnedTerm,
+        kind: DeliveryKind,
+    ) -> Result<(), (Ref, SelectedTimerDestination, OwnedTerm)> {
+        if timer_ref.local_parts(&self.identity_domain).is_none()
+            || !matches!(kind, DeliveryKind::Wrapped | DeliveryKind::Bare)
+            || self.entries.capacity() == self.entries.len()
+            || self.heap.capacity() == self.heap.len()
+            || self.seq == u64::MAX
+        {
+            return Err((timer_ref, destination, payload));
+        }
+        let seq = self.seq;
+        self.seq += 1;
+        self.entries.insert(
+            timer_ref.clone(),
+            LiveTimer {
+                destination,
+                payload: Some(SelectedTimerPayload::new(payload)),
+                deadline,
+                kind,
+                seq,
+            },
+        );
+        self.heap.push(Reverse(HeapSlot {
+            deadline,
+            seq,
+            timer_ref,
+        }));
+        Ok(())
+    }
+
+    /// Arm one payload-free resident deadline in selected storage.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn start_selected_resident_deadline(
+        &mut self,
+        deadline: u64,
+        resident: Pid,
+        kind: DeliveryKind,
+    ) -> Ref {
+        assert!(matches!(
+            kind,
+            DeliveryKind::ReceiveTimeout | DeliveryKind::AwaitTimeout | DeliveryKind::FiberWake
+        ));
+        let timer_ref = self.fresh_timer_ref();
+        self.entries
+            .try_reserve(1)
+            .expect("resident timer entry capacity");
+        self.heap
+            .try_reserve(1)
+            .expect("resident timer deadline capacity");
+        let seq = self.seq;
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .expect("timer insertion sequence exhausted");
+        self.entries.insert(
+            timer_ref.clone(),
+            LiveTimer {
+                destination: SelectedTimerDestination::Pid(resident),
+                payload: None,
+                deadline,
+                kind,
+                seq,
+            },
+        );
+        self.heap.push(Reverse(HeapSlot {
+            deadline,
+            seq,
+            timer_ref: timer_ref.clone(),
+        }));
+        timer_ref
     }
 
     /// Remaining milliseconds until the timer fires, or `None` if the ref is
@@ -559,6 +875,7 @@ impl TimerWheel {
     /// always succeeds because the preceding `is_current` check just
     /// confirmed that key is present, on a `&mut self` method nothing else
     /// can run in between.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn expire(&mut self, now: u64) -> Vec<FiredTimer> {
         let mut fired = Vec::new();
         while let Some(Reverse(slot)) = self.heap.peek() {
@@ -585,6 +902,36 @@ impl TimerWheel {
             });
         }
         fired
+    }
+
+    /// Remove the next due selected timer without overtaking its successor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_next_expired(&mut self, now: u64) -> Option<FiredTimer> {
+        loop {
+            let Reverse(slot) = self.heap.peek()?;
+            if slot.deadline > now {
+                return None;
+            }
+            let Reverse(slot) = self.heap.pop().expect("peek succeeded");
+            let is_current = self
+                .entries
+                .get(&slot.timer_ref)
+                .is_some_and(|live| live.seq == slot.seq);
+            if !is_current {
+                continue;
+            }
+            let mut live = self
+                .entries
+                .remove(&slot.timer_ref)
+                .expect("current heap slot has a live timer");
+            return Some(FiredTimer {
+                destination: live.destination,
+                payload: live.payload.take(),
+                timer_ref: slot.timer_ref,
+                kind: live.kind,
+            });
+        }
     }
 
     /// Monotonic-ms deadline of the soonest live timer.
@@ -972,7 +1319,7 @@ mod virtual_clock_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::{Pid, ReprView};
