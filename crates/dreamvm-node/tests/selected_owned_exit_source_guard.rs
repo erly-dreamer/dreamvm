@@ -26,6 +26,23 @@ fn selected_node_excludes_every_raw_term_exit_authority() {
         let attributes = preceding_attributes(node, method);
         assert!(attributes.contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"));
     }
+
+    let connection = include_str!("../../dreamvm-distribution/src/client.rs");
+    for method in [
+        "pub async fn send_spawn_link_exit(",
+        "pub async fn send_exit2(",
+        "pub async fn send_exit2_alias(",
+    ] {
+        let attributes = preceding_attributes(connection, method);
+        assert!(attributes.contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"));
+    }
+    for replacement in [
+        "pub async fn send_spawn_link_exit_owned(",
+        "pub async fn send_exit2_preencoded(",
+        "pub async fn send_exit2_alias_preencoded(",
+    ] {
+        assert!(connection.contains(replacement));
+    }
 }
 
 #[test]

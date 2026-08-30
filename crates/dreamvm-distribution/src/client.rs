@@ -24,12 +24,12 @@ use dreamvm_resources::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::ReprView;
 use dreamvm_term::{
     ExternalNodeLease, NodeIdentityReservation, OffHeapTerm, Pid as DreamPid, Ref as DreamRef,
-    Term, VmIdentityDomain, VmIdentityIncarnationToken, VmIdentityLifecycleError, VmWireIdentity,
+    VmIdentityDomain, VmIdentityIncarnationToken, VmIdentityLifecycleError, VmWireIdentity,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprView, Term};
 use erly_erldist::AltactTarget;
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_erldist::{
@@ -1902,6 +1902,7 @@ impl PeerConnection {
     /// `DistError::UnsupportedTermShape` if `reason` contains a term shape
     /// ETF cannot encode. Otherwise returns `DistError::Connection`
     /// (plaintext) or `DistError::Tls` (TLS) if the wire send fails.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_spawn_link_exit(
         &mut self,
         requester: &DreamPid,
@@ -1973,6 +1974,7 @@ impl PeerConnection {
     ///
     /// Returns `Err` if ETF encoding fails (unsupported term shape) or the
     /// wire send fails.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_exit2(
         &mut self,
         from: &DreamPid,
@@ -2068,6 +2070,7 @@ impl PeerConnection {
     /// # Errors
     ///
     /// Returns `Err` if ETF encoding fails or the wire send fails.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_exit2_alias(
         &mut self,
         from: &DreamPid,
@@ -4842,6 +4845,7 @@ mod tests {
         assert!(peer.dist_monitors.is_empty());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[tokio::test]
     async fn spawn_reply_links_bind_before_exit_and_abandon_with_exact_reason() {
         use std::time::Duration;
