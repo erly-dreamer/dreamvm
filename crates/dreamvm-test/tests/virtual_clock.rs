@@ -65,7 +65,7 @@ fn frozen_time_holds_a_receive_after_timeout_until_virtual_time_advances() {
     };
     vm.load_erl(HEARTBEAT_MONITOR)
         .expect("compile the heartbeat monitor");
-    let vm = LiveVm::start_with_virtual_clock(vm);
+    let vm = LiveVm::start_with_virtual_clock(vm).expect("virtual-clock live VM starts");
     let clock = vm.clock().expect("VM started virtual-clock capable");
     let sink = vm.sink();
 
@@ -120,7 +120,7 @@ fn timeout_compression_collapses_a_retry_loop_of_backoffs_to_milliseconds() {
         Err(e) => panic!("{e}"),
     };
     vm.load_erl(RETRY_WORKER).expect("compile the retry worker");
-    let vm = LiveVm::start_with_virtual_clock(vm);
+    let vm = LiveVm::start_with_virtual_clock(vm).expect("virtual-clock live VM starts");
     let clock = vm.clock().expect("VM started virtual-clock capable");
     let sink = vm.sink();
 

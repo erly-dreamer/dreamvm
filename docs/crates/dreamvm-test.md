@@ -93,8 +93,9 @@ operations.
 
 `LiveVm::start(Vm)` turns an already configured stateless facade into a
 persistent runtime. This is useful after selecting an explicit root or loading
-modules. It does not require a direct dependency on DREAM's lower-level VM
-crate.
+modules. It returns `TestVmError::Vm` when the configured module batch cannot
+be activated atomically. It does not require a direct dependency on DREAM's
+lower-level VM crate.
 
 ## Runtime contents
 

@@ -120,7 +120,7 @@ A 30-second `receive … after` does not need a 30-second test. Start the VM wit
 the virtual clock, then move time yourself:
 
 ```rust
-let live = LiveVm::start_with_virtual_clock(Vm::with_otp()?);
+let live = LiveVm::start_with_virtual_clock(Vm::with_otp()?)?;
 let clock = live.clock().expect("virtual-clock capable");
 clock.freeze();
 clock.advance(Duration::from_secs(30));

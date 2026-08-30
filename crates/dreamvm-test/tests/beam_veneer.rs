@@ -110,7 +110,7 @@ fn clock_companion_drives_a_beam_timeout_deterministically_on_a_capable_vm() {
         .expect("load the DreamVM.Test.Clock companion");
     vm.load_erl(HEARTBEAT_MONITOR)
         .expect("compile the heartbeat monitor");
-    let vm = LiveVm::start_with_virtual_clock(vm);
+    let vm = LiveVm::start_with_virtual_clock(vm).expect("virtual-clock live VM starts");
     let sink = vm.sink();
 
     let call_companion = |verb: &str| format!("'{CLOCK_COMPANION_MODULE}':{verb}.");
@@ -197,7 +197,7 @@ fn rust_double_is_callable_from_elixir_on_a_doubles_capable_vm() {
     vm.enable_test_capability("doubles");
     vm.load_beam(CLOCK_COMPANION_BEAM)
         .expect("load the DreamVM.Test.Clock companion");
-    let vm = LiveVm::start(vm);
+    let vm = LiveVm::start(vm).expect("doubles-capable live VM starts");
     let sink = vm.sink();
 
     // Call the registered Rust `adder` double through the Elixir companion,

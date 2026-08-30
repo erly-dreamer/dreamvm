@@ -77,7 +77,7 @@ fn loaded_modules_survive_the_transition_to_a_live_vm() {
         .load_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
         .expect("factorial fixture loads");
 
-    let vm = LiveVm::start(configured);
+    let vm = LiveVm::start(configured).expect("configured live VM starts");
     let result: i64 = vm
         .node()
         .eval_blocking("factorial", "fact", &[5_i64], Duration::from_secs(1))
@@ -88,7 +88,7 @@ fn loaded_modules_survive_the_transition_to_a_live_vm() {
 
 #[test]
 fn kill_removes_a_process_so_messages_no_longer_reach_it() {
-    let vm = LiveVm::start(Vm::new());
+    let vm = LiveVm::start(Vm::new()).expect("empty live VM starts");
     let node = vm.node().clone();
     let rt = rt();
 

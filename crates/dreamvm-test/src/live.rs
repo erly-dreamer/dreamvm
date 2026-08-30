@@ -77,7 +77,7 @@ impl LiveVm {
     /// This is sufficient for native services and [`Node`] operations.
     /// [`Default::default`] is equivalent.
     pub fn new() -> Self {
-        Self::start(crate::Vm::new())
+        Self::start(crate::Vm::new()).expect("an empty test VM has no portable activation input")
     }
 
     /// Create a persistent VM whose code path can resolve installed OTP modules.
@@ -94,7 +94,7 @@ impl LiveVm {
     /// [`TestVmError::EmptyOtpRoot`](crate::TestVmError::EmptyOtpRoot) when the
     /// selected root contains no usable code directories.
     pub fn with_otp() -> Result<Self, crate::TestVmError> {
-        Ok(Self::start(crate::Vm::with_otp()?))
+        Self::start(crate::Vm::with_otp()?)
     }
 
     /// Create a persistent VM whose OTP code path comes from an explicit
@@ -109,7 +109,7 @@ impl LiveVm {
     /// Returns [`TestVmError::EmptyOtpRoot`](crate::TestVmError::EmptyOtpRoot)
     /// when `root` contains no usable OTP code directories.
     pub fn with_otp_root(root: impl AsRef<Path>) -> Result<Self, crate::TestVmError> {
-        Ok(Self::start(crate::Vm::with_otp_root(root)?))
+        Self::start(crate::Vm::with_otp_root(root)?)
     }
 
     /// Create a persistent VM whose code path can resolve installed OTP and
@@ -119,7 +119,7 @@ impl LiveVm {
     ///
     /// Returns the discovery errors documented by [`crate::Vm::with_elixir`].
     pub fn with_elixir() -> Result<Self, crate::TestVmError> {
-        Ok(Self::start(crate::Vm::with_elixir()?))
+        Self::start(crate::Vm::with_elixir()?)
     }
 
     /// Create a persistent VM using explicit OTP and Elixir installation roots.
@@ -135,10 +135,7 @@ impl LiveVm {
         otp_root: impl AsRef<Path>,
         elixir_root: impl AsRef<Path>,
     ) -> Result<Self, crate::TestVmError> {
-        Ok(Self::start(crate::Vm::with_elixir_roots(
-            otp_root,
-            elixir_root,
-        )?))
+        Self::start(crate::Vm::with_elixir_roots(otp_root, elixir_root)?)
     }
 
     /// Start a persistent runtime from a configured test [`Vm`](crate::Vm).
@@ -153,7 +150,7 @@ impl LiveVm {
     /// let mut configured = Vm::new();
     /// let beam = std::fs::read("tests/fixtures/counter.beam")?;
     /// configured.load_beam(&beam)?;
-    /// let live = LiveVm::start(configured);
+    /// let live = LiveVm::start(configured)?;
     /// let value: i64 = live.node().eval_blocking(
     ///     "counter",
     ///     "value",
@@ -163,8 +160,15 @@ impl LiveVm {
     /// assert_eq!(value, 0);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn start(vm: crate::Vm) -> Self {
-        Self::start_scheduler(vm.into_inner().build_persistent_scheduler()?)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::Vm`](crate::TestVmError::Vm) when the configured
+    /// module batch cannot be activated atomically.
+    pub fn start(vm: crate::Vm) -> Result<Self, crate::TestVmError> {
+        Ok(Self::start_scheduler(
+            vm.into_inner().build_persistent_scheduler()?,
+        ))
     }
 
     /// Start a persistent runtime from a configured test [`Vm`](crate::Vm) with
@@ -181,19 +185,24 @@ impl LiveVm {
     /// use std::time::Duration;
     /// use dreamvm_test::{LiveVm, Vm};
     ///
-    /// let live = LiveVm::start_with_virtual_clock(Vm::with_otp()?);
+    /// let live = LiveVm::start_with_virtual_clock(Vm::with_otp()?)?;
     /// let clock = live.clock().expect("virtual-clock capable");
     /// clock.freeze();
     /// clock.advance(Duration::from_secs(30));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn start_with_virtual_clock(vm: crate::Vm) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::Vm`](crate::TestVmError::Vm) when the configured
+    /// module batch cannot be activated atomically.
+    pub fn start_with_virtual_clock(vm: crate::Vm) -> Result<Self, crate::TestVmError> {
         // ADR 0036: the `clock` construction capability both admits the
         // `dreamvm_test` clock verbs into the BIF table and installs the virtual
         // clock. `start_scheduler` then captures the handle via `test_clock`.
         let mut inner = vm.into_inner();
         inner.enable_test_capability("clock");
-        Self::start_scheduler(inner.build_persistent_scheduler()?)
+        Ok(Self::start_scheduler(inner.build_persistent_scheduler()?))
     }
 
     fn start_scheduler(mut scheduler: dreamvm_sched::Scheduler) -> Self {
