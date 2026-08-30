@@ -28,6 +28,8 @@ use std::path::PathBuf;
 // ---------------------------------------------------------------------------
 
 static ARITH_BEAM: &[u8] = include_bytes!("../fixtures/arith.beam");
+static APPLICATION_GET_ENV_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/application_get_env_probe.beam");
 static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
 static COMPILED_MAGIC_REF_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/compiled_magic_ref_test.beam");
@@ -2023,6 +2025,7 @@ static CONVERGENCE_PRIORITY_MESSAGES_BEAM: &[u8] =
 pub fn fixture_bytes(name: &str) -> &'static [u8] {
     match name {
         "arith" => ARITH_BEAM,
+        "application_get_env_probe" => APPLICATION_GET_ENV_PROBE_BEAM,
         "compare" => COMPARE_BEAM,
         "compiled_magic_ref_test" => COMPILED_MAGIC_REF_TEST_BEAM,
         "cprof_driver" => CPROF_DRIVER_BEAM,
@@ -2656,6 +2659,7 @@ pub fn fixture_path(name: &str) -> PathBuf {
 pub fn list_fixtures() -> &'static [&'static str] {
     &[
         "alloc_pressure_probe",
+        "application_get_env_probe",
         "apply_intercept_dispatch_test",
         "arith",
         "base64_differential",

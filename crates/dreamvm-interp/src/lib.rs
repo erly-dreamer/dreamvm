@@ -34569,18 +34569,61 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !ac_tab_absent {
             return None;
         }
-        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-        let result = match (func_name, arity) {
+        let result: ProcessWord = match (func_name, arity) {
             // application_controller:get_env(App, Key) -> undefined | {ok, Val}
             // Returns `undefined` when ac_tab is absent (app not loaded/started).
-            ("get_env", 2) => atom("undefined"),
+            ("get_env", 2) => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    Term::atom(erly_symbols::Atom::known("undefined"))
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let ctx = self
+                        .proc_ctx
+                        .as_deref()
+                        .expect("selected application-controller dispatch retains process context");
+                    let terms = ctx
+                        .term_context
+                        .expect("selected application-controller dispatch retains term context");
+                    let undefined = ctx
+                        .atom_table
+                        .existing("undefined")
+                        .expect("the VM atom table retains the get_env result atom");
+                    terms
+                        .atom_word(&undefined)
+                        .expect("the exact process term context retains admitted atoms")
+                }
+            }
             // application_controller:get_env(App, Key, Default) -> Default | Val
             // Returns `Default` when ac_tab is absent.
-            ("get_env", 3) => self.process.x_regs[2].clone(),
+            ("get_env", 3) => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    self.process.x_regs[2].clone()
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    self.process.x_regs[2]
+                }
+            }
             _ => return None,
         };
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-        Some(self.finish_intercept_value(result, is_tail))
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            Some(self.finish_intercept_value(result, is_tail))
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.process.x_regs[0] = result;
+            Some(if is_tail {
+                self.tail_return_step()
+            } else {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            })
+        }
     }
 
     /// Intercept `heart:set_cmd/1`, `heart:get_cmd/0`, `heart:clear_cmd/0`.

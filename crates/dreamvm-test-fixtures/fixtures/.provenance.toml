@@ -7,11 +7,12 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-30T11:18:17Z"
-git_commit       = "74e9c02170724060c3e47d1b92d24ced2a1bfd8f"
+generated_at     = "2026-08-30T12:33:27Z"
+git_commit       = "6b476801e0b0bae671c70d8ea73d66d561167d52"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
+application_get_env_probe = "d81717d840782b56e9f328c8eb1309728b2ad46bd0cdff405bf6b2ba53bf7cda"
 apply_intercept_dispatch_test = "145b49c3ac66a9a0d1241eb62d91405bc00d697da6f6d259cfd7bc33f2810509"
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
 base64_differential = "30a511ea2e14126b0df6176fc5010f473955d541d53fe50db2f557cb0387d2f8"
