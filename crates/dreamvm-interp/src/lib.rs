@@ -44757,7 +44757,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let executing_module = execution_owner.atom(execution_owner.name).atom().clone();
         let id_shape = match id_value {
             ModuleValue::Atom(name) => Some((
-                executing_module,
+                executing_module.clone(),
                 execution_owner.atom(*name).atom().clone(),
                 false,
             )),
