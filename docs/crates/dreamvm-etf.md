@@ -84,6 +84,15 @@ native records, binaries, and partial bitstrings. Resource values are rejected
 as non-distributable, while MagicRef saves its weak recovery association before
 the generic ETF tree exposes the reference.
 
+Inbound selected distribution compiles each structurally validated generic
+ETF tree into a Send-safe semantic recipe before it crosses into the
+scheduler. The recipe retains canonical identities, scalar payloads,
+container finish rows, and a finite term/byte admission envelope, but no ETF
+tree, execution word, or heap authority. The destination scheduler admits its
+atoms and creates the sole `PreparedTermBuildPlan` under local authority. This
+route includes external funs and value-only local funs; invocation later
+qualifies a local fun against the exact activated module generation.
+
 The codec never exposes `ExecutionWord`, constructs through ambient arena
 authority, or converts through raw or `OffHeapTerm` ownership. Compound decode
 builds in the destination process or Fragment selected by the caller. The same
