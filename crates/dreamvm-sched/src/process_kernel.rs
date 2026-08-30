@@ -10293,7 +10293,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    /// Commit one scalar selected fiber monitor or demonitor transaction.
+    /// Commit one scalar selected fiber relationship transaction.
     ///
     /// Every fallible route, endpoint, and outbox reservation precedes the
     /// first relationship mutation. Cross-home signals use one stable route;
@@ -10308,7 +10308,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use crate::task::PendingResidentFiberRelationship as Pending;
         use dreamvm_process::{
             DistMonitorTarget, FiberDeliver, MonitorRef, OutgoingMonitorTarget,
-            PendingDistDemonitor, PendingDistMonitor,
+            PendingDistDemonitor, PendingDistLink, PendingDistMonitor, PendingDistUnlink,
         };
 
         if !self.process().flags.is_fiber {
@@ -10316,6 +10316,296 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let observer = self.process().pid.clone();
         match pending {
+            Pending::Link { target } => {
+                let target_is_local = target.local_parts(self.identity_domain()).is_some();
+                if !target_is_local {
+                    if !self.context.state.has_distribution_identity() {
+                        return RunningResidentFiberRelationshipSettlement::Ready(
+                            FiberDeliver::EffectRemoteUnsupported,
+                        );
+                    }
+                    let target_node =
+                        match erly_symbols::NodeName::parse(target.node_atom().as_str()) {
+                            Ok(target_node) => target_node,
+                            Err(_) => {
+                                return RunningResidentFiberRelationshipSettlement::Ready(
+                                    FiberDeliver::EffectRemoteUnsupported,
+                                );
+                            }
+                        };
+                    if self.process().selected_process_link_state(&target).0 {
+                        return RunningResidentFiberRelationshipSettlement::Ready(
+                            FiberDeliver::EffectDone,
+                        );
+                    }
+                    let admission =
+                        match self
+                            .context
+                            .state
+                            .prepare_selected_dist_link(PendingDistLink {
+                                target_node,
+                                local: observer.clone(),
+                                remote: target.clone(),
+                            }) {
+                            Ok(admission) => admission,
+                            Err(_) => {
+                                return RunningResidentFiberRelationshipSettlement::Retry(
+                                    Pending::Link { target },
+                                );
+                            }
+                        };
+                    if self
+                        .process_mut()
+                        .try_reserve_selected_process_link()
+                        .is_err()
+                    {
+                        drop(admission);
+                        return RunningResidentFiberRelationshipSettlement::Retry(Pending::Link {
+                            target,
+                        });
+                    }
+                    self.process_mut()
+                        .commit_selected_process_link(target.clone());
+                    self.context.state.commit_selected_dist_link(admission);
+                    return RunningResidentFiberRelationshipSettlement::Ready(
+                        FiberDeliver::EffectDone,
+                    );
+                }
+
+                if observer == target || self.process().selected_process_link_state(&target).0 {
+                    return RunningResidentFiberRelationshipSettlement::Ready(
+                        FiberDeliver::EffectDone,
+                    );
+                }
+                if dreamvm_process::ResidentOwner::home_is_local(&self.context, &target) {
+                    if self
+                        .process_mut()
+                        .try_reserve_selected_process_link()
+                        .is_err()
+                    {
+                        return RunningResidentFiberRelationshipSettlement::Retry(Pending::Link {
+                            target,
+                        });
+                    }
+                    let target_reservation = self.context.write_process(&target, |process| {
+                        process.map(|process| process.try_reserve_selected_process_link())
+                    });
+                    return match target_reservation {
+                        Some(Err(_)) => {
+                            RunningResidentFiberRelationshipSettlement::Retry(Pending::Link {
+                                target,
+                            })
+                        }
+                        Some(Ok(())) => {
+                            if ResidentCallbackContext::link(&mut self.context, &observer, &target)
+                            {
+                                RunningResidentFiberRelationshipSettlement::Ready(
+                                    FiberDeliver::EffectDone,
+                                )
+                            } else {
+                                RunningResidentFiberRelationshipSettlement::Ready(
+                                    FiberDeliver::EffectNoProcess,
+                                )
+                            }
+                        }
+                        None => RunningResidentFiberRelationshipSettlement::Ready(
+                            FiberDeliver::EffectNoProcess,
+                        ),
+                    };
+                }
+
+                let route = match self.context.state.prepare_resident_delivery_route(&target) {
+                    Ok(Some(route)) => route,
+                    Ok(None) => {
+                        return RunningResidentFiberRelationshipSettlement::Ready(
+                            FiberDeliver::EffectNoProcess,
+                        );
+                    }
+                    Err(()) => {
+                        return RunningResidentFiberRelationshipSettlement::Retry(Pending::Link {
+                            target,
+                        });
+                    }
+                };
+                let delivery = match route.prepare_dist_link(observer.clone()) {
+                    Ok(delivery) => delivery,
+                    Err(_) => {
+                        return RunningResidentFiberRelationshipSettlement::Retry(Pending::Link {
+                            target,
+                        });
+                    }
+                };
+                if self
+                    .process_mut()
+                    .try_reserve_selected_process_link()
+                    .is_err()
+                {
+                    drop(delivery);
+                    return RunningResidentFiberRelationshipSettlement::Retry(Pending::Link {
+                        target,
+                    });
+                }
+                self.process_mut()
+                    .commit_selected_process_link(target.clone());
+                match dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut self.context,
+                    delivery,
+                ) {
+                    Ok(true) => {
+                        RunningResidentFiberRelationshipSettlement::Ready(FiberDeliver::EffectDone)
+                    }
+                    Ok(false) => {
+                        self.process_mut().take_selected_process_link(&target);
+                        RunningResidentFiberRelationshipSettlement::Ready(
+                            FiberDeliver::EffectNoProcess,
+                        )
+                    }
+                    Err(incident) => {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        RunningResidentFiberRelationshipSettlement::Fatal
+                    }
+                }
+            }
+            Pending::Unlink { target, id } => {
+                let target_is_local = target.local_parts(self.identity_domain()).is_some();
+                if !target_is_local {
+                    if !self.context.state.has_distribution_identity() {
+                        return RunningResidentFiberRelationshipSettlement::Ready(
+                            FiberDeliver::EffectRemoteUnsupported,
+                        );
+                    }
+                    let target_node =
+                        match erly_symbols::NodeName::parse(target.node_atom().as_str()) {
+                            Ok(target_node) => target_node,
+                            Err(_) => {
+                                return RunningResidentFiberRelationshipSettlement::Ready(
+                                    FiberDeliver::EffectRemoteUnsupported,
+                                );
+                            }
+                        };
+                    let (linked, unlinking) = self.process().selected_process_link_state(&target);
+                    if !linked || unlinking {
+                        return RunningResidentFiberRelationshipSettlement::Ready(
+                            FiberDeliver::EffectDone,
+                        );
+                    }
+                    let id = id.unwrap_or_else(|| self.process().next_unlink_id());
+                    let admission =
+                        match self
+                            .context
+                            .state
+                            .prepare_selected_dist_unlink(PendingDistUnlink {
+                                target_node,
+                                id,
+                                local: observer.clone(),
+                                remote: target.clone(),
+                            }) {
+                            Ok(admission) => admission,
+                            Err(_) => {
+                                return RunningResidentFiberRelationshipSettlement::Retry(
+                                    Pending::Unlink {
+                                        target,
+                                        id: Some(id),
+                                    },
+                                );
+                            }
+                        };
+                    if self
+                        .process_mut()
+                        .try_reserve_selected_process_unlink()
+                        .is_err()
+                    {
+                        drop(admission);
+                        return RunningResidentFiberRelationshipSettlement::Retry(
+                            Pending::Unlink {
+                                target,
+                                id: Some(id),
+                            },
+                        );
+                    }
+                    self.process_mut()
+                        .commit_selected_process_unlink(target, id);
+                    self.context.state.commit_selected_dist_unlink(admission);
+                    return RunningResidentFiberRelationshipSettlement::Ready(
+                        FiberDeliver::EffectDone,
+                    );
+                }
+
+                let (linked, unlinking) = self.process().selected_process_link_state(&target);
+                if !linked || unlinking {
+                    return RunningResidentFiberRelationshipSettlement::Ready(
+                        FiberDeliver::EffectDone,
+                    );
+                }
+                if dreamvm_process::ResidentOwner::home_is_local(&self.context, &target) {
+                    let unlinked =
+                        ResidentCallbackContext::unlink(&mut self.context, &observer, &target);
+                    return if unlinked {
+                        RunningResidentFiberRelationshipSettlement::Ready(FiberDeliver::EffectDone)
+                    } else {
+                        RunningResidentFiberRelationshipSettlement::Fatal
+                    };
+                }
+
+                let id = id.unwrap_or_else(|| self.process().next_unlink_id());
+                let route = match self.context.state.prepare_resident_delivery_route(&target) {
+                    Ok(Some(route)) => route,
+                    Ok(None) => {
+                        self.process_mut().take_selected_process_link(&target);
+                        return RunningResidentFiberRelationshipSettlement::Ready(
+                            FiberDeliver::EffectDone,
+                        );
+                    }
+                    Err(()) => {
+                        return RunningResidentFiberRelationshipSettlement::Retry(
+                            Pending::Unlink {
+                                target,
+                                id: Some(id),
+                            },
+                        );
+                    }
+                };
+                let delivery = match route.prepare_dist_unlink(observer.clone(), id) {
+                    Ok(delivery) => delivery,
+                    Err(_) => {
+                        return RunningResidentFiberRelationshipSettlement::Retry(
+                            Pending::Unlink {
+                                target,
+                                id: Some(id),
+                            },
+                        );
+                    }
+                };
+                if self
+                    .process_mut()
+                    .try_reserve_selected_process_unlink()
+                    .is_err()
+                {
+                    drop(delivery);
+                    return RunningResidentFiberRelationshipSettlement::Retry(Pending::Unlink {
+                        target,
+                        id: Some(id),
+                    });
+                }
+                self.process_mut()
+                    .commit_selected_process_unlink(target.clone(), id);
+                match dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut self.context,
+                    delivery,
+                ) {
+                    Ok(true) => {
+                        RunningResidentFiberRelationshipSettlement::Ready(FiberDeliver::EffectDone)
+                    }
+                    Ok(false) => {
+                        self.process_mut().take_selected_process_link(&target);
+                        RunningResidentFiberRelationshipSettlement::Ready(FiberDeliver::EffectDone)
+                    }
+                    Err(incident) => {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        RunningResidentFiberRelationshipSettlement::Fatal
+                    }
+                }
+            }
             Pending::Monitor { target, reference } => {
                 if reference.local_parts(self.identity_domain()).is_none() {
                     return RunningResidentFiberRelationshipSettlement::Fatal;

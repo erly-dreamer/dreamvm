@@ -7069,6 +7069,116 @@ impl Process {
             .next_signal_selected_monitor_has_registered_name()
     }
 
+    /// Read the exact selected link and in-flight unlink state without
+    /// materializing cold process storage.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn selected_process_link_state(&self, target: &Pid) -> (bool, bool) {
+        self.rare_opt().map_or((false, false), |rare| {
+            (
+                rare.links.contains(target),
+                rare.links_unlinking.contains_key(target),
+            )
+        })
+    }
+
+    /// Reserve the process-owned half of one selected link.
+    ///
+    /// The cold box or spare map capacity may remain after a later retry, but
+    /// no link identity becomes visible until the purpose commit runs.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_process_link(
+        &mut self,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let rare_was_absent = self.rare.is_none();
+        if rare_was_absent {
+            self.rare = Some(ProcessRareStateBox::try_new(self.identity_domain.clone())?);
+        }
+        let result = self
+            .rare
+            .as_deref_mut()
+            .expect("a successful selected cold-state reservation installs its box")
+            .links
+            .try_reserve(1);
+        if result.is_err() && rare_was_absent {
+            self.rare = None;
+        }
+        result
+    }
+
+    /// Publish one selected link half from previously reserved storage.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_process_link(&mut self, target: Pid) {
+        let rare = self.rare_mut();
+        rare.links.insert(target.clone());
+        rare.links_unlinking.remove(&target);
+    }
+
+    /// Remove one selected link half after a dead route or exact unlink.
+    ///
+    /// This rollback is allocation-free and clears every relationship marker
+    /// attached to the same peer identity.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_process_link(&mut self, target: &Pid) -> bool {
+        let Some(rare) = self.rare_opt_mut() else {
+            return false;
+        };
+        rare.links_unlinking.remove(target);
+        rare.priority_links.remove(target);
+        rare.links.remove(target)
+    }
+
+    /// Reserve the correlation slot for one selected asynchronous unlink.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_process_unlink(
+        &mut self,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let rare_was_absent = self.rare.is_none();
+        if rare_was_absent {
+            self.rare = Some(ProcessRareStateBox::try_new(self.identity_domain.clone())?);
+        }
+        let result = self
+            .rare
+            .as_deref_mut()
+            .expect("a successful selected cold-state reservation installs its box")
+            .links_unlinking
+            .try_reserve(1);
+        if result.is_err() && rare_was_absent {
+            self.rare = None;
+        }
+        result
+    }
+
+    /// Publish the exact unlink identifier after its destination is prepared.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_process_unlink(&mut self, target: Pid, id: u64) {
+        let displaced = self.rare_mut().links_unlinking.insert(target, id);
+        assert!(
+            displaced.is_none(),
+            "one selected peer cannot carry two concurrent unlink identifiers"
+        );
+    }
+
+    /// Roll back one unpublished selected unlink identifier.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_process_unlink(&mut self, target: &Pid, id: u64) -> bool {
+        let Some(rare) = self.rare_opt_mut() else {
+            return false;
+        };
+        if rare.links_unlinking.get(target).copied() != Some(id) {
+            return false;
+        }
+        rare.links_unlinking.remove(target);
+        true
+    }
+
     /// Reserve the process-owned origin half of one selected process monitor.
     ///
     /// Allocation failure leaves monitor semantics unchanged. The cold box or
@@ -8262,6 +8372,40 @@ mod migration_tests {
             .expect("successful reservation materialises target state");
         assert_eq!(rare.monitors_in.get(&ref_id), Some(&by));
         assert_eq!(rare.name_monitors_in.get(&ref_id), None);
+    }
+
+    #[test]
+    fn selected_link_reservation_and_unlink_id_remain_unpublished_until_commit() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let target = process
+            .identity_domain
+            .mint_pid(61, 0)
+            .expect("the selected link target belongs to the process VM");
+
+        ProcessRareStateBox::reject_next_allocation_for_test();
+        assert!(process.try_reserve_selected_process_link().is_err());
+        assert_eq!(process.selected_process_link_state(&target), (false, false));
+
+        process
+            .try_reserve_selected_process_link()
+            .expect("the retry reserves one exact link slot");
+        assert_eq!(process.selected_process_link_state(&target), (false, false));
+        process.commit_selected_process_link(target.clone());
+        assert_eq!(process.selected_process_link_state(&target), (true, false));
+
+        process
+            .try_reserve_selected_process_unlink()
+            .expect("the unlink correlation slot is preallocated");
+        let id = process.next_unlink_id();
+        process.commit_selected_process_unlink(target.clone(), id);
+        assert_eq!(process.selected_process_link_state(&target), (true, true));
+        assert!(!process.take_selected_process_unlink(&target, id + 1));
+        assert_eq!(process.selected_process_link_state(&target), (true, true));
+        assert!(process.take_selected_process_unlink(&target, id));
+        assert_eq!(process.selected_process_link_state(&target), (true, false));
+        assert!(process.take_selected_process_link(&target));
+        assert_eq!(process.selected_process_link_state(&target), (false, false));
     }
 
     #[test]

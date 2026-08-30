@@ -1094,6 +1094,18 @@ pub struct PreparedSelectedDistMonitorAdmission(PendingDistMonitor);
 #[must_use = "a selected demonitor admission must commit or retire"]
 pub struct PreparedSelectedDistDemonitorAdmission(PreparedOwnedBatch<PendingDistDemonitor>);
 
+/// Allocation-complete selected admission for one remote process link.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected link admission must commit or retire"]
+pub struct PreparedSelectedDistLinkAdmission(PendingDistLink);
+
+/// Allocation-complete selected admission for one remote process unlink.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected unlink admission must commit or retire"]
+pub struct PreparedSelectedDistUnlinkAdmission(PendingDistUnlink);
+
 /// Exact remote target of an off-VM channel monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OffVmRemoteChannelTarget {
@@ -7655,6 +7667,48 @@ impl ProcessState {
         admission: PreparedSelectedDistDemonitorAdmission,
     ) {
         self.pending_dist_demonitors.commit_prepared(admission.0);
+    }
+
+    /// Reserve one selected remote-link queue slot before publishing the
+    /// process-owned link half.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_dist_link(
+        &mut self,
+        pending: PendingDistLink,
+    ) -> Result<PreparedSelectedDistLinkAdmission, PendingDistLink> {
+        if self.pending_dist_links.try_reserve(1).is_err() {
+            return Err(pending);
+        }
+        Ok(PreparedSelectedDistLinkAdmission(pending))
+    }
+
+    /// Publish one allocation-complete selected remote link.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_dist_link(&mut self, admission: PreparedSelectedDistLinkAdmission) {
+        self.pending_dist_links.push(admission.0);
+    }
+
+    /// Reserve one selected remote-unlink queue slot before publishing its
+    /// process-owned correlation identifier.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_dist_unlink(
+        &mut self,
+        pending: PendingDistUnlink,
+    ) -> Result<PreparedSelectedDistUnlinkAdmission, PendingDistUnlink> {
+        if self.pending_dist_unlinks.try_reserve(1).is_err() {
+            return Err(pending);
+        }
+        Ok(PreparedSelectedDistUnlinkAdmission(pending))
+    }
+
+    /// Publish one allocation-complete selected remote unlink.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_dist_unlink(&mut self, admission: PreparedSelectedDistUnlinkAdmission) {
+        self.pending_dist_unlinks.push(admission.0);
     }
 
     #[doc(hidden)]
@@ -19125,7 +19179,7 @@ mod selected_tests {
     }
 
     #[test]
-    fn fiber_remote_monitor_admissions_publish_only_after_commit() {
+    fn fiber_remote_relationship_admissions_publish_only_after_commit() {
         let mut state = process_state();
         let watcher = state
             .identity_domain()
@@ -19155,7 +19209,7 @@ mod selected_tests {
         let demonitor = state
             .prepare_selected_dist_demonitor(PendingDistDemonitor {
                 watcher: monitors[0].watcher.clone(),
-                target: DistMonitorTarget::Pid(remote),
+                target: DistMonitorTarget::Pid(remote.clone()),
                 ref_: monitors[0].ref_.clone(),
             })
             .expect("one demonitor reserves one exact queue seat");
@@ -19166,6 +19220,38 @@ mod selected_tests {
         assert_eq!(demonitors[0].watcher, monitors[0].watcher);
         assert_eq!(demonitors[0].target, monitors[0].target);
         assert_eq!(demonitors[0].ref_, monitors[0].ref_);
+
+        let peer = NodeName::parse("peer@host").expect("the peer node is valid");
+        let link = state
+            .prepare_selected_dist_link(PendingDistLink {
+                target_node: peer.clone(),
+                local: watcher.clone(),
+                remote: remote.clone(),
+            })
+            .expect("one link reserves one exact queue seat");
+        assert!(state.take_pending_dist_links().is_empty());
+        state.commit_selected_dist_link(link);
+        let links = state.take_pending_dist_links();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target_node, peer.clone());
+        assert_eq!(links[0].local, watcher);
+        assert_eq!(links[0].remote, remote);
+
+        let unlink = state
+            .prepare_selected_dist_unlink(PendingDistUnlink {
+                target_node: peer,
+                id: 73,
+                local: links[0].local.clone(),
+                remote: links[0].remote.clone(),
+            })
+            .expect("one unlink reserves one exact queue seat");
+        assert!(state.take_pending_dist_unlinks().is_empty());
+        state.commit_selected_dist_unlink(unlink);
+        let unlinks = state.take_pending_dist_unlinks();
+        assert_eq!(unlinks.len(), 1);
+        assert_eq!(unlinks[0].id, 73);
+        assert_eq!(unlinks[0].local, links[0].local);
+        assert_eq!(unlinks[0].remote, links[0].remote);
     }
 
     #[test]

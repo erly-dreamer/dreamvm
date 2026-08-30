@@ -65,6 +65,13 @@ pub(crate) enum PendingResidentMaterialization {
 /// until the relationship transaction either commits or selects containment.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PendingResidentFiberRelationship {
+    Link {
+        target: dreamvm_term::Pid,
+    },
+    Unlink {
+        target: dreamvm_term::Pid,
+        id: Option<u64>,
+    },
     Monitor {
         target: dreamvm_term::Pid,
         reference: dreamvm_term::Ref,

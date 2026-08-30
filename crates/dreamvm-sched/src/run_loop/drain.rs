@@ -10632,29 +10632,85 @@ impl Scheduler {
                 );
             }
             Desire::Link { target } => {
-                let outcome = match self.apply_process_link(&dream_pid, &target) {
-                    Ok(ProcessEffectOutcome::Done) => FiberDeliver::EffectDone,
-                    Err(ProcessEffectError::NoProcess) => FiberDeliver::EffectNoProcess,
-                    Err(ProcessEffectError::RemoteUnsupported) => {
-                        FiberDeliver::EffectRemoteUnsupported
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let installed = self.kernel.with_beam_task_mut(pid, |task| {
+                        assert!(
+                            task.pending_resident_materialization.is_none(),
+                            "one parked fiber retains at most one term transaction"
+                        );
+                        assert!(
+                            task.pending_fiber_relationship.is_none(),
+                            "one parked fiber retains at most one relationship transaction"
+                        );
+                        task.pending_fiber_relationship =
+                            Some(crate::task::PendingResidentFiberRelationship::Link { target });
+                    });
+                    if installed.is_none() {
+                        return true;
                     }
-                    other => unreachable!("fiber link returned {other:?}"),
-                };
-                self.kernel.with_resident_mut(pid, |proc| {
-                    proc.set_fiber_park(FiberPark::Deliver(outcome));
-                });
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.status = ProcessStatus::Runnable;
+                    });
+                    self.kernel.queue_wakeup(dream_pid);
+                    return false;
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let outcome = match self.apply_process_link(&dream_pid, &target) {
+                        Ok(ProcessEffectOutcome::Done) => FiberDeliver::EffectDone,
+                        Err(ProcessEffectError::NoProcess) => FiberDeliver::EffectNoProcess,
+                        Err(ProcessEffectError::RemoteUnsupported) => {
+                            FiberDeliver::EffectRemoteUnsupported
+                        }
+                        other => unreachable!("fiber link returned {other:?}"),
+                    };
+                    self.kernel.with_resident_mut(pid, |proc| {
+                        proc.set_fiber_park(FiberPark::Deliver(outcome));
+                    });
+                }
             }
             Desire::Unlink { target } => {
-                let outcome = match self.apply_process_unlink(&dream_pid, &target) {
-                    Ok(ProcessEffectOutcome::Done) => FiberDeliver::EffectDone,
-                    Err(ProcessEffectError::RemoteUnsupported) => {
-                        FiberDeliver::EffectRemoteUnsupported
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let installed = self.kernel.with_beam_task_mut(pid, |task| {
+                        assert!(
+                            task.pending_resident_materialization.is_none(),
+                            "one parked fiber retains at most one term transaction"
+                        );
+                        assert!(
+                            task.pending_fiber_relationship.is_none(),
+                            "one parked fiber retains at most one relationship transaction"
+                        );
+                        task.pending_fiber_relationship = Some(
+                            crate::task::PendingResidentFiberRelationship::Unlink {
+                                target,
+                                id: None,
+                            },
+                        );
+                    });
+                    if installed.is_none() {
+                        return true;
                     }
-                    other => unreachable!("fiber unlink returned {other:?}"),
-                };
-                self.kernel.with_resident_mut(pid, |proc| {
-                    proc.set_fiber_park(FiberPark::Deliver(outcome));
-                });
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.status = ProcessStatus::Runnable;
+                    });
+                    self.kernel.queue_wakeup(dream_pid);
+                    return false;
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let outcome = match self.apply_process_unlink(&dream_pid, &target) {
+                        Ok(ProcessEffectOutcome::Done) => FiberDeliver::EffectDone,
+                        Err(ProcessEffectError::RemoteUnsupported) => {
+                            FiberDeliver::EffectRemoteUnsupported
+                        }
+                        other => unreachable!("fiber unlink returned {other:?}"),
+                    };
+                    self.kernel.with_resident_mut(pid, |proc| {
+                        proc.set_fiber_park(FiberPark::Deliver(outcome));
+                    });
+                }
             }
             Desire::Exit { target, reason } => {
                 #[cfg(feature = "term-heap-kernel-migration")]
