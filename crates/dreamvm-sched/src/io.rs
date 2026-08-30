@@ -70,6 +70,14 @@ pub(crate) struct SelectedNodeMonitorDown {
     pub(crate) pid: DreamPid,
 }
 
+/// One live selected distributed-spawn reply owned by a disconnected peer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+pub(crate) struct SelectedNodeDownSpawnReply {
+    pub(crate) requester: DreamPid,
+    pub(crate) request_ref: dreamvm_term::Ref,
+}
+
 /// Durable non-spawn transaction for one selected node-down FIFO head.
 ///
 /// The connection snapshot remains in the `DistEvent` itself. This holder
@@ -90,6 +98,11 @@ pub(crate) struct PendingSelectedNodeDownFanout {
     pub(crate) next_backstop_link: usize,
     pub(crate) pending_spawn_monitors: Vec<dreamvm_process::PendingDistSpawnMonitor>,
     pub(crate) next_pending_spawn_monitor: usize,
+    pub(crate) pending_spawn_replies: Vec<SelectedNodeDownSpawnReply>,
+    pub(crate) next_pending_spawn_reply: usize,
+    pub(crate) noconnection_result: dreamvm_process::DistSpawnReplyResult,
+    pub(crate) spawn_cleanups: Vec<Option<dreamvm_process::DistSpawnCleanupState>>,
+    pub(crate) next_spawn_cleanup: usize,
     pub(crate) pending_monitors: Vec<dreamvm_process::PendingDistMonitor>,
     pub(crate) next_pending_monitor: usize,
     pub(crate) pending_channel_monitors: Vec<dreamvm_term::Ref>,
@@ -103,7 +116,34 @@ pub(crate) struct PendingSelectedNodeDownFanout {
     pub(crate) node_monitors: Vec<SelectedNodeMonitorDown>,
     pub(crate) next_node_monitor: usize,
     pub(crate) net_kernel: Option<DreamPid>,
-    pub(crate) owner_cleanup_committed: bool,
+    pub(crate) incident: Option<crate::host_attachment::HostPanic>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingSelectedNodeDownFanout {
+    pub(crate) fn retain_incident(&mut self, incident: crate::host_attachment::HostPanic) {
+        if self.incident.is_none() {
+            self.incident = Some(incident);
+        } else {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingSelectedNodeDownFanout {
+    fn drop(&mut self) {
+        while let Some(cleanup) = self.spawn_cleanups.pop().flatten() {
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cleanup)))
+            {
+                self.retain_incident(incident);
+            }
+        }
+        if let Some(incident) = self.incident.take() {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
 }
 
 /// BEAM-engine I/O state owned by one scheduler.

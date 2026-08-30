@@ -36,6 +36,9 @@ fn nodedown_front_retains_every_nonspawn_cursor() {
         "connection_links: std::sync::Arc<[(DreamPid, DreamPid)]>",
         "backstop_links: Vec<(DreamPid, DreamPid)>",
         "pending_spawn_monitors: Vec<dreamvm_process::PendingDistSpawnMonitor>",
+        "pending_spawn_replies: Vec<SelectedNodeDownSpawnReply>",
+        "noconnection_result: dreamvm_process::DistSpawnReplyResult",
+        "spawn_cleanups: Vec<Option<dreamvm_process::DistSpawnCleanupState>>",
         "pending_monitors: Vec<dreamvm_process::PendingDistMonitor>",
         "pending_channel_monitors: Vec<dreamvm_term::Ref>",
         "inbound_name_monitors: Vec<(dreamvm_term::Ref, DreamPid)>",
@@ -43,7 +46,7 @@ fn nodedown_front_retains_every_nonspawn_cursor() {
         "subscribers: Vec<SelectedNodeUpSubscriber>",
         "node_monitors: Vec<SelectedNodeMonitorDown>",
         "net_kernel: Option<DreamPid>",
-        "owner_cleanup_committed: bool",
+        "incident: Option<crate::host_attachment::HostPanic>",
     ] {
         assert!(
             pending.contains(required),
@@ -76,6 +79,9 @@ fn nodedown_snapshot_is_allocation_complete_before_effect() {
         "pending_dist_monitors",
         "pending_off_vm_remote_channel_monitors",
         "snapshot_selected_inbound_name_monitors_for_peer",
+        "dist_spawn_reply_state",
+        "take_selected_dist_spawn_cleanups_for_node",
+        "try_reserve_exact(\"noconnection\".len())",
         "next_route = usize::from(route_end != 0)",
         "services.whereis_name(&name)",
     ] {
@@ -93,10 +99,13 @@ fn nodedown_snapshot_is_allocation_complete_before_effect() {
     let prepare_at = apply
         .find("prepare_selected_nodedown_fanout")
         .expect("the complete fanout is prepared");
+    let reply = apply
+        .find("take_selected_pending_dist_spawn_request")
+        .expect("the dead peer's queued source is withdrawn once");
     let cleanup = apply
-        .find("drop_dist_spawn_cleanup_for_node")
-        .expect("the shared connection cleanup is acknowledged once");
-    assert!(take < prepare_at && prepare_at < cleanup);
+        .find("pending.next_spawn_cleanup")
+        .expect("the claimed shared cleanup advances one source at a time");
+    assert!(take < prepare_at && prepare_at < reply && reply < cleanup);
     assert!(
         apply
             .matches("pending_selected_nodedown = Some(pending)")
@@ -104,8 +113,8 @@ fn nodedown_snapshot_is_allocation_complete_before_effect() {
             >= 14
     );
     assert!(apply.matches("return Err(event)").count() >= 14);
-    assert!(apply.contains("pending_dist_spawn_requests"));
-    assert!(apply.contains("dist_spawn_reply_state"));
+    assert!(apply.contains("publish_selected_dist_spawn_reply"));
+    assert!(apply.contains("SelectedDistSpawnReplyPublication::Retry"));
 }
 
 #[test]
@@ -113,6 +122,10 @@ fn nodedown_orders_each_effect_before_its_cursor_advance() {
     let drain = include_str!("../src/run_loop/drain.rs");
     let apply = rust_item(drain, "fn apply_selected_nodedown_event(");
     for (effect, advance) in [
+        (
+            "publish_selected_dist_spawn_reply",
+            "pending.next_pending_spawn_reply += 1",
+        ),
         (
             "apply_selected_dist_event(relationship)",
             "pending.next_connection_link += 1",
@@ -183,4 +196,29 @@ fn nodedown_uses_rootless_reason_and_real_two_node_evidence() {
             "missing two-node evidence: {required}"
         );
     }
+}
+
+#[test]
+fn nodedown_claims_owned_spawn_sources_only_after_cursor_admission() {
+    let table = include_str!("../../dreamvm-process/src/table.rs");
+    let cleanups = rust_item(table, "pub fn take_selected_dist_spawn_cleanups_for_node(");
+    let reserve_keys = cleanups
+        .find("keys.try_reserve_exact(count)")
+        .expect("cleanup keys reserve before claim");
+    let reserve_sources = cleanups
+        .find("cleanups.try_reserve_exact(count)")
+        .expect("cleanup source slots reserve before claim");
+    let remove = cleanups
+        .find(".entries\n                    .remove(&key)")
+        .expect("cleanup sources leave the registry once");
+    assert!(reserve_keys < reserve_sources && reserve_sources < remove);
+
+    let request = rust_item(table, "pub fn take_selected_pending_dist_spawn_request(");
+    let find = request
+        .find(".position(|request|")
+        .expect("the exact requester/ref position is found first");
+    let remove = request
+        .find("pending_dist_spawn_requests.remove(position)")
+        .expect("the exact request source is withdrawn once");
+    assert!(find < remove);
 }

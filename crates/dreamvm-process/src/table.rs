@@ -7091,6 +7091,58 @@ impl ProcessState {
         release_completed_dist_spawn_quarantines(&mut registry);
     }
 
+    /// Claim every selected late-spawn cleanup owned by one dead connection.
+    ///
+    /// All cursor storage and quarantine bookkeeping are admitted before the
+    /// first owned reason leaves the shared registry. The returned slots can
+    /// therefore retire one source per scheduler pass without replaying the
+    /// node-down front.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_dist_spawn_cleanups_for_node(
+        &self,
+        node: &NodeName,
+    ) -> Result<Vec<Option<DistSpawnCleanupState>>, ()> {
+        let scheduler_home = self.scheduler_home().unwrap_or(0);
+        let mut registry = self
+            .dist_spawn_cleanup
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(homes) = registry.quarantined_peers.get_mut(node) {
+            homes.try_reserve(1).map_err(|_| ())?;
+        }
+        let count = registry
+            .entries
+            .values()
+            .filter(|state| &state.peer_node == node)
+            .count();
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(count).map_err(|_| ())?;
+        keys.extend(
+            registry
+                .entries
+                .iter()
+                .filter(|(_, state)| &state.peer_node == node)
+                .map(|(key, _)| key.clone()),
+        );
+        let mut cleanups = Vec::new();
+        cleanups.try_reserve_exact(count).map_err(|_| ())?;
+        for key in keys {
+            cleanups.push(Some(
+                registry
+                    .entries
+                    .remove(&key)
+                    .expect("one selected cleanup key remains installed until claim"),
+            ));
+        }
+        if let Some(homes) = registry.quarantined_peers.get_mut(node) {
+            homes.insert(scheduler_home);
+        }
+        release_completed_dist_spawn_quarantines(&mut registry);
+        Ok(cleanups)
+    }
+
     /// Preflight selected reason ownership before claiming resident close.
     ///
     /// The alias write lock freezes the exact off-VM caller census while the
@@ -8177,6 +8229,23 @@ impl ProcessState {
         self.pending_dist_spawn_requests
             .retain(|request| request.request_ref != *request_ref || request.from != *requester);
         self.pending_dist_spawn_requests.len() != before
+    }
+
+    /// Withdraw one exact selected spawn request after its peer disconnects.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_pending_dist_spawn_request(
+        &mut self,
+        requester: &Pid,
+        request_ref: &DreamRef,
+    ) -> Option<PendingDistSpawnRequest> {
+        let position = self
+            .pending_dist_spawn_requests
+            .iter()
+            .position(|request| {
+                request.from == *requester && request.request_ref == *request_ref
+            })?;
+        Some(self.pending_dist_spawn_requests.remove(position))
     }
 
     #[doc(hidden)]
@@ -19727,6 +19796,124 @@ mod selected_tests {
             Arc::new(PendingWorkDefaultsStore::new()),
             crate::ProcessLimit::new(64).expect("the fixture process limit is valid"),
         )
+    }
+
+    fn selected_spawn_request(
+        target_node: NodeName,
+        from: Pid,
+        request_ref: DreamRef,
+        marker: &'static str,
+    ) -> PendingDistSpawnRequest {
+        PendingDistSpawnRequest {
+            target_node,
+            from: from.clone(),
+            group_leader: from,
+            module: Atom::known("erlang"),
+            function: Atom::known("apply"),
+            arity: 0,
+            args: dreamvm_term::OwnedTerm::portable_atom(Atom::known(marker)),
+            request_ref,
+            options: dreamvm_term::OwnedTerm::portable_atom(Atom::known("options")),
+        }
+    }
+
+    #[test]
+    fn selected_nodedown_claims_exact_spawn_sources_once() {
+        let mut state = process_state();
+        let domain = state.identity_domain().clone();
+        let requester = domain
+            .mint_pid(17, 0)
+            .expect("the local spawn requester is valid");
+        let first_ref = domain
+            .mint_ref([17, 0, 0])
+            .expect("the first local spawn reference is valid");
+        let second_ref = domain
+            .mint_ref([18, 0, 0])
+            .expect("the second local spawn reference is valid");
+        let peer = NodeName::parse("peer@host").expect("the disconnected peer is valid");
+        let survivor = NodeName::parse("survivor@host").expect("the connected peer is valid");
+
+        state
+            .pending_dist_spawn_requests
+            .push(selected_spawn_request(
+                peer.clone(),
+                requester.clone(),
+                first_ref.clone(),
+                "first_args",
+            ));
+        state
+            .pending_dist_spawn_requests
+            .push(selected_spawn_request(
+                peer.clone(),
+                requester.clone(),
+                second_ref.clone(),
+                "second_args",
+            ));
+        let claimed = state
+            .take_selected_pending_dist_spawn_request(&requester, &first_ref)
+            .expect("the exact queued request remains withdrawable");
+        assert_eq!(
+            claimed.args.as_portable_atom(),
+            Some(&Atom::known("first_args"))
+        );
+        assert!(
+            state
+                .take_selected_pending_dist_spawn_request(&requester, &first_ref)
+                .is_none(),
+            "one request source can only leave the queue once"
+        );
+        assert_eq!(state.pending_dist_spawn_requests.len(), 1);
+        assert_eq!(state.pending_dist_spawn_requests[0].request_ref, second_ref);
+
+        for (id, node, reason) in [
+            (19, peer.clone(), "first_reason"),
+            (20, peer.clone(), "second_reason"),
+            (21, survivor.clone(), "survivor_reason"),
+        ] {
+            let cleanup_ref = domain
+                .mint_ref([id, 0, 0])
+                .expect("the cleanup reference is valid");
+            assert!(state.record_dist_spawn_cleanup(
+                requester.clone(),
+                cleanup_ref,
+                DistSpawnCleanupState {
+                    peer_node: node,
+                    link: true,
+                    monitor: true,
+                    abandoned: false,
+                    exit_reason: Some(dreamvm_term::OwnedTerm::portable_atom(Atom::known(reason))),
+                },
+            ));
+        }
+        let claimed = state
+            .take_selected_dist_spawn_cleanups_for_node(&peer)
+            .expect("the complete dead-peer cleanup cursor is admitted");
+        assert_eq!(claimed.len(), 2);
+        let mut reasons = claimed
+            .iter()
+            .map(|cleanup| {
+                cleanup
+                    .as_ref()
+                    .and_then(|cleanup| cleanup.exit_reason.as_ref())
+                    .and_then(dreamvm_term::OwnedTerm::as_portable_atom)
+                    .expect("each claimed cleanup retains its exact owned reason")
+                    .as_str()
+            })
+            .collect::<Vec<_>>();
+        reasons.sort_unstable();
+        assert_eq!(reasons, ["first_reason", "second_reason"]);
+        assert_eq!(state.dist_spawn_cleanup_len(), 1);
+        assert!(
+            state
+                .take_selected_dist_spawn_cleanups_for_node(&peer)
+                .expect("a repeated dead-peer claim needs no new allocation")
+                .is_empty(),
+            "claimed cleanup sources cannot replay"
+        );
+        let survivor_cleanup = state
+            .take_selected_dist_spawn_cleanups_for_node(&survivor)
+            .expect("the unrelated peer cleanup remains independently claimable");
+        assert_eq!(survivor_cleanup.len(), 1);
     }
 
     #[test]

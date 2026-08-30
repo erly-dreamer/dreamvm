@@ -8554,6 +8554,7 @@ impl Scheduler {
         let mut backstop_count = Some(0usize);
         let mut subscriber_count = Some(0usize);
         let mut node_monitor_count = Some(0usize);
+        let mut pending_spawn_reply_count = Some(0usize);
         self.kernel.visit_residents(|process| {
             if let Some(rare) = process.rare_opt() {
                 for remote in rare.links.iter().filter(|remote| {
@@ -8576,6 +8577,15 @@ impl Scheduler {
                             node_monitor_count.and_then(|count| count.checked_add(1));
                     }
                 }
+                for state in rare
+                    .dist_spawn_reply_state
+                    .values()
+                    .filter(|state| state.peer_node == node)
+                {
+                    let _ = state;
+                    pending_spawn_reply_count = pending_spawn_reply_count
+                        .and_then(|count| count.checked_add(1));
+                }
             }
             if notify_node_observers {
                 for opts in process
@@ -8592,9 +8602,11 @@ impl Scheduler {
         let backstop_count = backstop_count.ok_or(())?;
         let subscriber_count = subscriber_count.ok_or(())?;
         let node_monitor_count = node_monitor_count.ok_or(())?;
+        let pending_spawn_reply_count = pending_spawn_reply_count.ok_or(())?;
         let mut backstop_links = Vec::new();
         let mut subscribers = Vec::new();
         let mut node_monitors = Vec::new();
+        let mut pending_spawn_replies = Vec::new();
         backstop_links
             .try_reserve_exact(backstop_count)
             .map_err(|_| ())?;
@@ -8603,6 +8615,9 @@ impl Scheduler {
             .map_err(|_| ())?;
         node_monitors
             .try_reserve_exact(node_monitor_count)
+            .map_err(|_| ())?;
+        pending_spawn_replies
+            .try_reserve_exact(pending_spawn_reply_count)
             .map_err(|_| ())?;
         self.kernel.visit_residents(|process| {
             if let Some(rare) = process.rare_opt() {
@@ -8625,6 +8640,15 @@ impl Scheduler {
                         });
                     }
                 }
+                pending_spawn_replies.extend(
+                    rare.dist_spawn_reply_state
+                        .iter()
+                        .filter(|(_, state)| state.peer_node == node)
+                        .map(|(request_ref, _)| crate::io::SelectedNodeDownSpawnReply {
+                            requester: process.pid.clone(),
+                            request_ref: request_ref.clone(),
+                        }),
+                );
             }
             if notify_node_observers {
                 for opts in process
@@ -8644,6 +8668,7 @@ impl Scheduler {
         debug_assert_eq!(backstop_links.len(), backstop_count);
         debug_assert_eq!(subscribers.len(), subscriber_count);
         debug_assert_eq!(node_monitors.len(), node_monitor_count);
+        debug_assert_eq!(pending_spawn_replies.len(), pending_spawn_reply_count);
 
         let state = self.kernel.state();
         let pending_spawn_monitor_count = state
@@ -8719,6 +8744,16 @@ impl Scheduler {
         } else {
             None
         };
+        let mut noconnection = String::new();
+        noconnection
+            .try_reserve_exact("noconnection".len())
+            .map_err(|_| ())?;
+        noconnection.push_str("noconnection");
+        let noconnection_result = DistSpawnReplyResult::Refused(noconnection);
+        let spawn_cleanups = self
+            .kernel
+            .state()
+            .take_selected_dist_spawn_cleanups_for_node(&node)?;
         Ok(crate::io::PendingSelectedNodeDownFanout {
             node,
             cause,
@@ -8732,6 +8767,11 @@ impl Scheduler {
             next_backstop_link: 0,
             pending_spawn_monitors,
             next_pending_spawn_monitor: 0,
+            pending_spawn_replies,
+            next_pending_spawn_reply: 0,
+            noconnection_result,
+            spawn_cleanups,
+            next_spawn_cleanup: 0,
             pending_monitors,
             next_pending_monitor: 0,
             pending_channel_monitors,
@@ -8745,7 +8785,7 @@ impl Scheduler {
             node_monitors,
             next_node_monitor: 0,
             net_kernel,
-            owner_cleanup_committed: false,
+            incident: None,
         })
     }
 
@@ -8948,11 +8988,66 @@ impl Scheduler {
             },
         };
 
-        if !pending.owner_cleanup_committed {
-            self.kernel
-                .state()
-                .drop_dist_spawn_cleanup_for_node(&pending.node);
-            pending.owner_cleanup_committed = true;
+        if let Some(spawn_reply) = pending
+            .pending_spawn_replies
+            .get(pending.next_pending_spawn_reply)
+        {
+            let requester = spawn_reply.requester.clone();
+            let request_ref = spawn_reply.request_ref.clone();
+            if let Some(request) = self
+                .kernel
+                .state_mut()
+                .take_selected_pending_dist_spawn_request(&requester, &request_ref)
+                && let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request)))
+            {
+                pending.retain_incident(incident);
+            }
+            match self.kernel.publish_selected_dist_spawn_reply(
+                &requester,
+                &request_ref,
+                &pending.noconnection_result,
+                false,
+                false,
+            ) {
+                crate::process_kernel::SelectedDistSpawnReplyPublication::Retry => {
+                    self.io.pending_selected_nodedown = Some(pending);
+                    return Err(event);
+                }
+                crate::process_kernel::SelectedDistSpawnReplyPublication::Settled {
+                    incident,
+                    retirement_incident,
+                }
+                | crate::process_kernel::SelectedDistSpawnReplyPublication::Fatal {
+                    incident,
+                    retirement_incident,
+                } => {
+                    if let Some(incident) = incident {
+                        pending.retain_incident(incident);
+                    }
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::distribution",
+                            "selected node-down spawn reply contained a retirement panic"
+                        );
+                    }
+                }
+            }
+            pending.next_pending_spawn_reply += 1;
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
+        }
+
+        if pending.next_spawn_cleanup < pending.spawn_cleanups.len() {
+            let cleanup = pending.spawn_cleanups[pending.next_spawn_cleanup]
+                .take()
+                .expect("one selected node-down cleanup slot is consumed once");
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cleanup)))
+            {
+                pending.retain_incident(incident);
+            }
+            pending.next_spawn_cleanup += 1;
             self.io.pending_selected_nodedown = Some(pending);
             return Err(event);
         }
