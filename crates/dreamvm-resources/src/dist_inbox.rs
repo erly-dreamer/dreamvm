@@ -39,6 +39,7 @@
 //!
 //! `std::sync::Mutex` and `Arc` only. No Tokio, no `.await`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -69,8 +70,8 @@ pub const DIST_INBOX_SOFT_CAP: usize = 8192;
 struct DistInboxInner {
     /// The VM whose authority domain receives every queued event.
     identity_domain: VmIdentityDomain,
-    /// The queued events, drained wholesale by the scheduler at slot entry.
-    queue: Mutex<Vec<DistEvent>>,
+    /// The queued events, consumed from one durable FIFO head.
+    queue: Mutex<VecDeque<DistEvent>>,
     /// Current queued depth for empty fast paths and metrics.
     queued: AtomicUsize,
     /// Highest queued depth ever observed (monotonic gauge).
@@ -84,7 +85,7 @@ impl DistInboxInner {
     fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
             identity_domain,
-            queue: Mutex::new(Vec::new()),
+            queue: Mutex::new(VecDeque::new()),
             queued: AtomicUsize::new(0),
             high_water: AtomicUsize::new(0),
             soft_cap_hits: AtomicU64::new(0),
@@ -891,9 +892,9 @@ impl DistInbox {
 
 /// The producer half of a [`DistInbox`].
 ///
-/// Held by the dist coordinator (or any dist-side task). Multiple
-/// clones may push concurrently; each push holds the lock for one
-/// `Vec::push` call.
+/// Held by the dist coordinator (or any dist-side task). Multiple clones may
+/// push concurrently; each push holds the lock for one `VecDeque::push_back`
+/// call.
 #[derive(Clone)]
 pub struct DistInboxSender {
     inner: Inner,
@@ -909,9 +910,9 @@ impl DistInboxSender {
 
     /// Enqueue one event.
     ///
-    /// Never blocks beyond the time to acquire the lock. Lock contention
-    /// is expected to be negligible: the consumer drains the entire
-    /// buffer at once, so the lock is almost always uncontested.
+    /// Never blocks beyond the time to acquire the lock. Lock contention is
+    /// expected to be negligible: the consumer either withdraws one selected
+    /// FIFO head or drains the default queue in one short critical section.
     ///
     /// Records the resilience depth metrics on the way out (high-water gauge and
     /// the [`DIST_INBOX_SOFT_CAP`] overflow counter). The event is always
@@ -924,7 +925,7 @@ impl DistInboxSender {
                 .queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            q.push(event);
+            q.push_back(event);
             let depth = q.len();
             self.inner.queued.store(depth, Ordering::Release);
             depth
@@ -961,9 +962,51 @@ impl DistInboxReceiver {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let events = std::mem::take(&mut *queue);
+        let events = std::mem::take(&mut *queue).into_iter().collect();
         self.inner.queued.store(queue.len(), Ordering::Release);
         events
+    }
+
+    /// Withdraw the exact FIFO head for selected scheduler settlement.
+    ///
+    /// The caller must either commit the event or restore it with
+    /// [`Self::restore_front`]. Later events remain queued and cannot overtake
+    /// a publication that needs destination capacity.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_front(&self) -> Option<DistEvent> {
+        if self.inner.queued.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut queue = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let event = queue.pop_front();
+        self.inner.queued.store(queue.len(), Ordering::Release);
+        event
+    }
+
+    /// Restore an uncommitted selected event to the exact FIFO head.
+    ///
+    /// A preceding [`Self::take_front`] leaves reusable deque capacity, so the
+    /// restoration itself performs no semantic work and does not allocate.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_front(&self, event: DistEvent) {
+        let depth = {
+            let mut queue = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.push_front(event);
+            let depth = queue.len();
+            self.inner.queued.store(depth, Ordering::Release);
+            depth
+        };
+        self.inner.high_water.fetch_max(depth, Ordering::Relaxed);
     }
 
     /// Returns `true` if no events are queued.
@@ -1106,6 +1149,30 @@ mod tests {
         let drained = rx.drain();
         assert_eq!(drained.len(), 1);
         assert!(matches!(drained[0], DistEvent::Send { .. }));
+    }
+
+    /// Selected settlement owns only the exact head and can restore it without
+    /// allowing a later event to overtake a destination-capacity retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_head_restore_preserves_fifo_order() {
+        let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
+        tx.push(send_event(1));
+        tx.push(send_event(2));
+
+        let first = rx.take_front().expect("first FIFO head");
+        rx.restore_front(first);
+
+        let events = rx.drain();
+        let [
+            DistEvent::Send { to: first, .. },
+            DistEvent::Send { to: second, .. },
+        ] = events.as_slice()
+        else {
+            panic!("restored queue must contain the two sends")
+        };
+        assert_eq!(first, &pid(1));
+        assert_eq!(second, &pid(2));
     }
 
     /// push N events -> drain returns all N in FIFO order.
