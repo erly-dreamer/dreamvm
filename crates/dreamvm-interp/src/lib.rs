@@ -7404,7 +7404,7 @@ impl PutRecordBuildRecipe {
             } => PreparedTermBuildPlan::build(*local_root_count, |builder, roots| {
                 let source = builder.existing(
                     roots
-                        .first()
+                        .get(0)
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                 )?;
                 let mut built_updates = Vec::new();
