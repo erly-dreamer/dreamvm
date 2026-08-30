@@ -10,10 +10,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::DreamNode;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::signal_queue::Signal;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ProcessTable, SpawnOpts};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::DistEvent as DreamDistEvent;
 use dreamvm_resources::DistInbox;
 use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
 use erly_erldist_tokio::{
@@ -32,8 +37,10 @@ async fn inbound_group_leader_reaches_the_exact_local_target() {
     let daemon = EpmdGuard::start();
     let identity_domain = VmIdentityDomain::new();
     let atom_table = Arc::new(AtomTable::default());
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let mut processes =
         ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let target = processes.spawn(SpawnOpts::default());
 
     let mut node = DreamNode::with_epmd_in_domain(
@@ -48,6 +55,10 @@ async fn inbound_group_leader_reaches_the_exact_local_target() {
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("listen through private EPMD");
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let target = identity_domain
+        .mint_pid(7, 0)
+        .expect("mint selected group-leader target");
 
     let peer_task = connect_peer(daemon.addr());
     node.accept_loop(Some(1), Some(Duration::from_secs(5)))
@@ -67,19 +78,37 @@ async fn inbound_group_leader_reaches_the_exact_local_target() {
     let mut delivered = false;
     for _ in 0..100 {
         node.poll_all(&tx).await.expect("poll distribution peer");
-        apply_events_to_table(rx.drain(), &mut processes, &atom_table);
-        if let Some(signal) = processes
-            .get_mut(&target)
-            .expect("target remains alive")
-            .next_signal()
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
-            match signal {
-                Signal::SetGroupLeader { new_leader } => {
-                    assert_eq!(new_leader, leader);
+            apply_events_to_table(rx.drain(), &mut processes, &atom_table);
+            if let Some(signal) = processes
+                .get_mut(&target)
+                .expect("target remains alive")
+                .next_signal()
+            {
+                match signal {
+                    Signal::SetGroupLeader { new_leader } => {
+                        assert_eq!(new_leader, leader);
+                        delivered = true;
+                        break;
+                    }
+                    other => panic!("unexpected inbound signal: {other:?}"),
+                }
+            }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(event) = rx.take_front() {
+            match event {
+                DreamDistEvent::SetGroupLeader {
+                    to,
+                    leader: observed,
+                } => {
+                    assert_eq!(to, target);
+                    assert_eq!(observed, leader);
                     delivered = true;
                     break;
                 }
-                other => panic!("unexpected inbound signal: {other:?}"),
+                other => panic!("unexpected selected inbound event: {other:?}"),
             }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
