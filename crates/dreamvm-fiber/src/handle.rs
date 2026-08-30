@@ -2593,4 +2593,47 @@ mod selected_tests {
         assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
         assert!(desire.is_none());
     }
+
+    #[test]
+    fn selected_pg_monitor_arms_before_publishing_the_gen_call_recipe() {
+        let domain = VmIdentityDomain::new();
+        let scope = erly_symbols::Atom::known("pg");
+        let expected_scope = scope.clone();
+        let group = erly_symbols::Atom::known("workers");
+        let mut future = FiberFuture::from_body(build("selected-pg-monitor"), move |fiber| {
+            assert!(matches!(
+                fiber.pg_monitor(scope, group, Timeout::infinity()),
+                Err(CallError::Unroutable(_))
+            ));
+            Ok(Term::nil())
+        })
+        .unwrap();
+        future.identity_domain_setter()(domain);
+
+        let (poll, desire) = poll_once(&mut future, Resume::Start);
+        assert!(matches!(poll, Poll::Pending));
+        assert!(matches!(desire, Some(Desire::ArmPgMask)));
+
+        let (poll, desire) = poll_once(&mut future, Resume::EffectDone);
+        assert!(matches!(poll, Poll::Pending));
+        let Some(Desire::GenCall {
+            server,
+            req,
+            deadline_ms,
+        }) = desire
+        else {
+            panic!("PG setup must publish exactly one selected gen_call recipe")
+        };
+        assert!(matches!(server, Dest::Name(name) if name == expected_scope));
+        assert_eq!(deadline_ms, None);
+        let (roles, _plan) = req.into_parts();
+        assert!(
+            roles.is_empty(),
+            "the atom-only PG request must not retain an owned role"
+        );
+
+        let (poll, desire) = poll_once(&mut future, Resume::CallUnroutable);
+        assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
+        assert!(desire.is_none());
+    }
 }

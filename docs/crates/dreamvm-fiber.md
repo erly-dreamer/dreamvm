@@ -80,6 +80,13 @@ sender's exact term scope and routes the resulting owner through the common
 trace-aware send transaction. No selected desire or resume field retains a
 `Term`, `OffHeapTerm`, `TermRef`, execution word, or resident borrow.
 
+The selected `pg_monitor` path first receives a scheduler acknowledgement that
+the resident PG mask is armed. It then sends the OTP subscription through the
+same local-name gen-call transaction and decodes the snapshot from one owned
+reply. Later membership deltas use the same bounded delivery decoder and select
+their group value as a same-backing child owner. No PG-specific mailbox or
+message authority exists beside the process mailbox.
+
 ## Body API
 
 `Fiber` currently provides:
