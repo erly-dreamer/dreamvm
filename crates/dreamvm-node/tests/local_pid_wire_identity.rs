@@ -21,6 +21,10 @@
 //!    erly peer observes the `From` unchanged at `nonode@nohost` / `0`, the
 //!    correct shape for a non-distributed node (OTP's `erts_this_node` init).
 //!
+//! Default uses the retained raw registered-send adapter. Selected originates
+//! each send at a resident HostOp, claims the owned scheduler batch, and drives
+//! the prepared registered-name FIFO before observing the same wire identity.
+//!
 //! Uses the in-process EPMD daemon (no external `epmd` binary).
 //!
 //! # OTP reference
@@ -38,15 +42,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_erlang::BifTable;
 use dreamvm_node::DreamNode;
-use dreamvm_process::ProcessTable;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_node::PendingDistSendBatch;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_node_substrate::{HostOp, SendDest};
 use dreamvm_resources::DistInbox;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term, VmIdentityDomain};
 use erly_erldist_tokio::{
     AcceptOptions, ConnectOptions, DFlags, DistEvent, DistMessage, HandshakeIdentity,
     HandshakeRole, bind, connect,
 };
 use erly_etf::Term as EtfTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_symbols::Atom as ErlAtom;
 use erly_symbols::{NodeName, Pid as ErlPid};
 
 use common::{EpmdGuard, initiator_dflags, initiator_identity};
@@ -131,6 +144,54 @@ fn acceptor_dflags() -> DFlags {
     initiator_dflags()
 }
 
+/// Route one selected registered-name send through the resident scheduler
+/// boundary and drive its exact prepared FIFO head onto the wire.
+#[cfg(feature = "term-heap-kernel-migration")]
+async fn send_selected_reg(
+    node: &mut DreamNode,
+    scheduler: &mut Scheduler,
+    peer: &NodeName,
+    name: &str,
+    message: dreamvm_term::OffHeapTerm,
+    from: &DreamPid,
+) {
+    scheduler
+        .host_op_sender()
+        .send(HostOp::Send {
+            from: from.clone(),
+            dest: SendDest::RemoteName {
+                node: peer.clone(),
+                name: ErlAtom::from_utf8(name.as_bytes()).expect("valid registered name"),
+            },
+            msg: message,
+        })
+        .expect("scheduler retains the selected registered-name send");
+
+    let mut installed = false;
+    for _ in 0..50 {
+        let result = scheduler.run_one();
+        let batch = PendingDistSendBatch::take_from(scheduler);
+        if !batch.is_empty() {
+            node.flush_dist_send_batch(batch).await;
+            installed = true;
+            break;
+        }
+        if matches!(result, RunResult::Drained) {
+            std::thread::yield_now();
+        }
+    }
+    assert!(
+        installed,
+        "selected HostOp must reach the owned registered-name send outbox"
+    );
+
+    for _ in 0..50 {
+        node.drive_scheduler_boot_once(scheduler)
+            .await
+            .expect("selected prepared registered-name FIFO drive must not error");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -141,9 +202,16 @@ fn acceptor_dflags() -> DFlags {
 async fn registered_local_pid_resolves_on_wire() {
     let daemon = EpmdGuard::start();
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let atom_table = Arc::new(AtomTable::default());
-    let proc_table = ProcessTable::new(Arc::clone(&atom_table));
-    let identity_domain = proc_table.identity_domain().clone();
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let identity_domain = VmIdentityDomain::new();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let atom_table = scheduler.arc_atom_table();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let identity_domain = scheduler.vm_identity_domain().clone();
     let node_name = "dream_c4c@127.0.0.1";
 
     let mut node = DreamNode::with_epmd_in_domain(
@@ -186,12 +254,26 @@ async fn registered_local_pid_resolves_on_wire() {
 
     // DREAM sends a REG_SEND to a registered name on the peer; the From is a
     // freshly minted local pid (nonode@nohost / 0).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let from = local_pid(&identity_domain, 7);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let from = scheduler.test_admit_resident(dreamvm_process::SpawnOpts::default());
     let msg = Term::int(4242);
     let msg = dreamvm_term::OffHeapTerm::detach(&msg);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     node.send_reg(&peer_key, "peer_proc", &msg, &from, None)
         .await
         .expect("DREAM REG_SEND must flush");
+    #[cfg(feature = "term-heap-kernel-migration")]
+    send_selected_reg(
+        &mut node,
+        &mut scheduler,
+        &peer_key,
+        "peer_proc",
+        msg,
+        &from,
+    )
+    .await;
 
     // The erly peer observes the From resolved to DREAM's registered identity.
     let observed = recv_reg_send_from(&mut peer_conn).await;
@@ -208,8 +290,8 @@ async fn registered_local_pid_resolves_on_wire() {
          not 0"
     );
     // id/serial are preserved from the minted pid.
-    assert_eq!(observed.id(), 7);
-    assert_eq!(observed.serial(), 0);
+    assert_eq!(observed.id(), from.to_erly().id());
+    assert_eq!(observed.serial(), from.to_erly().serial());
 
     let (tx, _rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
     let _ = node.poll_all(&tx).await;
@@ -229,9 +311,16 @@ async fn registered_local_pid_resolves_on_wire() {
 async fn registered_payload_nested_pids_resolve_on_wire() {
     let daemon = EpmdGuard::start();
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let atom_table = Arc::new(AtomTable::default());
-    let proc_table = ProcessTable::new(Arc::clone(&atom_table));
-    let identity_domain = proc_table.identity_domain().clone();
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let identity_domain = VmIdentityDomain::new();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let atom_table = scheduler.arc_atom_table();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let identity_domain = scheduler.vm_identity_domain().clone();
     let node_name = "dream_c4c_pl@127.0.0.1";
 
     let mut node = DreamNode::with_epmd_in_domain(
@@ -286,11 +375,25 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
         Term::tuple(vec![tag, pid_term(&tuple_pid)]),
     ]);
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let from = local_pid(&identity_domain, 20);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let from = scheduler.test_admit_resident(dreamvm_process::SpawnOpts::default());
     let payload = dreamvm_term::OffHeapTerm::detach(&payload);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     node.send_reg(&peer_key, "peer_proc", &payload, &from, None)
         .await
         .expect("DREAM REG_SEND must flush");
+    #[cfg(feature = "term-heap-kernel-migration")]
+    send_selected_reg(
+        &mut node,
+        &mut scheduler,
+        &peer_key,
+        "peer_proc",
+        payload,
+        &from,
+    )
+    .await;
 
     // Read the payload off the wire and assert every embedded pid resolved.
     let observed = recv_reg_send_payload(&mut peer_conn).await;
@@ -365,9 +468,16 @@ async fn pre_registration_local_pid_stays_nonode() {
     // Give the acceptor a moment to register with EPMD before DREAM dials.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let atom_table = Arc::new(AtomTable::default());
-    let proc_table = ProcessTable::new(Arc::clone(&atom_table));
-    let identity_domain = proc_table.identity_domain().clone();
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let identity_domain = VmIdentityDomain::new();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let atom_table = scheduler.arc_atom_table();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let identity_domain = scheduler.vm_identity_domain().clone();
     // DREAM does NOT listen -- it is a non-distributed (client-only) node, so it
     // has no registered identity and `local_identity()` is None.
     let mut node = DreamNode::with_epmd_in_domain(
@@ -391,12 +501,18 @@ async fn pre_registration_local_pid_stays_nonode() {
 
     let mut peer_conn = acceptor.await.expect("acceptor task must not panic");
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let from = local_pid(&identity_domain, 11);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let from = scheduler.test_admit_resident(dreamvm_process::SpawnOpts::default());
     let msg = Term::int(99);
     let msg = dreamvm_term::OffHeapTerm::detach(&msg);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     node.send_reg(&peer, "peer_proc", &msg, &from, None)
         .await
         .expect("DREAM REG_SEND must flush");
+    #[cfg(feature = "term-heap-kernel-migration")]
+    send_selected_reg(&mut node, &mut scheduler, &peer, "peer_proc", msg, &from).await;
 
     let observed = recv_reg_send_from(&mut peer_conn).await;
     assert_eq!(
