@@ -4134,6 +4134,7 @@ impl DreamNode {
     /// not parse as a node name, [`NodeCoordError::NoConnection`] if DREAM is
     /// not connected to that peer, and [`NodeCoordError::Transport`] if the
     /// wire send itself fails.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send(
         &mut self,
         to: &DreamPid,
@@ -4221,6 +4222,7 @@ impl DreamNode {
     ///
     /// Returns [`NodeCoordError::NoConnection`] if `peer_node` is not
     /// connected, and [`NodeCoordError::Transport`] if the wire send fails.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_reg(
         &mut self,
         peer_node: &NodeName,

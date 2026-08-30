@@ -229,14 +229,25 @@ fn selected_node_has_no_direct_preencoded_transport_bypass() {
     let node = include_str!("../src/node.rs");
     assert!(!node.contains("pub async fn send_preencoded_owned("));
     assert!(!node.contains("pub async fn send_preencoded_alias_owned("));
-    assert!(
-        preceding_attributes(node, "pub async fn send_alias(")
-            .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
-    );
+    for raw_method in [
+        "pub async fn send(\n",
+        "pub async fn send_reg(\n",
+        "pub async fn send_alias(",
+    ] {
+        assert!(
+            preceding_attributes(node, raw_method)
+                .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"),
+            "selected node still exposes raw method {raw_method}"
+        );
+    }
     assert!(node.contains("pub(crate) fn prepare_selected_dist_send("));
     assert!(node.contains("pub(crate) fn commit_selected_dist_send<"));
 
     let driver = include_str!("../src/driver.rs");
+    assert!(
+        preceding_attributes(driver, "pub(crate) async fn flush_dist_sends(\n")
+            .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+    );
     assert!(driver.contains("impl SelectedDistSendHead"));
     assert!(driver.contains("node.prepare_selected_dist_send"));
     assert!(driver.contains("node.commit_selected_dist_send"));
