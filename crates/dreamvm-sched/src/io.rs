@@ -36,6 +36,51 @@ use crate::code_service::CodeOperationPrepared;
 
 pub(crate) type DistInboxRoutes = Arc<Vec<(DistInboxSender, Arc<tokio::sync::Notify>)>>;
 
+/// Exact selected socket-delivery FIFO retained across admission retries.
+///
+/// `remaining` is the untouched suffix of one destructive registry drain.
+/// Restoring `front` is allocation-free, so a destination placeholder refusal
+/// cannot lose or replay the current delivery and cannot let a later delivery
+/// overtake it.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub(crate) struct PendingSelectedSocketDeliveries {
+    front: Option<dreamvm_resources::socket_delivery::PendingDelivery>,
+    remaining: std::vec::IntoIter<dreamvm_resources::socket_delivery::PendingDelivery>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingSelectedSocketDeliveries {
+    pub(crate) fn from_drained(
+        deliveries: Vec<dreamvm_resources::socket_delivery::PendingDelivery>,
+    ) -> Self {
+        Self {
+            front: None,
+            remaining: deliveries.into_iter(),
+        }
+    }
+
+    pub(crate) fn restore_front(
+        &mut self,
+        delivery: dreamvm_resources::socket_delivery::PendingDelivery,
+    ) {
+        assert!(
+            self.front.is_none(),
+            "a selected socket retry restores one claimed FIFO head"
+        );
+        self.front = Some(delivery);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Iterator for PendingSelectedSocketDeliveries {
+    type Item = dreamvm_resources::socket_delivery::PendingDelivery;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.front.take().or_else(|| self.remaining.next())
+    }
+}
+
 /// One process subscription retained by a selected node-up fan-out.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone)]
@@ -209,6 +254,10 @@ pub struct SchedulerIo {
     /// Exact selected node-down front retained across bounded cleanup passes.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_selected_nodedown: Option<PendingSelectedNodeDownFanout>,
+
+    /// Exact socket delivery and drain suffix retained after admission refusal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_selected_socket_deliveries: Option<PendingSelectedSocketDeliveries>,
 
     /// Wake signal for the daemon's idle select.
     ///
@@ -572,6 +621,8 @@ impl SchedulerIo {
             pending_selected_dist_port_resume: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_selected_nodedown: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_socket_deliveries: None,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             sched_inbox_tx,
             sched_inbox_rx,

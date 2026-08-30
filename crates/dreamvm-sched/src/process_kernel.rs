@@ -138,6 +138,17 @@ pub(crate) enum RunningResidentMaterialization<Request, Failure> {
     Fatal(Failure),
 }
 
+/// Outcome of selected raw-socket deferred-message admission.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum SelectedSocketDataAdmission {
+    /// The destination placeholder owns the copied builder.
+    Installed,
+    /// The destination retired before it could accept this delivery.
+    Absent,
+    /// The exact scheduler-held delivery must remain at the FIFO head.
+    Retry,
+}
+
 /// Result of one bounded selected BEAM-fiber receive service pass.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum SelectedFiberReceiveDrive {
@@ -30847,6 +30858,90 @@ impl ProcessKernel {
                 installed
             }
             ResidentExecutionKind::PendingSpawn | ResidentExecutionKind::Fiber => false,
+        }
+    }
+
+    /// Install one raw active socket delivery without consuming its source on
+    /// destination admission refusal.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_selected_socket_data_delivery(
+        &mut self,
+        pid: &DreamPid,
+        builder: dreamvm_resources::socket_delivery::SelectedDeferredSocketDataBuilder,
+    ) -> SelectedSocketDataAdmission {
+        let Some(owner_kind) = self.resident_execution_kind(pid) else {
+            return SelectedSocketDataAdmission::Absent;
+        };
+        let mut builder = Some(builder);
+        let mut install = |process: &mut dreamvm_process::Process| {
+            let builder = builder
+                .take()
+                .expect("one selected socket admission visits one destination");
+            process
+                .try_push_selected_deferred_message_builder(Box::new(builder))
+                .is_ok()
+        };
+        let admitted = match owner_kind {
+            ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
+                let Ok((_state, residents, _absence)) = self.split_resident_gc_owner(pid) else {
+                    return SelectedSocketDataAdmission::Retry;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("a classified socket destination retains Store authority")
+                else {
+                    return SelectedSocketDataAdmission::Retry;
+                };
+                let admitted = match owner_kind {
+                    ResidentExecutionKind::Beam => lease
+                        .with_active_beam(|scope| {
+                            let (_task, _heap_scope, _store, mut resident) = scope.into_parts();
+                            install(resident.process_mut())
+                        })
+                        .ok(),
+                    ResidentExecutionKind::Taskless => lease
+                        .with_taskless_gc_scope(|process, _heap_scope, _store| install(process))
+                        .ok(),
+                    _ => unreachable!(),
+                };
+                let _ = lease.restore_origin();
+                let Some(admitted) = admitted else {
+                    return SelectedSocketDataAdmission::Retry;
+                };
+                admitted
+            }
+            ResidentExecutionKind::RustHost => {
+                let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
+                    return SelectedSocketDataAdmission::Retry;
+                };
+                let Ok((_state, residents, _native_owner)) =
+                    self.split_rust_host_gc_owner(pid, directory)
+                else {
+                    return SelectedSocketDataAdmission::Retry;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("an active socket RustHost retains Store authority")
+                else {
+                    return SelectedSocketDataAdmission::Retry;
+                };
+                let admitted = lease
+                    .with_rust_host_gc_scope(key, |process, _heap_scope, _store| install(process))
+                    .ok();
+                let _ = lease.restore_origin();
+                let Some(admitted) = admitted else {
+                    return SelectedSocketDataAdmission::Retry;
+                };
+                admitted
+            }
+            ResidentExecutionKind::PendingSpawn | ResidentExecutionKind::Fiber => {
+                return SelectedSocketDataAdmission::Retry;
+            }
+        };
+        if admitted {
+            SelectedSocketDataAdmission::Installed
+        } else {
+            SelectedSocketDataAdmission::Retry
         }
     }
 

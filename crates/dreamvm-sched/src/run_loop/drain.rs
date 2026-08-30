@@ -9996,13 +9996,30 @@ impl Scheduler {
 
         // Socket deliveries.
         let kernel = &self.kernel;
-        let socket_deliveries = self.env.socket_delivery_registry.drain_where(|owner| {
-            owner
-                .local_parts(kernel.state().identity_domain())
-                .is_some()
-                && kernel.contains_resident(owner)
-        });
-        for delivery in socket_deliveries {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let mut socket_deliveries = match self.io.pending_selected_socket_deliveries.take() {
+            Some(pending) => pending,
+            None => crate::io::PendingSelectedSocketDeliveries::from_drained(
+                self.env.socket_delivery_registry.drain_where(|owner| {
+                    owner
+                        .local_parts(kernel.state().identity_domain())
+                        .is_some()
+                        && kernel.contains_resident(owner)
+                }),
+            ),
+        };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let mut socket_deliveries = self
+            .env
+            .socket_delivery_registry
+            .drain_where(|owner| {
+                owner
+                    .local_parts(kernel.state().identity_domain())
+                    .is_some()
+                    && kernel.contains_resident(owner)
+            })
+            .into_iter();
+        while let Some(delivery) = socket_deliveries.next() {
             let owner = delivery.owner.clone();
             // Task D (active-mode owner-check): if the controlling process has
             // already exited, drop the delivery. The socket itself was closed by
@@ -10018,6 +10035,42 @@ impl Scheduler {
             // OTP reference: `inet_drv.c` -- the driver's output callback
             // checks that the port's connected process is alive before sending.
             if self.kernel.with_resident(&owner, |_| ()).is_none() {
+                continue;
+            }
+
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if matches!(&delivery.message, socket_delivery::SocketMessage::Data(_)) {
+                let should_wake = self
+                    .kernel
+                    .with_resident(&owner, dreamvm_process::Process::wake_eligible)
+                    .unwrap_or(false);
+                let builder =
+                    match socket_delivery::SelectedDeferredSocketDataBuilder::try_from_delivery(
+                        &delivery,
+                    ) {
+                        Ok(builder) => builder,
+                        Err(()) => {
+                            socket_deliveries.restore_front(delivery);
+                            self.io.pending_selected_socket_deliveries = Some(socket_deliveries);
+                            break;
+                        }
+                    };
+                match self
+                    .kernel
+                    .install_selected_socket_data_delivery(&owner, builder)
+                {
+                    crate::process_kernel::SelectedSocketDataAdmission::Installed => {
+                        if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
+                            self.kernel.queue_wakeup(owner);
+                        }
+                    }
+                    crate::process_kernel::SelectedSocketDataAdmission::Absent => {}
+                    crate::process_kernel::SelectedSocketDataAdmission::Retry => {
+                        socket_deliveries.restore_front(delivery);
+                        self.io.pending_selected_socket_deliveries = Some(socket_deliveries);
+                        break;
+                    }
+                }
                 continue;
             }
 

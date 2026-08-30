@@ -121,8 +121,47 @@ main(_) ->
     halt(0).
 "#;
 
+const RAW_ACTIVE_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+
+event({tcp, _Socket, Data}) -> {tcp, Data};
+event({tcp_passive, _Socket}) -> tcp_passive;
+event(Other) -> Other.
+
+next_event() ->
+    receive Message -> event(Message) after 1000 -> timeout end.
+
+active(Socket) ->
+    {ok, [{active, Value}]} = inet:getopts(Socket, [active]),
+    Value.
+
+main(_) ->
+    {ok, Listener} = gen_tcp:listen(
+        0, [binary, {packet, raw}, {active, false}, {ip, {127,0,0,1}}]),
+    {ok, {_, Port}} = inet:sockname(Listener),
+    {ok, Client} = gen_tcp:connect(
+        {127,0,0,1}, Port, [binary, {packet, raw}, {active, false}]),
+    {ok, Server} = gen_tcp:accept(Listener),
+    ok = inet:setopts(Server, [{active, 2}]),
+    ok = gen_tcp:send(Client, <<1>>),
+    First = next_event(),
+    ok = gen_tcp:send(Client, <<2,3>>),
+    Second = next_event(),
+    Passive = next_event(),
+    io:format("raw_exhaust=~p~n",
+              [{First, Second, Passive, active(Server)}]),
+    gen_tcp:close(Server),
+    gen_tcp:close(Client),
+    gen_tcp:close(Listener),
+    halt(0).
+"#;
+
 fn write_probe() -> TempFile {
     tempfile("inet-active-count", ".escript", PROBE)
+}
+
+fn write_raw_active_probe() -> TempFile {
+    tempfile("inet-active-raw", ".escript", RAW_ACTIVE_PROBE)
 }
 
 fn run(command: &Path, args: &[&std::ffi::OsStr]) -> String {
@@ -186,5 +225,32 @@ fn classic_active_count_transitions_match_otp() {
         result_lines(&dream),
         result_lines(&otp),
         "DREAM classic active-count behavior diverged from OTP:\nDREAM:\n{dream}\nOTP:\n{otp}"
+    );
+}
+
+#[test]
+fn raw_tcp_active_two_fifo_matches_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = write_raw_active_probe();
+    let otp = run(
+        tool_bin(&otp_root, "escript").as_path(),
+        &[script.as_os_str()],
+    );
+    let dream = run(
+        dream_bin().as_path(),
+        &[std::ffi::OsStr::new("escript"), script.as_os_str()],
+    );
+
+    assert_eq!(
+        result_lines(&otp),
+        ["raw_exhaust={{tcp,<<1>>},{tcp,<<2,3>>},tcp_passive,false}"],
+        "pinned OTP raw active-count baseline changed:\n{otp}",
+    );
+    assert_eq!(
+        result_lines(&dream),
+        result_lines(&otp),
+        "DREAM raw active-count FIFO diverged from OTP:\nDREAM:\n{dream}\nOTP:\n{otp}",
     );
 }

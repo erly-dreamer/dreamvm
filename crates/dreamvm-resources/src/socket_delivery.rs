@@ -77,9 +77,16 @@ use std::sync::{Arc, Mutex};
 #[cfg(loom)]
 use loom::sync::{Arc, Mutex};
 
-use dreamvm_term::{OffHeapTerm, Pid, Term, VmIdentityDomain};
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{PreparedTermBuildPlan, RegionSetTermBuildRejection, ReprView, ResourceRef};
+use dreamvm_error::{
+    DeferredMessageBuildDisposition, DeferredMessageBuilder, PreparedDeferredMessageBuild,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{
+    ExecutionWord, OwnedBinaryBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection, ReprView,
+    ResourceRef,
+};
+use dreamvm_term::{OffHeapTerm, Pid, Term, VmIdentityDomain};
 
 use crate::http_delivery::{HttpParsed, http_parsed_to_term};
 
@@ -1390,6 +1397,118 @@ pub fn prepare_selected_socket_terminal_plan(
         builder.select_result(message)
     })
     .map(Some)
+}
+
+/// Rootless selected builder for one raw active socket delivery.
+///
+/// The scheduler retains the exact [`PendingDelivery`] until this copied
+/// source has acquired its destination placeholder. The destination then
+/// builds the data notification and optional active-count exhaustion notice
+/// in one complete inventory and publishes them at that one retained mailbox
+/// position.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDeferredSocketDataBuilder {
+    data: Vec<u8>,
+    socket: ResourceRef,
+    kind: SocketKind,
+    emit_passive: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDeferredSocketDataBuilder {
+    /// Copy one raw delivery before destination admission mutates any owner.
+    ///
+    /// Allocation refusal leaves the caller's [`PendingDelivery`] unchanged,
+    /// so the scheduler can retain and retry the exact FIFO head.
+    pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
+        let SocketMessage::Data(source) = &delivery.message else {
+            return Err(());
+        };
+        let mut data = Vec::new();
+        data.try_reserve_exact(source.len()).map_err(|_| ())?;
+        data.extend_from_slice(source);
+        Ok(Self {
+            data,
+            socket: delivery.socket.clone(),
+            kind: delivery.kind,
+            emit_passive: delivery.emit_passive,
+        })
+    }
+
+    fn prepare_complete(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(self.data.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        data.extend_from_slice(&self.data);
+        let socket = self.socket.clone();
+        let kind = self.kind;
+        let emit_passive = self.emit_passive;
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let data_tag = erly_symbols::Atom::from_utf8(
+                match kind {
+                    SocketKind::Tcp => "tcp",
+                    SocketKind::Ssl => "ssl",
+                    SocketKind::Udp => "udp",
+                    SocketKind::Sctp => "sctp",
+                }
+                .as_bytes(),
+            )
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let data_tag = builder.atom(data_tag)?;
+            let socket = builder.resource(socket)?;
+            let payload = builder.binary(OwnedBinaryBytes::from_vec(data))?;
+            let data = builder.tuple(&[data_tag, socket, payload])?;
+            let messages = if emit_passive {
+                let passive_tag = erly_symbols::Atom::from_utf8(
+                    match kind {
+                        SocketKind::Tcp => "tcp_passive",
+                        SocketKind::Ssl => "ssl_passive",
+                        SocketKind::Udp => "udp_passive",
+                        SocketKind::Sctp => "sctp_passive",
+                    }
+                    .as_bytes(),
+                )
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let passive_tag = builder.atom(passive_tag)?;
+                let passive = builder.tuple(&[passive_tag, socket])?;
+                builder.tuple(&[data, passive])?
+            } else {
+                builder.tuple(&[data])?
+            };
+            builder.select_result(messages)
+        })?;
+        Ok(PreparedDeferredMessageBuild::new(
+            plan,
+            Vec::new().into_boxed_slice(),
+            0,
+            DeferredMessageBuildDisposition::Complete {
+                message_count: 1 + usize::from(emit_passive),
+            },
+        ))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl DeferredMessageBuilder for SelectedDeferredSocketDataBuilder {
+    fn prepare_selected(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        self.prepare_complete()
+    }
+
+    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
+        Box::new(std::iter::empty())
+    }
+
+    fn term_root_count(&self) -> usize {
+        0
+    }
 }
 
 /// Build the BEAM mailbox term for a delivery's data/close/error message.
