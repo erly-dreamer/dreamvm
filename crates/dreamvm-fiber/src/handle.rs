@@ -2595,6 +2595,142 @@ mod selected_tests {
     }
 
     #[test]
+    fn selected_eval_parks_with_recipes_and_decodes_one_owned_return() {
+        let domain = VmIdentityDomain::new();
+        let target: Mfa = "node_eval_probe:add/2".parse().expect("valid eval MFA");
+        let mut future = FiberFuture::from_body(build("selected-eval-return"), move |fiber| {
+            let result: i64 = fiber
+                .eval_mfa(&target, &[19_i64, 23], Duration::from_secs(5))
+                .expect("selected eval return");
+            assert_eq!(result, 42);
+            Ok(Term::nil())
+        })
+        .unwrap();
+        future.identity_domain_setter()(domain);
+
+        let (poll, desire) = poll_once(&mut future, Resume::Start);
+        assert!(matches!(poll, Poll::Pending));
+        let Some(Desire::Eval {
+            module,
+            function,
+            args,
+            deadline_ms,
+        }) = desire
+        else {
+            panic!("selected eval must park with one exact Eval request")
+        };
+        assert_eq!(module.as_str(), "node_eval_probe");
+        assert_eq!(function.as_str(), "add");
+        assert_eq!(deadline_ms, 5_000);
+        assert_eq!(args.len(), 2);
+        for recipe in args {
+            let (roles, _plan) = recipe.into_parts();
+            assert!(
+                roles.is_empty(),
+                "small eval arguments require no retained owned roles"
+            );
+        }
+
+        let source = OwnedTerm::portable_small(42).unwrap();
+        let (mut poll, mut desire) = poll_once(&mut future, Resume::EvalReturn(source));
+        let mut decode_yields = 0;
+        while matches!(poll, Poll::Pending) {
+            assert!(matches!(desire, Some(Desire::DecodeYield)));
+            decode_yields += 1;
+            (poll, desire) = poll_once(&mut future, Resume::EffectDone);
+        }
+        assert!(decode_yields > 0);
+        assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
+        assert!(desire.is_none());
+    }
+
+    #[test]
+    fn selected_eval_preserves_owned_exception_roles() {
+        let domain = VmIdentityDomain::new();
+        let mut future = FiberFuture::from_body(build("selected-eval-raised"), move |fiber| {
+            let outcome: Result<i64, EvalError> = fiber.eval(
+                "node_eval_probe",
+                "boom",
+                &[] as &[i64],
+                Duration::from_secs(5),
+            );
+            let Err(EvalError::Raised {
+                class,
+                reason,
+                stacktrace,
+            }) = outcome
+            else {
+                panic!("selected eval must preserve the raised outcome")
+            };
+            assert_eq!(class, dreamvm_nif::ExceptionClass::Error);
+            assert_eq!(
+                reason
+                    .select_same_backing_roles(
+                        vec![dreamvm_term::OwnedTermRolePath::root()].into_boxed_slice()
+                    )
+                    .expect("reason remains an exact owner")
+                    .into_roles()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                stacktrace
+                    .select_same_backing_roles(
+                        vec![dreamvm_term::OwnedTermRolePath::root()].into_boxed_slice()
+                    )
+                    .expect("stacktrace remains an exact owner")
+                    .into_roles()
+                    .len(),
+                1
+            );
+            Ok(Term::nil())
+        })
+        .unwrap();
+        future.identity_domain_setter()(domain);
+
+        let (poll, desire) = poll_once(&mut future, Resume::Start);
+        assert!(matches!(poll, Poll::Pending));
+        let Some(Desire::Eval { args, .. }) = desire else {
+            panic!("selected raised eval must first publish an Eval request")
+        };
+        assert!(args.is_empty());
+
+        let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("byebye"));
+        let stacktrace = OwnedTerm::portable_nil();
+        let (poll, desire) = poll_once(
+            &mut future,
+            Resume::EvalRaised {
+                class: dreamvm_nif::ExceptionClass::Error,
+                reason,
+                stacktrace,
+            },
+        );
+        assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
+        assert!(desire.is_none());
+    }
+
+    #[test]
+    fn selected_eval_recipe_rejection_never_publishes_a_desire() {
+        let domain = VmIdentityDomain::new();
+        let mut future = FiberFuture::from_body(build("selected-eval-rejection"), move |fiber| {
+            let outcome: Result<i64, EvalError> = fiber.eval(
+                "node_eval_probe",
+                "pair",
+                &[RejectingRequest],
+                Duration::from_secs(5),
+            );
+            assert!(matches!(outcome, Err(EvalError::EncodingUnavailable)));
+            Ok(Term::nil())
+        })
+        .unwrap();
+        future.identity_domain_setter()(domain);
+
+        let (poll, desire) = poll_once(&mut future, Resume::Start);
+        assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
+        assert!(desire.is_none());
+    }
+
+    #[test]
     fn selected_pg_monitor_arms_before_publishing_the_gen_call_recipe() {
         let domain = VmIdentityDomain::new();
         let scope = erly_symbols::Atom::known("pg");
