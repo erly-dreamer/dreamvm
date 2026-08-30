@@ -19,6 +19,8 @@
 //!   the datagram already queued from the passive window and a newly-arriving
 //!   one, then emit `{udp_passive, S}` and read back `{active, false}`;
 //! - a further datagram after the count is spent is again a passive `recv`.
+//! - a final `{mode, list}, {active, 1}` re-arm publishes the byte list before
+//!   its adjacent passive notice.
 //!
 //! The peer port is elided from every printed term: the two sequential runs
 //! bind different ephemeral ports, so printing it would diverge for a reason
@@ -77,6 +79,13 @@ main(_) ->
     Send(<<"e">>),
     p("recv_e", fun() -> recv(S) end),
     p("mbox_end", fun() -> mbox(100) end),
+
+    %% The selected destination builder must bound list construction without
+    %% separating the active-count passive notice from this datagram.
+    ok = inet:setopts(S, [{mode, list}, {active, 1}]),
+    Send(<<"list">>),
+    p("list_msg", fun() -> mbox(600) end),
+    p("list_passive", fun() -> mbox(600) end),
     gen_udp:close(S), gen_udp:close(C),
     halt(0).
 
@@ -133,7 +142,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// The number of `p/2` probes the driver prints.
-const PROBE_LINES: usize = 16;
+const PROBE_LINES: usize = 18;
 
 /// Classic `gen_udp` active-mode transitions produce byte-identical results on
 /// DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`). A divergence means

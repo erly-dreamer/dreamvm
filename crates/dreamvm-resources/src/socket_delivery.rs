@@ -1762,6 +1762,256 @@ impl DeferredMessageBuilder for SelectedDeferredSocketPortDataBuilder {
     }
 }
 
+/// Selected bounded builder for one active UDP datagram.
+///
+/// The off-slot reader retains only typed address, control, and byte values.
+/// Binary payloads complete in one destination pass. List payloads build one
+/// bounded reverse slice at a time and expose only their partial tail to the
+/// complete process root inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDeferredSocketDatagramBuilder {
+    from: DatagramFrom,
+    data: Vec<u8>,
+    ancillary: Vec<DatagramAncillary>,
+    list: bool,
+    socket: ResourceRef,
+    emit_passive: bool,
+    next_byte: usize,
+    current: ExecutionWord,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDeferredSocketDatagramBuilder {
+    /// Copy one typed datagram while its exact scheduler FIFO head remains.
+    pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
+        let SocketMessage::Datagram {
+            from: source_from,
+            data: source_data,
+            ancillary: source_ancillary,
+            list,
+        } = &delivery.message
+        else {
+            return Err(());
+        };
+        let from = match source_from {
+            DatagramFrom::Inet(address) => DatagramFrom::Inet(*address),
+            DatagramFrom::Unix(source) => {
+                let mut path = Vec::new();
+                path.try_reserve_exact(source.len()).map_err(|_| ())?;
+                path.extend_from_slice(source);
+                DatagramFrom::Unix(path)
+            }
+        };
+        let mut data = Vec::new();
+        data.try_reserve_exact(source_data.len()).map_err(|_| ())?;
+        data.extend_from_slice(source_data);
+        let mut ancillary = Vec::new();
+        ancillary
+            .try_reserve_exact(source_ancillary.len())
+            .map_err(|_| ())?;
+        ancillary.extend_from_slice(source_ancillary);
+        Ok(Self {
+            from,
+            next_byte: if *list { data.len() } else { 0 },
+            data,
+            ancillary,
+            list: *list,
+            socket: delivery.socket.clone(),
+            emit_passive: delivery.emit_passive,
+            current: dreamvm_term::execution_word_proof().nil(),
+        })
+    }
+
+    fn prepare_slice(&self) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        let count = self.next_byte.min(SOCKET_CHARLIST_CELLS_PER_SLICE);
+        let start = self.next_byte - count;
+        let complete = start == 0;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        bytes.extend_from_slice(&self.data[start..self.next_byte]);
+        let binary = if self.list {
+            None
+        } else {
+            let mut data = Vec::new();
+            data.try_reserve_exact(self.data.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            data.extend_from_slice(&self.data);
+            Some(data)
+        };
+        let from = if complete {
+            Some(match &self.from {
+                DatagramFrom::Inet(address) => DatagramFrom::Inet(*address),
+                DatagramFrom::Unix(source) => {
+                    let mut path = Vec::new();
+                    path.try_reserve_exact(source.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    path.extend_from_slice(source);
+                    DatagramFrom::Unix(path)
+                }
+            })
+        } else {
+            None
+        };
+        let ancillary = if complete {
+            let mut ancillary = Vec::new();
+            ancillary
+                .try_reserve_exact(self.ancillary.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            ancillary.extend_from_slice(&self.ancillary);
+            Some(ancillary)
+        } else {
+            None
+        };
+        let list = self.list;
+        let socket = self.socket.clone();
+        let emit_passive = self.emit_passive;
+        let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+            let mut payload = if list {
+                builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?
+            } else {
+                builder.binary(OwnedBinaryBytes::from_vec(
+                    binary.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                ))?
+            };
+            for byte in bytes.iter().rev().copied() {
+                let byte = builder.small(i64::from(byte))?;
+                payload = builder.cons(byte, payload)?;
+            }
+            if !complete {
+                return builder.select_result(payload);
+            }
+            let from = from.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let (address, port) = match from {
+                DatagramFrom::Inet(address) => {
+                    let port = address.port();
+                    let address = match address.ip() {
+                        std::net::IpAddr::V4(address) => {
+                            let octets = address.octets();
+                            let a = builder.small(i64::from(octets[0]))?;
+                            let b = builder.small(i64::from(octets[1]))?;
+                            let c = builder.small(i64::from(octets[2]))?;
+                            let d = builder.small(i64::from(octets[3]))?;
+                            builder.tuple(&[a, b, c, d])?
+                        }
+                        std::net::IpAddr::V6(address) => {
+                            let segments = address.segments();
+                            let a = builder.small(i64::from(segments[0]))?;
+                            let b = builder.small(i64::from(segments[1]))?;
+                            let c = builder.small(i64::from(segments[2]))?;
+                            let d = builder.small(i64::from(segments[3]))?;
+                            let e = builder.small(i64::from(segments[4]))?;
+                            let f = builder.small(i64::from(segments[5]))?;
+                            let g = builder.small(i64::from(segments[6]))?;
+                            let h = builder.small(i64::from(segments[7]))?;
+                            builder.tuple(&[a, b, c, d, e, f, g, h])?
+                        }
+                    };
+                    (address, builder.small(i64::from(port))?)
+                }
+                DatagramFrom::Unix(path) if path.is_empty() => {
+                    let family = erly_symbols::Atom::from_utf8(b"unspec")
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let family = builder.atom(family)?;
+                    let path = builder.binary(OwnedBinaryBytes::from_vec(path))?;
+                    (builder.tuple(&[family, path])?, builder.small(0)?)
+                }
+                DatagramFrom::Unix(path) => {
+                    let family = erly_symbols::Atom::from_utf8(b"local")
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let family = builder.atom(family)?;
+                    let path = builder.binary(OwnedBinaryBytes::from_vec(path))?;
+                    (builder.tuple(&[family, path])?, builder.small(0)?)
+                }
+            };
+            let mut controls = builder.nil()?;
+            let ancillary = ancillary.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            for control in ancillary.iter().rev() {
+                let (name, value) = match control {
+                    DatagramAncillary::Ttl(value) => ("ttl", *value),
+                    DatagramAncillary::Tos(value) => ("tos", *value),
+                    DatagramAncillary::TClass(value) => ("tclass", *value),
+                };
+                let name = erly_symbols::Atom::from_utf8(name.as_bytes())
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let name = builder.atom(name)?;
+                let value = builder.small(i64::from(value))?;
+                let control = builder.tuple(&[name, value])?;
+                controls = builder.cons(control, controls)?;
+            }
+            let udp = erly_symbols::Atom::from_utf8(b"udp")
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let udp = builder.atom(udp)?;
+            let socket = builder.resource(socket)?;
+            let datagram = if ancillary.is_empty() {
+                builder.tuple(&[udp, socket, address, port, payload])?
+            } else {
+                builder.tuple(&[udp, socket, address, port, controls, payload])?
+            };
+            let messages = if emit_passive {
+                let passive_tag = erly_symbols::Atom::from_utf8(b"udp_passive")
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let passive_tag = builder.atom(passive_tag)?;
+                let passive = builder.tuple(&[passive_tag, socket])?;
+                builder.tuple(&[datagram, passive])?
+            } else {
+                builder.tuple(&[datagram])?
+            };
+            builder.select_result(messages)
+        })?;
+        let mut local_roots = Vec::new();
+        local_roots
+            .try_reserve_exact(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        local_roots.push(0);
+        Ok(PreparedDeferredMessageBuild::new(
+            plan,
+            local_roots.into_boxed_slice(),
+            count as u32,
+            if complete {
+                DeferredMessageBuildDisposition::Complete {
+                    message_count: 1 + usize::from(emit_passive),
+                }
+            } else {
+                DeferredMessageBuildDisposition::Yielded
+            },
+        ))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl DeferredMessageBuilder for SelectedDeferredSocketDatagramBuilder {
+    fn prepare_selected(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        self.prepare_slice()
+    }
+
+    fn selected_partial_root_mut(&mut self) -> Option<&mut ExecutionWord> {
+        Some(&mut self.current)
+    }
+
+    fn commit_selected_yield(&mut self) {
+        self.next_byte = self
+            .next_byte
+            .saturating_sub(SOCKET_CHARLIST_CELLS_PER_SLICE);
+    }
+
+    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
+        Box::new(std::iter::once(&mut self.current))
+    }
+
+    fn term_root_count(&self) -> usize {
+        1
+    }
+}
+
 /// Selected bounded builder for one active framed BINARY-mode delivery.
 ///
 /// The first slice establishes the binary or nil tail, then builds at most one
