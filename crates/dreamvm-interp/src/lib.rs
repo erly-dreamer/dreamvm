@@ -27730,10 +27730,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// raise `badarg`) stay on the regular BIF fast path; only a `Repr::Fun`
     /// second argument is routed away.
     fn is_maps_iterator_fun_order(&self, module: &str, func: &str, arity: u32) -> bool {
-        module == "maps"
-            && func == "iterator"
-            && arity == 2
-            && matches!(self.process.x_regs[1].view(), ReprView::Fun(_))
+        if module != "maps" || func != "iterator" || arity != 2 {
+            return false;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context) else {
+                return false;
+            };
+            return with_selected_resident_term(terms, self.process.x_regs[1], |order| {
+                order.callable_arity().map_err(|_| ())
+            })
+            .ok()
+            .flatten()
+            .is_some();
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        matches!(self.process.x_regs[1].view(), ReprView::Fun(_))
     }
 
     /// `true` when a `unicode:characters_to_binary/3` CallExt carries a UTF-16 /
