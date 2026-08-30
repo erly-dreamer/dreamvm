@@ -10074,6 +10074,45 @@ impl Scheduler {
                 continue;
             }
 
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if matches!(
+                &delivery.message,
+                socket_delivery::SocketMessage::FramedList(_)
+            ) {
+                let should_wake = self
+                    .kernel
+                    .with_resident(&owner, dreamvm_process::Process::wake_eligible)
+                    .unwrap_or(false);
+                let builder =
+                    match socket_delivery::SelectedDeferredSocketListBuilder::try_from_delivery(
+                        &delivery,
+                    ) {
+                        Ok(builder) => builder,
+                        Err(()) => {
+                            socket_deliveries.restore_front(delivery);
+                            self.io.pending_selected_socket_deliveries = Some(socket_deliveries);
+                            break;
+                        }
+                    };
+                match self
+                    .kernel
+                    .install_selected_socket_list_delivery(&owner, builder)
+                {
+                    crate::process_kernel::SelectedSocketDataAdmission::Installed => {
+                        if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
+                            self.kernel.queue_wakeup(owner);
+                        }
+                    }
+                    crate::process_kernel::SelectedSocketDataAdmission::Absent => {}
+                    crate::process_kernel::SelectedSocketDataAdmission::Retry => {
+                        socket_deliveries.restore_front(delivery);
+                        self.io.pending_selected_socket_deliveries = Some(socket_deliveries);
+                        break;
+                    }
+                }
+                continue;
+            }
+
             // `{packet,http}` list-mode fields may be arbitrarily large. Keep
             // their parsed bytes off-heap and reserve this delivery's exact
             // inbox position; the owner builds at most one bounded charlist

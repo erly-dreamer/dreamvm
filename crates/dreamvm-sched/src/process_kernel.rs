@@ -30869,6 +30869,26 @@ impl ProcessKernel {
         pid: &DreamPid,
         builder: dreamvm_resources::socket_delivery::SelectedDeferredSocketDataBuilder,
     ) -> SelectedSocketDataAdmission {
+        self.install_selected_socket_deferred_builder(pid, Box::new(builder))
+    }
+
+    /// Install one bounded list-mode socket delivery under the same exact
+    /// placeholder authority as a raw binary delivery.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_selected_socket_list_delivery(
+        &mut self,
+        pid: &DreamPid,
+        builder: dreamvm_resources::socket_delivery::SelectedDeferredSocketListBuilder,
+    ) -> SelectedSocketDataAdmission {
+        self.install_selected_socket_deferred_builder(pid, Box::new(builder))
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn install_selected_socket_deferred_builder(
+        &mut self,
+        pid: &DreamPid,
+        builder: Box<dyn dreamvm_error::DeferredMessageBuilder>,
+    ) -> SelectedSocketDataAdmission {
         let Some(owner_kind) = self.resident_execution_kind(pid) else {
             return SelectedSocketDataAdmission::Absent;
         };
@@ -30877,9 +30897,7 @@ impl ProcessKernel {
             let builder = builder
                 .take()
                 .expect("one selected socket admission visits one destination");
-            process
-                .try_push_selected_deferred_message_builder(Box::new(builder))
-                .is_ok()
+            process.try_push_selected_deferred_message_builder(builder).is_ok()
         };
         let admitted = match owner_kind {
             ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {

@@ -90,6 +90,14 @@ use dreamvm_term::{OffHeapTerm, Pid, Term, VmIdentityDomain};
 
 use crate::http_delivery::{HttpParsed, http_parsed_to_term};
 
+/// Maximum list payload cells built by one selected socket-delivery slice.
+///
+/// One byte becomes one cons cell and costs one reduction. The complete byte
+/// vector remains process owned, so this bounds each turn without imposing a
+/// total message-size cap.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub const SOCKET_CHARLIST_CELLS_PER_SLICE: usize = 256;
+
 /// A datum produced by a socket reader task, awaiting delivery to the owner.
 ///
 /// The variants are transport-agnostic; the wrapping atom (`tcp` vs `ssl`) is
@@ -1508,6 +1516,147 @@ impl DeferredMessageBuilder for SelectedDeferredSocketDataBuilder {
 
     fn term_root_count(&self) -> usize {
         0
+    }
+}
+
+/// Selected bounded builder for one active `{mode, list}` socket delivery.
+///
+/// The reader and scheduler retain raw bytes only. Once the copied source owns
+/// its destination placeholder, this builder constructs the charlist in
+/// bounded reverse chunks and exposes its one partial tail to the complete
+/// process root inventory between slices.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDeferredSocketListBuilder {
+    data: Vec<u8>,
+    socket: ResourceRef,
+    kind: SocketKind,
+    emit_passive: bool,
+    next_byte: usize,
+    current: ExecutionWord,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDeferredSocketListBuilder {
+    /// Copy one list delivery while the exact scheduler FIFO head remains live.
+    pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
+        let SocketMessage::FramedList(source) = &delivery.message else {
+            return Err(());
+        };
+        let mut data = Vec::new();
+        data.try_reserve_exact(source.len()).map_err(|_| ())?;
+        data.extend_from_slice(source);
+        Ok(Self {
+            next_byte: data.len(),
+            data,
+            socket: delivery.socket.clone(),
+            kind: delivery.kind,
+            emit_passive: delivery.emit_passive,
+            current: dreamvm_term::execution_word_proof().nil(),
+        })
+    }
+
+    fn prepare_slice(&self) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        let count = self.next_byte.min(SOCKET_CHARLIST_CELLS_PER_SLICE);
+        let start = self.next_byte - count;
+        let complete = start == 0;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        bytes.extend_from_slice(&self.data[start..self.next_byte]);
+        let socket = self.socket.clone();
+        let kind = self.kind;
+        let emit_passive = self.emit_passive;
+        let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+            let mut list = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            for byte in bytes.iter().rev().copied() {
+                let byte = builder.small(i64::from(byte))?;
+                list = builder.cons(byte, list)?;
+            }
+            if !complete {
+                return builder.select_result(list);
+            }
+            let data_tag = erly_symbols::Atom::from_utf8(
+                match kind {
+                    SocketKind::Tcp => "tcp",
+                    SocketKind::Ssl => "ssl",
+                    SocketKind::Udp => "udp",
+                    SocketKind::Sctp => "sctp",
+                }
+                .as_bytes(),
+            )
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let data_tag = builder.atom(data_tag)?;
+            let socket = builder.resource(socket)?;
+            let data = builder.tuple(&[data_tag, socket, list])?;
+            let messages = if emit_passive {
+                let passive_tag = erly_symbols::Atom::from_utf8(
+                    match kind {
+                        SocketKind::Tcp => "tcp_passive",
+                        SocketKind::Ssl => "ssl_passive",
+                        SocketKind::Udp => "udp_passive",
+                        SocketKind::Sctp => "sctp_passive",
+                    }
+                    .as_bytes(),
+                )
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let passive_tag = builder.atom(passive_tag)?;
+                let passive = builder.tuple(&[passive_tag, socket])?;
+                builder.tuple(&[data, passive])?
+            } else {
+                builder.tuple(&[data])?
+            };
+            builder.select_result(messages)
+        })?;
+        let mut local_roots = Vec::new();
+        local_roots
+            .try_reserve_exact(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        local_roots.push(0);
+        Ok(PreparedDeferredMessageBuild::new(
+            plan,
+            local_roots.into_boxed_slice(),
+            count as u32,
+            if complete {
+                DeferredMessageBuildDisposition::Complete {
+                    message_count: 1 + usize::from(emit_passive),
+                }
+            } else {
+                DeferredMessageBuildDisposition::Yielded
+            },
+        ))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl DeferredMessageBuilder for SelectedDeferredSocketListBuilder {
+    fn prepare_selected(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        self.prepare_slice()
+    }
+
+    fn selected_partial_root_mut(&mut self) -> Option<&mut ExecutionWord> {
+        Some(&mut self.current)
+    }
+
+    fn commit_selected_yield(&mut self) {
+        self.next_byte = self
+            .next_byte
+            .saturating_sub(SOCKET_CHARLIST_CELLS_PER_SLICE);
+    }
+
+    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
+        Box::new(std::iter::once(&mut self.current))
+    }
+
+    fn term_root_count(&self) -> usize {
+        1
     }
 }
 
