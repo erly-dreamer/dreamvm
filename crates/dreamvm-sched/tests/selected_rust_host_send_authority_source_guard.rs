@@ -236,6 +236,43 @@ fn selected_host_op_ingress_stops_at_the_retained_reply_head() {
     assert!(drive.contains("if entry.pending_send.is_some()"));
     assert!(drive.contains("continue;"));
 
+    let send_drive = item_body(
+        &kernel,
+        "pub(crate) fn drive_rust_host_selected_send(",
+    );
+    assert!(send_drive.contains("self.host_attachments.take_selected_send()"));
+    assert!(send_drive.contains("pid != *expected_pid"));
+    assert!(send_drive.contains("directory != expected_directory"));
+    assert!(send_drive.contains("key != expected_key"));
+    assert!(send_drive.contains("self.restore_rust_host_selected_send("));
+    assert!(send_drive.contains("PendingSelectedRustHostSendState::Preflight"));
+    assert!(send_drive.contains("PendingSelectedRustHostSendState::Prepared"));
+
+    let host_pass = item_body(
+        &kernel,
+        "/// Drive selected Rust hosts through the sole current-resident term scope.",
+    );
+    let identity = host_pass
+        .find("self.selected_rust_host_send_identity()")
+        .expect("the host pass observes the exact retained head");
+    let settlement = host_pass
+        .find("self.drive_rust_host_selected_send(&pid, directory, key)")
+        .expect("the host pass advances the exact keyed head");
+    let callbacks = host_pass
+        .find("host_attachments.drive_selected_with(")
+        .expect("the host pass later admits native callbacks");
+    assert!(identity < settlement && settlement < callbacks);
+    assert!(host_pass.contains(
+        "RustHostSelectedSendDrive::Installed | RustHostSelectedSendDrive::Retry"
+    ));
+    let fatal = host_pass
+        .find("rust_host_selected_send_fatal_exit")
+        .expect("fatal send settlement becomes a bounded host exit");
+    let finish = host_pass
+        .find("self.finish_selected_rust_host_fatal(&pid, fatal)")
+        .expect("fatal send settlement selects owner exit");
+    assert!(fatal < finish && finish < callbacks);
+
     let runtime = item_body(
         &kernel,
         "fn selected_host_op_reply_head_blocks_later_ingress_and_callback()",

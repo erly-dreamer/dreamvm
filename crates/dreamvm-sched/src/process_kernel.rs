@@ -257,6 +257,55 @@ fn retire_selected_send_values<T>(value: T) -> Option<crate::host_attachment::Ho
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))).err()
 }
 
+/// Convert one already-retired Rust-host send failure into its owner exit.
+///
+/// A caught destructor or encoder panic is chronologically earlier than the
+/// scheduler's typed send failure, so its bounded diagnostic wins. Destroying
+/// that panic payload remains contained before the host terminal is selected.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn rust_host_selected_send_fatal_exit(
+    failure: dreamvm_interp::SelectedSendFailure,
+    retirement_incident: bool,
+    incident: Option<crate::host_attachment::HostPanic>,
+) -> dreamvm_rust_process::RustHostFatalExit {
+    let diagnostic = incident
+        .as_deref()
+        .and_then(|payload| {
+            payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        })
+        .unwrap_or_else(|| {
+            if retirement_incident {
+                "selected Rust-host reply source retirement failed"
+            } else {
+                match failure {
+                    dreamvm_interp::SelectedSendFailure::StaleRequest => {
+                        "stale selected Rust-host reply request"
+                    }
+                    dreamvm_interp::SelectedSendFailure::ProgramGeneration => {
+                        "selected Rust-host reply provider generation changed"
+                    }
+                    dreamvm_interp::SelectedSendFailure::UnsupportedPattern => {
+                        "selected Rust-host reply trace pattern is unsupported"
+                    }
+                    dreamvm_interp::SelectedSendFailure::Detach => {
+                        "selected Rust-host reply source detach failed"
+                    }
+                    dreamvm_interp::SelectedSendFailure::Publication => {
+                        "selected Rust-host reply publication failed"
+                    }
+                }
+            }
+        });
+    let message = RustPanicMessage::new(diagnostic);
+    if let Some(incident) = incident {
+        crate::host_attachment::retire_panic_contained(incident);
+    }
+    dreamvm_rust_process::RustHostFatalExit::RustPanic(message)
+}
+
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 struct PreparedSelectedSendDestination {
     destination: crate::task::PendingResidentSendDestination,
@@ -27244,7 +27293,30 @@ impl ProcessKernel {
             SelectedHostServiceOutcome, SelectedHostServiceWork,
         };
 
-        let (mut progressed, selected_exits) = {
+        // A semantic reply is the HostOp FIFO head. Advance it before any
+        // callback can run. Retry retains the exact holder and nominates a
+        // later host-service pass; a fatal source has already been retired and
+        // must select owner exit before the attachment can dispatch user code.
+        let mut progressed = false;
+        if let Some((pid, directory, key)) = self.selected_rust_host_send_identity() {
+            match self.drive_rust_host_selected_send(&pid, directory, key) {
+                RustHostSelectedSendDrive::Installed | RustHostSelectedSendDrive::Retry => {
+                    progressed = true;
+                }
+                RustHostSelectedSendDrive::Fatal {
+                    failure,
+                    retirement_incident,
+                    incident,
+                } => {
+                    let fatal =
+                        rust_host_selected_send_fatal_exit(failure, retirement_incident, incident);
+                    self.finish_selected_rust_host_fatal(&pid, fatal);
+                    progressed = true;
+                }
+            }
+        }
+
+        let (host_progressed, selected_exits) = {
             let Self {
                 state,
                 residents,
@@ -27365,6 +27437,7 @@ impl ProcessKernel {
                 observe,
             )
         };
+        progressed |= host_progressed;
 
         for (pid, selected) in selected_exits {
             match selected {
@@ -28431,6 +28504,7 @@ mod tests {
     #[test]
     fn selected_host_op_reply_head_blocks_later_ingress_and_callback() {
         let mut kernel = claimed_kernel();
+        kernel.set_vm_registries(Arc::new(dreamvm_bif_erlang::VmRegistries::new()));
         let pid = kernel.spawn_resident(SpawnOpts::default());
         let directory = kernel
             .state()
@@ -28495,8 +28569,9 @@ mod tests {
         assert!(kernel.selected_host_op_cutoff_active());
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         let (progressed, fatal) = kernel.drive_rust_hosts_with(|_, _, _| {});
-        assert!(!progressed);
+        assert!(progressed, "a restored retry nominates another host pass");
         assert!(fatal.is_empty());
+        assert!(kernel.selected_host_op_cutoff_active());
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
 
         assert!(matches!(
@@ -28508,6 +28583,76 @@ mod tests {
             }) if subject == pid && generation == directory
         ));
         kernel.exit_process(&pid, ExitReason::Kill);
+        assert!(!kernel.selected_host_op_cutoff_active());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(exits.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(retired_messages.load(Ordering::SeqCst), 1);
+        assert!(kernel.resident_pid(&pid).is_none());
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_host_reply_fatal_closes_before_callback_and_releases_cutoff() {
+        let mut kernel = claimed_kernel();
+        let pid = kernel.spawn_resident(SpawnOpts::default());
+        let directory = kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            .expect("the selected host has one directory generation");
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let exits = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let retired_messages = Arc::new(AtomicUsize::new(0));
+        let prepared = kernel
+            .host_attachments
+            .prepare_active(
+                Box::new(TraceBlockedSelectedHost {
+                    pid: pid.clone(),
+                    pending_message: Some(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                        "retained_callback_message",
+                    ))),
+                    callbacks: Arc::clone(&callbacks),
+                    exits: Arc::clone(&exits),
+                    drops: Arc::clone(&drops),
+                    retired_messages: Arc::clone(&retired_messages),
+                }),
+                directory,
+            )
+            .expect("the selected host attachment reserves");
+        let key = kernel.host_attachments.install_prepared_active(prepared);
+        let mut lease = kernel
+            .residents
+            .lease_pid(&pid)
+            .expect("the fixture Store remains coherent")
+            .expect("the selected host remains resident");
+        lease.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(key)));
+        lease.finish_parked();
+
+        let reply = dreamvm_messaging::ReplyTo::from_selected_parts(
+            pid.clone(),
+            kernel.state().mint_ref(),
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("reply_tag")),
+            false,
+        );
+        let (target, source) = reply
+            .into_unscoped_node_reply_source(29_i64)
+            .expect("the unscoped reply retains one semantic source");
+        kernel.accept_selected_rust_host_reply_source(
+            pid.clone(),
+            directory,
+            target,
+            source,
+        );
+        assert!(kernel.selected_host_op_cutoff_active());
+
+        // No VM registry authority makes destination preflight terminal. The
+        // send source retires, owner exit wins, and the retained callback
+        // argument is destroyed with the attachment without being dispatched.
+        let (progressed, legacy_exits) = kernel.drive_rust_hosts_with(|_, _, _| {});
+        assert!(progressed);
+        assert!(legacy_exits.is_empty());
         assert!(!kernel.selected_host_op_cutoff_active());
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert_eq!(exits.load(Ordering::SeqCst), 1);
