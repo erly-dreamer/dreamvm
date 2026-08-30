@@ -30,6 +30,8 @@ use std::path::PathBuf;
 static ARITH_BEAM: &[u8] = include_bytes!("../fixtures/arith.beam");
 static APPLICATION_GET_ENV_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/application_get_env_probe.beam");
+static NET_KERNEL_VALUE_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/net_kernel_value_probe.beam");
 static REMOVED_GET_STACKTRACE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/removed_get_stacktrace_probe.beam");
 static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
@@ -2068,6 +2070,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "fiber_via_registry" => FIBER_VIA_REGISTRY_BEAM,
         "native_get_state_probe" => NATIVE_GET_STATE_PROBE_BEAM,
         "native_spawn_contract" => NATIVE_SPAWN_CONTRACT_BEAM,
+        "net_kernel_value_probe" => NET_KERNEL_VALUE_PROBE_BEAM,
         "node_eval_probe" => NODE_EVAL_PROBE_BEAM,
         "remote_call_probe_helper" => REMOTE_CALL_PROBE_HELPER_BEAM,
         "named_boot_probe" => NAMED_BOOT_PROBE_BEAM,
@@ -2868,6 +2871,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "nested_receive_saveptr",
         "nif_convert_fixture",
         "nif_resource_fixture",
+        "net_kernel_value_probe",
         "node_eval_probe",
         "node_import_probe",
         "on_load_fail",

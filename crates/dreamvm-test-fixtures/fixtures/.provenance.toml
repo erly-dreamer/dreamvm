@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-30T13:39:50Z"
-git_commit       = "239cc75f1a27915a332cf098a92680dcde74610e"
+generated_at     = "2026-08-30T14:03:31Z"
+git_commit       = "95274e2f34dd46e70c665c313d653c13b26b7080"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -250,6 +250,7 @@ native_spawn_contract = "f065ec13b8a2693557ffdc6f273ac291cad6ea03f5323c3e5931c5d
 native_wrapper_call = "d11ecec92c6a462736bca7960359659e44acc34b14b1a52918fca5b3487d3804"
 nested_ho_bif_test = "8f2bc7c0ec22e05cf97e3a976dd413a03b9307b371d16f8a71335b544f4993be"
 nested_receive_saveptr = "2a94d982eaa49c6319f6d1c0a6c9b803260e632c4b96d3f59d58211adb0fa9dc"
+net_kernel_value_probe = "9eb52bd4191db1d19bb51143d18d2c4bcf72eb8cf3911dc4a4cc1e7408035522"
 nif_convert_fixture = "6bc31aa79885890bcfbc15cd8e1c40cba484858e87dbc0183a27a46dc85eabfb"
 nif_resource_fixture = "d32bccad5d71c52dbe5d0b94be0723818390d1ff6dc6d2403b6ad8404ff8d3c3"
 node_eval_probe = "2f60cee0dbe761f6760cb9d21d5d397a1056af60e499309eafbf907ba6d69796"

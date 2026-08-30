@@ -11030,7 +11030,11 @@ fn dispatch_init<P: SchedulingPolicy>(
 ///
 /// OTP source: `lib/kernel/src/net_kernel.erl` `longnames/0`, `request/1`,
 ///             `retry_request_maybe/1`.
-fn dispatch_net_kernel(func_name: &str, arity: u32, init_args: Option<&InitArgs>) -> Option<Term> {
+fn dispatch_net_kernel(
+    func_name: &str,
+    arity: u32,
+    init_args: Option<&InitArgs>,
+) -> Option<erly_symbols::Atom> {
     match (func_name, arity) {
         // net_kernel:longnames() -> true | false | ignored
         ("longnames", 0) => {
@@ -11063,9 +11067,7 @@ fn dispatch_net_kernel(func_name: &str, arity: u32, init_args: Option<&InitArgs>
                 Some(false) => b"false",
                 None => from_init_args(),
             };
-            Some(Term::atom(
-                erly_symbols::Atom::from_utf8(answer).expect("static atom"),
-            ))
+            Some(erly_symbols::Atom::from_utf8(answer).expect("static atom"))
         }
         // net_kernel:dflag_unicode_io(Pid) -> true
         //
@@ -11084,9 +11086,9 @@ fn dispatch_net_kernel(func_name: &str, arity: u32, init_args: Option<&InitArgs>
         // `true` is the correct answer for all local processes in a DREAM node
         // (single-tenant, always unicode). The `false` path in `bc_req` is a
         // backward-compat shim for pre-OTP-R16 nodes; it is never needed here.
-        ("dflag_unicode_io", 1) => Some(Term::atom(
-            erly_symbols::Atom::from_utf8(b"true").expect("static atom"),
-        )),
+        ("dflag_unicode_io", 1) => {
+            Some(erly_symbols::Atom::from_utf8(b"true").expect("static atom"))
+        }
         _ => None,
     }
 }
@@ -33790,7 +33792,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .and_then(|ctx| ctx.init_args.as_deref());
         let result = dispatch_net_kernel(func_name, arity, init_args)?;
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-        Some(self.finish_intercept_value(result, is_tail))
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            Some(self.finish_intercept_value(Term::atom(result), is_tail))
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let ctx = self
+                .proc_ctx
+                .as_deref()
+                .expect("selected net-kernel dispatch retains process context");
+            let terms = ctx
+                .term_context
+                .expect("selected net-kernel dispatch retains term context");
+            let result = ctx
+                .atom_table
+                .existing(result.as_str())
+                .expect("the VM atom table retains net-kernel result atoms");
+            let result = terms
+                .atom_word(&result)
+                .expect("the exact process term context retains admitted atoms");
+            self.process.x_regs[0] = result;
+            Some(if is_tail {
+                self.tail_return_step()
+            } else {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            })
+        }
     }
 
     /// The `net_kernel:start/1,2` on-demand-distribution arm.
@@ -55817,7 +55846,7 @@ mod tests {
             vec!["foo@host.example.com".to_string()],
         )]);
         let result = dispatch_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
-        assert_eq!(atom_str(&result), "true");
+        assert_eq!(result.as_str(), "true");
     }
 
     #[test]
@@ -55825,7 +55854,7 @@ mod tests {
         // -sname foo -> short names.
         let init_args = InitArgs::from_pairs(vec![("-sname".to_string(), vec!["foo".to_string()])]);
         let result = dispatch_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
-        assert_eq!(atom_str(&result), "false");
+        assert_eq!(result.as_str(), "false");
     }
 
     #[test]
@@ -55843,7 +55872,7 @@ mod tests {
             let init_args = InitArgs::from_pairs(pairs);
             let result = dispatch_net_kernel("longnames", 0, Some(&init_args))
                 .expect("net_kernel:longnames/0 intercept");
-            assert_eq!(atom_str(&result), "false");
+            assert_eq!(result.as_str(), "false");
         }
     }
 
@@ -55856,7 +55885,7 @@ mod tests {
             let init_args = InitArgs::new().with_node_name_mode(Some(mode));
             let result = dispatch_net_kernel("longnames", 0, Some(&init_args))
                 .expect("net_kernel:longnames/0 intercept");
-            assert_eq!(atom_str(&result), expected);
+            assert_eq!(result.as_str(), expected);
         }
     }
 
@@ -55865,14 +55894,14 @@ mod tests {
         // No -name/-sname: non-distributed node.
         let init_args = InitArgs::new();
         let result = dispatch_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
-        assert_eq!(atom_str(&result), "ignored");
+        assert_eq!(result.as_str(), "ignored");
     }
 
     #[test]
     fn net_kernel_longnames_returns_ignored_when_no_init_args() {
         // None init_args (unit-test paths with no CLI context).
         let result = dispatch_net_kernel("longnames", 0, None).expect("Some(...)");
-        assert_eq!(atom_str(&result), "ignored");
+        assert_eq!(result.as_str(), "ignored");
     }
 
     #[test]
