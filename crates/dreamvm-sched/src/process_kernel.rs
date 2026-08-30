@@ -117,6 +117,27 @@ pub(crate) enum RunningResidentMaterialization<Request, Failure> {
     Fatal(Failure),
 }
 
+/// Result of one bounded selected BEAM-fiber receive service pass.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum SelectedFiberReceiveDrive {
+    /// No selected receive holder belongs to this task.
+    Absent,
+    /// A postcommit resume may be consumed after this lease is restored.
+    Ready {
+        resume: crate::task::PendingFiberReceiveResume,
+    },
+    /// No candidate exists. Mailbox or timer ingress must republish the trap.
+    Parked,
+    /// Exact work remains installed and needs another service pass.
+    Retry { attempt: u8 },
+    /// Removal or timeout committed and a later pass may poll the fiber once.
+    Installed,
+    /// The exact holder was retired without resuming the fiber body.
+    Fatal {
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
+}
+
 /// Outcome of one selected send preparation or publication attempt.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RunningResidentSendSettlement {
@@ -11227,6 +11248,212 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return RunningResidentMaterialization::Fatal(Failure::TracePublication);
         }
         RunningResidentMaterialization::Installed
+    }
+
+    /// Advance one selected BEAM-fiber reference receive under this exact run
+    /// lease.
+    ///
+    /// Candidate inspection and the one-cohort detach run under the complete
+    /// synthetic Task root inventory. The trace recipe is published before the
+    /// allocation-free mailbox, token, and fiber-timer commit. A successful
+    /// pass installs only a later-poll resume payload; it never calls the fiber
+    /// body while this lease remains active.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn drive_selected_fiber_receive(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        now_ms: u64,
+    ) -> SelectedFiberReceiveDrive {
+        use crate::task::{
+            PendingFiberReceiveMessage, PendingFiberReceiveResume, PendingResidentFiberReceive,
+            PendingResidentReceiveTrace,
+        };
+        use dreamvm_process::ResidentFiberReceivePreparation as Preparation;
+
+        let Some(pending) = task.pending_fiber_receive.take() else {
+            return SelectedFiberReceiveDrive::Absent;
+        };
+        let pid = self.process().pid.clone();
+        let (removal, message, trace, watched_index, kind) = match pending {
+            PendingResidentFiberReceive::Ready { resume } => {
+                self.complete_receive_removal_service();
+                return SelectedFiberReceiveDrive::Ready { resume };
+            }
+            PendingResidentFiberReceive::Waiting { refs, deadline_abs } => {
+                if deadline_abs.is_some_and(|deadline| now_ms >= deadline) {
+                    let timer = self.process_mut().take_fiber_wake_timer();
+                    if let Some(timer) = timer {
+                        self.with_resident_ops(heap_scope, |residents| {
+                            residents.cancel_receive_timer_ref(&timer);
+                        });
+                    }
+                    self.process_mut().trap_wants_mailbox = false;
+                    task.pending_fiber_receive = Some(PendingResidentFiberReceive::Ready {
+                        resume: PendingFiberReceiveResume::new(Resume::TimedOut),
+                    });
+                    self.complete_receive_removal_service();
+                    return SelectedFiberReceiveDrive::Installed;
+                }
+
+                let x_extent = task.interp.x_regs.len();
+                let y_extent = task.interp.y_stack.len();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let identity_domain = self.identity_domain().clone();
+                let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+                let prepared = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.prepare_next_exact_resident_fiber_receive(
+                            &term_context,
+                            term_lease,
+                            &refs,
+                            &identity_domain,
+                        )
+                    },
+                );
+                let prepared = match prepared {
+                    Ok(Ok(prepared)) => prepared,
+                    Ok(Err(
+                        dreamvm_process::ResidentFiberReceivePreparationFailure::ColdState(_),
+                    )) => {
+                        task.pending_fiber_receive =
+                            Some(PendingResidentFiberReceive::Waiting { refs, deadline_abs });
+                        return SelectedFiberReceiveDrive::Retry { attempt: 1 };
+                    }
+                    Ok(Err(
+                        dreamvm_process::ResidentFiberReceivePreparationFailure::Candidate(_)
+                        | dreamvm_process::ResidentFiberReceivePreparationFailure::Term(_)
+                        | dreamvm_process::ResidentFiberReceivePreparationFailure::Projection(_)
+                        | dreamvm_process::ResidentFiberReceivePreparationFailure::Detach(_),
+                    ))
+                    | Err(_) => {
+                        self.complete_receive_removal_service();
+                        return SelectedFiberReceiveDrive::Fatal { incident: None };
+                    }
+                };
+                match prepared {
+                    Preparation::Empty => {
+                        task.pending_fiber_receive =
+                            Some(PendingResidentFiberReceive::Waiting { refs, deadline_abs });
+                        self.complete_receive_removal_service();
+                        return SelectedFiberReceiveDrive::Parked;
+                    }
+                    Preparation::Advanced => {
+                        task.pending_fiber_receive =
+                            Some(PendingResidentFiberReceive::Waiting { refs, deadline_abs });
+                        return SelectedFiberReceiveDrive::Retry { attempt: 0 };
+                    }
+                    Preparation::Matched {
+                        removal,
+                        message,
+                        trace,
+                        watched_index,
+                        kind,
+                    } => {
+                        let message = PendingFiberReceiveMessage::new(message);
+                        let trace = trace.and_then(|(event_message, token)| {
+                            let vm = self.vm_registries.expect(
+                                "an active selected BEAM fiber retains exact VM registries",
+                            );
+                            dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event(
+                                vm,
+                                &pid,
+                                event_message,
+                                token,
+                            )
+                            .map(|(tracer, recipe)| {
+                                PendingResidentReceiveTrace::new(tracer, recipe)
+                            })
+                        });
+                        (removal, message, trace, watched_index, kind)
+                    }
+                }
+            }
+            PendingResidentFiberReceive::Prepared {
+                removal,
+                message,
+                trace,
+                watched_index,
+                kind,
+            } => (removal, message, trace, watched_index, kind),
+        };
+
+        let mut publication_incident = None;
+        if let Some(trace) = trace {
+            let (tracer, recipe) = trace.into_parts();
+            let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+                Ok(Some(route)) => Some(route),
+                Ok(None) => {
+                    publication_incident =
+                        PendingResidentReceiveTrace::new(tracer, recipe).retire_with_incident();
+                    None
+                }
+                Err(()) => {
+                    task.pending_fiber_receive = Some(PendingResidentFiberReceive::Prepared {
+                        removal,
+                        message,
+                        trace: Some(PendingResidentReceiveTrace::new(tracer, recipe)),
+                        watched_index,
+                        kind,
+                    });
+                    return SelectedFiberReceiveDrive::Retry { attempt: 1 };
+                }
+            };
+            if let Some(route) = route {
+                let delivery = match route.prepare_seq_trace_receive(recipe) {
+                    Ok(delivery) => delivery,
+                    Err(failure) => {
+                        task.pending_fiber_receive = Some(PendingResidentFiberReceive::Prepared {
+                            removal,
+                            message,
+                            trace: Some(PendingResidentReceiveTrace::new(
+                                tracer,
+                                failure.into_recipe(),
+                            )),
+                            watched_index,
+                            kind,
+                        });
+                        return SelectedFiberReceiveDrive::Retry { attempt: 1 };
+                    }
+                };
+                publication_incident = dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut self.context,
+                    delivery,
+                )
+                .err();
+            }
+        }
+
+        self.with_resident_ops(heap_scope, |residents| {
+            if let Some(timer) = residents.commit_exact_current_fiber_receive_removal(&pid, removal)
+            {
+                residents.cancel_receive_timer_ref(&timer);
+            }
+        });
+        self.process_mut().trap_wants_mailbox = false;
+        let resume = match kind {
+            dreamvm_process::ResidentFiberReceiveMatchKind::Reply
+            | dreamvm_process::ResidentFiberReceiveMatchKind::Down
+            | dreamvm_process::ResidentFiberReceiveMatchKind::Other => {
+                let _ = watched_index;
+                Resume::Message(message.into_inner())
+            }
+        };
+        task.pending_fiber_receive = Some(PendingResidentFiberReceive::Ready {
+            resume: PendingFiberReceiveResume::new(resume),
+        });
+        self.complete_receive_removal_service();
+        match publication_incident {
+            Some(incident) => SelectedFiberReceiveDrive::Fatal {
+                incident: Some(incident),
+            },
+            None => SelectedFiberReceiveDrive::Installed,
+        }
     }
 
     /// Build one scalar-only scheduler terminal and detach it before any
@@ -26710,6 +26937,106 @@ impl ProcessKernel {
         self.with_resident_mut(pid, |process| {
             process.take_fiber_wake_timer();
         });
+    }
+
+    /// Install one scalar selected reference wait on the exact BEAM-fiber
+    /// Task. The caller has already armed any deadline timer, so failure leaves
+    /// the process holder untouched and may retire that timer as a tombstone.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_selected_fiber_receive_wait(
+        &mut self,
+        pid: &DreamPid,
+        refs: Vec<DreamRef>,
+        deadline_abs: Option<u64>,
+    ) -> bool {
+        if self.residents.claim_current_thread().is_err() {
+            return false;
+        }
+        let Some(mut lease) = (match self.residents.lease_pid(pid) {
+            Ok(lease) => lease,
+            Err(_) => return false,
+        }) else {
+            return false;
+        };
+        let installed = lease
+            .with_active_beam(|scope| {
+                let (task, _heap_scope, _store_roots, mut resident) = scope.into_parts();
+                if !resident.process().flags.is_fiber || task.pending_fiber_receive.is_some() {
+                    return false;
+                }
+                task.pending_fiber_receive =
+                    Some(crate::task::PendingResidentFiberReceive::Waiting { refs, deadline_abs });
+                resident.process_mut().trap_wants_mailbox = true;
+                resident
+                    .process_mut()
+                    .set_fiber_park(dreamvm_process::FiberPark::RecvRefs);
+                true
+            })
+            .unwrap_or(false);
+        lease
+            .restore_origin()
+            .expect("a selected fiber wait installation restores its exact origin");
+        installed
+    }
+
+    /// Drive one selected BEAM-fiber receive through its exact active slot.
+    ///
+    /// This purpose entry never fabricates interpreter registers or taskless
+    /// authority. The active synthetic Task, process heap, Store roots, and
+    /// native-owner absence remain borrowed until the bounded receive pass
+    /// returns a rootless scheduler disposition.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn drive_selected_fiber_receive_for(
+        &mut self,
+        pid: &DreamPid,
+        now_ms: u64,
+    ) -> SelectedFiberReceiveDrive {
+        if self.residents.claim_current_thread().is_err() {
+            return SelectedFiberReceiveDrive::Fatal { incident: None };
+        }
+        let Some(mut lease) = (match self.residents.lease_pid(pid) {
+            Ok(lease) => lease,
+            Err(_) => return SelectedFiberReceiveDrive::Fatal { incident: None },
+        }) else {
+            return SelectedFiberReceiveDrive::Absent;
+        };
+        let state = &mut self.state;
+        let services = &self.services;
+        let hosts = &mut self.host_attachments;
+        let fibers = &mut self.fibers;
+        let resource_owners = &self.resource_owner_registry;
+        let vm_registries = self.vm_registries.as_deref();
+        let mut terminal = None;
+        let driven = lease.with_active_beam(|scope| {
+            let (task, mut heap_scope, store_roots, resident) = scope.into_parts();
+            if !resident.process().flags.is_fiber {
+                return SelectedFiberReceiveDrive::Fatal { incident: None };
+            }
+            let context = ResidentCallbackContext {
+                state,
+                residents: ResidentAccess::Current(resident),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            let mut resident = ActiveBeamKernelResidentScope {
+                context,
+                store_roots,
+                services,
+                hosts,
+                fibers,
+                resource_owners,
+                vm_registries,
+                terminal: &mut terminal,
+            };
+            resident.drive_selected_fiber_receive(task, &mut heap_scope, now_ms)
+        });
+        let outcome = match driven {
+            Ok(outcome) => outcome,
+            Err(_) => SelectedFiberReceiveDrive::Fatal { incident: None },
+        };
+        if lease.restore_origin().is_err() {
+            return SelectedFiberReceiveDrive::Fatal { incident: None };
+        }
+        outcome
     }
 
     // -----------------------------------------------------------------------

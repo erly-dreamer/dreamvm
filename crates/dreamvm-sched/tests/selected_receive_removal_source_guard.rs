@@ -258,3 +258,110 @@ fn real_beam_fixture_pins_receive_trace_and_body_once() {
     assert!(expected.contains("name = \"seq_trace_send_recv\""));
     assert!(expected.contains("{seq_trace,17,{receive,{0,1},$pid,$pid,hello}}"));
 }
+
+#[test]
+fn fiber_receive_uses_one_complete_inventory_and_rootless_retry_holder() {
+    let root = workspace_root();
+    let inventory = read(root.join("crates/dreamvm-sched/src/root_inventory.rs"));
+    let terminal = rust_item(
+        &inventory,
+        "pub(crate) fn prepare_next_exact_resident_fiber_receive(",
+    );
+    for required in [
+        "ExecutionRoots::Running",
+        "process.flags.is_fiber",
+        "RootCountPlan::running(process, interp, x_extent, y_extent)",
+        "term_context.prepare_next_exact_resident_fiber_receive(",
+        "drop((interp, zero, table))",
+    ] {
+        assert!(
+            terminal.contains(required),
+            "missing fiber root law: {required}"
+        );
+    }
+    for forbidden in ["ExecutionWord", "ProcessTable", "*const", "*mut"] {
+        assert!(
+            !terminal.contains(forbidden),
+            "fiber purpose terminal exposes forbidden authority: {forbidden}"
+        );
+    }
+    assert_eq!(
+        inventory
+            .matches("term_context.prepare_next_exact_resident_fiber_receive(")
+            .count(),
+        1,
+        "only the complete inventory may invoke the process purpose terminal"
+    );
+
+    let task = read(root.join("crates/dreamvm-sched/src/task.rs"));
+    let pending = rust_item(&task, "pub(crate) enum PendingResidentFiberReceive");
+    for forbidden in [
+        "ExecutionWord",
+        "ProcessTermContext",
+        "ProcessHeap",
+        "RunLease",
+        "Term",
+    ] {
+        assert!(
+            !pending.contains(forbidden),
+            "fiber retry holder retains forbidden authority: {forbidden}"
+        );
+    }
+    for required in [
+        "PreparedResidentFiberReceiveRemoval",
+        "PendingFiberReceiveMessage",
+        "PendingResidentReceiveTrace",
+        "PendingFiberReceiveResume",
+    ] {
+        assert!(
+            pending.contains(required),
+            "missing fiber holder role: {required}"
+        );
+    }
+    assert!(task.contains("impl Drop for PendingFiberReceiveMessage"));
+    assert!(task.contains("impl Drop for PendingFiberReceiveResume"));
+}
+
+#[test]
+fn fiber_receive_settles_trace_then_removal_then_later_poll() {
+    let root = workspace_root();
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let drive = rust_item(&kernel, "pub(crate) fn drive_selected_fiber_receive(\n");
+    let prepare = position(
+        drive,
+        "inventory.prepare_next_exact_resident_fiber_receive(",
+    );
+    let route = position(drive, "prepare_resident_delivery_route(&tracer)");
+    let publish = position(drive, "commit_prepared_resident_signal_delivery(");
+    let remove = position(
+        drive,
+        "commit_exact_current_fiber_receive_removal(&pid, removal)",
+    );
+    let ready = drive
+        .rfind("PendingResidentFiberReceive::Ready")
+        .expect("postcommit fiber resume installation");
+    assert!(prepare < route);
+    assert!(route < publish);
+    assert!(publish < remove);
+    assert!(remove < ready);
+    assert!(drive.contains("PendingResidentFiberReceive::Prepared"));
+    assert!(drive.contains("SelectedFiberReceiveDrive::Retry"));
+    assert!(drive.contains("SelectedFiberReceiveDrive::Parked"));
+    assert!(!drive.contains("poll_fiber_trap"));
+
+    let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+    let poll = rust_item(&drain, "fn poll_fiber_trap(");
+    let settle = position(poll, "drive_selected_fiber_receive_for(");
+    let installed = position(
+        poll,
+        "crate::process_kernel::SelectedFiberReceiveDrive::Installed",
+    );
+    let body = position(poll, "fut.as_mut().poll(&mut noop_cx)");
+    assert!(settle < installed);
+    assert!(installed < body);
+    assert!(poll[installed..body].contains("return;"));
+    assert!(poll.contains("nominate_selected_receive_removal_service"));
+    assert!(drain.contains("return self.kernel.publish_pending_trap(pid)"));
+    assert!(!drive.contains("MailboxAwaitResolution"));
+    assert!(!drive.contains("MsgToken"));
+}

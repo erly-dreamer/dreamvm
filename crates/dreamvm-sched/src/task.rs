@@ -50,6 +50,86 @@ pub(crate) enum PendingResidentMaterialization {
     ExceptionFrom(PendingResidentExceptionFromSequence),
 }
 
+/// Move-only selected BEAM-fiber receive state.
+///
+/// The waiting form retains only scalar protocol metadata. The prepared form
+/// owns the process-issued rootless removal proof plus immutable message and
+/// receive-trace sources. The ready form is the sole postcommit handoff to the
+/// next fiber poll. No form contains a process word or resident borrow.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentFiberReceive {
+    Waiting {
+        refs: Vec<dreamvm_term::Ref>,
+        deadline_abs: Option<u64>,
+    },
+    Prepared {
+        removal: dreamvm_process::PreparedResidentFiberReceiveRemoval,
+        message: PendingFiberReceiveMessage,
+        trace: Option<PendingResidentReceiveTrace>,
+        watched_index: usize,
+        kind: dreamvm_process::ResidentFiberReceiveMatchKind,
+    },
+    Ready {
+        resume: PendingFiberReceiveResume,
+    },
+}
+
+/// Contained immutable application message held behind receive publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingFiberReceiveMessage(Option<dreamvm_term::OwnedTerm>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingFiberReceiveMessage {
+    pub(crate) fn new(message: dreamvm_term::OwnedTerm) -> Self {
+        Self(Some(message))
+    }
+
+    pub(crate) fn into_inner(mut self) -> dreamvm_term::OwnedTerm {
+        self.0
+            .take()
+            .expect("a pending fiber receive retains its exact message")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingFiberReceiveMessage {
+    fn drop(&mut self) {
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.0.take())))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+/// Contained postcommit payload installed for exactly one later fiber poll.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingFiberReceiveResume(Option<dreamvm_fiber::Resume>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingFiberReceiveResume {
+    pub(crate) fn new(resume: dreamvm_fiber::Resume) -> Self {
+        Self(Some(resume))
+    }
+
+    pub(crate) fn into_inner(mut self) -> dreamvm_fiber::Resume {
+        self.0
+            .take()
+            .expect("a ready fiber receive retains its exact resume payload")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingFiberReceiveResume {
+    fn drop(&mut self) {
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.0.take())))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
 /// One selected `exception_from` event retained across route preparation.
 ///
 /// The unprepared form owns the exact call-entry mark and one immutable clone
@@ -628,6 +708,10 @@ pub struct Task<P: SchedulingPolicy> {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_resident_materialization: Option<PendingResidentMaterialization>,
 
+    /// One selected BEAM-fiber mailbox wait or postcommit resume payload.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_fiber_receive: Option<PendingResidentFiberReceive>,
+
     /// Lazy, host-only scratch for this task's operand-local semantic work.
     ///
     /// The boxed one-element array keeps the hot task record to one nullable
@@ -760,6 +844,8 @@ impl<P: SchedulingPolicy> Task<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_resident_materialization: None,
             #[cfg(feature = "term-heap-kernel-migration")]
+            pending_fiber_receive: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
             lexical_semantic_workspace: None,
         }
     }
@@ -778,6 +864,8 @@ impl<P: SchedulingPolicy> Task<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_resident_materialization,
             #[cfg(feature = "term-heap-kernel-migration")]
+            pending_fiber_receive,
+            #[cfg(feature = "term-heap-kernel-migration")]
             lexical_semantic_workspace,
         } = self;
         let _: &Pid = pid;
@@ -786,6 +874,8 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Option<OnLoadCoordinatorDestination> = on_load_destination;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<PendingResidentMaterialization> = pending_resident_materialization;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<PendingResidentFiberReceive> = pending_fiber_receive;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<Box<[PreparedLexicalSemanticWorkspace; 1]>> = lexical_semantic_workspace;
         TaskGcRootParts {

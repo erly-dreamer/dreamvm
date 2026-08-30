@@ -2341,6 +2341,59 @@ impl<'roots> RunningRootInventory<'roots> {
         result
     }
 
+    /// Inspect and prepare one selected BEAM-fiber receive candidate.
+    ///
+    /// This sibling purpose terminal retains the synthetic interpreter task,
+    /// every process and Store root, and the exact term scope through lexical
+    /// classification and one-cohort detach. It does not use the
+    /// interpreter-specific candidate/register lender. Only the process-owned
+    /// rootless removal proof and immutable application/trace roles leave.
+    pub(crate) fn prepare_next_exact_resident_fiber_receive(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        refs: &[dreamvm_term::Ref],
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<
+        dreamvm_process::ResidentFiberReceivePreparation,
+        dreamvm_process::ResidentFiberReceivePreparationFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a selected fiber receive requires a running inventory")
+        };
+        assert!(
+            process.flags.is_fiber,
+            "only a selected BEAM fiber may use the fiber receive terminal"
+        );
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a selected fiber receive retains its complete running root plan"
+        );
+
+        let result = term_context.prepare_next_exact_resident_fiber_receive(
+            process,
+            term_lease,
+            refs,
+            identity_domain,
+        );
+        drop((interp, zero, table));
+        result
+    }
+
     /// Detach one BEAM send source through the complete running inventory.
     ///
     /// The interpreter re-resolves the unchanged X1 root only inside this

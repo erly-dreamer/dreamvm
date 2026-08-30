@@ -873,6 +873,13 @@ impl Scheduler {
         ) {
             return true;
         }
+        if self
+            .kernel
+            .with_resident(pid, |process| process.flags.is_fiber)
+            .unwrap_or(false)
+        {
+            return self.kernel.publish_pending_trap(pid);
+        }
         let Some(status) = self
             .kernel
             .with_resident(pid, |process| process.status.clone())
@@ -7983,6 +7990,75 @@ impl Scheduler {
     /// (`Ready`), exactly as an I/O trap would.
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn poll_fiber_trap(&mut self, pid: &DreamPid) {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self
+            .kernel
+            .with_resident(pid, |process| {
+                matches!(process.fiber_park(), Some(FiberPark::RecvRefs))
+            })
+            .unwrap_or(false)
+            && !self
+                .kernel
+                .resident_has_pending_receive_removal_service(pid)
+        {
+            self.nominate_selected_receive_removal_service(pid, 0);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let prepared_resume = match self
+            .kernel
+            .drive_selected_fiber_receive_for(pid, dreamvm_timer::now_ms())
+        {
+            crate::process_kernel::SelectedFiberReceiveDrive::Absent => None,
+            crate::process_kernel::SelectedFiberReceiveDrive::Ready { resume } => {
+                let parked = self
+                    .kernel
+                    .with_resident_mut(pid, dreamvm_process::Process::take_fiber_park)
+                    .flatten();
+                if !matches!(parked, Some(FiberPark::RecvRefs)) {
+                    if let Err(incident) = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| drop(resume)),
+                    ) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    if self.take_pending_trap_for_terminal(pid) {
+                        self.finish_consumed_trap_terminal(
+                            pid,
+                            ResumeContextTerminal::Failed,
+                        );
+                    }
+                    return;
+                }
+                Some(resume.into_inner())
+            }
+            crate::process_kernel::SelectedFiberReceiveDrive::Parked => return,
+            crate::process_kernel::SelectedFiberReceiveDrive::Retry { attempt } => {
+                self.nominate_selected_receive_removal_service(pid, attempt);
+                return;
+            }
+            crate::process_kernel::SelectedFiberReceiveDrive::Installed => {
+                self.kernel.publish_pending_trap(pid);
+                return;
+            }
+            crate::process_kernel::SelectedFiberReceiveDrive::Fatal { incident } => {
+                if let Some(incident) = incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                if self.take_pending_trap_for_terminal(pid) {
+                    self.finish_consumed_trap_terminal(pid, ResumeContextTerminal::Failed);
+                }
+                return;
+            }
+        };
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let resume = match prepared_resume {
+            Some(resume) => resume,
+            None => match self.resolve_fiber_wake(pid) {
+                Some(resume) => resume,
+                None => return,
+            },
+        };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let resume = match self.resolve_fiber_wake(pid) {
             Some(resume) => resume,
             None => {
@@ -8141,6 +8217,15 @@ impl Scheduler {
                 }
             }
             FiberPark::RecvRefs => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.set_fiber_park(FiberPark::RecvRefs);
+                    })?;
+                    None
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
                 // Reuse the mailbox-await machinery: its scan state lives on
                 // `mailbox_await`. The `{ok, Msg}` resolution wrapper is
                 // unwrapped here so the fiber's `recv_refs` verb delivers the
@@ -8178,6 +8263,7 @@ impl Scheduler {
                         })?;
                         None
                     }
+                }
                 }
             }
             FiberPark::GenCall { reply_ref, server } => {
@@ -8453,6 +8539,26 @@ impl Scheduler {
                 });
             }
             Desire::MailboxRefs { refs, deadline_ms } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let deadline = super::absolute_deadline(now, deadline_ms);
+                    if let Some(deadline) = deadline {
+                        let _ = self.kernel.arm_fiber_wake(pid, deadline);
+                    }
+                    if let Some(ms) = deadline_ms {
+                        self.schedule_timer_wake(ms);
+                    }
+                    if !self
+                        .kernel
+                        .install_selected_fiber_receive_wait(pid, refs, deadline)
+                    {
+                        self.kernel.clear_fiber_wake(pid);
+                        return false;
+                    }
+                    self.nominate_selected_receive_removal_service(pid, 0);
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
                 // Arm the deadline timer (borrows the table) before the state
                 // write. On fire, `expire_timers` sets the state's `timed_out`
                 // flag, which `resolve_mailbox_await` reads on the next poll.
@@ -8473,6 +8579,7 @@ impl Scheduler {
                     proc.trap_wants_mailbox = true;
                     proc.set_fiber_park(FiberPark::RecvRefs);
                 });
+                }
             }
             Desire::SelfPid => {
                 self.kernel.with_resident_mut(pid, |proc| {
