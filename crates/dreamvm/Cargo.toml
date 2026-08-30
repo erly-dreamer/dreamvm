@@ -37,6 +37,7 @@ term-heap-kernel-migration = [
     "dreamvm-ets/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-logging/term-heap-kernel-migration",
+    "dreamvm-node/term-heap-kernel-migration",
     "dreamvm-persistent-term/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",
@@ -118,6 +119,11 @@ dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift" }
 # Chain A #36 OTP-AC kernelProcess probe needs `RegName` from dreamvm-process
 # to verify the real OTP `register/2` wired the AC pid into the registry.
 dreamvm-process = { path = "../dreamvm-process" }
+# Selected dev-test compositions reach the real distributed node through
+# dreamvm-tokenboard's native facade. Name the same node directly, without
+# default features, so this facade can keep that transitive test graph on the
+# selected term boundary without adding a production dependency.
+dreamvm-node = { path = "../dreamvm-node", default-features = false }
 # ADR 0015 C4 differential (crates/dreamvm/tests/file_diff_oracle.rs): decode the
 # OTP `term_to_binary/1` oracle bytes into a DREAM `Term` for a structural,
 # encoding-agnostic compare against DREAM's own `file:*` result.

@@ -1188,6 +1188,7 @@ dependencies = [
  "dreamvm-logging",
  "dreamvm-mailbox",
  "dreamvm-native-code",
+ "dreamvm-node",
  "dreamvm-persistent-term",
  "dreamvm-process",
  "dreamvm-resources",

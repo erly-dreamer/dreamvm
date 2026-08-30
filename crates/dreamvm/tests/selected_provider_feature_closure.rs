@@ -114,3 +114,26 @@ fn selected_scheduler_tests_use_the_selected_facade_graph() {
         "scheduler dev composition must name its runtime harness explicitly"
     );
 }
+
+#[test]
+fn selected_facade_dev_tests_keep_the_node_graph_on_one_boundary() {
+    let facade = manifest("dreamvm");
+    let selected = selected_feature_body(&facade);
+    assert!(
+        facade.contains("dreamvm-node = { path = \"../dreamvm-node\", default-features = false }"),
+        "the dev-only node edge must not select a second default graph"
+    );
+    assert!(
+        selected.contains("\"dreamvm-node/term-heap-kernel-migration\""),
+        "selected facade tests must select the real node composition"
+    );
+
+    let node = manifest("dreamvm-node");
+    let node_selected = selected_feature_body(&node);
+    for forwarded in ["dreamvm-distribution", "dreamvm-host-runtime"] {
+        assert!(
+            node_selected.contains(&format!("\"{forwarded}/term-heap-kernel-migration\"")),
+            "selected node composition omitted {forwarded}"
+        );
+    }
+}
