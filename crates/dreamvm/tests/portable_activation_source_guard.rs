@@ -64,6 +64,22 @@ fn facade_seed_publishes_one_batch_then_uses_the_registry_snapshot() {
 }
 
 #[test]
+fn persistent_scheduler_builders_leave_dispatch_with_the_registry() {
+    let root = workspace_root();
+    let facade = read(root.join("crates/dreamvm/src/lib.rs"));
+    for marker in [
+        "fn build_persistent_scheduler(&self)",
+        "pub fn build_persistent_scheduler_with_environment(",
+    ] {
+        let build = rust_item(&facade, marker);
+        assert!(build.contains("try_build_persistent_scheduler"));
+        assert!(build.contains("let (scheduler, _dispatch)"));
+        assert!(!build.contains("snapshot.is_empty()"));
+        assert!(!build.contains("register_module("));
+    }
+}
+
+#[test]
 fn scheduler_batch_joins_callable_current_and_atomic_dispatch_publication() {
     let root = workspace_root();
     let scheduler = read(root.join("crates/dreamvm-sched/src/beam.rs"));

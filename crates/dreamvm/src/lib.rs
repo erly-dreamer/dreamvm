@@ -654,10 +654,13 @@ impl SchedulerSeed {
     #[cfg(test)]
     #[must_use]
     fn build_persistent_scheduler(&self) -> dreamvm_sched::Scheduler {
-        let (scheduler, snapshot) = self
+        let (scheduler, _dispatch) = self
             .try_build_persistent_scheduler()
             .expect("a direct SchedulerSeed carries no portable module input");
-        debug_assert!(snapshot.is_empty());
+        // Batch activation already installed this exact snapshot in the
+        // scheduler registry. Persistent dispatch reacquires that authority at
+        // each execution boundary, so this construction helper retains no
+        // parallel snapshot owner.
         scheduler
     }
 
@@ -679,10 +682,13 @@ impl SchedulerSeed {
         &self,
         environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
     ) -> dreamvm_sched::Scheduler {
-        let (scheduler, snapshot) = self
+        let (scheduler, _dispatch) = self
             .try_build_persistent_scheduler_with(Some(environment))
             .expect("a public SchedulerSeed carries no portable module input");
-        debug_assert!(snapshot.is_empty());
+        // The joined activation transaction already published this snapshot
+        // into the scheduler's module registry. Long-lived schedulers resolve
+        // through that registry rather than retaining a second construction
+        // snapshot.
         scheduler
     }
 

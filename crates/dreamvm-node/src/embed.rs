@@ -316,7 +316,9 @@ mod multi_scheduler_tests {
     use dreamvm_host_runtime::{
         SchedulerRuntimeService, SchedulerTopology, ShutdownOutcome, Vm, VmConfig, runtime_assembly,
     };
-    use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+    use dreamvm_ir::{
+        DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
+    };
     use dreamvm_process::{
         DistExitTarget, DistMonitorTarget, DistSpawnCleanupState, DistSpawnReplyState, ExitReason,
         MonitorNodesOpts, MonitorObject, OutgoingMonitorTarget, PendingDistDemonitor,
@@ -365,21 +367,24 @@ mod multi_scheduler_tests {
     }
 
     fn spawn_suspended_scheduler_process(scheduler: &mut Scheduler) -> DreamPid {
-        let module_name = scheduler
-            .atom_table()
-            .intern("relationship_routing_probe")
-            .expect("probe module name is internable");
-        let function = scheduler
-            .atom_table()
-            .intern("run")
-            .expect("probe function name is internable");
+        let module_name = Atom::known("relationship_routing_probe");
+        let function = Atom::known("run");
+        let atom_image = PortableModuleAtomImage::new(vec![module_name.clone(), function.clone()])
+            .expect("probe module atoms are unique");
+        let module_locus = atom_image
+            .locus_of(&module_name)
+            .expect("probe module belongs to its image");
+        let function_locus = atom_image
+            .locus_of(&function)
+            .expect("probe function belongs to its image");
         let mut labels = LabelOffsets::new();
         labels.insert(Label(1), 0);
         let pid = scheduler.spawn(
             DreamModule::with_defaults(
-                module_name,
+                atom_image,
+                module_locus,
                 vec![FunctionIr {
-                    name: function.clone(),
+                    name: function_locus,
                     arity: 0,
                     entry: Label(1),
                 }],
@@ -390,7 +395,10 @@ mod multi_scheduler_tests {
                 labels,
             ),
             EntryPoint {
-                function,
+                function: scheduler
+                    .atom_table()
+                    .intern(function.as_str())
+                    .expect("probe function is internable"),
                 args: vec![],
             },
             SpawnOpts::default(),
