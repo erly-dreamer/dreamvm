@@ -221,7 +221,7 @@ pub use inbox::{
     ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
     ResidentSignalRecipeRejection, ResidentStagedMessage, ResidentStagedSignal,
     ResidentSystemTaskReplyRecipe, ResidentSystemTaskReplyRecipeFailure,
-    SchedulerResidentInboxPostcommitPublication,
+    SchedulerResidentInboxPostcommitPublication, SelectedInboundDistExitReasonKind,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use inbox::{PrepareExitError, PreparedExitSignals};

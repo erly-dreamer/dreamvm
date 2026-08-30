@@ -7354,6 +7354,55 @@ impl Scheduler {
                 )
                 .map_err(|_| event)
             }
+            DistEvent::Exit {
+                to,
+                from,
+                envelope,
+                link_exit,
+            } => {
+                if self.forward_dist_event_to_owner(&event, to) {
+                    return Ok(());
+                }
+                match self
+                    .kernel
+                    .publish_selected_dist_exit(to, from, envelope.clone(), *link_exit)
+                {
+                    crate::process_kernel::SelectedInboundExitPublication::Settled {
+                        retirement_incident,
+                        incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "inbound exit published with a contained wake incident"
+                            );
+                        }
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "inbound exit build contained a retirement panic"
+                            );
+                        }
+                        Ok(())
+                    }
+                    crate::process_kernel::SelectedInboundExitPublication::Retry => Err(event),
+                    crate::process_kernel::SelectedInboundExitPublication::Fatal {
+                        retirement_incident,
+                        incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        tracing::error!(
+                            target: "dreamvm_sched::distribution",
+                            retirement_incident,
+                            "inbound exit publication failed after source qualification"
+                        );
+                        Ok(())
+                    }
+                }
+            }
             DistEvent::Link { to, from } => {
                 if self.forward_dist_event_to_owner(&event, to) {
                     return Ok(());

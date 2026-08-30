@@ -46,6 +46,8 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
         "forward_dist_event_to_owner",
         "publish_selected_dist_message",
         "publish_selected_channel_alias_envelope",
+        "DistEvent::Exit",
+        "publish_selected_dist_exit",
         "DistEvent::Link",
         "publish_selected_dist_link",
         "DistEvent::MonitorP",
@@ -79,6 +81,81 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
         .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
         .expect("legacy batch applier is default-only");
     assert!(legacy_at - cfg_at < 160);
+}
+
+#[test]
+fn inbound_pid_exit_reserves_builds_and_publishes_one_signal() {
+    let process = include_str!("../../dreamvm-process/src/inbox.rs");
+    let recipe = rust_item(process, "pub fn selected_inbound_dist_exit(");
+    for required in [
+        "SelectedInboundDistExitReasonKind::Normal",
+        "SelectedInboundDistExitReasonKind::Kill",
+        "SelectedInboundDistExitReasonKind::Abnormal",
+        "ResidentSignalOwnedRoots::Batch(roots)",
+        "trace.map(InboxSeqTraceTokenMetadata::into_metadata)",
+        "normal_kills: false",
+        "priority: false",
+    ] {
+        assert!(
+            recipe.contains(required),
+            "missing exit recipe law: {required}"
+        );
+    }
+    assert!(!recipe.contains("OffHeapTerm"));
+    assert!(!recipe.contains("ExecutionWord"));
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let publish = rust_item(kernel, "pub(crate) fn publish_selected_dist_exit(");
+    for required in [
+        "prepare_resident_delivery_route(target)",
+        "roots.try_reserve_exact(role_count)",
+        "build_selected_inbound_exit_role",
+        "InboxSeqTraceTokenMetadata::new",
+        "ResidentSignalPublicationRecipe::selected_inbound_dist_exit",
+        "route.prepare_signal_recipe_recover(recipe)",
+        "commit_prepared_resident_signal_delivery",
+        "SelectedInboundExitPublication::Retry",
+    ] {
+        assert!(
+            publish.contains(required),
+            "missing exit terminal law: {required}"
+        );
+    }
+    let route_at = publish
+        .find("prepare_resident_delivery_route(target)")
+        .expect("the exact destination route is reserved");
+    let storage_at = publish
+        .find("roots.try_reserve_exact(role_count)")
+        .expect("the exact role storage is reserved");
+    let build_at = publish
+        .find("build_selected_inbound_exit_role")
+        .expect("the immutable reason is built");
+    let bind_at = publish
+        .find("selected_inbound_dist_exit(")
+        .expect("the purpose signal is bound");
+    let commit_at = publish
+        .find("commit_prepared_resident_signal_delivery")
+        .expect("the signal commits once");
+    assert!(route_at < storage_at && storage_at < build_at);
+    assert!(build_at < bind_at && bind_at < commit_at);
+    for forbidden in ["ProcessTable", "OffHeapTerm", "Term::"] {
+        assert!(
+            !publish.contains(forbidden),
+            "legacy exit path escaped: {forbidden}"
+        );
+    }
+
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let selected = rust_item(drain, "fn apply_selected_dist_event(");
+    assert!(selected.contains("DistEvent::Exit"));
+    assert!(selected.contains("envelope.clone()"));
+    assert!(selected.contains("SelectedInboundExitPublication::Retry => Err(event)"));
+
+    let differential = include_str!("../../dreamvm-acceptance/tests/dist_exit_link_e2e.rs");
+    assert!(differential.contains("Two real `dreamvm daemon` OS processes"));
+    assert!(differential.contains("OTP 29.0.5"));
+    assert!(differential.contains("exit(TargetOnN2, kill)"));
+    assert!(differential.contains("receives `{'EXIT', Target, boom}`"));
 }
 
 #[test]

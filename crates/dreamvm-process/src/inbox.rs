@@ -246,17 +246,21 @@ impl InboxSeqTraceTokenMetadata {
     fn into_resident(self, label: ExecutionWord) -> ResidentSeqTraceToken {
         ResidentSeqTraceToken {
             label,
-            metadata: ResidentSeqTraceMetadata {
-                serial_prev: self.serial_prev,
-                serial_curr: self.serial_curr,
-                send: self.send,
-                recv: self.recv,
-                print: self.print,
-                timestamp: self.timestamp,
-                monotonic_timestamp: self.monotonic_timestamp,
-                strict_monotonic_timestamp: self.strict_monotonic_timestamp,
-                sender: self.sender,
-            },
+            metadata: self.into_metadata(),
+        }
+    }
+
+    fn into_metadata(self) -> ResidentSeqTraceMetadata {
+        ResidentSeqTraceMetadata {
+            serial_prev: self.serial_prev,
+            serial_curr: self.serial_curr,
+            send: self.send,
+            recv: self.recv,
+            print: self.print,
+            timestamp: self.timestamp,
+            monotonic_timestamp: self.monotonic_timestamp,
+            strict_monotonic_timestamp: self.strict_monotonic_timestamp,
+            sender: self.sender,
         }
     }
 }
@@ -2215,6 +2219,22 @@ enum ResidentSignalExitKind {
     Abnormal,
 }
 
+/// Root schema selected for one inbound distribution exit reason.
+///
+/// The sentinel variants carry no term owner. `Abnormal` requires the first
+/// role in the accompanying purpose batch to be the exact decoded reason.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedInboundDistExitReasonKind {
+    /// The canonical `normal` sentinel.
+    Normal,
+    /// The canonical `kill` sentinel.
+    Kill,
+    /// One arbitrary canonical reason owner.
+    Abnormal,
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 enum ResidentSignalRecipeKind {
@@ -2627,13 +2647,16 @@ impl PreparedTwoRootSignal {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSignalPublicationRecipe {
-    fn exact(
-        roots: Option<OwnedTermCohort>,
+    fn exact_owned_roots(
+        roots: Option<ResidentSignalOwnedRoots>,
         expected: usize,
         kind: ResidentSignalRecipeKind,
     ) -> Result<Self, ResidentSignalRecipeRejection> {
-        let observed = roots.as_ref().map_or(0, OwnedTermCohort::len);
-        let roots = roots.map(ResidentSignalOwnedRoots::Cohort);
+        let observed = roots.as_ref().map_or(0, |roots| match roots {
+            ResidentSignalOwnedRoots::Cohort(cohort) => cohort.len(),
+            ResidentSignalOwnedRoots::Batch(roots) => roots.len(),
+            ResidentSignalOwnedRoots::ExitReasonAndTrace { .. } => 2,
+        });
         if observed != expected {
             return Err(ResidentSignalRecipeRejection::RootArity {
                 expected,
@@ -2642,6 +2665,15 @@ impl ResidentSignalPublicationRecipe {
             });
         }
         Ok(Self { roots, kind })
+    }
+
+    fn exact(
+        roots: Option<OwnedTermCohort>,
+        expected: usize,
+        kind: ResidentSignalRecipeKind,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        let roots = roots.map(ResidentSignalOwnedRoots::Cohort);
+        Self::exact_owned_roots(roots, expected, kind)
     }
 
     fn exit(
@@ -2748,6 +2780,41 @@ impl ResidentSignalPublicationRecipe {
             normal_kills,
             priority,
         )
+    }
+
+    /// Bind one selected inbound `EXIT` or `EXIT2` from canonical owned roles.
+    ///
+    /// Roles are ordered as an abnormal reason first and a sequence-trace
+    /// label second. The scheduler reserves the exact role storage before
+    /// materializing either immutable ETF recipe, so this constructor performs
+    /// no allocation and cannot split signal publication from token install.
+    #[doc(hidden)]
+    pub fn selected_inbound_dist_exit(
+        from: dreamvm_term::Pid,
+        reason: SelectedInboundDistExitReasonKind,
+        roots: Vec<OwnedTerm>,
+        trace: Option<InboxSeqTraceTokenMetadata>,
+        link_exit: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        let expected = usize::from(reason == SelectedInboundDistExitReasonKind::Abnormal)
+            + usize::from(trace.is_some());
+        let roots = (!roots.is_empty()).then_some(ResidentSignalOwnedRoots::Batch(roots));
+        let reason = match reason {
+            SelectedInboundDistExitReasonKind::Normal => ResidentSignalExitKind::Normal,
+            SelectedInboundDistExitReasonKind::Kill => ResidentSignalExitKind::Kill,
+            SelectedInboundDistExitReasonKind::Abnormal => ResidentSignalExitKind::Abnormal,
+        };
+        let kind = ResidentSignalRecipeKind::Exit {
+            from,
+            reason,
+            link_exit,
+            normal_kills: false,
+            trace: trace.map(InboxSeqTraceTokenMetadata::into_metadata),
+            // Plain pid-targeted EXIT/EXIT2 has no EEP-76 priority bit. A
+            // linked receiver derives priority from its exact relationship.
+            priority: false,
+        };
+        Self::exact_owned_roots(roots, expected, kind)
     }
 
     fn port_exit(

@@ -6070,6 +6070,33 @@ enum SelectedMailboxPayload {
     },
 }
 
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum SelectedInboundExitRoleBuildFailure {
+    Retry,
+    Fatal,
+}
+
+/// Result of one selected inbound pid-targeted `EXIT` or `EXIT2` publication.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum SelectedInboundExitPublication {
+    /// The destination disappeared or the complete signal was published.
+    Settled {
+        /// A temporary owner swap reported a contained retirement panic.
+        retirement_incident: bool,
+        /// A postpublication wake or source-retirement panic.
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
+    /// Every semantic source remains in the unchanged distribution FIFO head.
+    Retry,
+    /// A qualified source failed after a non-repeatable owner transition.
+    Fatal {
+        /// A temporary owner swap reported a contained retirement panic.
+        retirement_incident: bool,
+        /// The chronologically first caught retirement panic, when present.
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
+}
+
 /// Result of one selected inbound distribution relationship publication.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum SelectedInboundRelationshipPublication {
@@ -20709,6 +20736,201 @@ impl ProcessKernel {
             }
         };
         self.publish_selected_mailbox_payload(target, payload, token, priority, wake_target)
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn build_selected_inbound_exit_role(
+        &self,
+        recipe: &dreamvm_etf::SelectedEtfTermBuildRecipe,
+    ) -> Result<(OwnedTerm, bool), SelectedInboundExitRoleBuildFailure> {
+        use dreamvm_gc::OffVmOwnedTermBuildFailure as BuildFailure;
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_term::{
+            RegionSetOwnerBuildRejection, RegionSetTermBuildRejection,
+            TermBuildPlanPreparationRejection,
+        };
+
+        let plan = recipe.prepare_plan().map_err(|failure| match failure {
+            RegionSetTermBuildRejection::Allocation => SelectedInboundExitRoleBuildFailure::Retry,
+            _ => SelectedInboundExitRoleBuildFailure::Fatal,
+        })?;
+        dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            self.state.term_domain_lease(),
+            plan,
+            |atom| self.atom_table.intern(atom.as_str()),
+        )
+        .map_err(|failure| match failure {
+            BuildFailure::Owner(RegionSetOwnerBuildRejection::AllocationFailure)
+            | BuildFailure::Preparation(PreparationFailure::Plan(
+                TermBuildPlanPreparationRejection::Allocation,
+            ))
+            | BuildFailure::Preparation(PreparationFailure::RootScratchAllocationFailure)
+            | BuildFailure::Build(RegionSetTermBuildRejection::Allocation) => {
+                SelectedInboundExitRoleBuildFailure::Retry
+            }
+            _ => SelectedInboundExitRoleBuildFailure::Fatal,
+        })
+    }
+
+    /// Publish one direct pid-targeted inbound distribution exit.
+    ///
+    /// The stable resident route and exact role storage are reserved before
+    /// either compiled ETF recipe enters a temporary owner. The reason and
+    /// optional sequence label then become one allocation-complete signal
+    /// recipe, so token installation cannot race ahead of or behind the exit.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_dist_exit(
+        &mut self,
+        target: &DreamPid,
+        from: &DreamPid,
+        envelope: dreamvm_resources::SelectedEtfExitEnvelope,
+        link_exit: bool,
+    ) -> SelectedInboundExitPublication {
+        let route = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                return SelectedInboundExitPublication::Settled {
+                    retirement_incident: false,
+                    incident: None,
+                };
+            }
+            Err(()) => return SelectedInboundExitPublication::Retry,
+        };
+        let (reason, trace) = envelope.into_parts();
+        let reason_kind = if reason.is_normal() {
+            dreamvm_process::SelectedInboundDistExitReasonKind::Normal
+        } else if reason.is_kill() {
+            dreamvm_process::SelectedInboundDistExitReasonKind::Kill
+        } else {
+            dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal
+        };
+        let role_count = usize::from(
+            reason_kind == dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
+        ) + usize::from(trace.is_some());
+        let mut roots = Vec::new();
+        if roots.try_reserve_exact(role_count).is_err() || roots.capacity() != role_count {
+            return SelectedInboundExitPublication::Retry;
+        }
+
+        let mut retirement_incident = false;
+        if let Some(reason) = reason.into_recipe() {
+            match self.build_selected_inbound_exit_role(reason.as_ref()) {
+                Ok((reason, incident)) => {
+                    retirement_incident |= incident;
+                    roots.push(reason);
+                }
+                Err(SelectedInboundExitRoleBuildFailure::Retry) => {
+                    let incident = retire_selected_send_values((route, roots));
+                    if retirement_incident || incident.is_some() {
+                        return SelectedInboundExitPublication::Fatal {
+                            retirement_incident,
+                            incident,
+                        };
+                    }
+                    return SelectedInboundExitPublication::Retry;
+                }
+                Err(SelectedInboundExitRoleBuildFailure::Fatal) => {
+                    let incident = retire_selected_send_values((route, roots));
+                    return SelectedInboundExitPublication::Fatal {
+                        retirement_incident,
+                        incident,
+                    };
+                }
+            }
+        }
+
+        let trace = if let Some(trace) = trace {
+            let (
+                label,
+                serial_prev,
+                serial_curr,
+                send,
+                recv,
+                print,
+                timestamp,
+                monotonic_timestamp,
+                strict_monotonic_timestamp,
+                sender,
+            ) = trace.into_parts();
+            match self.build_selected_inbound_exit_role(label.as_ref()) {
+                Ok((label, incident)) => {
+                    retirement_incident |= incident;
+                    roots.push(label);
+                }
+                Err(SelectedInboundExitRoleBuildFailure::Retry) => {
+                    let incident = retire_selected_send_values((route, roots));
+                    if retirement_incident || incident.is_some() {
+                        return SelectedInboundExitPublication::Fatal {
+                            retirement_incident,
+                            incident,
+                        };
+                    }
+                    return SelectedInboundExitPublication::Retry;
+                }
+                Err(SelectedInboundExitRoleBuildFailure::Fatal) => {
+                    let incident = retire_selected_send_values((route, roots));
+                    return SelectedInboundExitPublication::Fatal {
+                        retirement_incident,
+                        incident,
+                    };
+                }
+            }
+            Some(dreamvm_process::InboxSeqTraceTokenMetadata::new(
+                serial_prev,
+                serial_curr,
+                send,
+                recv,
+                print,
+                timestamp,
+                monotonic_timestamp,
+                strict_monotonic_timestamp,
+                sender,
+            ))
+        } else {
+            None
+        };
+
+        let recipe =
+            match dreamvm_process::ResidentSignalPublicationRecipe::selected_inbound_dist_exit(
+                from.clone(),
+                reason_kind,
+                roots,
+                trace,
+                link_exit,
+            ) {
+                Ok(recipe) => recipe,
+                Err(rejection) => {
+                    let incident = retire_selected_send_values((route, rejection.into_draft()));
+                    return SelectedInboundExitPublication::Fatal {
+                        retirement_incident,
+                        incident,
+                    };
+                }
+            };
+        let delivery = match route.prepare_signal_recipe_recover(recipe) {
+            Ok(delivery) => delivery,
+            Err((route, recipe)) => {
+                let incident = retire_selected_send_values((route, recipe));
+                if retirement_incident || incident.is_some() {
+                    return SelectedInboundExitPublication::Fatal {
+                        retirement_incident,
+                        incident,
+                    };
+                }
+                return SelectedInboundExitPublication::Retry;
+            }
+        };
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        let incident =
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery).err();
+        SelectedInboundExitPublication::Settled {
+            retirement_incident,
+            incident,
+        }
     }
 
     /// Publish one inbound distribution link or its exact `noproc` response.
