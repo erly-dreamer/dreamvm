@@ -199,7 +199,7 @@ impl WrappedPreencodedEtfTermRejection {
 
 /// The destination of a prepared distribution send.
 #[doc(hidden)]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum PreparedDistSendTarget {
     /// A remote process identifier.
     Pid(Pid),
@@ -210,6 +210,43 @@ pub enum PreparedDistSendTarget {
         /// EEP-76 priority-send request.
         priority: bool,
     },
+}
+
+/// Compute the exact combined ETF token-plus-payload budget for one prepared
+/// send under a negotiated connection and adapter frame limit.
+#[doc(hidden)]
+pub fn prepared_dist_send_term_budget(
+    flags: DFlags,
+    from: &Pid,
+    target: &PreparedDistSendTarget,
+    traced: bool,
+    max_frame_bytes: usize,
+) -> Result<usize, PreparedDistSendFailureKind> {
+    if matches!(target, PreparedDistSendTarget::Alias { .. })
+        && !flags.contains(DFlag::AltactSig)
+        && !flags.contains(DFlag::Alias)
+    {
+        return Err(PreparedDistSendFailureKind::FeatureNotNegotiated(
+            DFlag::Alias,
+        ));
+    }
+    let has_dist_header =
+        flags.contains(DFlag::DistHdrAtomCache) || flags.contains(DFlag::Fragments);
+    let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
+    let payload_version_len = usize::from(!has_dist_header);
+    let control_len = control_prefix_len_parts(flags, from, target, traced);
+    let fixed = 4usize
+        .checked_add(dist_prefix_len)
+        .and_then(|len| len.checked_add(control_len))
+        .and_then(|len| len.checked_add(payload_version_len))
+        .ok_or(PreparedDistSendFailureKind::FrameTooLarge)?;
+    let adapter_budget = max_frame_bytes
+        .checked_sub(fixed)
+        .ok_or(PreparedDistSendFailureKind::FrameTooLarge)?;
+    let body_budget = (u32::MAX as usize)
+        .checked_sub(dist_prefix_len + control_len + payload_version_len)
+        .ok_or(PreparedDistSendFailureKind::FrameTooLarge)?;
+    Ok(adapter_budget.min(body_budget))
 }
 
 /// One source-conserving distribution send whose ETF terms are already encoded.
@@ -618,17 +655,27 @@ pub(crate) fn prepare_dist_send(
 }
 
 fn control_prefix_len(flags: DFlags, send: &PreparedDistSend) -> usize {
+    control_prefix_len_parts(flags, &send.from, &send.target, send.trace_token.is_some())
+}
+
+fn control_prefix_len_parts(
+    flags: DFlags,
+    from: &Pid,
+    target: &PreparedDistSendTarget,
+    traced: bool,
+) -> usize {
     let tuple_and_op = 2 + 2;
-    match &send.target {
+    let _ = traced;
+    match target {
         PreparedDistSendTarget::Pid(to) if flags.contains(DFlag::SendSender) => {
-            tuple_and_op + pid_encoded_len(&send.from) + pid_encoded_len(to)
+            tuple_and_op + pid_encoded_len(from) + pid_encoded_len(to)
         }
         PreparedDistSendTarget::Pid(to) => tuple_and_op + 2 + pid_encoded_len(to),
         PreparedDistSendTarget::Alias { alias, .. } if flags.contains(DFlag::AltactSig) => {
-            tuple_and_op + 2 + pid_encoded_len(&send.from) + ref_encoded_len(alias)
+            tuple_and_op + 2 + pid_encoded_len(from) + ref_encoded_len(alias)
         }
         PreparedDistSendTarget::Alias { alias, .. } => {
-            tuple_and_op + pid_encoded_len(&send.from) + ref_encoded_len(alias)
+            tuple_and_op + pid_encoded_len(from) + ref_encoded_len(alias)
         }
     }
 }

@@ -303,15 +303,32 @@ impl TlsDistState {
         Ok(())
     }
 
+    fn prepared_send_term_budget(
+        &self,
+        from: &erly_symbols::Pid,
+        target: &erly_erldist::PreparedDistSendTarget,
+        traced: bool,
+    ) -> Result<usize, erly_erldist::PreparedDistSendFailureKind> {
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(erly_erldist::PreparedDistSendFailureKind::ConnectionClosed)?;
+        connection.prepared_send_term_budget(from, target, traced, self.max_pending_writes_bytes)
+    }
+
     fn install_prepared_frame(&mut self, frame: PreparedDistFrame) {
+        self.prepared_write = Some(frame);
+        self.messages_sent += 1;
+        self.check_backpressure();
         let connection = self
             .connection
             .as_ref()
             .expect("prepared-frame preflight retained the live connection");
-        connection.observe_prepared_outbound(&frame);
-        self.prepared_write = Some(frame);
-        self.messages_sent += 1;
-        self.check_backpressure();
+        let frame = self
+            .prepared_write
+            .as_ref()
+            .expect("prepared frame was installed before observation");
+        connection.observe_prepared_outbound(frame);
     }
 
     #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
@@ -806,6 +823,18 @@ where
         }
         self.state.install_prepared_frame(frame);
         Ok(())
+    }
+
+    /// Compute the exact combined ETF token-plus-payload allowance for one
+    /// prepared send on this live negotiated connection.
+    #[doc(hidden)]
+    pub fn prepared_send_term_budget(
+        &self,
+        from: &erly_symbols::Pid,
+        target: &erly_erldist::PreparedDistSendTarget,
+        traced: bool,
+    ) -> Result<usize, erly_erldist::PreparedDistSendFailureKind> {
+        self.state.prepared_send_term_budget(from, target, traced)
     }
 
     /// Queue one OTP net-ticktime transition auxiliary tick without flushing.

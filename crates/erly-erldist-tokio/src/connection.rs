@@ -257,6 +257,18 @@ where
         self.state.commit_prepared_frame_with(frame, publish)
     }
 
+    /// Compute the exact combined ETF token-plus-payload allowance for one
+    /// prepared send on this live negotiated connection.
+    #[doc(hidden)]
+    pub fn prepared_send_term_budget(
+        &self,
+        from: &erly_symbols::Pid,
+        target: &erly_erldist::PreparedDistSendTarget,
+        traced: bool,
+    ) -> Result<usize, erly_erldist::PreparedDistSendFailureKind> {
+        self.state.prepared_send_term_budget(from, target, traced)
+    }
+
     /// Queue one OTP net-ticktime transition auxiliary tick without flushing.
     ///
     /// The tick stays in the ordinary output buffer for [`Self::try_flush`] or

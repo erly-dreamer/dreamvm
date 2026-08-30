@@ -400,6 +400,25 @@ impl Connection {
         )
     }
 
+    /// Compute the exact combined ETF token-plus-payload allowance for one
+    /// prepared send under this negotiated connection.
+    #[doc(hidden)]
+    pub fn prepared_send_term_budget(
+        &self,
+        from: &crate::Pid,
+        target: &crate::PreparedDistSendTarget,
+        traced: bool,
+        max_frame_bytes: usize,
+    ) -> Result<usize, crate::PreparedDistSendFailureKind> {
+        crate::prepared::prepared_dist_send_term_budget(
+            self.negotiated_flags,
+            from,
+            target,
+            traced,
+            max_frame_bytes,
+        )
+    }
+
     /// Whether `frame` was prepared by this exact negotiated connection.
     #[doc(hidden)]
     pub fn owns_prepared_frame(&self, frame: &PreparedDistFrame) -> bool {
@@ -410,7 +429,9 @@ impl Connection {
     #[doc(hidden)]
     pub fn observe_prepared_outbound(&self, frame: &PreparedDistFrame) {
         if let Some(observer) = &self.observer {
-            observer.on_outbound_prepared(frame);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.on_outbound_prepared(frame);
+            }));
         }
     }
 

@@ -235,3 +235,26 @@ fn prepared_no_header_send_uses_otp_pass_through_shape() {
         "payload receives its own ETF version byte"
     );
 }
+
+#[test]
+fn prepared_budget_is_exact_for_negotiated_frame_shape() {
+    let node = Atom::known("sender@host");
+    let from = pid(&node, 7);
+    let to = pid(&node, 9);
+    let target = PreparedDistSendTarget::Pid(to);
+    let sender = Connection::establish(DFlags::default(), 1, 1);
+    let budget = sender
+        .prepared_send_term_budget(&from, &target, true, 4096)
+        .expect("negotiated traced send has a budget");
+    let token_len = 17;
+    let message_len = budget - token_len;
+    let token = PreencodedEtfTerm::try_from_chunks(vec![vec![97; token_len].into_boxed_slice()])
+        .expect("non-empty token body");
+    let message =
+        PreencodedEtfTerm::try_from_chunks(vec![vec![97; message_len].into_boxed_slice()])
+            .expect("non-empty message body");
+    let frame = sender
+        .prepare_preencoded_send(PreparedDistSend::new(from, target, Some(token), message))
+        .expect("exact-budget send frames");
+    assert_eq!(frame.remaining_len(), 4096);
+}

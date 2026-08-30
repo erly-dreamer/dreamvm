@@ -315,15 +315,32 @@ impl AsyncDistState {
         Ok(())
     }
 
+    pub(crate) fn prepared_send_term_budget(
+        &self,
+        from: &erly_symbols::Pid,
+        target: &erly_erldist::PreparedDistSendTarget,
+        traced: bool,
+    ) -> Result<usize, erly_erldist::PreparedDistSendFailureKind> {
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(erly_erldist::PreparedDistSendFailureKind::ConnectionClosed)?;
+        connection.prepared_send_term_budget(from, target, traced, self.max_pending_writes_bytes)
+    }
+
     pub(crate) fn install_prepared_frame(&mut self, frame: PreparedDistFrame) {
+        self.prepared_write = Some(frame);
+        self.messages_sent += 1;
+        self.check_backpressure();
         let connection = self
             .connection
             .as_ref()
             .expect("prepared-frame preflight retained the live connection");
-        connection.observe_prepared_outbound(&frame);
-        self.prepared_write = Some(frame);
-        self.messages_sent += 1;
-        self.check_backpressure();
+        let frame = self
+            .prepared_write
+            .as_ref()
+            .expect("prepared frame was installed before observation");
+        connection.observe_prepared_outbound(frame);
     }
 
     #[allow(clippy::result_large_err)] // Exact frame return must not allocate on refusal.
@@ -740,6 +757,7 @@ where
 mod tests {
     use std::io;
     use std::pin::Pin;
+    use std::sync::Arc;
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
@@ -981,6 +999,34 @@ mod tests {
             .expect("returned frame publishes and installs");
         assert_eq!(calls, 2);
         assert!(state.prepared_write.is_some());
+    }
+
+    struct PanickingPreparedObserver;
+
+    impl erly_erldist::TrafficObserver for PanickingPreparedObserver {
+        fn on_inbound(&self, _bytes: &[u8], _event: &erly_erldist::DistEvent) {}
+
+        fn on_outbound(&self, _bytes: &[u8], _message: &erly_erldist::DistMessage) {}
+
+        fn on_outbound_prepared(&self, _frame: &erly_erldist::PreparedDistFrame) {
+            panic!("hostile prepared observer");
+        }
+    }
+
+    #[test]
+    fn prepared_observer_panic_is_contained_after_install() {
+        let mut state = make_state_with_flags(DFlags::default());
+        state
+            .connection
+            .as_mut()
+            .expect("live connection")
+            .set_traffic_observer(Arc::new(PanickingPreparedObserver));
+        let frame = prepared_frame(&state, 64);
+        state
+            .commit_prepared_frame_with(frame, || Ok::<(), ()>(()))
+            .expect("observer panic cannot reopen publication");
+        assert!(state.prepared_write.is_some());
+        assert_eq!(state.messages_sent, 1);
     }
 
     impl AsyncWrite for OneChunkPerPoll {
