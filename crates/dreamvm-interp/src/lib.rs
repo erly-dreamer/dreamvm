@@ -27773,14 +27773,63 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return false;
         }
         // characters_to_binary/3: x[1] = InEncoding, x[2] = OutEncoding.
-        Self::is_utf16_or_utf32_encoding(&self.process.x_regs[1])
-            || Self::is_utf16_or_utf32_encoding(&self.process.x_regs[2])
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context) else {
+                return false;
+            };
+            return [self.process.x_regs[1], self.process.x_regs[2]]
+                .into_iter()
+                .any(|encoding| {
+                    with_selected_resident_term(terms, encoding, |encoding| {
+                        Self::selected_is_utf16_or_utf32_encoding(&encoding)
+                    })
+                    .unwrap_or(false)
+                });
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            Self::is_utf16_or_utf32_encoding(&self.process.x_regs[1])
+                || Self::is_utf16_or_utf32_encoding(&self.process.x_regs[2])
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_is_utf16_or_utf32_encoding(encoding: &RegionSetTermRef<'_>) -> Result<bool, ()> {
+        if encoding.atom_name_is("utf16").map_err(|_| ())?
+            || encoding.atom_name_is("utf32").map_err(|_| ())?
+        {
+            return Ok(true);
+        }
+        if encoding.tuple_arity().map_err(|_| ())? != Some(2) {
+            return Ok(false);
+        }
+        let family = encoding
+            .with_tuple_element(0, |family| {
+                Ok::<_, RegionSetTermProjectionRejection>(
+                    family.atom_name_is("utf16")? || family.atom_name_is("utf32")?,
+                )
+            })
+            .map_err(|_| ())?
+            .ok_or(())?
+            .map_err(|_| ())?;
+        let byte_order = encoding
+            .with_tuple_element(1, |byte_order| {
+                Ok::<_, RegionSetTermProjectionRejection>(
+                    byte_order.atom_name_is("big")? || byte_order.atom_name_is("little")?,
+                )
+            })
+            .map_err(|_| ())?
+            .ok_or(())?
+            .map_err(|_| ())?;
+        Ok(family && byte_order)
     }
 
     /// `true` when `enc` is a UTF-16 / UTF-32 encoding term: the bare atoms
     /// `utf16` / `utf32` (aliases for `{utf16,big}` / `{utf32,big}`) or a
     /// `{utf16 | utf32, big | little}` tuple. Mirrors `unicode.erl`'s
     /// `i_trans` / `o_trans` encoding clauses.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn is_utf16_or_utf32_encoding(enc: &Term) -> bool {
         match enc.view() {
             ReprView::Atom(a) => matches!(a.atom().as_str(), "utf16" | "utf32"),
@@ -27825,7 +27874,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             "characters_to_list" => "characters_to_list_int",
             _ => return None,
         };
-        if !Self::is_utf16_or_utf32_encoding(&self.process.x_regs[1]) {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let supported_encoding = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.term_context)
+            .is_some_and(|terms| {
+                with_selected_resident_term(terms, self.process.x_regs[1], |encoding| {
+                    Self::selected_is_utf16_or_utf32_encoding(&encoding)
+                })
+                .unwrap_or(false)
+            });
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let supported_encoding = Self::is_utf16_or_utf32_encoding(&self.process.x_regs[1]);
+        if !supported_encoding {
             return None;
         }
         // Build the `unicode:<int_func>/2` target. The module atom is reused from
