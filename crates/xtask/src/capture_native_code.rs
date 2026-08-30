@@ -210,6 +210,7 @@ enum CaptureNativeCodeError {
     ArtifactKey(String),
     StaticCompile(String),
     StaticArtifactInvalid(String),
+    LiveActivation(String),
     LiveCompiler(String),
     LiveCompile(String),
     RecordCount {
@@ -275,6 +276,12 @@ impl fmt::Display for CaptureNativeCodeError {
                 write!(
                     formatter,
                     "static diagnostic artifact is inconsistent: {message}"
+                )
+            }
+            Self::LiveActivation(message) => {
+                write!(
+                    formatter,
+                    "cannot activate live diagnostic owner: {message}"
                 )
             }
             Self::LiveCompiler(message) => {
@@ -368,11 +375,11 @@ fn capture_native_code(options: &CaptureOptions) -> Result<CaptureResult, Captur
 
     let bif_table = Arc::new(dreamvm::build_bif_table());
     validate_runtime_identity(&runtime, bif_table.as_ref())?;
-    let module = lower_module(&repr, bif_table.as_ref())?;
-    let function = exact_entry(&module, options.entry_label)?;
-    let function_name = function.name.clone();
+    let module = Arc::new(lower_module(&repr, bif_table.as_ref())?);
+    let function = exact_entry(module.as_ref(), options.entry_label)?;
+    let function_locus = function.name;
     let function_arity = function.arity;
-    let external_call = exact_static_bif_callsite(&module, function);
+    let external_call = exact_static_bif_callsite(module.as_ref(), function);
     let selected = NativeFunctionIdentity::new(options.entry_label, options.role);
     let key = static_artifact_key(module.metadata.source_identity, runtime)
         .map_err(|error| CaptureNativeCodeError::ArtifactKey(error.to_string()))?;
@@ -395,11 +402,22 @@ fn capture_native_code(options: &CaptureOptions) -> Result<CaptureResult, Captur
     let mut live_batch = NativeDiagnosticBatch::new(selected, &key);
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table))
         .map_err(|error| CaptureNativeCodeError::LiveCompiler(error.to_string()))?;
+    let mut activation_host = dreamvm::Vm::new()
+        .build_persistent_scheduler()
+        .map_err(|error| CaptureNativeCodeError::LiveActivation(error.to_string()))?;
+    let owner = activation_host
+        .activate_portable_module(Arc::clone(&module))
+        .map_err(|error| CaptureNativeCodeError::LiveActivation(error.to_string()))?;
+    let function_name = owner.atom(function_locus).cloned().ok_or_else(|| {
+        CaptureNativeCodeError::LiveActivation(
+            "the exact activated owner omitted its selected function atom".to_owned(),
+        )
+    })?;
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
     let mut dispatch = DispatchTable::default();
     let _compiled = compiler
         .compile_function_with_ext_diagnostics(
-            &module,
+            &owner,
             function_name,
             function_arity,
             &ExtView::new(),
@@ -750,8 +768,16 @@ fn exact_static_bif_callsite(
             {
                 Some(ExternalCallSite {
                     offset: (start + index) as u64,
-                    module: dest.module.atom().as_str().to_owned(),
-                    function: dest.function.atom().as_str().to_owned(),
+                    module: module
+                        .atom(dest.module)
+                        .expect("a lowered external module belongs to its module image")
+                        .as_str()
+                        .to_owned(),
+                    function: module
+                        .atom(dest.function)
+                        .expect("a lowered external function belongs to its module image")
+                        .as_str()
+                        .to_owned(),
                     arity: dest.arity,
                 })
             }
@@ -1112,7 +1138,12 @@ mod tests {
         let add_loop = module
             .functions
             .iter()
-            .find(|function| function.name.atom().as_str() == "add_loop" && function.arity == 2)
+            .find(|function| {
+                module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == "add_loop")
+                    && function.arity == 2
+            })
             .unwrap();
         let direct_before = static_bif_callext_lowerings();
         let result = capture_native_code(&CaptureOptions {

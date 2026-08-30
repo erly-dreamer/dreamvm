@@ -768,15 +768,24 @@ fn external_calls(module: &DreamModule) -> Vec<Value> {
             };
             calls.push(json!({
                 "caller": {
-                    "function": function.name.atom().as_str(),
+                    "function": module
+                        .atom(function.name)
+                        .expect("a lowered function name belongs to its module image")
+                        .as_str(),
                     "arity": function.arity,
                     "entry_label": function.entry.0,
                 },
                 "beam_offset": start + offset,
                 "kind": kind,
                 "target": {
-                    "module": dest.module.atom().as_str(),
-                    "function": dest.function.atom().as_str(),
+                    "module": module
+                        .atom(dest.module)
+                        .expect("a lowered external module belongs to its module image")
+                        .as_str(),
+                    "function": module
+                        .atom(dest.function)
+                        .expect("a lowered external function belongs to its module image")
+                        .as_str(),
                     "arity": dest.arity,
                 },
             }));
@@ -992,6 +1001,8 @@ const fn material_kind(kind: ArtifactMaterialKind) -> &'static str {
         ArtifactMaterialKind::SelectCases => "select_cases",
         ArtifactMaterialKind::OperandEncoding => "operand_encoding",
         ArtifactMaterialKind::BitSyntaxCommands => "bit_syntax_commands",
+        ArtifactMaterialKind::ModuleValueCoordinate => "module_value_coordinate",
+        ArtifactMaterialKind::ModuleSelectCases => "module_select_cases",
     }
 }
 

@@ -1073,6 +1073,8 @@ fn material_kind(kind: ArtifactMaterialKind) -> &'static str {
         ArtifactMaterialKind::SelectCases => "select-cases",
         ArtifactMaterialKind::OperandEncoding => "operand-encoding",
         ArtifactMaterialKind::BitSyntaxCommands => "bit-syntax-commands",
+        ArtifactMaterialKind::ModuleValueCoordinate => "module-value-coordinate",
+        ArtifactMaterialKind::ModuleSelectCases => "module-select-cases",
     }
 }
 
