@@ -2345,6 +2345,7 @@ impl PeerConnection {
     /// underlying transport write fails. A `+zdbbl` busy crossing is recorded
     /// but does not surface as an error; the caller drains it through
     /// [`Self::take_busy_dist_suspends`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_term(
         &mut self,
         to: &ErlPid,
@@ -2372,6 +2373,7 @@ impl PeerConnection {
     }
 
     /// Send one payload already converted at the node wire boundary.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[doc(hidden)]
     pub async fn send_preencoded_term(
         &mut self,
@@ -3551,6 +3553,7 @@ impl DistClient {
     /// Returns [`DistError::NoConnection`] when no active connection is
     /// registered for `to.node()`. Returns `Err` if ETF encoding or the wire
     /// send fails.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send(
         &mut self,
         to: &ErlPid,

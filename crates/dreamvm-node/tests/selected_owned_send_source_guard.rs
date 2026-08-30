@@ -245,10 +245,13 @@ fn selected_node_has_no_direct_preencoded_transport_bypass() {
 
     let connection = include_str!("../../dreamvm-distribution/src/client.rs");
     for raw_method in [
+        "pub async fn send_term(\n",
+        "pub async fn send_preencoded_term(\n",
         "pub async fn send_alias(\n",
         "pub async fn send_preencoded_alias(\n",
         "enum AliasSendForm {",
         "fn choose_alias_send_form(flags: DFlags)",
+        "pub async fn send(\n",
     ] {
         assert!(
             preceding_attributes(connection, raw_method)
