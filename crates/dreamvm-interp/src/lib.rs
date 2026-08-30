@@ -36787,6 +36787,69 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 },
             );
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if module_name == "erlang" && func_name == "call_on_load_function" && arity == 1 {
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            let module = match with_selected_resident_term(
+                terms,
+                self.process.x_regs[0],
+                |value| value.as_atom().map_err(|_| ())?.ok_or(()),
+            ) {
+                Ok(module) => module,
+                Err(()) => {
+                    return Some(Err(self
+                        .process
+                        .request_bif_badarg_materialization(
+                            "erlang",
+                            "call_on_load_function",
+                            1,
+                        )
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)));
+                }
+            };
+            let lease = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.code_server.as_deref())
+                .and_then(|server| {
+                    server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .acquire_pending_on_load(&module)
+                        .ok()
+                });
+            let Some(lease) = lease else {
+                return Some(Err(self
+                    .process
+                    .request_bif_badarg_materialization("erlang", "call_on_load_function", 1)
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)));
+            };
+            let entry_ip = lease.entry_ip();
+            let owner = ExecutionModuleOwner::pending_on_load(lease);
+            let target = owner.dispatch_borrow();
+            let return_trace = match self.selected_call_trace_preflight(&target, entry_ip) {
+                Ok(return_trace) => return_trace,
+                Err(error) => return Some(Err(error)),
+            };
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            if is_tail {
+                self.enter_tail_module(owner);
+                self.push_tail_trace_return_frame(return_trace);
+            } else {
+                let caller = self.cur_module.replace(owner);
+                self.process.call_stack.push(ReturnFrame {
+                    return_ip: self.process.ip + 1,
+                    return_module: Some(caller),
+                    caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
+                    return_trace,
+                });
+            }
+            self.process.ip = entry_ip;
+            return Some(Ok(DispatchStep::Continue));
+        }
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if module_name == "erlang" && func_name == "call_on_load_function" && arity == 1 {
             let argument = self.process.x_regs[0].clone();
             let module = match argument.view() {
