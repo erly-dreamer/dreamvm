@@ -21523,6 +21523,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// independent and the word-ownership invariant (one live boxed word slot
     /// owns exactly one `Arc` strong-ref) holds. With the snapshot collector,
     /// `copy_into` is behaviorally a clone.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn set_args(&mut self, args: &[Term]) {
         if !args.is_empty() {
             self.ensure_x(args.len() - 1);
@@ -50086,6 +50087,7 @@ pub fn run(
 /// no `(function, args.len())` entry. Otherwise, forwards
 /// [`call_function_with_policy`]'s errors (see there): an uncaught
 /// `Exception`, or an interpreter/bytecode consistency fault.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn call_function(
     module: &Arc<ActivatedExecutionModule>,
     function: AtomIndex,
@@ -50113,6 +50115,7 @@ pub fn call_function(
 /// when the function raises an uncaught exception (including `undef` from
 /// an unresolvable cross-module call or apply). Other [`InterpError`]
 /// variants signal an interpreter or bytecode consistency fault.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn call_function_with_policy<P: SchedulingPolicy>(
     module: &Arc<ActivatedExecutionModule>,
     function: AtomIndex,
@@ -50142,6 +50145,7 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
 /// Same as [`call_function`]: `FunctionNotFound` when `module` has no
 /// matching `(function, args.len())` entry, `Exception` for an uncaught
 /// exception, or another [`InterpError`] variant for an interpreter fault.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn call_function_shared(
     module: Arc<ActivatedExecutionModule>,
     function: AtomIndex,
@@ -50165,6 +50169,7 @@ pub fn call_function_shared(
 /// uncaught exception, or another [`InterpError`] variant for an
 /// interpreter fault.
 #[cfg(feature = "unsafe-jit")]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn call_function_shared_with_bif_table(
     module: Arc<ActivatedExecutionModule>,
     function: AtomIndex,
@@ -50194,6 +50199,7 @@ pub fn call_function_shared_with_bif_table(
 /// uncaught exception, or another [`InterpError`] variant for an
 /// interpreter fault.
 #[cfg(feature = "unsafe-jit")]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn call_function_shared_with_epoch(
     module: Arc<ActivatedExecutionModule>,
     function: AtomIndex,
@@ -50225,6 +50231,7 @@ pub fn call_function_shared_with_epoch(
 /// uncaught exception, or another [`InterpError`] variant for an
 /// interpreter fault.
 #[cfg(feature = "unsafe-jit")]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn call_function_shared_with_epoch_and_bif_table(
     module: Arc<ActivatedExecutionModule>,
     function: AtomIndex,
@@ -50269,6 +50276,7 @@ pub fn call_function_shared_with_epoch_and_bif_table(
 /// a cross-module apply/call that `module_table` still cannot resolve.
 /// Other [`InterpError`] variants signal an interpreter or bytecode
 /// consistency fault.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn call_function_with_modules<P: SchedulingPolicy>(
     module: &Arc<ActivatedExecutionModule>,
     function: AtomIndex,
@@ -50287,6 +50295,7 @@ pub fn call_function_with_modules<P: SchedulingPolicy>(
     )
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn seed_call_owners<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &Arc<ActivatedExecutionModule>,
@@ -50304,6 +50313,7 @@ fn seed_call_owners<P: SchedulingPolicy>(
 /// resolution only); `Some(table)` seeds `process.module_table` so cross-module
 /// closure apply / cross-module calls resolve, mirroring the scheduler's
 /// `Dispatcher::new` prologue.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn call_function_inner<P: SchedulingPolicy>(
     module: Arc<ActivatedExecutionModule>,
     function: AtomIndex,
