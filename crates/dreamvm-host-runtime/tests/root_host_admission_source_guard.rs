@@ -100,6 +100,48 @@ fn every_root_installer_uses_the_single_typed_admission() {
 }
 
 #[test]
+fn selected_erpc_mailbox_discard_uses_the_live_owned_drive() {
+    let root = workspace_root();
+    let erpc = read(root.join("crates/dreamvm-host-runtime/src/erpc_host.rs"));
+    let implementation = rust_item(
+        &erpc,
+        "impl dreamvm_rust_process::RustProcess for SupervisedErpcHost",
+    );
+    assert!(
+        implementation.contains(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn handle_message("
+        )
+    );
+    assert!(implementation.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn handle_message_owned("
+    ));
+    assert!(implementation.contains("_msg: dreamvm_term::OwnedTerm"));
+    assert!(implementation.contains(") -> Vec<dreamvm_term::OwnedTerm>"));
+
+    let trait_source = read(root.join("crates/dreamvm-rust-process/src/trait_def.rs"));
+    let trait_definition = rust_item(&trait_source, "pub trait RustProcess");
+    assert!(
+        trait_definition.contains(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn handle_message("
+        )
+    );
+    assert!(trait_definition.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    #[doc(hidden)]\n    fn handle_message_owned("
+    ));
+
+    let host_source = read(root.join("crates/dreamvm-rust-process/src/host.rs"));
+    let selected_drive = rust_item(&host_source, "fn drive_selected_with_residents(");
+    assert_eq!(
+        selected_drive
+            .matches("impl_ref.handle_message_owned(message)")
+            .count(),
+        2,
+        "both retained and freshly removed selected messages use the owned callback"
+    );
+    assert!(!selected_drive.contains("impl_ref.handle_message(msg)"));
+}
+
+#[test]
 fn gen_server_uses_service_surfaces_around_typed_admission() {
     let source = read(workspace_root().join("crates/dreamvm-host-runtime/src/gen_server_host.rs"));
     let prepare = rust_item(&source, "fn prepare_gen_server");

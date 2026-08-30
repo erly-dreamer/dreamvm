@@ -196,7 +196,18 @@ impl dreamvm_rust_process::RustProcess for SupervisedErpcHost {
     /// mailbox message to the supervisor is not part of the protocol; drop it
     /// without reply (an info message). Returns no inline replies: the reply path
     /// is the `HostOp` channel.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn handle_message(&mut self, _msg: dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
+        Vec::new()
+    }
+
+    /// Consume selected mailbox ownership even though erpc has no mailbox
+    /// protocol. The typed request channel remains the only request ingress.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn handle_message_owned(
+        &mut self,
+        _msg: dreamvm_term::OwnedTerm,
+    ) -> Vec<dreamvm_term::OwnedTerm> {
         Vec::new()
     }
 }
