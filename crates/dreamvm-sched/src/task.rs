@@ -13,10 +13,10 @@ use dreamvm_code_server::ActivatedExecutionModule;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_interp::{
     ListDeconstructionRequest, ModuleInfoMaterializationRequest, OperandMaterializationRequest,
-    PutRecordMaterializationRequest, ResidentReceiveRemovalRequest, ResidentStatelessBifRequest,
-    SelectValMaterializationRequest, SelectedCallTraceEmissionRequest, SelectedSendRequest,
-    SelectedTracePatternSourceRequest, TupleElementProjectionRequest,
-    UpdateRecordMaterializationRequest,
+    ProcessDictionarySettlementRequest, PutRecordMaterializationRequest,
+    ResidentReceiveRemovalRequest, ResidentStatelessBifRequest, SelectValMaterializationRequest,
+    SelectedCallTraceEmissionRequest, SelectedSendRequest, SelectedTracePatternSourceRequest,
+    TupleElementProjectionRequest, UpdateRecordMaterializationRequest,
 };
 use dreamvm_interp::{ProcessImpl, SchedulingPolicy};
 use dreamvm_term::Pid;
@@ -41,6 +41,7 @@ pub(crate) enum PendingResidentMaterialization {
     ListDeconstruction(ListDeconstructionRequest),
     TupleElement(TupleElementProjectionRequest),
     UpdateRecord(UpdateRecordMaterializationRequest),
+    ProcessDictionary(ProcessDictionarySettlementRequest),
     SelectVal(SelectValMaterializationRequest),
     PutRecord(PutRecordMaterializationRequest),
     ModuleInfo(ModuleInfoMaterializationRequest),

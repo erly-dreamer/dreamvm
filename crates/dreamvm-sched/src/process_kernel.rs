@@ -15612,6 +15612,109 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Settle one selected process-dictionary operation under complete roots.
+    ///
+    /// Semantic matching and result-plan allocation finish before the running
+    /// inventory is admitted. The heap transaction builds one unpublished
+    /// result from exact dictionary coordinates. Only after that succeeds does
+    /// the allocation-free tail mutate the dictionary, publish X0, and arm the
+    /// interpreter's same-IP call completion.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_process_dictionary_settlement(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_interp::ProcessDictionarySettlementRequest,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::ProcessDictionarySettlementRequest,
+        dreamvm_interp::ProcessDictionarySettlementFailure,
+    > {
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::ProcessDictionarySettlementFailure;
+
+        let transaction = (|| {
+            let prepared = {
+                let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
+                task.interp
+                    .prepare_process_dictionary_settlement(&terms, &request)?
+            };
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let root_map = root_plan
+                .process_dictionary_term_build_root_map(prepared.roots())
+                .map_err(|_| ProcessDictionarySettlementFailure::RootInventory)?;
+            let (target, plan, _roots) = prepared.into_parts();
+            let atom_table = self.context.state.arc_atom_table();
+            let built = self
+                .with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_term_build(
+                            term_lease,
+                            plan,
+                            root_map,
+                            |atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(PreparationFailure::Inventory(_))
+                            | Err(PreparationFailure::RootScratchAllocationFailure) => {
+                                return Err(ProcessDictionarySettlementFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::Plan(_)) => {
+                                return Err(ProcessDictionarySettlementFailure::BuildPlan);
+                            }
+                            Err(PreparationFailure::TermDomain(_))
+                            | Err(PreparationFailure::Pins(_)) => {
+                                return Err(ProcessDictionarySettlementFailure::HeapInstall);
+                            }
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("a process-dictionary result admitted its complete inventory");
+                        let commit = prepared
+                            .build()
+                            .map_err(|_| ProcessDictionarySettlementFailure::BuildPlan)?;
+                        let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        Ok::<_, ProcessDictionarySettlementFailure>(built)
+                    },
+                )
+                .map_err(|_| ProcessDictionarySettlementFailure::RootInventory)??;
+            Ok::<_, ProcessDictionarySettlementFailure>((target, built))
+        })();
+
+        match transaction {
+            Ok((target, built)) => {
+                let mut result = heap_scope.nil();
+                built.publish_into(&mut result);
+                task.interp
+                    .finish_process_dictionary_settlement(request, target, result);
+                RunningResidentMaterialization::Installed
+            }
+            Err(
+                ProcessDictionarySettlementFailure::Allocation
+                | ProcessDictionarySettlementFailure::BuildPlan
+                | ProcessDictionarySettlementFailure::RootInventory,
+            ) => RunningResidentMaterialization::Retry(request),
+            Err(failure) => match task.interp.abort_process_dictionary_settlement(request) {
+                Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
+            },
+        }
+    }
+
     /// Install and compare one exact resident `select_val` cohort.
     ///
     /// Qualification has already retained the activated execution generation.

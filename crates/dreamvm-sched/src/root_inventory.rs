@@ -1114,6 +1114,19 @@ pub(crate) enum UpdateRecordTermBuildRootMapRejection {
     Map(TermBuildRootMapRejection),
 }
 
+/// Why process-dictionary coordinates could not become one exact local-root
+/// cohort inside the complete running inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProcessDictionaryTermBuildRootMapRejection {
+    /// One entry coordinate exceeds the dictionary represented by this plan.
+    CoordinateOutOfRange,
+    /// Exact ordinal scratch or category arithmetic was refused.
+    Allocation,
+    /// The term owner rejected the derived complete-inventory ordinals.
+    Map(TermBuildRootMapRejection),
+}
+
 /// Why a root-free scheduler terminal build could not be bound to the
 /// complete running inventory.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1444,6 +1457,57 @@ impl RootCountPlan {
             ordinals.into_boxed_slice(),
         )
         .map_err(UpdateRecordTermBuildRootMapRejection::Map)
+    }
+
+    /// Derive the exact process-dictionary roots selected by one BIF result.
+    ///
+    /// Keys and values occupy separate category-major ranges even though the
+    /// interpreter stores each entry as an adjacent pair. Translating the
+    /// logical entry coordinates here keeps raw words and root slots private
+    /// to the one complete running inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn process_dictionary_term_build_root_map(
+        self,
+        roots: &[dreamvm_interp::ProcessDictionaryBuildRoot],
+    ) -> Result<TermBuildRootMap, ProcessDictionaryTermBuildRootMapRejection> {
+        let available_keys = self.counts.get(RootCategory::ProcessDictionaryKey);
+        let available_values = self.counts.get(RootCategory::ProcessDictionaryValue);
+        let key_start = self
+            .category_start(RootCategory::ProcessDictionaryKey)
+            .ok_or(ProcessDictionaryTermBuildRootMapRejection::Allocation)?;
+        let value_start = self
+            .category_start(RootCategory::ProcessDictionaryValue)
+            .ok_or(ProcessDictionaryTermBuildRootMapRejection::Allocation)?;
+        let mut ordinals = Vec::new();
+        ordinals
+            .try_reserve_exact(roots.len())
+            .map_err(|_| ProcessDictionaryTermBuildRootMapRejection::Allocation)?;
+        if ordinals.capacity() != roots.len() {
+            return Err(ProcessDictionaryTermBuildRootMapRejection::Allocation);
+        }
+        for root in roots {
+            let (start, available, index) = match *root {
+                dreamvm_interp::ProcessDictionaryBuildRoot::Key(index) => {
+                    (key_start, available_keys, index)
+                }
+                dreamvm_interp::ProcessDictionaryBuildRoot::Value(index) => {
+                    (value_start, available_values, index)
+                }
+            };
+            if index >= available {
+                return Err(ProcessDictionaryTermBuildRootMapRejection::CoordinateOutOfRange);
+            }
+            ordinals.push(
+                start
+                    .checked_add(index)
+                    .ok_or(ProcessDictionaryTermBuildRootMapRejection::Allocation)?,
+            );
+        }
+        TermBuildRootMap::from_complete_inventory_ordinals(
+            self.capacity(),
+            ordinals.into_boxed_slice(),
+        )
+        .map_err(ProcessDictionaryTermBuildRootMapRejection::Map)
     }
 
     /// Bind a scalar-only scheduler terminal build to this complete inventory.

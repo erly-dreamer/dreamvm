@@ -1969,6 +1969,10 @@ static CONVERGENCE_APPLY_MAILBOX_BEAM: &[u8] =
 // sources/convergence_apply_pdict.erl.
 static CONVERGENCE_APPLY_PDICT_BEAM: &[u8] =
     include_bytes!("../fixtures/convergence_apply_pdict.beam");
+// Exact process-dictionary equality and all seven dynamic apply MFAs. Source:
+// sources/selected_process_dictionary.erl.
+static SELECTED_PROCESS_DICTIONARY_BEAM: &[u8] =
+    include_bytes!("../fixtures/selected_process_dictionary.beam");
 // One exception edge: class, reason and the CALLER's own stack frame after a
 // raise inside an applied target. Source:
 // sources/convergence_apply_exception.erl.
@@ -2545,6 +2549,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "convergence_apply_identity" => CONVERGENCE_APPLY_IDENTITY_BEAM,
         "convergence_apply_mailbox" => CONVERGENCE_APPLY_MAILBOX_BEAM,
         "convergence_apply_pdict" => CONVERGENCE_APPLY_PDICT_BEAM,
+        "selected_process_dictionary" => SELECTED_PROCESS_DICTIONARY_BEAM,
         "convergence_apply_exception" => CONVERGENCE_APPLY_EXCEPTION_BEAM,
         "convergence_fun_identity" => CONVERGENCE_FUN_IDENTITY_BEAM,
         "convergence_fun_lifecycle" => CONVERGENCE_FUN_LIFECYCLE_BEAM,
@@ -2962,6 +2967,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_call_trace",
         "selected_call_trace_peer",
         "selected_exception_trace",
+        "selected_process_dictionary",
         "self_node_routing",
         "seq_trace_events",
         "sieve",
