@@ -1849,6 +1849,15 @@ connection already completed its unlink half and acknowledgement duty. An
 allocation rejection restores the exact event and id at the FIFO head; a
 committed signal remains ordered with the target's other relationship effects.
 
+Inbound pid and registered-name monitors share that one-front transaction.
+The scheduler reserves the exact `noproc` outcome before preparing the target's
+monitor signal. Name routing performs one authoritative lookup, then retains an
+exact ref-to-pid binding so a later demonitor cannot follow a re-registered
+name. Capacity or route rejection restores the unchanged distribution event;
+commit publishes either the ordered monitor signal plus binding or the queued
+wire response. Demonitor prepares the original target's signal route before it
+retires the binding, and a repeated or unknown ref settles without an effect.
+
 ## Garbage collection and limits
 
 GC runs at a scheduler boundary through one `RootInventory` schema with the

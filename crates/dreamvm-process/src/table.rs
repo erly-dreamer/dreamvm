@@ -141,7 +141,7 @@ use dreamvm_term::{
     VmIdentityRuntimeOwner, VmWireIdentity,
 };
 use dreamvm_timer::{TimerRootAuthority, TimerWheel};
-use erly_symbols::NodeName;
+use erly_symbols::{Atom, NodeName};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::PortMonitorOut;
@@ -1493,6 +1493,15 @@ pub enum PendingDistRelationshipNoproc {
         /// The exact connection-owned monitor reference to retire.
         ref_: DreamRef,
     },
+    /// A remote process tried to monitor an absent local registered name.
+    MonitorName {
+        /// The exact watched name from the wire monitor request.
+        name: Atom,
+        /// The remote process that requested the monitor.
+        watcher: Pid,
+        /// The exact connection-owned monitor reference to retire.
+        ref_: DreamRef,
+    },
 }
 
 impl PendingDistRelationshipNoproc {
@@ -1508,6 +1517,15 @@ impl PendingDistRelationshipNoproc {
                 ref_,
             } => {
                 let _: &Pid = local;
+                let _: &Pid = watcher;
+                let _: &DreamRef = ref_;
+            }
+            Self::MonitorName {
+                name,
+                watcher,
+                ref_,
+            } => {
+                let _: &Atom = name;
                 let _: &Pid = watcher;
                 let _: &DreamRef = ref_;
             }
@@ -3144,6 +3162,47 @@ pub struct PreparedResidentDeliveryRoute(SelectedOwnerExitPublicationRoute);
 #[doc(hidden)]
 #[must_use = "a prepared relationship response must publish or retire"]
 pub struct PreparedDistRelationshipNoproc(PreparedOwnedBatch<PendingDistRelationshipNoproc>);
+
+/// Allocation-complete selected binding for one inbound registered-name monitor.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "an unpublished name-monitor binding must commit or roll back"]
+pub struct PreparedDistNameMonitorBind {
+    registry: SharedInboundDistNameMonitors,
+    key: Option<(NodeName, DreamRef)>,
+    target: Pid,
+    pending: Option<PendingDistNameMonitorBind>,
+}
+
+/// Exact selected name-monitor binding preparation failure.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreparedDistNameMonitorBindFailure {
+    /// One of the two destination stores rejected capacity.
+    Storage,
+    /// The connection ref already names an admitted relationship.
+    Occupied,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PreparedDistNameMonitorBind {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let mut registry = self
+            .registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if registry
+            .get(&key)
+            .is_some_and(|target| target == &self.target)
+        {
+            registry.remove(&key);
+        }
+    }
+}
 
 /// Selected port-exit preparation outcome which never consumes its source.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5717,6 +5776,96 @@ impl ProcessState {
     pub fn commit_dist_relationship_noproc(&mut self, pending: PreparedDistRelationshipNoproc) {
         self.pending_dist_relationship_noprocs
             .commit_prepared(pending.0);
+    }
+
+    /// Reserve and install one rollback-safe registered-name monitor binding.
+    ///
+    /// The shared ref index is visible before the resident signal so a later
+    /// demonitor can never miss the selected target. Dropping the preparation
+    /// removes that exact reservation; commit publishes its pre-reserved daemon
+    /// bind without another allocation.
+    #[doc(hidden)]
+    pub fn prepare_inbound_dist_name_monitor_bind(
+        &mut self,
+        peer_node: NodeName,
+        ref_: DreamRef,
+        target: Pid,
+    ) -> Result<PreparedDistNameMonitorBind, PreparedDistNameMonitorBindFailure> {
+        self.pending_dist_name_monitor_binds
+            .try_reserve(1)
+            .map_err(|_| PreparedDistNameMonitorBindFailure::Storage)?;
+        let key = (peer_node.clone(), ref_.clone());
+        {
+            let mut registry = self
+                .inbound_dist_name_monitors
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            registry
+                .try_reserve(1)
+                .map_err(|_| PreparedDistNameMonitorBindFailure::Storage)?;
+            if registry.contains_key(&key) {
+                return Err(PreparedDistNameMonitorBindFailure::Occupied);
+            }
+            registry.insert(key.clone(), target.clone());
+        }
+        Ok(PreparedDistNameMonitorBind {
+            registry: Arc::clone(&self.inbound_dist_name_monitors),
+            key: Some(key),
+            target: target.clone(),
+            pending: Some(PendingDistNameMonitorBind {
+                peer_node,
+                ref_,
+                target,
+            }),
+        })
+    }
+
+    /// Publish one prepared registered-name monitor binding.
+    #[doc(hidden)]
+    pub fn commit_inbound_dist_name_monitor_bind(
+        &mut self,
+        mut prepared: PreparedDistNameMonitorBind,
+    ) {
+        let pending = prepared
+            .pending
+            .take()
+            .expect("one prepared name monitor retains one daemon binding");
+        self.pending_dist_name_monitor_binds.push(pending);
+        prepared.key.take();
+    }
+
+    /// Read the process originally selected by one inbound name monitor.
+    #[doc(hidden)]
+    pub fn inbound_dist_name_monitor_target(
+        &self,
+        peer_node: &NodeName,
+        ref_: &DreamRef,
+    ) -> Option<Pid> {
+        self.inbound_dist_name_monitors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(peer_node.clone(), ref_.clone()))
+            .cloned()
+    }
+
+    /// Retire one exact inbound name-monitor binding after signal preparation.
+    #[doc(hidden)]
+    pub fn commit_inbound_dist_name_demonitor(
+        &mut self,
+        peer_node: &NodeName,
+        ref_: &DreamRef,
+        target: &Pid,
+    ) -> bool {
+        let key = (peer_node.clone(), ref_.clone());
+        let mut registry = self
+            .inbound_dist_name_monitors
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !registry.get(&key).is_some_and(|bound| bound == target) {
+            return false;
+        }
+        registry.remove(&key);
+        true
     }
 
     /// Prepare one selected port exit against the target's stable producer.
@@ -18616,7 +18765,7 @@ pub(crate) fn resolve_pending_introspect_on_exit(owner: &mut impl ResidentOwner,
 mod selected_tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
-    use erly_symbols::{Atom, Pid as ErlPid};
+    use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
     fn process_state() -> ProcessState {
         ProcessState::new_with_runtime_limits(
@@ -18648,6 +18797,50 @@ mod selected_tests {
             state.take_pending_dist_relationship_noprocs(),
             vec![expected]
         );
+    }
+
+    #[test]
+    fn name_monitor_binding_rolls_back_or_commits_exact_ref() {
+        let mut state = process_state();
+        let target = state
+            .identity_domain()
+            .mint_pid(8, 0)
+            .expect("the local name target is valid");
+        let peer = NodeName::parse("peer@host").expect("the peer node is valid");
+        let wire_ref =
+            ErlRef::new(Atom::known("peer@host"), 1, &[73]).expect("the wire monitor ref is valid");
+        let ref_ = DreamRef::external(wire_ref);
+
+        let prepared = state
+            .prepare_inbound_dist_name_monitor_bind(peer.clone(), ref_.clone(), target.clone())
+            .expect("the first exact binding reserves both stores");
+        assert_eq!(
+            state.inbound_dist_name_monitor_target(&peer, &ref_),
+            Some(target.clone())
+        );
+        drop(prepared);
+        assert_eq!(state.inbound_dist_name_monitor_target(&peer, &ref_), None);
+        assert!(state.take_pending_dist_name_monitor_binds().is_empty());
+
+        let prepared = state
+            .prepare_inbound_dist_name_monitor_bind(peer.clone(), ref_.clone(), target.clone())
+            .expect("a rolled-back ref can reserve again");
+        state.commit_inbound_dist_name_monitor_bind(prepared);
+        let pending = state.take_pending_dist_name_monitor_binds();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].peer_node, peer);
+        assert_eq!(pending[0].ref_, ref_);
+        assert_eq!(pending[0].target, target);
+        assert!(state.commit_inbound_dist_name_demonitor(
+            &pending[0].peer_node,
+            &pending[0].ref_,
+            &pending[0].target,
+        ));
+        assert!(!state.commit_inbound_dist_name_demonitor(
+            &pending[0].peer_node,
+            &pending[0].ref_,
+            &pending[0].target,
+        ));
     }
 }
 

@@ -20693,6 +20693,190 @@ impl ProcessKernel {
         }
     }
 
+    /// Publish one inbound pid monitor or its exact `noproc` response.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_dist_monitor(
+        &mut self,
+        target: &DreamPid,
+        watcher: &DreamPid,
+        ref_: &DreamRef,
+    ) -> SelectedInboundRelationshipPublication {
+        let pending = dreamvm_process::PendingDistRelationshipNoproc::Monitor {
+            local: target.clone(),
+            watcher: watcher.clone(),
+            ref_: ref_.clone(),
+        };
+        let noproc = match self.state.prepare_dist_relationship_noproc(pending) {
+            Ok(noproc) => noproc,
+            Err(_) => return SelectedInboundRelationshipPublication::Retry,
+        };
+        let delivery = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => match route.prepare_process_monitor(ref_.clone(), watcher.clone()) {
+                Ok(delivery) => Some(delivery),
+                Err(()) => return SelectedInboundRelationshipPublication::Retry,
+            },
+            Ok(None) => None,
+            Err(()) => return SelectedInboundRelationshipPublication::Retry,
+        };
+
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        match delivery {
+            None => {
+                context.state.commit_dist_relationship_noproc(noproc);
+                SelectedInboundRelationshipPublication::Settled { incident: None }
+            }
+            Some(delivery) => {
+                match dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut context,
+                    delivery,
+                ) {
+                    Ok(true) => SelectedInboundRelationshipPublication::Settled { incident: None },
+                    Ok(false) => {
+                        context.state.commit_dist_relationship_noproc(noproc);
+                        SelectedInboundRelationshipPublication::Settled { incident: None }
+                    }
+                    Err(incident) => SelectedInboundRelationshipPublication::Settled {
+                        incident: Some(incident),
+                    },
+                }
+            }
+        }
+    }
+
+    /// Publish one inbound pid demonitor in the target's signal order.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_dist_demonitor(
+        &mut self,
+        target: &DreamPid,
+        ref_: &DreamRef,
+    ) -> SelectedInboundRelationshipPublication {
+        let delivery = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => match route.prepare_process_demonitor(ref_.clone()) {
+                Ok(delivery) => Some(delivery),
+                Err(()) => return SelectedInboundRelationshipPublication::Retry,
+            },
+            Ok(None) => None,
+            Err(()) => return SelectedInboundRelationshipPublication::Retry,
+        };
+        self.commit_selected_dist_relationship_delivery(delivery)
+    }
+
+    /// Publish one inbound registered-name monitor against its resolved pid.
+    ///
+    /// Both the wire `noproc` outcome and the ref-to-pid binding are prepared
+    /// before the resident signal. A route race therefore selects one complete
+    /// terminal without repeating the name lookup or allocating after effect.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_dist_name_monitor(
+        &mut self,
+        peer_node: &erly_symbols::NodeName,
+        name: erly_symbols::Atom,
+        target: Option<DreamPid>,
+        watcher: &DreamPid,
+        ref_: &DreamRef,
+    ) -> SelectedInboundRelationshipPublication {
+        let pending = dreamvm_process::PendingDistRelationshipNoproc::MonitorName {
+            name,
+            watcher: watcher.clone(),
+            ref_: ref_.clone(),
+        };
+        let noproc = match self.state.prepare_dist_relationship_noproc(pending) {
+            Ok(noproc) => noproc,
+            Err(_) => return SelectedInboundRelationshipPublication::Retry,
+        };
+        let Some(target) = target else {
+            self.state.commit_dist_relationship_noproc(noproc);
+            return SelectedInboundRelationshipPublication::Settled { incident: None };
+        };
+        let binding = match self.state.prepare_inbound_dist_name_monitor_bind(
+            peer_node.clone(),
+            ref_.clone(),
+            target.clone(),
+        ) {
+            Ok(binding) => binding,
+            Err(dreamvm_process::PreparedDistNameMonitorBindFailure::Storage) => {
+                return SelectedInboundRelationshipPublication::Retry;
+            }
+            Err(dreamvm_process::PreparedDistNameMonitorBindFailure::Occupied) => {
+                return SelectedInboundRelationshipPublication::Settled { incident: None };
+            }
+        };
+        let delivery = match self.state.prepare_resident_delivery_route(&target) {
+            Ok(Some(route)) => match route.prepare_process_monitor(ref_.clone(), watcher.clone()) {
+                Ok(delivery) => Some(delivery),
+                Err(()) => return SelectedInboundRelationshipPublication::Retry,
+            },
+            Ok(None) => None,
+            Err(()) => return SelectedInboundRelationshipPublication::Retry,
+        };
+
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        match delivery {
+            None => {
+                drop(binding);
+                context.state.commit_dist_relationship_noproc(noproc);
+                SelectedInboundRelationshipPublication::Settled { incident: None }
+            }
+            Some(delivery) => {
+                match dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut context,
+                    delivery,
+                ) {
+                    Ok(true) => {
+                        context.state.commit_inbound_dist_name_monitor_bind(binding);
+                        SelectedInboundRelationshipPublication::Settled { incident: None }
+                    }
+                    Ok(false) => {
+                        drop(binding);
+                        context.state.commit_dist_relationship_noproc(noproc);
+                        SelectedInboundRelationshipPublication::Settled { incident: None }
+                    }
+                    Err(incident) => {
+                        context.state.commit_inbound_dist_name_monitor_bind(binding);
+                        SelectedInboundRelationshipPublication::Settled {
+                            incident: Some(incident),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Publish one ref-keyed registered-name demonitor without a second lookup.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_dist_name_demonitor(
+        &mut self,
+        peer_node: &erly_symbols::NodeName,
+        ref_: &DreamRef,
+    ) -> SelectedInboundRelationshipPublication {
+        let Some(target) = self.state.inbound_dist_name_monitor_target(peer_node, ref_) else {
+            return SelectedInboundRelationshipPublication::Settled { incident: None };
+        };
+        let delivery = match self.state.prepare_resident_delivery_route(&target) {
+            Ok(Some(route)) => match route.prepare_process_demonitor(ref_.clone()) {
+                Ok(delivery) => Some(delivery),
+                Err(()) => return SelectedInboundRelationshipPublication::Retry,
+            },
+            Ok(None) => None,
+            Err(()) => return SelectedInboundRelationshipPublication::Retry,
+        };
+        if !self
+            .state
+            .commit_inbound_dist_name_demonitor(peer_node, ref_, &target)
+        {
+            return SelectedInboundRelationshipPublication::Settled { incident: None };
+        }
+        self.commit_selected_dist_relationship_delivery(delivery)
+    }
+
     /// Publish one inbound distribution unlink after exact route preparation.
     ///
     /// The connection removes its link half before FIFO admission and emits

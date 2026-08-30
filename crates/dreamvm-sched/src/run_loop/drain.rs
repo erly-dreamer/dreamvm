@@ -7376,6 +7376,116 @@ impl Scheduler {
                     }
                 }
             }
+            DistEvent::MonitorP {
+                peer_node: _,
+                to,
+                ref_,
+                by,
+            } => {
+                if self.forward_dist_event_to_owner(&event, to) {
+                    return Ok(());
+                }
+                match self.kernel.publish_selected_dist_monitor(to, by, ref_) {
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Settled {
+                        incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "inbound monitor published with a contained wake incident"
+                            );
+                        }
+                        Ok(())
+                    }
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Retry => {
+                        Err(event)
+                    }
+                }
+            }
+            DistEvent::DemonitorP { to, ref_ } => {
+                if self.forward_dist_event_to_owner(&event, to) {
+                    return Ok(());
+                }
+                match self.kernel.publish_selected_dist_demonitor(to, ref_) {
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Settled {
+                        incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "inbound demonitor published with a contained wake incident"
+                            );
+                        }
+                        Ok(())
+                    }
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Retry => {
+                        Err(event)
+                    }
+                }
+            }
+            DistEvent::MonitorPName {
+                peer_node,
+                name,
+                ref_,
+                by,
+            } => {
+                let name_atom = erly_symbols::Atom::from_utf8(name.as_bytes())
+                    .expect("distribution monitor names are validated atoms");
+                let target = self.env.atom_table.by_name(name).and_then(|name| {
+                    match self.kernel.services.whereis_name(&name) {
+                        Some(dreamvm_process::RegName::Pid(target)) => Some(target),
+                        _ => None,
+                    }
+                });
+                match self
+                    .kernel
+                    .publish_selected_dist_name_monitor(peer_node, name_atom, target, by, ref_)
+                {
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Settled {
+                        incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "inbound name monitor published with a contained wake incident"
+                            );
+                        }
+                        Ok(())
+                    }
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Retry => {
+                        Err(event)
+                    }
+                }
+            }
+            DistEvent::DemonitorPName {
+                peer_node,
+                name: _,
+                ref_,
+            } => {
+                match self
+                    .kernel
+                    .publish_selected_dist_name_demonitor(peer_node, ref_)
+                {
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Settled {
+                        incident,
+                    } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "inbound name demonitor published with a contained wake incident"
+                            );
+                        }
+                        Ok(())
+                    }
+                    crate::process_kernel::SelectedInboundRelationshipPublication::Retry => {
+                        Err(event)
+                    }
+                }
+            }
             DistEvent::Unlink { to, from, id } => {
                 if self.forward_dist_event_to_owner(&event, to) {
                     return Ok(());

@@ -2119,6 +2119,11 @@ pub(crate) async fn flush_dist_relationship_noprocs(
                 watcher,
                 ref_,
             } => node.send_queued_monitor_noproc(watcher, ref_).await,
+            PendingDistRelationshipNoproc::MonitorName {
+                name: _,
+                watcher,
+                ref_,
+            } => node.send_queued_monitor_noproc(watcher, ref_).await,
         };
         if let Err(error) = result {
             tracing::debug!(

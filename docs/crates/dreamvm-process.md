@@ -521,6 +521,16 @@ emits the correlated wire acknowledgement before the target observes the
 unlink. The target retains the scalar unlink id in arrival order; acknowledgments
 with a stale or repeated id are ordinary no-ops when the process drains them.
 
+Selected inbound process monitors reserve both the stable identity signal and
+the exact wire `noproc` response before touching the target producer. A
+registered-name monitor additionally reserves a ref-to-pid binding in the
+VM-shared connection index and the daemon bind queue. That preparation rolls
+back the exact ref on retry or liveness loss, while commit publishes the signal
+and binding without another allocation. A name demonitor resolves only that
+saved ref, prepares the original target route, and then removes the binding, so
+unregistering or re-registering the name cannot redirect relationship cleanup.
+Repeated demonitor events are idempotent no-ops.
+
 Introspection requests follow the same lifecycle rule. Once the table accepts
 a request, either the target serves it or exit cleanup supplies the dead-target
 answer (`undefined`, or `false` for an old-code frame scan). A record in

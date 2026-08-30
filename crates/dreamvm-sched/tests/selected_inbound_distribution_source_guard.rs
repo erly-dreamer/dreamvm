@@ -48,6 +48,14 @@ fn selected_distribution_withdraws_and_restores_one_fifo_head() {
         "publish_selected_channel_alias_envelope",
         "DistEvent::Link",
         "publish_selected_dist_link",
+        "DistEvent::MonitorP",
+        "publish_selected_dist_monitor",
+        "DistEvent::DemonitorP",
+        "publish_selected_dist_demonitor",
+        "DistEvent::MonitorPName",
+        "publish_selected_dist_name_monitor",
+        "DistEvent::DemonitorPName",
+        "publish_selected_dist_name_demonitor",
         "DistEvent::Unlink",
         "publish_selected_dist_unlink",
         "DistEvent::UnlinkAck",
@@ -166,6 +174,127 @@ fn inbound_link_prepares_both_terminal_outcomes_before_publication() {
     assert!(!publish.contains("ProcessTable"));
     assert!(!publish.contains("OffHeapTerm"));
     assert!(!publish.contains("Term::"));
+}
+
+#[test]
+fn inbound_monitors_reserve_exact_relationship_outcomes_before_publication() {
+    let process = include_str!("../../dreamvm-process/src/table.rs");
+    let monitor = rust_item(process, "pub fn prepare_process_monitor(");
+    assert!(monitor.contains("PreparedResidentSignalBatch::try_identity"));
+    assert!(monitor.contains("crate::Signal::Monitor"));
+    assert!(monitor.contains("ref_id"));
+    assert!(monitor.contains("by"));
+    let demonitor = rust_item(process, "pub fn prepare_process_demonitor(");
+    assert!(demonitor.contains("PreparedResidentSignalBatch::try_identity"));
+    assert!(demonitor.contains("crate::Signal::Demonitor"));
+    assert!(demonitor.contains("ref_id"));
+
+    let bind = rust_item(process, "pub fn prepare_inbound_dist_name_monitor_bind(");
+    assert_eq!(bind.matches("try_reserve(1)").count(), 2);
+    assert!(bind.contains("registry.contains_key(&key)"));
+    assert!(bind.contains("PreparedDistNameMonitorBindFailure::Occupied"));
+    assert!(bind.contains("registry.insert(key.clone(), target.clone())"));
+    let rollback = rust_item(process, "impl Drop for PreparedDistNameMonitorBind");
+    assert!(rollback.contains("registry.remove(&key)"));
+    assert!(rollback.contains("target == &self.target"));
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let pid_monitor = rust_item(kernel, "pub(crate) fn publish_selected_dist_monitor(");
+    for required in [
+        "prepare_dist_relationship_noproc(pending)",
+        "prepare_resident_delivery_route(target)",
+        "route.prepare_process_monitor(ref_.clone(), watcher.clone())",
+        "commit_prepared_resident_signal_delivery",
+        "commit_dist_relationship_noproc(noproc)",
+        "SelectedInboundRelationshipPublication::Retry",
+    ] {
+        assert!(
+            pid_monitor.contains(required),
+            "missing pid-monitor law: {required}"
+        );
+    }
+    let noproc_at = pid_monitor
+        .find("prepare_dist_relationship_noproc(pending)")
+        .expect("the monitor noproc is allocation-complete");
+    let route_at = pid_monitor
+        .find("prepare_resident_delivery_route(target)")
+        .expect("the monitor target route is stable");
+    let commit_at = pid_monitor
+        .find("commit_prepared_resident_signal_delivery")
+        .expect("the monitor signal commits once");
+    assert!(noproc_at < route_at && route_at < commit_at);
+
+    let name_monitor = rust_item(kernel, "pub(crate) fn publish_selected_dist_name_monitor(");
+    for required in [
+        "PendingDistRelationshipNoproc::MonitorName",
+        "prepare_dist_relationship_noproc(pending)",
+        "prepare_inbound_dist_name_monitor_bind",
+        "PreparedDistNameMonitorBindFailure::Storage",
+        "PreparedDistNameMonitorBindFailure::Occupied",
+        "prepare_resident_delivery_route(&target)",
+        "route.prepare_process_monitor(ref_.clone(), watcher.clone())",
+        "commit_inbound_dist_name_monitor_bind(binding)",
+        "commit_dist_relationship_noproc(noproc)",
+    ] {
+        assert!(
+            name_monitor.contains(required),
+            "missing name-monitor law: {required}"
+        );
+    }
+    let name_noproc_at = name_monitor
+        .find("prepare_dist_relationship_noproc(pending)")
+        .expect("the name-monitor noproc is reserved first");
+    let bind_at = name_monitor
+        .find("prepare_inbound_dist_name_monitor_bind")
+        .expect("the exact ref binding is reserved");
+    let name_route_at = name_monitor
+        .find("prepare_resident_delivery_route(&target)")
+        .expect("the name target route is stable");
+    let name_commit_at = name_monitor
+        .find("commit_prepared_resident_signal_delivery")
+        .expect("the name monitor signal commits once");
+    assert!(name_noproc_at < bind_at && bind_at < name_route_at);
+    assert!(name_route_at < name_commit_at);
+    assert!(!name_monitor.contains("bind_inbound_dist_name_monitor"));
+
+    let name_demonitor = rust_item(
+        kernel,
+        "pub(crate) fn publish_selected_dist_name_demonitor(",
+    );
+    let lookup_at = name_demonitor
+        .find("inbound_dist_name_monitor_target")
+        .expect("the original target is selected by exact ref");
+    let route_at = name_demonitor
+        .find("prepare_resident_delivery_route(&target)")
+        .expect("the original target route is stable");
+    let remove_at = name_demonitor
+        .find("commit_inbound_dist_name_demonitor")
+        .expect("the exact ref binding retires after route preparation");
+    let publish_at = name_demonitor
+        .find("commit_selected_dist_relationship_delivery(delivery)")
+        .expect("the prepared demonitor commits once");
+    assert!(lookup_at < route_at && route_at < remove_at && remove_at < publish_at);
+    for item in [pid_monitor, name_monitor, name_demonitor] {
+        assert!(!item.contains("ProcessTable"));
+        assert!(!item.contains("OffHeapTerm"));
+        assert!(!item.contains("Term::"));
+    }
+
+    let node = include_str!("../../dreamvm-node/src/driver.rs");
+    let flush = rust_item(node, "pub(crate) async fn flush_dist_relationship_noprocs(");
+    assert!(flush.contains("PendingDistRelationshipNoproc::MonitorName"));
+    assert!(flush.contains("send_queued_monitor_noproc(watcher, ref_)"));
+
+    let wire = include_str!("../../dreamvm-acceptance/tests/multi_peer_remote_monitor.rs");
+    assert!(wire.contains("registered_name_monitor_lifecycle_is_ref_owned"));
+    assert!(wire.contains("DOP_MONITOR_P"));
+    assert!(wire.contains("DOP_DEMONITOR_P"));
+    assert!(wire.contains("real distribution connection"));
+    let differential =
+        include_str!("../../dreamvm-acceptance/tests/cross_node_alias_demonitor_diff.rs");
+    assert!(differential.contains("OTP 29.0.5"));
+    assert!(differential.contains("cross_node_alias_demonitor_matches_cbeam"));
+    assert!(differential.contains("dream_demon, cbeam_demon"));
 }
 
 #[test]
