@@ -3574,6 +3574,7 @@ impl DreamNode {
     ///
     /// Returns [`NodeCoordError::Transport`] if the wire send fails once a
     /// connection to `peer_node` exists.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_spawn_link_exit(
         &mut self,
         peer_node: &NodeName,
@@ -3632,6 +3633,7 @@ impl DreamNode {
     ///
     /// Returns [`NodeCoordError::Transport`] if the wire send fails once a
     /// connection to `target_node` exists.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_exit2(
         &mut self,
         target_node: &NodeName,
@@ -3713,6 +3715,7 @@ impl DreamNode {
     ///
     /// Returns [`NodeCoordError::Transport`] if the wire send fails once a
     /// connection to `target_node` exists.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_exit2_alias(
         &mut self,
         target_node: &NodeName,
@@ -4436,7 +4439,7 @@ impl DreamNode {
     /// (revoking first), the common owner walk parks peer work in
     /// `ProcessState::pending_dist_link_exits`, and the driver's
     /// `flush_pending_dist_link_exits` drains it into
-    /// [`flush_local_link_exit`](Self::flush_local_link_exit), which emits the
+    /// `flush_local_link_exit`, which emits the
     /// same reverse frames and removes nothing.
     ///
     /// Runs the local exit sequence (`ProcessTable::exit_process`: link/monitor
@@ -4626,6 +4629,7 @@ impl DreamNode {
     /// per-peer send failure does not stop the walk: every peer is still
     /// notified, and the first error encountered is returned after the full
     /// sweep completes.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn flush_local_link_exit(
         &mut self,
         pid: &DreamPid,

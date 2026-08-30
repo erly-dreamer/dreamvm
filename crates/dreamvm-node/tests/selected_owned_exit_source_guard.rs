@@ -7,6 +7,27 @@ fn between<'source>(source: &'source str, start: &str, end: &str) -> &'source st
     &tail[..end]
 }
 
+fn preceding_attributes<'source>(source: &'source str, item: &str) -> &'source str {
+    let item = source.find(item).expect("guard item marker");
+    let prefix = &source[..item];
+    let start = prefix.rfind("\n\n").map_or(0, |offset| offset + 2);
+    &source[start..item]
+}
+
+#[test]
+fn selected_node_excludes_every_raw_term_exit_authority() {
+    let node = include_str!("../src/node.rs");
+    for method in [
+        "pub async fn send_spawn_link_exit(",
+        "pub async fn send_exit2(",
+        "pub async fn send_exit2_alias(",
+        "pub async fn flush_local_link_exit(",
+    ] {
+        let attributes = preceding_attributes(node, method);
+        assert!(attributes.contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"));
+    }
+}
+
 #[test]
 fn selected_node_resolves_direct_peers_before_consuming_reasons() {
     let node = include_str!("../src/node.rs");
@@ -83,6 +104,70 @@ fn selected_reverse_exit_converts_every_owner_before_peer_fanout() {
     assert!(exits.contains("send_exit2_owned"));
     assert!(exits.contains("send_exit2_alias_owned"));
     assert!(link_exits.contains("flush_local_link_exit_owned"));
+}
+
+#[test]
+fn selected_driver_routes_only_owned_exit_carriers() {
+    let driver = include_str!("../src/driver.rs");
+    let exits = between(
+        driver,
+        "pub(crate) async fn flush_dist_exits(",
+        "async fn flush_pending_dist_relationship_noprocs",
+    );
+    let default_exits = between(
+        exits,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+        "#[cfg(feature = \"term-heap-kernel-migration\")]",
+    );
+    assert!(default_exits.contains("node.send_exit2("));
+    assert!(default_exits.contains("node.send_exit2_alias("));
+    let selected_exits = between(
+        exits,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n        let result = match to",
+        "match result {",
+    );
+    assert!(selected_exits.contains("node.send_exit2_owned_with_token("));
+    assert!(selected_exits.contains("node.send_exit2_alias_owned_with_token("));
+    assert!(!selected_exits.contains("node.send_exit2("));
+    assert!(!selected_exits.contains("node.send_exit2_alias("));
+
+    let reverse = between(
+        driver,
+        "pub(crate) async fn flush_dist_link_exits(",
+        "async fn flush_pending_dist_unlinks",
+    );
+    let default_reverse = between(
+        reverse,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+        "#[cfg(feature = \"term-heap-kernel-migration\")]",
+    );
+    assert!(default_reverse.contains(".flush_local_link_exit("));
+    let selected_reverse = between(
+        reverse,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]",
+        "if let Err(e) = result",
+    );
+    assert!(selected_reverse.contains(".flush_local_link_exit_owned("));
+    assert!(!selected_reverse.contains(".flush_local_link_exit("));
+
+    let spawn_link = between(
+        driver,
+        "async fn flush_dist_spawn_link(",
+        "#[cfg(test)]\nmod tests",
+    );
+    let default_spawn_link = between(
+        spawn_link,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+        "#[cfg(feature = \"term-heap-kernel-migration\")]",
+    );
+    assert!(default_spawn_link.contains(".send_spawn_link_exit("));
+    let selected_spawn_link = between(
+        spawn_link,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]",
+        "DetachedDistSpawnLinkOutcome::Bind",
+    );
+    assert!(selected_spawn_link.contains(".send_spawn_link_exit_owned("));
+    assert!(!selected_spawn_link.contains(".send_spawn_link_exit("));
 }
 
 #[test]
