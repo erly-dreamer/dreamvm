@@ -116,6 +116,20 @@ fn interpreter_reserves_before_one_lexical_read_and_charges_every_outcome() {
 }
 
 #[test]
+fn lexical_operand_join_keeps_activated_borrows_inside_each_callback() {
+    let interp = read(workspace_root().join("crates/dreamvm-interp/src/lib.rs"));
+    let join = rust_item(&interp, "fn start_or_resume_lexical_semantic_operands(");
+    assert_eq!(
+        join.matches("terms.start_or_resume_lexical_semantic_pair(")
+            .count(),
+        4,
+    );
+    assert_eq!(join.matches(".with_term_ref(").count(), 4);
+    assert!(!join.contains("let run ="));
+    assert!(!join.contains("ExecutionWord::"));
+}
+
+#[test]
 fn lexical_pair_engine_keeps_map_keys_exact_and_value_relation_in_retry_state() {
     let storage =
         read(workspace_root().join("crates/dreamvm-term/src/execution_word/region_set/storage.rs"));

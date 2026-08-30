@@ -51244,45 +51244,51 @@ fn start_or_resume_lexical_semantic_operands(
     >,
     InterpError,
 > {
-    let run = |left, right| {
-        terms.start_or_resume_lexical_semantic_pair(
-            workspace,
-            capability,
-            purpose,
-            left,
-            right,
-            work_budget,
-        )
-    };
     match (left, right) {
         (LexicalSemanticOperand::Resident(left), LexicalSemanticOperand::Resident(right)) => {
-            Ok(run(
+            Ok(terms.start_or_resume_lexical_semantic_pair(
+                workspace,
+                capability,
+                purpose,
                 PreparedLexicalSemanticOperandRef::Resident(*left),
                 PreparedLexicalSemanticOperandRef::Resident(*right),
+                work_budget,
             ))
         }
         (LexicalSemanticOperand::Resident(left), LexicalSemanticOperand::Activated(right)) => right
             .with_term_ref(|right| {
-                run(
+                terms.start_or_resume_lexical_semantic_pair(
+                    workspace,
+                    capability,
+                    purpose,
                     PreparedLexicalSemanticOperandRef::Resident(*left),
                     PreparedLexicalSemanticOperandRef::Activated(&right),
+                    work_budget,
                 )
             })
             .map_err(|_| InterpError::MalformedLexicalOperand),
         (LexicalSemanticOperand::Activated(left), LexicalSemanticOperand::Resident(right)) => left
             .with_term_ref(|left| {
-                run(
+                terms.start_or_resume_lexical_semantic_pair(
+                    workspace,
+                    capability,
+                    purpose,
                     PreparedLexicalSemanticOperandRef::Activated(&left),
                     PreparedLexicalSemanticOperandRef::Resident(*right),
+                    work_budget,
                 )
             })
             .map_err(|_| InterpError::MalformedLexicalOperand),
         (LexicalSemanticOperand::Activated(left), LexicalSemanticOperand::Activated(right)) => left
             .with_term_ref(|left| {
                 right.with_term_ref(|right| {
-                    run(
+                    terms.start_or_resume_lexical_semantic_pair(
+                        workspace,
+                        capability,
+                        purpose,
                         PreparedLexicalSemanticOperandRef::Activated(&left),
                         PreparedLexicalSemanticOperandRef::Activated(&right),
+                        work_budget,
                     )
                 })
             })
