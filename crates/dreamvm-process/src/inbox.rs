@@ -538,6 +538,15 @@ impl ResidentOwnedSendPayload {
         Self { message, token }
     }
 
+    /// Form one tokenless selected payload from an off-VM canonical source.
+    #[doc(hidden)]
+    pub fn from_owned_message(message: OwnedTerm) -> Self {
+        Self {
+            message,
+            token: None,
+        }
+    }
+
     /// Convert this destination-neutral source into one local user message.
     #[doc(hidden)]
     pub fn into_local_message(self, priority: bool) -> ResidentStagedMessage {

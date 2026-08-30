@@ -17,9 +17,95 @@ use dreamvm_process::{DirectoryGeneration, PidDirectory};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::RustPanicMessage;
 use dreamvm_term::{OffHeapTerm, Pid, Ref, VmIdentityDomain};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan};
 use erly_symbols::{Atom, NodeName};
 
 use crate::LiveNodeIdentity;
+
+/// A Send-safe semantic request which can seal its lexical plan on the
+/// scheduler thread.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub trait SelectedOffVmCallRecipe: Send + 'static {
+    /// Consume this exact source into canonical roles and one lexical plan.
+    fn try_seal(
+        self: Box<Self>,
+    ) -> Result<(Vec<OwnedTerm>, PreparedTermBuildPlan), SelectedOffVmCallRecipeSealFailure>;
+}
+
+/// Failure while sealing one selected off-VM call on its destination
+/// scheduler.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum SelectedOffVmCallRecipeSealFailure {
+    /// Transient storage pressure returned the exact semantic source.
+    Retry(Box<dyn SelectedOffVmCallRecipe>),
+    /// The encoder rejected or panicked and retired its source.
+    Fatal,
+}
+
+/// Move-only request carrier for one selected off-VM `gen_call`.
+///
+/// This carrier crosses the HostOp channel without a lexical build plan. The
+/// scheduler seals that non-Send plan only after receipt and retains the
+/// resulting roles and plan across publication retry.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "an off-VM call source must seal, retry, or retire"]
+pub struct OffVmCallSource {
+    recipe: Box<dyn SelectedOffVmCallRecipe>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for OffVmCallSource {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("OffVmCallSource")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OffVmCallSource {
+    /// Erase one Send-safe semantic encoder for bounded HostOp ingress.
+    #[doc(hidden)]
+    pub fn new(recipe: impl SelectedOffVmCallRecipe) -> Self {
+        Self {
+            recipe: Box::new(recipe),
+        }
+    }
+
+    /// Seal one lexical plan on the scheduler thread.
+    #[doc(hidden)]
+    pub fn try_seal(
+        self,
+    ) -> Result<(Vec<OwnedTerm>, PreparedTermBuildPlan), SelectedOffVmCallSealFailure> {
+        match self.recipe.try_seal() {
+            Ok(parts) => Ok(parts),
+            Err(SelectedOffVmCallRecipeSealFailure::Retry(recipe)) => {
+                Err(SelectedOffVmCallSealFailure::Retry(Self { recipe }))
+            }
+            Err(SelectedOffVmCallRecipeSealFailure::Fatal) => {
+                Err(SelectedOffVmCallSealFailure::Fatal)
+            }
+        }
+    }
+}
+
+/// Public-source result of scheduler-local off-VM call recipe sealing.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum SelectedOffVmCallSealFailure {
+    /// Retry with the exact semantic source.
+    Retry(OffVmCallSource),
+    /// The semantic source was contained and retired.
+    Fatal,
+}
+
+/// Detached compatibility carrier retained by the default runtime.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub type OffVmCallSource = OffHeapTerm;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_node_reply_source(source: SelectedNodeReplySource) {
@@ -1215,8 +1301,8 @@ pub enum HostOp {
         from: Pid,
         /// Where the `'$gen_call'` envelope is delivered (the resolved server).
         dest: SendDest,
-        /// The fully-built `{'$gen_call', {From, [alias | Ref]}, Req}` term.
-        envelope: OffHeapTerm,
+        /// The fully-built `{'$gen_call', {From, [alias | Ref]}, Req}` source.
+        envelope: OffVmCallSource,
     },
 
     /// Wait for one process to exit through a monitored channel alias.

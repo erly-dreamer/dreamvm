@@ -29,6 +29,8 @@ use dreamvm_node_substrate::{
     ProcessEffectOutcome, ReplyScope, SendDest, SubstrateQuery, SupervisedHostTaskOutcome,
     SupervisedHostTaskRole,
 };
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use dreamvm_node_substrate::{OffVmCallSource, SelectedOffVmCallSealFailure};
 #[cfg(feature = "beam")]
 use dreamvm_process::ProcessStateRootAuthorities;
 #[cfg(test)]
@@ -53,6 +55,12 @@ use dreamvm_process::{MailboxAwaitResolution, MailboxAwaitState};
 use dreamvm_process::{
     PrevalidatedResidentStagedPublication, ResidentInboxPublicationInstallFailure,
     SchedulerResidentInboxPostcommitPublication,
+};
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use dreamvm_process::{
+    DistSendTarget, OffVmRemoteAction, OffVmRemoteChannelTarget,
+    PendingOffVmRemoteChannelMonitor, ResidentOwnedSendPayload,
+    SelectedMonitoredChannelAliasAdmissionFailure,
 };
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ResidentRootlessStagedFrontPreparation, StagedEntry};
@@ -112,6 +120,41 @@ use crate::{LatencyPolicy, Task};
 /// lane so a producer which outruns the VM waits instead of growing memory or
 /// extending one scheduler pass without limit.
 pub(crate) const EXTERNAL_INGRESS_BOUND: usize = 1024;
+
+/// One selected off-VM call retained at the HostOp FIFO cutoff.
+///
+/// The semantic source is `Send` and crosses only the ingress channel. Its
+/// thread-bound build plan is minted here, under scheduler ownership, and is
+/// consumed into one canonical immutable owner before route publication.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct PendingSelectedOffVmCall {
+    alias: DreamRef,
+    from: DreamPid,
+    dest: SendDest,
+    state: PendingSelectedOffVmCallState,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum PendingSelectedOffVmCallState {
+    Semantic(OffVmCallSource),
+    Build {
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+    },
+    Owned(OwnedTerm),
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn off_vm_monitor_target_to_send_dest(target: &OffVmRemoteChannelTarget) -> SendDest {
+    match target {
+        OffVmRemoteChannelTarget::Pid(pid) => SendDest::RemotePid(pid.clone()),
+        OffVmRemoteChannelTarget::Name { node, name } => SendDest::RemoteName {
+            node: erly_symbols::NodeName::parse(node.as_str())
+                .expect("a validated wire monitor node remains a node name"),
+            name: name.clone(),
+        },
+    }
+}
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_pg_notification_matches(
@@ -21399,6 +21442,8 @@ pub struct ProcessKernel {
     pending_quiescence_acks: Vec<dreamvm_node_substrate::QuiescenceAck>,
     #[cfg(feature = "term-heap-kernel-migration")]
     pending_selected_timer_delivery: Option<PendingSelectedTimerDelivery>,
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pending_selected_off_vm_call: Option<PendingSelectedOffVmCall>,
     query_tx: std::sync::mpsc::Sender<SubstrateQuery>,
     query_rx: std::sync::mpsc::Receiver<SubstrateQuery>,
     #[cfg(feature = "beam")]
@@ -21763,6 +21808,8 @@ impl ProcessKernel {
             pending_quiescence_acks: _,
             #[cfg(feature = "term-heap-kernel-migration")]
                 pending_selected_timer_delivery: _,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                pending_selected_off_vm_call: _,
             query_tx: _,
             query_rx: _,
             #[cfg(feature = "beam")]
@@ -22204,6 +22251,8 @@ impl ProcessKernel {
             pending_quiescence_acks: _pending_quiescence_acks,
             #[cfg(feature = "term-heap-kernel-migration")]
                 pending_selected_timer_delivery: _pending_selected_timer_delivery,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                pending_selected_off_vm_call: _pending_selected_off_vm_call,
             query_tx: _query_tx,
             query_rx: _query_rx,
             query_router: _query_router,
@@ -22276,6 +22325,7 @@ impl ProcessKernel {
             quiescence_wake: _,
             pending_quiescence_acks: _,
             pending_selected_timer_delivery: _,
+            pending_selected_off_vm_call: _,
             query_tx: _,
             query_rx: _,
             query_router: _,
@@ -25822,6 +25872,8 @@ impl ProcessKernel {
             pending_quiescence_acks: Vec::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_selected_timer_delivery: None,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            pending_selected_off_vm_call: None,
             query_tx,
             query_rx,
             #[cfg(feature = "beam")]
@@ -28298,6 +28350,395 @@ impl ProcessKernel {
             .remove(alias)
     }
 
+    /// Whether a deposited off-VM reply route remains live.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn has_pending_eval(&self, alias: &DreamRef) -> bool {
+        self.eval_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(alias)
+    }
+
+    /// Restore the exact reply route after a prepublication rejection.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn restore_pending_eval(&self, alias: DreamRef, sender: dreamvm_process::CompletionSender) {
+        let replaced = self
+            .eval_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(alias, sender);
+        assert!(
+            replaced.is_none(),
+            "one off-VM alias retains exactly one reply route"
+        );
+    }
+
+    /// Retain one selected call at the HostOp FIFO cutoff.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn accept_selected_off_vm_call(
+        &mut self,
+        alias: DreamRef,
+        from: DreamPid,
+        dest: SendDest,
+        source: OffVmCallSource,
+    ) {
+        if alias.local_parts(self.state().identity_domain()).is_none()
+            || from.local_parts(self.state().identity_domain()).is_none()
+            || self.pending_selected_off_vm_call.is_some()
+        {
+            drop(self.take_pending_eval(&alias));
+            drop(source);
+            return;
+        }
+        self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
+            alias,
+            from,
+            dest,
+            state: PendingSelectedOffVmCallState::Semantic(source),
+        });
+    }
+
+    /// Advance one bounded selected off-VM call preparation or publication.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn drive_selected_off_vm_call(&mut self) -> bool {
+        let Some(mut pending) = self.pending_selected_off_vm_call.take() else {
+            return false;
+        };
+        if !self.has_pending_eval(&pending.alias) {
+            drop(pending);
+            return true;
+        }
+        pending.state = match pending.state {
+            PendingSelectedOffVmCallState::Semantic(source) => match source.try_seal() {
+                Ok((owned, plan)) => PendingSelectedOffVmCallState::Build { owned, plan },
+                Err(SelectedOffVmCallSealFailure::Retry(source)) => {
+                    PendingSelectedOffVmCallState::Semantic(source)
+                }
+                Err(SelectedOffVmCallSealFailure::Fatal) => {
+                    self.fail_selected_off_vm_call(&pending.alias, "system_limit");
+                    return true;
+                }
+            },
+            PendingSelectedOffVmCallState::Build { owned, plan } => {
+                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.state.term_domain_lease(),
+                    owned,
+                    plan,
+                    |atom: &erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                ) {
+                    Ok((message, retirement_incident)) => {
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::off_vm_call",
+                                "selected call source retirement contained a panic"
+                            );
+                        }
+                        PendingSelectedOffVmCallState::Owned(message)
+                    }
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                        owned,
+                        plan,
+                    }) => PendingSelectedOffVmCallState::Build { owned, plan },
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                        retirement_incident,
+                    }) => {
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::off_vm_call",
+                                "selected call owner publication contained a panic"
+                            );
+                        }
+                        self.fail_selected_off_vm_call(&pending.alias, "system_limit");
+                        return true;
+                    }
+                }
+            }
+            PendingSelectedOffVmCallState::Owned(message) => {
+                return self.settle_selected_off_vm_call(
+                    pending.alias,
+                    pending.from,
+                    pending.dest,
+                    message,
+                );
+            }
+        };
+        self.pending_selected_off_vm_call = Some(pending);
+        true
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn settle_selected_off_vm_call(
+        &mut self,
+        alias: DreamRef,
+        from: DreamPid,
+        dest: SendDest,
+        message: OwnedTerm,
+    ) -> bool {
+        match dest {
+            SendDest::LocalPid(target) => {
+                self.settle_selected_off_vm_local_call(alias, from, target, message)
+            }
+            SendDest::LocalName(name) => {
+                let target = self
+                    .state()
+                    .whereis_name(&AtomIndex::pack(name, 0, 0))
+                    .and_then(|target| match target {
+                        RegName::Pid(pid) => Some(pid),
+                        RegName::Port(_) => None,
+                    });
+                match target {
+                    Some(target) => {
+                        self.settle_selected_off_vm_local_call(alias, from, target, message)
+                    }
+                    None => {
+                        self.fail_selected_off_vm_call(&alias, "noproc");
+                        true
+                    }
+                }
+            }
+            SendDest::RemotePid(target) => self.settle_selected_off_vm_remote_call(
+                alias,
+                from,
+                OffVmRemoteChannelTarget::Pid(target.clone()),
+                DistSendTarget::Pid(target),
+                message,
+            ),
+            SendDest::RemoteName { node, name } => {
+                let node_atom: erly_symbols::Atom = node
+                    .as_str()
+                    .parse()
+                    .expect("a validated node name always fits in a BEAM atom");
+                let wire_name = self.state().intern_atom_for_dist(&name);
+                let wire_node = self.state().intern_atom_for_dist(&node_atom);
+                self.settle_selected_off_vm_remote_call(
+                    alias,
+                    from,
+                    OffVmRemoteChannelTarget::Name {
+                        node: node_atom,
+                        name,
+                    },
+                    DistSendTarget::RegName {
+                        name: wire_name,
+                        node: wire_node,
+                    },
+                    message,
+                )
+            }
+            SendDest::AliasRef { alias_ref } => {
+                let admission = match self.state_mut().prepare_owned_dist_off_vm_call_send(
+                    DistSendTarget::AliasRef {
+                        alias: alias_ref.clone(),
+                        priority: false,
+                    },
+                    from.clone(),
+                    alias.clone(),
+                ) {
+                    Ok(admission) => admission,
+                    Err(()) => {
+                        self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
+                            alias,
+                            from,
+                            dest: SendDest::AliasRef { alias_ref },
+                            state: PendingSelectedOffVmCallState::Owned(message),
+                        });
+                        return true;
+                    }
+                };
+                let Some(sender) = self.take_pending_eval(&alias) else {
+                    drop((admission, message));
+                    return true;
+                };
+                match self
+                    .state_mut()
+                    .try_insert_channel_alias(alias.clone(), sender)
+                {
+                    Ok(()) => self.state_mut().commit_owned_dist_send(
+                        admission,
+                        ResidentOwnedSendPayload::from_owned_message(message),
+                    ),
+                    Err(sender) => {
+                        self.restore_pending_eval(alias.clone(), sender);
+                        self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
+                            alias,
+                            from,
+                            dest: SendDest::AliasRef { alias_ref },
+                            state: PendingSelectedOffVmCallState::Owned(message),
+                        });
+                    }
+                }
+                true
+            }
+            SendDest::LocalAliasRef { alias_ref } => {
+                let target = self.state().resolve_alias(&alias_ref);
+                match target {
+                    Some(target) => {
+                        self.settle_selected_off_vm_local_call(alias, from, target, message)
+                    }
+                    None => {
+                        self.fail_selected_off_vm_call(&alias, "noproc");
+                        true
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn settle_selected_off_vm_local_call(
+        &mut self,
+        alias: DreamRef,
+        from: DreamPid,
+        target: DreamPid,
+        message: OwnedTerm,
+    ) -> bool {
+        let Some(sender) = self.take_pending_eval(&alias) else {
+            drop(message);
+            return true;
+        };
+        match self.state_mut().try_insert_monitored_channel_alias(
+            alias.clone(),
+            target.clone(),
+            sender,
+        ) {
+            Ok(()) => {}
+            Err(SelectedMonitoredChannelAliasAdmissionFailure::Retry(sender)) => {
+                self.restore_pending_eval(alias.clone(), sender);
+                self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
+                    alias,
+                    from,
+                    dest: SendDest::LocalPid(target),
+                    state: PendingSelectedOffVmCallState::Owned(message),
+                });
+                return true;
+            }
+            Err(SelectedMonitoredChannelAliasAdmissionFailure::NoProc(sender)) => {
+                sender.server_down_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                    "noproc",
+                )));
+                drop(message);
+                return true;
+            }
+        }
+        let envelope = OwnedMessageEnvelope::new(message.clone(), StagedToken::Reset, false);
+        match self.publish_selected_message_envelope(&target, envelope, true) {
+            Ok(Some(outcome)) => {
+                if outcome.retirement_incident {
+                    tracing::error!(
+                        target: "dreamvm_sched::off_vm_call",
+                        "selected local call import contained a source retirement panic"
+                    );
+                }
+                drop(message);
+            }
+            Ok(None) => {
+                if let Some(sender) = self.state_mut().take_channel_alias(&alias) {
+                    sender.server_down_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                        "noproc",
+                    )));
+                }
+                drop(message);
+            }
+            Err(_) => {
+                let sender = self
+                    .state_mut()
+                    .take_channel_alias(&alias)
+                    .expect("a rejected local call retains its monitored reply route");
+                self.restore_pending_eval(alias.clone(), sender);
+                self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
+                    alias,
+                    from,
+                    dest: SendDest::LocalPid(target),
+                    state: PendingSelectedOffVmCallState::Owned(message),
+                });
+            }
+        }
+        true
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn settle_selected_off_vm_remote_call(
+        &mut self,
+        alias: DreamRef,
+        from: DreamPid,
+        monitor_target: OffVmRemoteChannelTarget,
+        send_target: DistSendTarget,
+        message: OwnedTerm,
+    ) -> bool {
+        if self
+            .state_mut()
+            .prepare_off_vm_remote_channel_monitor()
+            .is_err()
+        {
+            self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
+                alias,
+                from,
+                dest: off_vm_monitor_target_to_send_dest(&monitor_target),
+                state: PendingSelectedOffVmCallState::Owned(message),
+            });
+            return true;
+        }
+        let admission = match self.state_mut().prepare_owned_dist_off_vm_call_send(
+            send_target,
+            from.clone(),
+            alias.clone(),
+        ) {
+            Ok(admission) => admission,
+            Err(()) => {
+                self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
+                    alias,
+                    from,
+                    dest: off_vm_monitor_target_to_send_dest(&monitor_target),
+                    state: PendingSelectedOffVmCallState::Owned(message),
+                });
+                return true;
+            }
+        };
+        let Some(sender) = self.take_pending_eval(&alias) else {
+            drop((admission, message));
+            return true;
+        };
+        match self
+            .state_mut()
+            .try_insert_channel_alias(alias.clone(), sender)
+        {
+            Ok(()) => self.state_mut().queue_off_vm_remote_channel_monitor(
+                PendingOffVmRemoteChannelMonitor {
+                    ref_: alias,
+                    wire_watcher: from,
+                    target: monitor_target,
+                    action: OffVmRemoteAction::Call {
+                        payload: ResidentOwnedSendPayload::from_owned_message(message),
+                        admission,
+                    },
+                },
+            ),
+            Err(sender) => {
+                self.restore_pending_eval(alias.clone(), sender);
+                self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
+                    alias,
+                    from,
+                    dest: off_vm_monitor_target_to_send_dest(&monitor_target),
+                    state: PendingSelectedOffVmCallState::Owned(message),
+                });
+            }
+        }
+        true
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn fail_selected_off_vm_call(&mut self, alias: &DreamRef, reason: &'static str) {
+        if let Some(sender) = self.take_pending_eval(alias) {
+            let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sender
+                    .server_down_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known(reason)))
+            }))
+            .err();
+            if let Some(incident) = incident {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+    }
+
     /// Drop a reply route cancelled before scheduler admission.
     #[cfg(feature = "beam")]
     pub(crate) fn cancel_pending_eval(&self, alias: &DreamRef) {
@@ -29045,7 +29486,16 @@ impl ProcessKernel {
     /// Whether one retained Rust-host reply blocks every later HostOp.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn selected_host_op_cutoff_active(&self) -> bool {
-        self.host_attachments.selected_send_pending()
+        self.host_attachments.selected_send_pending() || {
+            #[cfg(feature = "beam")]
+            {
+                self.pending_selected_off_vm_call.is_some()
+            }
+            #[cfg(not(feature = "beam"))]
+            {
+                false
+            }
+        }
     }
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -29467,6 +29917,14 @@ impl ProcessKernel {
             let mut external_taken = 0usize;
             loop {
                 let mut round_progressed = false;
+                #[cfg(feature = "beam")]
+                if self.drive_selected_off_vm_call() {
+                    progressed = true;
+                    round_progressed = true;
+                }
+                if self.selected_host_op_cutoff_active() {
+                    break;
+                }
                 if let Some(op) = self.take_one_trusted_host_op() {
                     self.apply_host_op(op);
                     progressed = true;
@@ -30009,56 +30467,69 @@ impl ProcessKernel {
                 dest,
                 envelope,
             } => {
-                if alias.local_parts(self.state().identity_domain()).is_none() {
+                #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                {
+                    self.accept_selected_off_vm_call(alias, from, dest, envelope);
                     return;
                 }
-                let sender = self
-                    .eval_pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&alias);
-                if let Some(sender) = sender {
-                    let local_target = match &dest {
-                        SendDest::LocalPid(pid) => Some(pid.clone()),
-                        SendDest::LocalName(name) => self
-                            .state()
-                            .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
-                            .and_then(|target| match target {
-                                RegName::Pid(pid) => Some(pid),
-                                RegName::Port(_) => None,
-                            }),
-                        SendDest::RemotePid(_)
-                        | SendDest::RemoteName { .. }
-                        | SendDest::AliasRef { .. }
-                        | SendDest::LocalAliasRef { .. } => {
-                            self.state_mut().insert_channel_alias(alias, sender);
-                            self.send(from, dest, envelope.into_term());
-                            return;
-                        }
-                    };
-                    let Some(target) = local_target else {
-                        sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
-                        return;
-                    };
-                    if target.local_parts(self.state().identity_domain()).is_none() {
-                        sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
+                #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+                {
+                    let _ = (alias, from, dest, envelope);
+                    return;
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    if alias.local_parts(self.state().identity_domain()).is_none() {
                         return;
                     }
-                    match self.state_mut().insert_monitored_channel_alias(
-                        alias,
-                        target.clone(),
-                        sender,
-                    ) {
-                        Ok(()) => {
-                            // `from` is EvalHandle's synthetic envelope identity,
-                            // not a resident executing process. The admitted
-                            // local call already resolved and monitored `target`,
-                            // so use the explicit off-VM delivery seam rather
-                            // than weakening ordinary BEAM send residency.
-                            self.deliver_off_vm_send(&target, &envelope.into_term());
+                    let sender = self
+                        .eval_pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&alias);
+                    if let Some(sender) = sender {
+                        let local_target = match &dest {
+                            SendDest::LocalPid(pid) => Some(pid.clone()),
+                            SendDest::LocalName(name) => self
+                                .state()
+                                .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
+                                .and_then(|target| match target {
+                                    RegName::Pid(pid) => Some(pid),
+                                    RegName::Port(_) => None,
+                                }),
+                            SendDest::RemotePid(_)
+                            | SendDest::RemoteName { .. }
+                            | SendDest::AliasRef { .. }
+                            | SendDest::LocalAliasRef { .. } => {
+                                self.state_mut().insert_channel_alias(alias, sender);
+                                self.send(from, dest, envelope.into_term());
+                                return;
+                            }
+                        };
+                        let Some(target) = local_target else {
+                            sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
+                            return;
+                        };
+                        if target.local_parts(self.state().identity_domain()).is_none() {
+                            sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
+                            return;
                         }
-                        Err(sender) => {
-                            sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")))
+                        match self.state_mut().insert_monitored_channel_alias(
+                            alias,
+                            target.clone(),
+                            sender,
+                        ) {
+                            Ok(()) => {
+                                // `from` is EvalHandle's synthetic envelope identity,
+                                // not a resident executing process. The admitted
+                                // local call already resolved and monitored `target`,
+                                // so use the explicit off-VM delivery seam rather
+                                // than weakening ordinary BEAM send residency.
+                                self.deliver_off_vm_send(&target, &envelope.into_term());
+                            }
+                            Err(sender) => {
+                                sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")))
+                            }
                         }
                     }
                 }

@@ -448,6 +448,7 @@ pub use table::{
     PreparedSelectedOwnerExit, SelectedExitTraceRequest,
     SelectedFiberEvalFreshRootAuthority, SelectedFiberResolverFreshRootAuthority,
     SelectedInboundAliasExitTarget,
+    SelectedMonitoredChannelAliasAdmissionFailure,
     SelectedOwnerExitDetachRequest, SelectedOwnerExitDetachedTerms, SelectedOwnerExitPrepareError,
     SelectedOwnerExitReasonReplacementFailure, SelectedOwnerExitSupplementalRoles,
     SelectedRustHostAttachmentReason, SelectedRustHostCallbackReason, SelectedStartupCloseReason,

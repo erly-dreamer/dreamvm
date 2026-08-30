@@ -485,6 +485,27 @@ pub enum OffVmOwnedTermBuildFailure<ResolveError> {
     Publication(OwnedTermPublicationRejection),
 }
 
+/// Source-conserving failure from one off-VM owned-role semantic build.
+///
+/// A retry carries the exact role vector and unconsumed plan. A fatal result
+/// follows the private owner swap, so replay would duplicate that transition.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum OffVmRecoverableOwnedTermBuildFailure {
+    /// The private build rejected before publication.
+    Retry {
+        /// Exact canonical roles in their original order.
+        owned: Vec<OwnedTerm>,
+        /// Exact enclosing semantic plan.
+        plan: PreparedTermBuildPlan,
+    },
+    /// The private owner committed before detach or publication rejected.
+    Fatal {
+        /// Whether retiring the committed retry copies observed a panic.
+        retirement_incident: bool,
+    },
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl<ResolveError> OffVmOwnedTermBuildFailure<ResolveError> {
     /// Whether retry would replay a committed temporary-owner transition.
@@ -4488,6 +4509,79 @@ impl Drop for ProcessHeap {
 }
 
 impl ProcessHeap {
+    /// Build one owned-role semantic plan through a private zero-root owner.
+    ///
+    /// The source remains recoverable through every allocation, qualification,
+    /// and install rejection before the temporary RegionSet commits. Success
+    /// returns only canonical immutable ownership. No process root inventory or
+    /// compatibility `Term` crosses this transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn build_off_vm_owned_plan_recoverable<ResolveError>(
+        lease: &SchedulerTermLease,
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>
+        + OwnedTermCohortAtomResolver<Error = ResolveError>,
+    ) -> Result<(OwnedTerm, bool), OffVmRecoverableOwnedTermBuildFailure> {
+        use core::convert::Infallible;
+
+        let mut owned = Some(owned);
+        let mut plan = Some(plan);
+        let mut heap = match Self::new_in_term_domain(lease) {
+            Ok(heap) => heap,
+            Err(_) => {
+                return Err(OffVmRecoverableOwnedTermBuildFailure::Retry {
+                    owned: owned.take().expect("the rejected source retains its roles"),
+                    plan: plan.take().expect("the rejected source retains its plan"),
+                });
+            }
+        };
+        heap.with_term_scope(|mut scope| {
+            let installer = match scope.prepare_guarded_owned_term_term_build(
+                lease,
+                &mut owned,
+                &mut plan,
+                resolve_atom,
+                |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            ) {
+                Ok(installer) => installer,
+                Err(_) => {
+                    return Err(OffVmRecoverableOwnedTermBuildFailure::Retry {
+                        owned: owned
+                            .take()
+                            .expect("precommit rejection restores exact roles"),
+                        plan: plan
+                            .take()
+                            .expect("precommit rejection restores the exact plan"),
+                    });
+                }
+            };
+            match installer.build_owned() {
+                Ok((built, _objects, _words, retirement_incident)) => {
+                    Ok((built, retirement_incident))
+                }
+                Err(ProcessRecoverableOwnedTermBuildFailure::Install {
+                    owned,
+                    plan,
+                    failure: _,
+                }) => Err(OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }),
+                Err(
+                    ProcessRecoverableOwnedTermBuildFailure::Detach {
+                        retirement_incident,
+                        ..
+                    }
+                    | ProcessRecoverableOwnedTermBuildFailure::Publication {
+                        retirement_incident,
+                        ..
+                    },
+                ) => Err(OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                    retirement_incident,
+                }),
+            }
+        })
+    }
+
     /// Build one zero-root semantic plan for an off-VM selected destination.
     ///
     /// The temporary RegionSet and its empty root inventory remain private to

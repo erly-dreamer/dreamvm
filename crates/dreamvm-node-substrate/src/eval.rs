@@ -30,7 +30,7 @@ use dreamvm_term::{
 };
 use erly_symbols::{Atom, NodeName};
 
-use crate::{HostOp, SendDest};
+use crate::{HostOp, OffVmCallSource, SendDest};
 
 /// The shared `alias -> reply-sender` handoff registry backing
 /// [`HostOp::Eval`].
@@ -416,8 +416,9 @@ impl EvalHandle {
         alias: Ref,
         reply: CompletionSender,
         dest: SendDest,
-        envelope: OffHeapTerm,
+        envelope: OffVmCallSource,
     ) -> Result<(), EvalDispatchError> {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let envelope = transfer_off_heap_term_to_vm(envelope, self.vm_identity_domain())?;
         let permit = self.reserve_ingress().await?;
         permit.send(self.deposit_call(alias, reply, dest, envelope));
@@ -436,8 +437,9 @@ impl EvalHandle {
         alias: Ref,
         reply: CompletionSender,
         dest: SendDest,
-        envelope: OffHeapTerm,
+        envelope: OffVmCallSource,
     ) -> Result<(), EvalDispatchError> {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let envelope = transfer_off_heap_term_to_vm(envelope, self.vm_identity_domain())?;
         let op = self.deposit_call(alias.clone(), reply, dest, envelope);
         let result = self.ingress.try_send(op);
@@ -532,7 +534,7 @@ impl EvalHandle {
         alias: Ref,
         reply: CompletionSender,
         dest: SendDest,
-        envelope: OffHeapTerm,
+        envelope: OffVmCallSource,
     ) -> HostOp {
         self.pending
             .lock()

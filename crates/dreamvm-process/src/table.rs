@@ -937,10 +937,21 @@ pub struct PendingOwnedDistSend {
     purpose: Option<PendingOwnedDistSendPurpose>,
 }
 
+/// Why one selected monitored channel alias could not become visible.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum SelectedMonitoredChannelAliasAdmissionFailure {
+    /// Registry storage rejected before mutation.
+    Retry(CompletionSender),
+    /// The target was already dead or either identity was foreign.
+    NoProc(CompletionSender),
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 enum PendingOwnedDistSendPurpose {
     FiberGenCall { reply_ref: DreamRef },
+    OffVmCall { reply_ref: DreamRef },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -949,6 +960,15 @@ impl PendingOwnedDistSend {
     #[doc(hidden)]
     pub fn target(&self) -> &DistSendTarget {
         &self.target
+    }
+
+    /// Borrow the cancellation identity of one off-VM call send.
+    #[doc(hidden)]
+    pub fn off_vm_call_ref(&self) -> Option<&DreamRef> {
+        match &self.purpose {
+            Some(PendingOwnedDistSendPurpose::OffVmCall { reply_ref }) => Some(reply_ref),
+            Some(PendingOwnedDistSendPurpose::FiberGenCall { .. }) | None => None,
+        }
     }
 
     /// Consume the exact route and owned wire sources.
@@ -967,6 +987,7 @@ impl PendingOwnedDistSend {
 /// Allocation-complete queue admission for one selected distribution send.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
+#[derive(Debug)]
 #[must_use = "a selected distribution admission must commit or retire"]
 pub struct PreparedOwnedDistSendAdmission {
     target: DistSendTarget,
@@ -1157,20 +1178,37 @@ impl OffVmRemoteChannelTarget {
 }
 
 /// Work performed after an off-VM remote monitor is established.
-#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Debug, Clone))]
+#[cfg_attr(feature = "term-heap-kernel-migration", derive(Debug))]
 pub enum OffVmRemoteAction {
     /// Wait only; the eventual monitor exit is the completion.
     MonitorOnly,
     /// Send a detached `'$gen_call'` request after monitor establishment.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Call(dreamvm_term::OffHeapTerm),
+    /// Publish one selected canonical request through the prepared send FIFO
+    /// only after monitor establishment.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Call {
+        /// Canonical request payload retained across monitor transport retry.
+        payload: crate::ResidentOwnedSendPayload,
+        /// Allocation-complete selected distribution send admission.
+        admission: PreparedOwnedDistSendAdmission,
+    },
 }
 
 impl OffVmRemoteAction {
     fn assert_detached_root_contract(&self) {
         match self {
             Self::MonitorOnly => {}
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Call(request) => {
                 let _: &dreamvm_term::OffHeapTerm = request;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::Call { payload, admission } => {
+                let _: &crate::ResidentOwnedSendPayload = payload;
+                let _: &PreparedOwnedDistSendAdmission = admission;
             }
         }
     }
@@ -1180,7 +1218,8 @@ impl OffVmRemoteAction {
 ///
 /// The same `ref_` is the distribution monitor ref and, for a call action, the
 /// `[alias | Ref]` reply tag carried inside its request envelope.
-#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Debug, Clone))]
+#[cfg_attr(feature = "term-heap-kernel-migration", derive(Debug))]
 pub struct PendingOffVmRemoteChannelMonitor {
     /// Shared monitor and reply-alias reference.
     pub ref_: DreamRef,
@@ -8160,6 +8199,26 @@ impl ProcessState {
         })
     }
 
+    /// Reserve one selected off-VM remote call send before its channel alias
+    /// or distribution monitor becomes visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_owned_dist_off_vm_call_send(
+        &mut self,
+        target: DistSendTarget,
+        from: Pid,
+        reply_ref: DreamRef,
+    ) -> Result<PreparedOwnedDistSendAdmission, ()> {
+        self.pending_owned_dist_sends
+            .try_reserve(1)
+            .map_err(|_| ())?;
+        Ok(PreparedOwnedDistSendAdmission {
+            target,
+            from,
+            purpose: Some(PendingOwnedDistSendPurpose::OffVmCall { reply_ref }),
+        })
+    }
+
     /// Publish one allocation-complete selected distribution send.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -8920,6 +8979,29 @@ impl ProcessState {
         Some(self.pending_owned_dist_sends.remove(send_index))
     }
 
+    /// Cancel one selected off-VM request while it remains unpublished in
+    /// this scheduler's owned distribution queue.
+    ///
+    /// The channel reference is the request's rootless cancellation identity.
+    /// Removing the alias therefore retires the exact request owner before the
+    /// node driver can detach it into a connection FIFO.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn cancel_pending_owned_dist_off_vm_call(
+        &mut self,
+        reply_ref: &DreamRef,
+    ) -> Option<PendingOwnedDistSend> {
+        let send_index = self.pending_owned_dist_sends.iter().position(|send| {
+            matches!(
+                &send.purpose,
+                Some(PendingOwnedDistSendPurpose::OffVmCall {
+                    reply_ref: send_ref,
+                }) if send_ref == reply_ref
+            )
+        })?;
+        Some(self.pending_owned_dist_sends.remove(send_index))
+    }
+
     /// Retain a PID only when its provenance belongs to this VM.
     #[doc(hidden)]
     pub fn canonical_local_pid(&self, pid: &Pid) -> Option<Pid> {
@@ -9065,6 +9147,24 @@ impl ProcessState {
         true
     }
 
+    /// Fallibly install one selected channel alias without allocating after
+    /// mutation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_insert_channel_alias(
+        &mut self,
+        alias: DreamRef,
+        sender: CompletionSender,
+    ) -> Result<(), CompletionSender> {
+        if alias.local_parts(&self.identity_domain).is_none() {
+            return Err(sender);
+        }
+        self.alias_table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_insert_channel(alias, sender)
+    }
+
     /// Record one monitored channel alias while the target remains live.
     #[doc(hidden)]
     pub fn insert_monitored_channel_alias(
@@ -9087,6 +9187,37 @@ impl ProcessState {
         }
         aliases.insert_monitored_channel(alias, target, sender);
         Ok(())
+    }
+
+    /// Fallibly install one selected monitored channel alias while target
+    /// liveness remains serialized by the node-global alias lock.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_insert_monitored_channel_alias(
+        &mut self,
+        alias: DreamRef,
+        target: Pid,
+        sender: CompletionSender,
+    ) -> Result<(), SelectedMonitoredChannelAliasAdmissionFailure> {
+        if alias.local_parts(&self.identity_domain).is_none()
+            || target.local_parts(&self.identity_domain).is_none()
+        {
+            return Err(SelectedMonitoredChannelAliasAdmissionFailure::NoProc(
+                sender,
+            ));
+        }
+        let mut aliases = self
+            .alias_table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.pid_directory.live_set().contains(&target) {
+            return Err(SelectedMonitoredChannelAliasAdmissionFailure::NoProc(
+                sender,
+            ));
+        }
+        aliases
+            .try_insert_monitored_channel(alias, target, sender)
+            .map_err(SelectedMonitoredChannelAliasAdmissionFailure::Retry)
     }
 
     /// Record one priority alias.
@@ -9233,6 +9364,8 @@ impl ProcessState {
             .take_channel(alias);
         if sender.is_some() {
             self.cancel_pending_off_vm_remote_channel_monitor(alias);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            drop(self.cancel_pending_owned_dist_off_vm_call(alias));
             if let Some(established) = alias
                 .exact_local_identity_key()
                 .and_then(|key| self.established_off_vm_remote_channel_monitors.remove(&key))
@@ -9265,6 +9398,34 @@ impl ProcessState {
             .take_channel(alias);
         sender.is_some_and(|sender| {
             sender.server_down(reason);
+            true
+        })
+    }
+
+    /// Complete one selected monitored channel with an owned server-down
+    /// reason, consuming any unpublished request with the same reference.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn complete_channel_alias_server_down_owned(
+        &mut self,
+        alias: &DreamRef,
+        reason: OwnedTerm,
+    ) -> bool {
+        if alias.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
+        self.cancel_pending_off_vm_remote_channel_monitor(alias);
+        drop(self.cancel_pending_owned_dist_off_vm_call(alias));
+        if let Some(key) = alias.exact_local_identity_key() {
+            self.established_off_vm_remote_channel_monitors.remove(&key);
+        }
+        let sender = self
+            .alias_table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_channel(alias);
+        sender.is_some_and(|sender| {
+            sender.server_down_owned(reason);
             true
         })
     }
@@ -9304,6 +9465,15 @@ impl ProcessState {
     #[doc(hidden)]
     pub fn prune_signal_subscriber(&mut self, sig_name: &str, pid: &Pid) {
         self.os_signal_inbox.prune_subscriber(sig_name, pid);
+    }
+
+    /// Queue one off-VM remote channel monitor for distribution transport.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_off_vm_remote_channel_monitor(&mut self) -> Result<(), ()> {
+        self.pending_off_vm_remote_channel_monitors
+            .try_reserve(1)
+            .map_err(|_| ())
     }
 
     /// Queue one off-VM remote channel monitor for distribution transport.
@@ -18112,6 +18282,24 @@ impl ProcessTable {
         true
     }
 
+    /// Fallibly install one selected channel alias without allocating after
+    /// mutation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_insert_channel_alias(
+        &mut self,
+        alias: DreamRef,
+        sender: CompletionSender,
+    ) -> Result<(), CompletionSender> {
+        if alias.local_parts(&self.identity_domain).is_none() {
+            return Err(sender);
+        }
+        self.alias_table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_insert_channel(alias, sender)
+    }
+
     /// Register one off-VM channel alias as a monitor of `target`.
     ///
     /// The alias write lock serializes registration with target exit. The live
@@ -18146,6 +18334,37 @@ impl ProcessTable {
         }
         aliases.insert_monitored_channel(alias, target, sender);
         Ok(())
+    }
+
+    /// Fallibly install one selected monitored channel alias while target
+    /// liveness remains serialized by the node-global alias lock.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_insert_monitored_channel_alias(
+        &mut self,
+        alias: DreamRef,
+        target: Pid,
+        sender: CompletionSender,
+    ) -> Result<(), SelectedMonitoredChannelAliasAdmissionFailure> {
+        if alias.local_parts(&self.identity_domain).is_none()
+            || target.local_parts(&self.identity_domain).is_none()
+        {
+            return Err(SelectedMonitoredChannelAliasAdmissionFailure::NoProc(
+                sender,
+            ));
+        }
+        let mut aliases = self
+            .alias_table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.pid_directory.live_set().contains(&target) {
+            return Err(SelectedMonitoredChannelAliasAdmissionFailure::NoProc(
+                sender,
+            ));
+        }
+        aliases
+            .try_insert_monitored_channel(alias, target, sender)
+            .map_err(SelectedMonitoredChannelAliasAdmissionFailure::Retry)
     }
 
     /// Take the channel sender for `alias`, if it is a live *channel* alias,
@@ -20459,6 +20678,42 @@ mod selected_tests {
         ));
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_off_vm_call_cancellation_retires_exact_uninstalled_request() {
+        let mut state = process_state();
+        let alias = state
+            .identity_domain()
+            .mint_ref([81, 0, 0])
+            .expect("the channel reference is local");
+        let from = state
+            .identity_domain()
+            .mint_pid(0, 81)
+            .expect("the synthetic caller is local");
+        let remote = Pid::external(ErlPid::new(Atom::known("peer@host"), 81, 0, 0));
+        let admission = state
+            .prepare_owned_dist_off_vm_call_send(DistSendTarget::Pid(remote), from, alias.clone())
+            .expect("one request reserves one exact queue seat");
+        state.commit_owned_dist_send(
+            admission,
+            crate::ResidentOwnedSendPayload::from_owned_message(OwnedTerm::portable_atom(
+                Atom::known("request"),
+            )),
+        );
+        state
+            .try_insert_channel_alias(alias.clone(), CompletionSender::new_owned(drop))
+            .expect("one reply route reserves before visibility");
+
+        drop(
+            state
+                .take_channel_alias(&alias)
+                .expect("cancellation consumes the exact reply route"),
+        );
+
+        assert!(state.pending_owned_dist_sends.is_empty());
+        assert!(!state.has_channel_alias(&alias));
+    }
+
     #[test]
     fn name_monitor_binding_rolls_back_or_commits_exact_ref() {
         let mut state = process_state();
@@ -20533,10 +20788,8 @@ mod selected_tests {
                 outcomes_w.lock().expect("outcome lock").push(outcome)
             }),
         ));
-        state
-            .pending_off_vm_remote_channel_monitors
-            .push(monitor.clone());
         state.establish_off_vm_remote_channel_monitor(&monitor);
+        state.pending_off_vm_remote_channel_monitors.push(monitor);
 
         let prepared = state
             .prepare_selected_channel_monitor_down(&alias)

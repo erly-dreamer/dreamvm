@@ -11,7 +11,9 @@
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::PendingDistSend;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_process::PendingOwnedDistSend;
+use dreamvm_process::{
+    PendingOwnedDistSend, PreparedOwnedDistSendAdmission, ResidentOwnedSendPayload,
+};
 use dreamvm_process::{
     PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistLinkExit,
     PendingDistMonitor, PendingDistNameMonitorBind, PendingDistRelationshipNoproc,
@@ -19,6 +21,8 @@ use dreamvm_process::{
     PendingDistUnlink, PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor,
 };
 use dreamvm_term::{Ref as DreamRef, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
 
 use crate::ProcessKernel;
 
@@ -216,13 +220,38 @@ impl DistOutbox<'_> {
             .forget_established_off_vm_remote_channel_monitor(alias);
     }
 
+    /// Commit one selected off-VM request after its remote monitor is live.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn commit_off_vm_channel_call(
+        &mut self,
+        admission: PreparedOwnedDistSendAdmission,
+        payload: ResidentOwnedSendPayload,
+    ) {
+        self.kernel
+            .state_mut()
+            .commit_owned_dist_send(admission, payload);
+    }
+
     /// Complete an off-VM channel call whose server is gone, retiring the
     /// alias and any monitor state that named it.
     ///
     /// Returns whether a live channel was completed.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn complete_channel_alias_server_down(&mut self, alias: &DreamRef, reason: Term) -> bool {
         self.kernel
             .state_mut()
             .complete_channel_alias_server_down(alias, reason)
+    }
+
+    /// Complete one selected channel call with an owned server-down reason.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn complete_channel_alias_server_down_owned(
+        &mut self,
+        alias: &DreamRef,
+        reason: OwnedTerm,
+    ) -> bool {
+        self.kernel
+            .state_mut()
+            .complete_channel_alias_server_down_owned(alias, reason)
     }
 }

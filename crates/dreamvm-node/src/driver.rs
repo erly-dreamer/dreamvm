@@ -95,6 +95,7 @@ pub(crate) struct DetachedOwnedDistSend {
     target: dreamvm_process::DistSendTarget,
     from: DreamPid,
     payload: dreamvm_process::ResidentOwnedSendPayload,
+    off_vm_call_ref: Option<DreamRef>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -183,6 +184,7 @@ enum SelectedDistSendStage {
 pub(crate) struct SelectedDistSendHead {
     from: DreamPid,
     target: dreamvm_process::DistSendTarget,
+    off_vm_call_ref: Option<DreamRef>,
     stage: Option<SelectedDistSendStage>,
 }
 
@@ -344,6 +346,7 @@ impl SelectedDistSendHead {
             target,
             from,
             payload,
+            off_vm_call_ref,
         } = send;
         let (message, token) = payload.into_owned_parts();
         let token = token.map(|token| {
@@ -359,11 +362,19 @@ impl SelectedDistSendHead {
         Self {
             from,
             target,
+            off_vm_call_ref,
             stage: Some(SelectedDistSendStage::Initial { message, token }),
         }
     }
 
-    fn drive(mut self, node: &mut DreamNode) -> SelectedDistHeadDrive {
+    fn drive(mut self, node: &mut DreamNode, scheduler: &mut Scheduler) -> SelectedDistHeadDrive {
+        if let Some(alias) = self.off_vm_call_ref.as_ref()
+            && !matches!(self.stage, Some(SelectedDistSendStage::Installed { .. }))
+            && !scheduler.has_channel_alias(alias)
+        {
+            self.retire_uninstalled();
+            return SelectedDistHeadDrive::Complete;
+        }
         let stage = self
             .stage
             .take()
@@ -372,6 +383,7 @@ impl SelectedDistSendHead {
             SelectedDistSendStage::Initial { message, token } => {
                 let Some((peer, wire_target)) = selected_dist_wire_target(&self.target) else {
                     retire_selected_dist_initial(message, token);
+                    self.complete_off_vm_failure(scheduler, "noconnection");
                     return SelectedDistHeadDrive::Complete;
                 };
                 let from = self.from.to_erly();
@@ -380,6 +392,7 @@ impl SelectedDistSendHead {
                     node.selected_dist_send_term_budget(&peer, &from, &wire_target, traced)
                 else {
                     retire_selected_dist_initial(message, token);
+                    self.complete_off_vm_failure(scheduler, "noconnection");
                     return SelectedDistHeadDrive::Complete;
                 };
                 let token = match token {
@@ -391,6 +404,7 @@ impl SelectedDistSendHead {
                                 "selected distribution token envelope allocation rejected",
                             );
                             retire_selected_dist_initial(message, Some(token));
+                            self.complete_off_vm_failure(scheduler, "system_limit");
                             return SelectedDistHeadDrive::Complete;
                         }
                     },
@@ -402,6 +416,7 @@ impl SelectedDistSendHead {
                     .unwrap_or(0);
                 let Some(message_budget) = term_budget.checked_sub(fixed_token_bytes) else {
                     retire_selected_dist_envelope(message, token);
+                    self.complete_off_vm_failure(scheduler, "system_limit");
                     return SelectedDistHeadDrive::Complete;
                 };
                 SelectedDistSendStage::EncodingMessage {
@@ -447,6 +462,7 @@ impl SelectedDistSendHead {
                         if let Some(token) = token {
                             retire_selected_owned(token.label);
                         }
+                        self.complete_off_vm_failure(scheduler, "system_limit");
                         return SelectedDistHeadDrive::Complete;
                     }
                     SelectedDistSendStage::EncodingMessage {
@@ -478,6 +494,7 @@ impl SelectedDistSendHead {
                             else {
                                 retire_selected_dist_encoded(message);
                                 retire_selected_owned(token.label);
+                                self.complete_off_vm_failure(scheduler, "system_limit");
                                 return SelectedDistHeadDrive::Complete;
                             };
                             SelectedDistSendStage::EncodingTokenLabel {
@@ -515,6 +532,7 @@ impl SelectedDistSendHead {
                     if let Some(token) = token {
                         retire_selected_owned(token.label);
                     }
+                    self.complete_off_vm_failure(scheduler, "system_limit");
                     return SelectedDistHeadDrive::Complete;
                 }
             },
@@ -549,6 +567,7 @@ impl SelectedDistSendHead {
                     if session.reserve_work_capacity(required).is_err() {
                         retire_selected_dist_encoded(message);
                         retire_selected_owned(session.into_source());
+                        self.complete_off_vm_failure(scheduler, "system_limit");
                         return SelectedDistHeadDrive::Complete;
                     }
                     SelectedDistSendStage::EncodingTokenLabel {
@@ -594,6 +613,7 @@ impl SelectedDistSendHead {
                     );
                     retire_selected_dist_encoded(message);
                     retire_selected_owned(source);
+                    self.complete_off_vm_failure(scheduler, "system_limit");
                     return SelectedDistHeadDrive::Complete;
                 }
             },
@@ -617,6 +637,7 @@ impl SelectedDistSendHead {
                         if let Some(token) = token {
                             retire_selected_dist_encoded(token.label);
                         }
+                        self.complete_off_vm_failure(scheduler, "system_limit");
                         return SelectedDistHeadDrive::Complete;
                     }
                 };
@@ -638,6 +659,7 @@ impl SelectedDistSendHead {
                                 drop((message, prefix, chunks, suffix));
                                 retire_selected_owned(message_source);
                                 retire_selected_owned(source);
+                                self.complete_off_vm_failure(scheduler, "system_limit");
                                 return SelectedDistHeadDrive::Complete;
                             }
                         }
@@ -673,6 +695,7 @@ impl SelectedDistSendHead {
                 }) => {
                     drop(send);
                     retained.retire();
+                    self.complete_off_vm_failure(scheduler, "noconnection");
                     return SelectedDistHeadDrive::Complete;
                 }
                 Err(crate::node::SelectedNodePreparedSendFailure::Frame(error)) => {
@@ -686,6 +709,7 @@ impl SelectedDistSendHead {
                     } else {
                         drop(send);
                         retained.retire();
+                        self.complete_off_vm_failure(scheduler, "system_limit");
                         return SelectedDistHeadDrive::Complete;
                     }
                 }
@@ -709,6 +733,7 @@ impl SelectedDistSendHead {
                     }) => {
                         drop(frame);
                         retained.retire();
+                        self.complete_off_vm_failure(scheduler, "noconnection");
                         return SelectedDistHeadDrive::Complete;
                     }
                     Err(crate::node::SelectedNodePreparedCommitFailure::Peer(failure)) => {
@@ -717,6 +742,7 @@ impl SelectedDistSendHead {
                             Failure::Routability { frame, .. } => {
                                 drop(frame);
                                 retained.retire();
+                                self.complete_off_vm_failure(scheduler, "noconnection");
                                 return SelectedDistHeadDrive::Complete;
                             }
                             Failure::BackpressureStorage { frame } => {
@@ -740,6 +766,7 @@ impl SelectedDistSendHead {
                                 } else {
                                     drop(frame);
                                     retained.retire();
+                                    self.complete_off_vm_failure(scheduler, "system_limit");
                                     return SelectedDistHeadDrive::Complete;
                                 }
                             }
@@ -758,6 +785,7 @@ impl SelectedDistSendHead {
                                 drop(frame);
                                 retained.retirement_incident |= incident;
                                 retained.retire();
+                                self.complete_off_vm_failure(scheduler, "system_limit");
                                 return SelectedDistHeadDrive::Complete;
                             }
                             Failure::Installed(error) => {
@@ -767,6 +795,7 @@ impl SelectedDistSendHead {
                                     "selected distribution frame installed before transport failure",
                                 );
                                 retained.retire();
+                                self.complete_off_vm_failure(scheduler, "noconnection");
                                 return SelectedDistHeadDrive::Complete;
                             }
                         }
@@ -783,6 +812,60 @@ impl SelectedDistSendHead {
         };
         self.stage = Some(next);
         SelectedDistHeadDrive::Pending(self)
+    }
+
+    fn complete_off_vm_failure(&self, scheduler: &mut Scheduler, reason: &'static str) {
+        let Some(alias) = self.off_vm_call_ref.as_ref() else {
+            return;
+        };
+        scheduler
+            .dist_outbox()
+            .complete_channel_alias_server_down_owned(
+                alias,
+                OwnedTerm::portable_atom(erly_symbols::Atom::known(reason)),
+            );
+    }
+
+    fn retire_uninstalled(mut self) {
+        let Some(stage) = self.stage.take() else {
+            return;
+        };
+        match stage {
+            SelectedDistSendStage::Initial { message, token } => {
+                retire_selected_dist_initial(message, token)
+            }
+            SelectedDistSendStage::EncodingMessage { session, token, .. } => {
+                retire_selected_owned(session.into_source());
+                if let Some(token) = token {
+                    retire_selected_owned(token.label);
+                }
+            }
+            SelectedDistSendStage::EncodingTokenLabel {
+                message, session, ..
+            } => {
+                retire_selected_dist_encoded(message);
+                retire_selected_owned(session.into_source());
+            }
+            SelectedDistSendStage::Encoded { message, token, .. } => {
+                retire_selected_dist_encoded(message);
+                if let Some(token) = token {
+                    retire_selected_dist_encoded(token.label);
+                }
+            }
+            SelectedDistSendStage::FrameSource { send, retained, .. } => {
+                drop(send);
+                retained.retire();
+            }
+            SelectedDistSendStage::Prepared {
+                frame, retained, ..
+            } => {
+                drop(frame);
+                retained.retire();
+            }
+            SelectedDistSendStage::Installed { .. } => {
+                unreachable!("an installed distribution head cannot retire as unpublished")
+            }
+        }
     }
 }
 
@@ -1859,11 +1942,13 @@ pub(crate) fn detach_owned_dist_sends(
     pending
         .into_iter()
         .map(|send| {
+            let off_vm_call_ref = send.off_vm_call_ref().cloned();
             let (target, from, payload) = send.into_parts();
             DetachedOwnedDistSend {
                 target,
                 from,
                 payload,
+                off_vm_call_ref,
             }
         })
         .collect()
@@ -2054,7 +2139,7 @@ impl DreamNode {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if self.selected_dist_send_pending() {
-            self.drive_selected_dist_send_once();
+            self.drive_selected_dist_send_once(scheduler);
         } else if self.selected_dist_spawn_pending() {
             self.drive_selected_dist_spawn_once(scheduler);
         } else if self.selected_dist_spawn_reply_pending() {
@@ -2255,10 +2340,18 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         }
 
         let Ok(target_node) = NodeName::parse(pending_monitor.target.node_atom().as_str()) else {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             scheduler.dist_outbox().complete_channel_alias_server_down(
                 &pending_monitor.ref_,
                 Term::atom(erly_symbols::Atom::known("noconnection")),
             );
+            #[cfg(feature = "term-heap-kernel-migration")]
+            scheduler
+                .dist_outbox()
+                .complete_channel_alias_server_down_owned(
+                    &pending_monitor.ref_,
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("noconnection")),
+                );
             continue;
         };
         let monitor = node
@@ -2273,10 +2366,18 @@ async fn flush_pending_off_vm_remote_channel_monitors(
                 let inbox = scheduler.dist_inbox_sender();
                 node.fail_uncertain_connection(&target_node, &inbox);
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             scheduler.dist_outbox().complete_channel_alias_server_down(
                 &pending_monitor.ref_,
                 Term::atom(erly_symbols::Atom::known("noconnection")),
             );
+            #[cfg(feature = "term-heap-kernel-migration")]
+            scheduler
+                .dist_outbox()
+                .complete_channel_alias_server_down_owned(
+                    &pending_monitor.ref_,
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("noconnection")),
+                );
             continue;
         }
 
@@ -2297,10 +2398,23 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         scheduler
             .dist_outbox()
             .establish_off_vm_channel_monitor(&pending_monitor);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        match pending_monitor.action {
+            OffVmRemoteAction::MonitorOnly => continue,
+            OffVmRemoteAction::Call { payload, admission } => {
+                scheduler
+                    .dist_outbox()
+                    .commit_off_vm_channel_call(admission, payload);
+                continue;
+            }
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let OffVmRemoteAction::Call(envelope) = &pending_monitor.action else {
             continue;
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let from = pending_monitor.wire_watcher.clone();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let sent = match &pending_monitor.target {
             OffVmRemoteChannelTarget::Pid(pid) => node.send(pid, envelope, Some(&from), None).await,
             OffVmRemoteChannelTarget::Name { node: peer, name } => {
@@ -2322,16 +2436,20 @@ async fn flush_pending_off_vm_remote_channel_monitors(
                 }
             }
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if sent.is_ok() {
             continue;
         }
 
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let rollback = node
             .rollback_channel_monitor_p(&target_node, &pending_monitor.ref_)
             .await;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         scheduler
             .dist_outbox()
             .forget_off_vm_channel_monitor(&pending_monitor.ref_);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         scheduler.dist_outbox().complete_channel_alias_server_down(
             &pending_monitor.ref_,
             Term::atom(erly_symbols::Atom::known("noconnection")),
@@ -2339,6 +2457,7 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         // `Ok(false)` is benign: a same-batch monitor exit or physical
         // connection replacement may already have retired the old entry.
         // Only a write error leaves the peer's monitor state uncertain.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if rollback.is_err() {
             let inbox = scheduler.dist_inbox_sender();
             node.fail_uncertain_connection(&target_node, &inbox);
@@ -2664,7 +2783,7 @@ impl DreamNode {
     }
 
     /// Advance one bounded step of the sole selected distribution FIFO head.
-    pub(crate) fn drive_selected_dist_send_once(&mut self) {
+    pub(crate) fn drive_selected_dist_send_once(&mut self, scheduler: &mut Scheduler) {
         if self.selected_dist_send_head.is_none() {
             self.selected_dist_send_head = self
                 .selected_dist_send_ingress
@@ -2680,7 +2799,7 @@ impl DreamNode {
             .selected_dist_send_head
             .take()
             .expect("selected distribution head was installed above");
-        if let SelectedDistHeadDrive::Pending(head) = head.drive(self) {
+        if let SelectedDistHeadDrive::Pending(head) = head.drive(self, scheduler) {
             self.selected_dist_send_head = Some(head);
         }
         if self.selected_dist_send_head.is_none()

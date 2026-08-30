@@ -142,10 +142,15 @@ pub use eval::{
     EvalCancellationGuard, EvalDispatchError, EvalHandle, EvalPending, LiveNodeIdentity,
 };
 pub use host_op::{
-    HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, ProcessEffectAck,
-    ProcessEffectOutcome, QuiescenceAck, QuiescenceWaitOutcome, ResidentHostEffects,
-    ResidentHostOp, SendDest, SpawnReplyResponse, SubstrateTimerAck, SubstrateTimerOutcome,
-    SupervisedHostTaskOutcome, SupervisedHostTaskRole,
+    HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, OffVmCallSource,
+    ProcessEffectAck, ProcessEffectOutcome, QuiescenceAck, QuiescenceWaitOutcome,
+    ResidentHostEffects, ResidentHostOp, SendDest, SpawnReplyResponse, SubstrateTimerAck,
+    SubstrateTimerOutcome, SupervisedHostTaskOutcome, SupervisedHostTaskRole,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use host_op::{
+    SelectedOffVmCallRecipe, SelectedOffVmCallRecipeSealFailure, SelectedOffVmCallSealFailure,
 };
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle,

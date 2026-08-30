@@ -157,7 +157,7 @@ fn installed_prepared_head_blocks_later_operation_families_until_adapter_drain()
         .find("let admit_new_outbound = !self.selected_dist_outbound_pending()")
         .expect("earlier operation-family cutoff");
     let selected_drive = drive[first_gate..]
-        .find("self.drive_selected_dist_send_once()")
+        .find("self.drive_selected_dist_send_once(scheduler)")
         .map(|offset| first_gate + offset)
         .expect("selected head advances once");
     let later_gate = drive[selected_drive..]

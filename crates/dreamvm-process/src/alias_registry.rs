@@ -402,6 +402,24 @@ impl AliasRegistry {
             .insert(key, (alias, AliasTarget::Channel(sender)));
     }
 
+    /// Fallibly admit one selected channel alias before external visibility.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn try_insert_channel(
+        &mut self,
+        alias: Ref,
+        sender: CompletionSender,
+    ) -> Result<(), CompletionSender> {
+        let Some(key) = self.alias_key(&alias) else {
+            return Err(sender);
+        };
+        if self.alias_to_target.contains_key(&key) || self.alias_to_target.try_reserve(1).is_err() {
+            return Err(sender);
+        }
+        self.alias_to_target
+            .insert(key, (alias, AliasTarget::Channel(sender)));
+        Ok(())
+    }
+
     /// Record a channel alias and bind its terminal lifetime to `target`.
     /// Completion, cancellation, and target exit all consume the same alias
     /// entry, so exactly one outcome wins.
@@ -433,6 +451,59 @@ impl AliasRegistry {
             .or_insert_with(|| (target, HashSet::new()))
             .1
             .insert(alias_key);
+    }
+
+    /// Fallibly admit one selected monitored channel alias.
+    ///
+    /// Every map and set seat is reserved before either the alias or reverse
+    /// monitor index becomes visible. The caller holds the registry write lock,
+    /// so no sibling scheduler can consume those seats between admission and
+    /// the infallible inserts.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn try_insert_monitored_channel(
+        &mut self,
+        alias: Ref,
+        target: Pid,
+        mut sender: CompletionSender,
+    ) -> Result<(), CompletionSender> {
+        let Some(alias_key) = self.alias_key(&alias) else {
+            return Err(sender);
+        };
+        let Some(target_key) = self.pid_key(&target) else {
+            return Err(sender);
+        };
+        if self.alias_to_target.contains_key(&alias_key)
+            || self.alias_to_target.try_reserve(1).is_err()
+        {
+            return Err(sender);
+        }
+        match self.channel_monitors_by_target.get_mut(&target_key) {
+            Some((_stored_target, aliases)) => {
+                if aliases.try_reserve(1).is_err() {
+                    return Err(sender);
+                }
+            }
+            None => {
+                if self.channel_monitors_by_target.try_reserve(1).is_err() {
+                    return Err(sender);
+                }
+                let mut aliases = HashSet::new();
+                if aliases.try_reserve(1).is_err() {
+                    return Err(sender);
+                }
+                self.channel_monitors_by_target
+                    .insert(target_key.clone(), (target.clone(), aliases));
+            }
+        }
+        sender.monitor_target = Some(target.clone());
+        self.alias_to_target
+            .insert(alias_key.clone(), (alias, AliasTarget::Channel(sender)));
+        self.channel_monitors_by_target
+            .get_mut(&target_key)
+            .expect("one admitted monitored target retains its reverse set")
+            .1
+            .insert(alias_key);
+        Ok(())
     }
 
     /// Whether `alias` is a live priority alias (created with `[priority]`).

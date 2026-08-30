@@ -3482,6 +3482,12 @@ impl Scheduler {
             let mut external_taken = 0usize;
             loop {
                 let mut progressed = false;
+                if self.kernel.drive_selected_off_vm_call() {
+                    progressed = true;
+                }
+                if self.kernel.selected_host_op_cutoff_active() {
+                    break;
+                }
                 if let Some(op) = self.kernel.take_one_trusted_host_op() {
                     self.apply_host_op(op);
                     progressed = true;
@@ -4663,7 +4669,13 @@ impl Scheduler {
                 from,
                 dest,
                 envelope,
-            } => self.apply_host_call(alias, from, dest, envelope),
+            } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.kernel
+                    .accept_selected_off_vm_call(alias, from, dest, envelope);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                self.apply_host_call(alias, from, dest, envelope);
+            }
             HostOp::Wait {
                 alias,
                 watcher,
@@ -4684,6 +4696,7 @@ impl Scheduler {
     /// `reply_gen_call` local-alias route), then delivers the `'$gen_call'`
     /// envelope to the resolved server through the ordinary send path. A `None`
     /// deposit-pop means the caller cancelled before the drain saw this op.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_host_call(
         &mut self,
         alias: DreamRef,
