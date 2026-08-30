@@ -324,7 +324,7 @@ fn runtime() -> Runtime {
 }
 
 fn spawn_host(vm: &PgTestVm, rt: &Runtime) -> (PgHostHandle, PgHostEvents) {
-    let (handle, events, _outbound) = PgHostHandle::spawn_in_domain(
+    let (handle, events) = PgHostHandle::spawn_in_domain(
         vm.identity_domain().clone(),
         atom("pg"),
         vm.wiring(),

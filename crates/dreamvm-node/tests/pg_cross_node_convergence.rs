@@ -2,13 +2,11 @@
 //!
 //! # What this proves (the closed loop C7 could not)
 //!
-//! C7 proved each seam in isolation: an inbound REG_SEND to the scope name
-//! reaches `handle_peer_message`, and `send_pg_protocol` flushes a REG_SEND to a
-//! peer. But it could not prove the *self-initiated* outbound leg -- the host's
-//! `discover` / `local_data` / `update` sends -- because those are produced
-//! inside the host's Mode-A erly node, which has no peer transport, so erly
-//! dropped them silently. The fix (ERLY-4) captures them off the Mode-A node and
-//! re-emits them over DREAM's distribution.
+//! The inbound wiring test proves that a REG_SEND to the scope name reaches
+//! `handle_peer_message`, but only a live cluster proves the scope's own
+//! `discover`, `local_data`, and `update` sends enter DREAM's ordinary remote
+//! registered-name queue. This test drives that exact `HostOp::Send` route,
+//! including the scheduler outbox and node distribution FIFO.
 //!
 //! This test runs TWO real `DreamNode`s against a real private `epmd` over real
 //! dist, each hosting a real `erly-pg-host-tokio` `PgHost` (no mocking). It
@@ -26,7 +24,7 @@
 //! 3. **leave converges** -- a member that *leaves* on one node disappears from
 //!    the *other* node's `get_members` (the Presence-user-disconnects path:
 //!    leaving must propagate cross-node, not just joining). A's `update` delta
-//!    with a populated `remove` set rides the same capture -> re-emit seam.
+//!    with a populated `remove` set rides the same registered-name FIFO.
 //!
 //! Uses the in-process EPMD daemon (no external `epmd` binary). Run:
 //!   cargo test -p dreamvm-node --test pg_cross_node_convergence
@@ -94,11 +92,8 @@ struct SchedulerHandles {
 ///
 /// # Why the node needs one
 ///
-/// Today's pg host talks only to its own Mode-A erly `Node`, so it emits no
-/// host ops and a bare resident Store with nothing draining it is survivable.
-/// That stops being true with the substrate move
-/// (`docs/process/backlog.md`, "Move the pg host onto `DreamSubstrateTx`"):
-/// each scope gets a real resident pid, which makes scope creation a
+/// The pg host drives DREAM's substrate, so every scope gets a real resident
+/// pid and scope creation is a
 /// `SpawnChildRequest` round-trip. With nothing draining that request this test
 /// would *hang* on the reply rather than fail, and a hanging preflight is far
 /// worse than a failing one.
@@ -276,8 +271,8 @@ impl PgNode {
 
 /// Build a DREAM node hosting a pg scope: spawn the host task, register the
 /// scope name -> the supervised host process in resident state, attach the
-/// host (handle + outbound receiver) to the coordinator, and enable peer
-/// broadcast. `runtime` is the tokio runtime the host task runs on; this is
+/// host handle to the coordinator, and enable peer broadcast. `runtime` is the
+/// tokio runtime the host task runs on; this is
 /// called from the sync test body (`spawn_in_domain` block_ons internally).
 fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Handle) -> PgNode {
     // The scheduler is built first so its identity domain is the node's
@@ -299,7 +294,7 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
     rt.block_on(node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap()))
         .expect("activate DREAM distribution before pg host creation");
 
-    let (handle, _events, outbound) = PgHostHandle::spawn_in_domain(
+    let (handle, _events) = PgHostHandle::spawn_in_domain(
         identity_domain.clone(),
         erl_atom(SCOPE),
         sched.wiring(),
@@ -326,7 +321,7 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
         assert!(bound, "the pg host never registered its scope name");
     }
 
-    node.attach_pg_host(handle.clone(), outbound)
+    node.attach_pg_host(handle.clone())
         .expect("pg host shares the node's exact identity");
 
     let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
@@ -450,9 +445,9 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     // A's member leaves the group. A broadcasts a `leave` / `update`-with-remove
     // delta; B must drop the member from its overlay. This is the headline
     // Presence behavior -- a user disconnecting on one node must disappear from
-    // every node's view, not just joining. Rides the SAME ToPid capture ->
-    // re-emit seam the join path uses (`broadcast_update` with a populated
-    // `remove` set). OTP `pg.erl::leave/3` lines 259-268.
+    // every node's view, not just joining. Rides the same remote registered-name
+    // send as the join path (`broadcast_update` with a populated `remove` set).
+    // OTP `pg.erl::leave/3` lines 259-268.
     let removed = rt
         .block_on(
             a.handle

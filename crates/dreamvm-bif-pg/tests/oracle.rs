@@ -148,7 +148,7 @@ impl std::ops::DerefMut for OracleHost {
 fn mk_host(rt: &Runtime) -> (OracleHost, PgHostHandle) {
     let atom_table = Arc::new(AtomTable::new(256));
     let vm = SchedulerPump::start(HOST_NODE);
-    let (handle, _events, _outbound) = PgHostHandle::spawn_in_domain(
+    let (handle, _events) = PgHostHandle::spawn_in_domain(
         vm.identity_domain().clone(),
         erl_atom("pg"),
         vm.wiring(),

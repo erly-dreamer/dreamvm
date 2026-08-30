@@ -242,40 +242,6 @@ pub enum HostCommand {
     Shutdown,
 }
 
-/// A self-initiated pg protocol send for a peer, surfaced to the DREAM
-/// coordinator so it can re-emit the term over DREAM's distribution.
-///
-/// # Why this exists, and why nothing produces one today
-///
-/// `PgHost` sends its `discover` / `local_data` / `update` terms to remote
-/// targets. While the host ran on its own Mode-A erly node those sends had no
-/// peer transport and erly dropped them, so the host captured each one and
-/// handed it to the coordinator to re-emit as a `DOP_REG_SEND` to the scope
-/// name on `peer_node` -- the leg that closed the cross-node convergence loop.
-///
-/// Each scope now drives DREAM's substrate directly, so those sends become
-/// `HostOp::Send` values with a remote `SendDest` and enter the same
-/// distribution queue a BEAM `!` uses. Re-emitting them as well would put every
-/// protocol term on the wire twice, so the host feeds nothing into this channel.
-/// The type and the coordinator's drain remain while the coordinator-side
-/// retirement lands separately.
-///
-/// OTP mapping: `data_publisher.erl` sends these to `{Scope, Node}` via
-/// `erlang:send/2`, encoded as `DOP_REG_SEND` (`dist.c` `DOP_REG_SEND`).
-#[derive(Debug, Clone)]
-pub struct PgOutbound {
-    /// The destination peer node identity.
-    pub peer_node: NodeName,
-    /// The scope's registered name to address on the peer.
-    pub scope_name: String,
-    /// The REG_SEND sender pid (the host's own pid, matching the `Peer`
-    /// embedded in the protocol term, as OTP's `data_publisher` does).
-    pub from: ErlPid,
-    /// The protocol term to deliver (`{discover, ...}` / `{local_data, ...}` /
-    /// `{update, ...}` or their v0 legacy forms).
-    pub term: EtfTerm,
-}
-
 /// An event the host task surfaces to the synchronous DREAM scheduler.
 ///
 /// Drained by the scheduler from a [`std::sync::mpsc::Receiver`], converted to

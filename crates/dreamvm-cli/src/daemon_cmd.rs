@@ -3877,14 +3877,14 @@ fn install_selected_pg_runtime(
     scheduler: &Scheduler,
     node: &mut DreamNode,
 ) -> Result<(), DaemonError> {
-    let (handle, events, outbound) = dreamvm_host_runtime::PgHostHandle::spawn_in_domain(
+    let (handle, events) = dreamvm_host_runtime::PgHostHandle::spawn_in_domain(
         scheduler.vm_identity_domain().clone(),
         erly_symbols::Atom::known("pg"),
         dreamvm_host_runtime::PgSchedulerWiring::from_scheduler(scheduler),
         tokio::runtime::Handle::current(),
     )
     .map_err(|error| DaemonError::load(format!("cannot start selected pg host: {error}")))?;
-    node.attach_pg_host(handle.clone(), outbound)
+    node.attach_pg_host(handle.clone())
         .map_err(|error| DaemonError::load(format!("cannot attach selected pg host: {error}")))?;
     let service = Arc::new(dreamvm_bif_pg::SelectedPgService::new(handle, events));
     dreamvm_bif_pg::install_selected_pg_service(

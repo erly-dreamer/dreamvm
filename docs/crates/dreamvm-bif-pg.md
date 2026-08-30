@@ -182,16 +182,13 @@ name on the peer:
   the host task for `PgHost::handle_peer_message` (the discover / local_data /
   update state machine). Proven end to end in
   `dreamvm-node/tests/pg_host_wiring.rs`.
-- **Outbound (directed):** `DreamNode::send_pg_protocol` (single-peer) and
-  `broadcast` (fan-out) flush a REG_SEND to the scope name on a peer: the leg
-  the host's protocol messages ride. The outbound test in `pg_host_wiring.rs`
-  proves a REG_SEND to the scope name reaches a real erly peer over the wire.
-- **Outbound (self-initiated):** the scope's own `discover` / `local_data` /
-  `update` sends are `HostOp::Send` values with a remote `SendDest`, so they
-  enter the same distribution queue a BEAM `!` uses, sent from the scope's
-  resident pid. The earlier capture-and-re-emit leg (`PgOutbound` /
-  `PgOutboundEvents`, filled from the host's Mode-A erly node) is therefore no
-  longer fed; the coordinator's drain remains until its own retirement lands.
+- **Outbound:** the scope's own `discover`, `local_data`, and `update` sends
+  are `HostOp::Send` values with a remote `SendDest`. They enter the same
+  registered-name distribution queue a BEAM `!` uses, sent from the scope's
+  resident pid. Selected mode retains one bounded FIFO head while it builds
+  and installs the REG_SEND frame; capacity and backpressure retry the exact
+  source, while peer loss retires an uninstalled fire-and-forget send without
+  replay. The two-node convergence test exercises this production route.
 - **Peer lifecycle:** `DreamNode` (L9) owns an optional `PgHostHandle` and
   drives `peer_connected` on dial/accept and `peer_disconnected` on nodedown
   (the nodedown seam), downward L9 -> L8.
@@ -206,6 +203,12 @@ load-bearing two-node test `dreamvm-node/tests/pg_cross_node_convergence.rs`
 join-then-connect (the host's `local_data` snapshot reply to a peer's discover)
 and connect-then-join (the incremental `update` delta broadcast). The 3-node
 acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
+
+The cross-node convergence oracle currently pairs two DREAM nodes. The pinned
+OTP differential exercises the real `pg.beam` local subscription and demonitor
+lifecycle, but there is not yet a cross-node DREAM-to-C-BEAM pg convergence
+differential. That is an evidence gap, not transport authority: selected PG
+continues to use the ordinary prepared REG_SEND FIFO.
 
 ### Selected lexical provider
 

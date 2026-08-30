@@ -189,7 +189,7 @@ pub use child_commands::{
 #[cfg(feature = "beam")]
 pub use code_host::{CodeHostInbound, SupervisedCodeHost, install_code_host};
 #[cfg(feature = "beam")]
-pub use command::{HostCommand, HostEvent, PgOutbound};
+pub use command::{HostCommand, HostEvent};
 // The erpc spawn-request host. `ErpcCall` is the decoded
 // `erpc:execute_call/4` request received by the async handler.
 #[cfg(feature = "beam")]
@@ -649,9 +649,7 @@ pub use supervisor_spec::{
 #[cfg(feature = "beam")]
 pub use global_host::{GlobalHostInbound, SupervisedGlobalHost, install_global_host};
 #[cfg(feature = "beam")]
-pub use handle::{
-    PgHostEvents, PgHostHandle, PgOutboundEvents, PgSchedulerWiring, SupervisedPgHost,
-};
+pub use handle::{PgHostEvents, PgHostHandle, PgSchedulerWiring, SupervisedPgHost};
 #[cfg(feature = "beam")]
 pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host};
 // The net_kernel host. Node event sentinels live in dreamvm-node-substrate so

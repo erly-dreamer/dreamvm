@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::client::{DistClient, DistCookieResolver};
 use dreamvm_distribution::server::DistServer;
+use dreamvm_distribution::term_conv::dream_to_etf;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_distribution::term_conv::owned_to_etf;
-use dreamvm_distribution::term_conv::{dream_to_etf, etf_to_dream_in_domain};
 use dreamvm_sched::NativeCallbackHandle;
 
 use crate::epmd_dispatch::{self, AddressResolution, ListenPort, StartLinkOutcome};
@@ -24,7 +24,7 @@ use dreamvm_distribution::{
     DEFAULT_DIST_BUF_BUSY_LIMIT, DistError, DistListenerHandle, DistLocalMonitorEntry,
     DistLocalMonitorRecipient, DistTlsConfig, NodeDownCause, PeerConnection,
 };
-use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
+use dreamvm_host_runtime::PgHostHandle;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::OwnedSeqTraceToken;
 use dreamvm_process::signal_queue::Signal;
@@ -42,6 +42,7 @@ use dreamvm_term::{
     VmIdentityIncarnationToken, VmIdentityRuntimeOwner,
 };
 use erly_erldist_tokio::MonitorTarget;
+#[cfg(feature = "term-heap-kernel-migration")]
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{NodeName, Pid as ErlPid};
 use futures_util::future::join_all;
@@ -608,15 +609,6 @@ pub struct DreamNode {
     /// removes that peer's overlay contribution). `None` for a node with no pg
     /// host -- the hooks are then no-ops.
     pg_host: Option<PgHostHandle>,
-    /// The pg host's outbound-protocol receiver, paired with `pg_host`.
-    ///
-    /// The host's self-initiated `discover` / `local_data` / `update` sends are
-    /// captured from its internal erly node and surface here as `PgOutbound`s. The
-    /// coordinator drains this in its drive paths (`connect` / `accept*` /
-    /// `poll_all`) and re-emits each as a REG_SEND to the scope name on the peer
-    /// over DREAM's distribution, completing cross-node convergence. `None`
-    /// whenever `pg_host` is `None`.
-    pg_outbound: Option<PgOutboundEvents>,
     /// Nodes that left the pool since boot, keyed to their reconnect backoff.
     ///
     /// Populated by [`nodedown_fanout`] (via [`mark_dropped`]) when a peer is
@@ -1158,7 +1150,6 @@ impl DreamNode {
             pending_nodeups: std::collections::VecDeque::new(),
             link_faults: crate::link_fault::LinkFaultController::default(),
             pg_host: None,
-            pg_outbound: None,
             dropped_peers: HashMap::new(),
             erl_dist_port: None,
             epmd_module: None,
@@ -1697,14 +1688,10 @@ impl DreamNode {
     /// domain. Attachment also announces every peer already present in the
     /// pool, which supports connect-first and dynamic-name startup.
     ///
-    /// `outbound` is the host's [`PgOutboundEvents`] receiver (returned by
-    /// `PgHostHandle::spawn_in_domain`). The coordinator drains it in its drive paths
-    /// (`connect` / `accept*` / `poll_all`) and re-emits each captured
-    /// `discover` / `local_data` / `update` send as a REG_SEND to the scope name
-    /// on the peer -- the outbound leg that closes cross-node convergence. The
-    /// host's own erly node cannot carry these because DREAM owns the wire, so
-    /// without draining this receiver a peer never learns this node's pg members
-    /// and `get_members` stays local-only.
+    /// Each scope owns a resident [`dreamvm_node_substrate::DreamSubstrateTx`].
+    /// Its `discover`, `local_data`, and `update` sends therefore enter the same
+    /// registered-name distribution queue as a BEAM `!`; the coordinator does
+    /// not own a second protocol bridge.
     ///
     /// # Errors
     ///
@@ -1713,8 +1700,7 @@ impl DreamNode {
     /// [`dreamvm_host_runtime::HostRuntimeError`]) if `handle` does not
     /// belong to this node's identity domain or active incarnation, or if
     /// announcing an existing pool peer to the host fails; either failure
-    /// rolls attachment back (the host is shut down and the outbound
-    /// receiver dropped) before returning.
+    /// rolls attachment back (and shuts down the host) before returning.
     ///
     /// # Panics
     ///
@@ -1723,18 +1709,13 @@ impl DreamNode {
     /// that assignment and the recovery can clear it (this method holds the
     /// only `&mut self` reference).
     ///
-    pub fn attach_pg_host(
-        &mut self,
-        handle: PgHostHandle,
-        outbound: PgOutboundEvents,
-    ) -> Result<(), NodeCoordError> {
-        if self.pg_host.is_some() || self.pg_outbound.is_some() {
+    pub fn attach_pg_host(&mut self, handle: PgHostHandle) -> Result<(), NodeCoordError> {
+        if self.pg_host.is_some() {
             return Err(NodeCoordError::PgHostAlreadyAttached);
         }
         handle.validate_identity_domain(&self.identity_domain)?;
         let existing_peers: Vec<_> = self.pool.keys().cloned().collect();
         self.pg_host = Some(handle);
-        self.pg_outbound = Some(outbound);
         for peer in existing_peers {
             let result = self
                 .pg_host
@@ -1745,7 +1726,6 @@ impl DreamNode {
                 if let Some(host) = self.pg_host.take() {
                     host.shutdown();
                 }
-                self.pg_outbound = None;
                 return Err(error.into());
             }
         }
@@ -1755,55 +1735,6 @@ impl DreamNode {
     /// Whether a pg host is attached (tests / diagnostics).
     pub fn has_pg_host(&self) -> bool {
         self.pg_host.is_some()
-    }
-
-    /// Send a `pg` protocol term to the scope's registered name on one peer.
-    ///
-    /// This is the DREAM-distribution transport for the host's cross-node sync:
-    /// a `discover` / `local_data` / `update` term addressed to the scope name
-    /// on `peer_node`, delivered as a REG_SEND over the pool's connection to
-    /// that peer. The peer's `dreamvm_distribution::router` resolves the scope
-    /// name against resident process state and delivers the term to its pg host
-    /// process (which forwards it into `PgHost::handle_peer_message`).
-    ///
-    /// `from` is the local sender pid recorded in the REG_SEND (OTP's
-    /// `data_publisher` sends from the scope process's own pid).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NodeCoordError::NoConnection`] if `peer_node` is not in the
-    /// pool, and [`NodeCoordError::Transport`] if the REG_SEND itself fails
-    /// on the wire.
-    ///
-    /// # Why this exists separately from `broadcast`
-    ///
-    /// `broadcast` fans a term to *every* peer; the pg discover/local_data
-    /// exchange is often a directed reply to *one* peer (the one that probed
-    /// us), so the host needs a single-peer REG_SEND too. Both ride the same
-    /// `PeerConnection::send_reg` primitive.
-    ///
-    /// # OTP citation
-    ///
-    /// `data_publisher` sends `discover` / `local_data` / `update` to
-    /// `{Scope, Node}` via `erlang:send/2`, which the runtime encodes as
-    /// `DOP_REG_SEND`.
-    pub async fn send_pg_protocol(
-        &mut self,
-        peer_node: &NodeName,
-        scope_name: &str,
-        msg: &OffHeapTerm,
-        from: &DreamPid,
-    ) -> Result<(), NodeCoordError> {
-        let peer = self
-            .pool
-            .get_mut(peer_node)
-            .ok_or_else(|| NodeCoordError::NoConnection {
-                peer: peer_node.clone(),
-            })?;
-        peer.conn
-            .send_reg(scope_name, from, msg, None)
-            .await
-            .map_err(Into::into)
     }
 
     /// The local node name.
@@ -2200,7 +2131,6 @@ impl DreamNode {
         if self.fold_peer(peer_node.clone(), conn, PeerDirection::Outbound) {
             self.notify_pg_peer_connected(peer_node);
         }
-        self.flush_pg_outbound().await?;
         Ok(())
     }
 
@@ -2310,8 +2240,7 @@ impl DreamNode {
     ///
     /// Returns [`NodeCoordError::NotListening`] if `listen` has not been
     /// called. Returns [`NodeCoordError::Transport`] if the accept or
-    /// handshake fails, or if flushing pending pg outbound traffic after the
-    /// peer folds into the pool fails.
+    /// handshake fails.
     pub async fn accept_one(&mut self) -> Result<NodeName, NodeCoordError> {
         let (acceptor, listener) = match (&mut self.acceptor, &mut self.listener) {
             (Some(a), Some(l)) => (a, l),
@@ -2324,7 +2253,6 @@ impl DreamNode {
         if self.fold_peer(node.clone(), conn, PeerDirection::Inbound) {
             self.notify_pg_peer_connected(&node);
         }
-        self.flush_pg_outbound().await?;
         Ok(node)
     }
 
@@ -2390,7 +2318,6 @@ impl DreamNode {
                     if self.fold_peer(node.clone(), conn, PeerDirection::Inbound) {
                         self.notify_pg_peer_connected(&node);
                     }
-                    self.flush_pg_outbound().await?;
                     accepted.push(node);
                 }
                 // idle_timeout elapsed with no peer: stop this loop invocation.
@@ -2490,7 +2417,6 @@ impl DreamNode {
         if let Some(host) = self.pg_host.take() {
             host.shutdown();
         }
-        self.pg_outbound = None;
         if let Some(incarnation) = self.identity_incarnation.take() {
             self.identity_domain
                 .finish_distribution_stop(incarnation)
@@ -2647,7 +2573,7 @@ impl DreamNode {
 
     /// Fold an inbound-accepted peer (from [`InboundAcceptor::accept`]) into the
     /// unified pool, tagged [`PeerDirection::Inbound`], firing the pg-host
-    /// peer-connected hook + flushing any queued pg outbound.
+    /// peer-connected hook.
     ///
     /// The off-tick twin of the pool insert in [`accept_one`](Self::accept_one):
     /// the handshake already ran on the task, so this only does the
@@ -2658,10 +2584,6 @@ impl DreamNode {
     /// can complete at once. Folding deterministically keeps exactly one and
     /// drops the loser cleanly -- no spurious nodedown.
     ///
-    /// # Errors
-    ///
-    /// Returns [`NodeCoordError::Transport`] if flushing pending pg outbound
-    /// traffic for the newly folded peer fails.
     pub async fn register_inbound_peer(
         &mut self,
         node: NodeName,
@@ -2670,7 +2592,7 @@ impl DreamNode {
         if self.fold_peer(node.clone(), conn, PeerDirection::Inbound) {
             self.notify_pg_peer_connected(&node);
         }
-        self.flush_pg_outbound().await
+        Ok(())
     }
 
     /// Fold a freshly-established connection into the pool, applying OTP's
@@ -2989,10 +2911,6 @@ impl DreamNode {
         if self.fold_peer(peer_node.clone(), conn, PeerDirection::Outbound) {
             self.notify_pg_peer_connected(peer_node);
         }
-        // Flush any outbound sends already queued by the host (e.g. from a
-        // prior peer's exchange). The discover probe just fired is produced
-        // asynchronously and lands on a later `poll_all` drain.
-        self.flush_pg_outbound().await?;
         Ok(())
     }
 
@@ -3080,67 +2998,6 @@ impl DreamNode {
         if let Some(host) = &self.pg_host {
             let _ = host.peer_connected(peer_node);
         }
-    }
-
-    /// Drain the attached pg host's captured outbound sends and re-emit each as
-    /// a REG_SEND to the scope name on the target peer.
-    ///
-    /// This is the outbound half of the cross-node convergence loop:
-    /// the host's self-initiated `discover` / `local_data` / `update` sends ride
-    /// DREAM's distribution here, because the host's own erly node has no
-    /// peer transport. Called in the coordinator's drive paths (`connect` /
-    /// `accept*` / `poll_all`).
-    ///
-    /// The host produces these asynchronously (a `peer_connected` probe, an
-    /// inbound discover's reply, a local join/leave delta), so the queue is
-    /// usually populated a cycle or two after the triggering event; driving this
-    /// from the repeated `poll_all` is what lets the exchange converge. A send
-    /// to a peer no longer in the pool is dropped (the peer left between the
-    /// host producing the send and us draining it -- the overlay reconciles on
-    /// the next sync); any other send error is surfaced.
-    ///
-    /// No-op when no pg host is attached.
-    ///
-    /// # OTP citation
-    ///
-    /// `data_publisher:do_send/2` addresses every outbound protocol message
-    /// to `{Scope, Node}` via `erlang:send/2`, encoded as `DOP_REG_SEND`.
-    async fn flush_pg_outbound(&mut self) -> Result<(), NodeCoordError> {
-        let sends = match &self.pg_outbound {
-            Some(outbound) => outbound.drain(),
-            None => return Ok(()),
-        };
-        for send in sends {
-            let term = match self.decode_pg_outbound_term(&send.term) {
-                Ok(term) => term,
-                // A term we cannot represent is not a protocol message we can
-                // re-emit; the host would not have produced one, so this is a
-                // belt-and-braces drop rather than a hard error.
-                Err(_) => continue,
-            };
-            let from = self
-                .identity_domain
-                .classify_pid(send.from, None)
-                .expect("the pg host emits only validated pid identities");
-            match self
-                .send_pg_protocol(&send.peer_node, &send.scope_name, &term, &from)
-                .await
-            {
-                Ok(()) => {}
-                // The peer left the pool between the host producing this send
-                // and us draining it; the overlay reconciles on the next sync.
-                Err(NodeCoordError::NoConnection { .. }) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-
-    /// Classify host-produced source-erased ETF at the VM-bound coordinator
-    /// seam before it can enter ordinary DREAM routing.
-    fn decode_pg_outbound_term(&self, term: &EtfTerm) -> Result<OffHeapTerm, DistError> {
-        etf_to_dream_in_domain(term, &self.atom_table, &self.identity_domain)
-            .map(|term| OffHeapTerm::detach(&term))
     }
 
     /// Returns `true` if the pool holds a connection to the given peer.
@@ -4189,6 +4046,7 @@ impl DreamNode {
     /// Returns [`NodeCoordError::Transport`] on the first per-peer send
     /// failure, aborting the fan-out (peers not yet reached are left
     /// unsent).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn broadcast(
         &mut self,
         to_name: &str,
@@ -4817,7 +4675,7 @@ impl DreamNode {
     /// absorbed into node-down fan-out, not returned as `Err` -- see
     /// "Node-down handling" above. Returns [`NodeCoordError::Transport`] for
     /// any other transport error while gathering or routing a peer's events,
-    /// or while flushing the pg host's outbound sends.
+    /// while gathering or routing a peer's events.
     pub async fn poll_all(&mut self, inbox: &DistInboxSender) -> Result<usize, NodeCoordError> {
         self.poll_all_with_read_window(inbox, POLL_READ_WINDOW)
             .await
@@ -4946,14 +4804,6 @@ impl DreamNode {
             }
             self.pool.remove(&node);
         }
-
-        // --- Phase 4: flush the pg host's self-initiated outbound sends. ---
-        // The host produces discover / local_data / update asynchronously in
-        // response to peer connects and inbound protocol; draining here each
-        // cycle re-emits them over the wire, closing the convergence loop
-        // across nodes. Do this after pool removals so a send never targets a
-        // peer we just dropped.
-        self.flush_pg_outbound().await?;
 
         Ok(total)
     }
@@ -5397,7 +5247,7 @@ mod tests {
         let _foreign_token =
             activate_test_identity(&foreign_domain, "pg-foreign@identity.test", 52);
         let runtime = pg_test_runtime();
-        let (host, _events, outbound) = PgHostHandle::spawn_in_domain(
+        let (host, _events) = PgHostHandle::spawn_in_domain(
             foreign_domain,
             Atom::known("pg"),
             pg_test_wiring(),
@@ -5406,7 +5256,7 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            node.attach_pg_host(host.clone(), outbound),
+            node.attach_pg_host(host.clone()),
             Err(NodeCoordError::PgHost(
                 HostRuntimeError::ForeignIdentityDomain
             ))
@@ -5431,14 +5281,14 @@ mod tests {
         node.identity_incarnation = Some(first);
 
         let runtime = pg_test_runtime();
-        let (host, _events, outbound) = PgHostHandle::spawn_in_domain(
+        let (host, _events) = PgHostHandle::spawn_in_domain(
             domain.clone(),
             Atom::known("pg"),
             pg_test_wiring(),
             runtime.handle().clone(),
         )
         .unwrap();
-        node.attach_pg_host(host.clone(), outbound).unwrap();
+        node.attach_pg_host(host.clone()).unwrap();
 
         node.finish_distribution_stop();
         assert!(!node.has_pg_host());
@@ -5459,72 +5309,6 @@ mod tests {
         ));
 
         node.finish_distribution_stop();
-    }
-
-    #[test]
-    fn pg_outbound_decode_classifies_nested_exact_stale_and_foreign_pids() {
-        let atoms = atom_table();
-        let node = DreamNode::start(
-            NodeName::parse("pg-boundary@identity.test").unwrap(),
-            "cookie",
-            atoms,
-        )
-        .unwrap();
-        let owner = node
-            .identity_domain
-            .begin_distribution_incarnation()
-            .unwrap();
-        let mut reservation = NodeIdentityReservation::exact(
-            NodeName::parse("pg-boundary@identity.test").unwrap(),
-            11,
-        )
-        .unwrap();
-        node.identity_domain
-            .activate_distribution(&owner, &mut reservation)
-            .unwrap();
-
-        let current = Atom::known("pg-boundary@identity.test");
-        let stale = ErlPid::new(current.clone(), 42, 3, 10);
-        let foreign = ErlPid::new(Atom::known("pg-foreign@identity.test"), 43, 4, 7);
-        let host_term = EtfTerm::Tuple(vec![EtfTerm::List {
-            elements: vec![
-                EtfTerm::Pid(ErlPid::new(current, 41, 2, 11)),
-                EtfTerm::Pid(stale.clone()),
-                EtfTerm::Pid(foreign.clone()),
-            ],
-            tail: Box::new(EtfTerm::Nil),
-        }]);
-
-        let decoded = node.decode_pg_outbound_term(&host_term).unwrap();
-        let ReprView::Tuple(tuple) = decoded.view() else {
-            panic!("tuple");
-        };
-        let ReprView::Cons(exact, tail) = tuple[0].view() else {
-            panic!("list");
-        };
-        let ReprView::Cons(stale_term, tail) = tail.view() else {
-            panic!("list");
-        };
-        let ReprView::Cons(foreign_term, _) = tail.view() else {
-            panic!("list");
-        };
-        assert!(matches!(
-            exact.view(),
-            ReprView::Pid(pid)
-                if pid.local_parts(&node.identity_domain) == Some((41, 2))
-        ));
-        assert!(matches!(
-            stale_term.view(),
-            ReprView::Pid(pid)
-                if pid.local_parts(&node.identity_domain).is_none()
-                    && pid.to_erly() == stale
-        ));
-        assert!(matches!(
-            foreign_term.view(),
-            ReprView::Pid(pid)
-                if pid.local_parts(&node.identity_domain).is_none()
-                    && pid.to_erly() == foreign
-        ));
     }
 
     #[tokio::test]

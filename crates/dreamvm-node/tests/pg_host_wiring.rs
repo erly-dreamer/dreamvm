@@ -1,9 +1,8 @@
-//! C7 pg host <-> node wiring: the inbound REG_SEND -> scope-name -> host path
-//! and the outbound REG_SEND leg, proven without a second live OS node.
+//! Pg host inbound REG_SEND -> scope-name -> host wiring.
 //!
 //! The headline cross-node assertion (two real DREAM nodes converging a join
 //! over the wire) is G1's job -- it needs a live EPMD + two handshaking nodes.
-//! Here we prove the two seams C7 owns, end to end minus the socket:
+//! Here we prove the inbound seam end to end minus the socket:
 //!
 //! 1. **Inbound:** a `DistMessage::RegSend` addressed to the scope name (exactly
 //!    what `data_publisher` on a peer sends) crosses the retained distribution
@@ -11,14 +10,9 @@
 //!    resident process, which the host registered the name to -- whose mail the
 //!    scheduler feeds into `PgHost::handle_peer_message`. We observe the remote
 //!    member appear in the host's `get_members` overlay.
-//! 2. **Outbound:** `DreamNode::send_pg_protocol` flushes a REG_SEND to the
-//!    scope name on a peer over the pool's connection -- the leg the host's
-//!    `discover` / `local_data` / `update` ride. (Driven here against a peer
-//!    constructed via a real loopback handshake, mirroring the C3 multi-peer
-//!    harness.)
-//!
 //! No mocking: a real supervised `erly-pg-host-core` registry runs behind the
-//! handle; a real `DistConnection` carries the outbound REG_SEND.
+//! handle. The two-node convergence test proves the outbound registered-name
+//! queue over real distribution.
 //!
 //! # Why a pumped scheduler
 //!
@@ -27,7 +21,6 @@
 //! Both need something draining them, and the test thread cannot do it while it
 //! is blocking on a host query, so a pump thread owns the scheduler.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::thread::JoinHandle;
@@ -38,7 +31,6 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_pg::PgHostBifDispatch;
 use dreamvm_distribution::collect_dist_events;
 use dreamvm_host_runtime::{PgHostHandle, PgSchedulerWiring};
-use dreamvm_node::DreamNode;
 use dreamvm_resources::{DistEvent, DistInbox};
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, NodeIdentityReservation, ReprView, Term, VmIdentityDomain};
@@ -46,11 +38,7 @@ use erly_erldist_tokio::DistMessage;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
 
-use common::{EpmdGuard, initiator_dflags};
-use dreamvm_test_epmd as common;
-
 const HOST_NODE: &str = "dream@127.0.0.1";
-const COOKIE: &str = "test_cookie";
 const SCOPE: &str = "pg";
 
 enum SchedulerCommand {
@@ -234,7 +222,7 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
     // The host binds the scope name to the scope's own resident process, which
     // is what an inbound REG_SEND to the scope name resolves to (as the router
     // does). Nothing is registered here by hand.
-    let (handle, _events, _outbound) = PgHostHandle::spawn_in_domain(
+    let (handle, _events) = PgHostHandle::spawn_in_domain(
         identity_domain.clone(),
         erl_atom(SCOPE),
         sched.wiring(),
@@ -327,7 +315,7 @@ fn host_bif_get_members_reads_the_inbound_overlay() {
     let identity_domain = sched.identity_domain();
     activate_domain(&identity_domain, HOST_NODE, 41);
 
-    let (handle, _events, _outbound) = PgHostHandle::spawn_in_domain(
+    let (handle, _events) = PgHostHandle::spawn_in_domain(
         identity_domain.clone(),
         erl_atom(SCOPE),
         sched.wiring(),
@@ -396,123 +384,4 @@ fn host_bif_get_members_reads_the_inbound_overlay() {
     );
 
     handle.shutdown();
-}
-
-/// The outbound leg: DREAM (with a pg host attached) dials an erly peer into
-/// the pool, then `send_pg_protocol` flushes a REG_SEND to the scope name on
-/// that peer. The erly peer observes the inbound `RegSend` -- proving the
-/// transport the host's discover / local_data / update ride on actually fires
-/// over the wire. The receiving end (router -> scope name -> handle_peer_message)
-/// is proven by the inbound test above; the full two-DREAM-node convergence is
-/// G1. Uses the in-process EPMD daemon (no external `epmd` binary).
-#[test]
-fn outbound_send_pg_protocol_reg_send_reaches_peer() {
-    use erly_erldist_tokio::{
-        AcceptOptions, AsyncAdapter, DFlag, DFlags, DistEvent, HandshakeIdentity, HandshakeRole,
-        bind,
-    };
-
-    let daemon = EpmdGuard::start();
-    let epmd_addr = daemon.addr();
-
-    // The scheduler is built first so its resident Store and identity domain
-    // belong to the node, which is also what the pg host binds to.
-    let sched = PumpedScheduler::start();
-    let atom_table = sched.atom_table();
-    let identity_domain = sched.identity_domain();
-
-    let rt = runtime();
-    let mut node = DreamNode::with_epmd_in_domain(
-        erly_symbols::NodeName::parse(HOST_NODE).unwrap(),
-        COOKIE,
-        Arc::clone(&atom_table),
-        epmd_addr,
-        identity_domain.clone(),
-    )
-    .expect("valid node name")
-    .with_visibility(true);
-    rt.block_on(node.listen("127.0.0.1:0".parse().unwrap()))
-        .expect("activate DREAM distribution before pg host creation");
-
-    let (handle, _events, outbound) = PgHostHandle::spawn_in_domain(
-        identity_domain,
-        erl_atom(SCOPE),
-        sched.wiring(),
-        rt.handle().clone(),
-    )
-    .expect("host spawns");
-    handle.enable_peer_broadcast().expect("enable");
-    let shutdown_handle = handle.clone();
-    node.attach_pg_host(handle.clone(), outbound)
-        .expect("pg host identity matches DREAM");
-
-    rt.block_on(async move {
-        // DREAM hub with an attached pg host (so peer_connected fires on dial).
-        assert!(node.has_pg_host(), "pg host attached");
-
-        // An erly acceptor DREAM dials out to.
-        let peer_node = erly_symbols::NodeName::parse("pg_peer_out@127.0.0.1").unwrap();
-        let out_id = HandshakeIdentity::new(
-            peer_node.clone(),
-            1,
-            HandshakeRole::Acceptor,
-            DFlags::from_bits(initiator_dflags().bits() | DFlag::Published.bits()),
-        );
-        let mut out_listener = bind(
-            &out_id,
-            COOKIE,
-            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
-            AcceptOptions {
-                epmd_address: epmd_addr,
-                ..AcceptOptions::default()
-            },
-        )
-        .await
-        .expect("erly peer binds + registers with EPMD");
-
-        let out_accept =
-            tokio::spawn(async move { out_listener.accept().await.expect("erly peer accepts") });
-        node.connect(&peer_node)
-            .await
-            .expect("DREAM dials the erly peer via EPMD");
-        let mut peer_conn = out_accept.await.expect("accept task");
-
-        // Send a pg `discover` term to the scope name on the peer.
-        let from = node
-            .identity_domain()
-            .mint_pid(1, 0)
-            .expect("local pg sender id is in range");
-        let discover = Term::tuple(vec![
-            Term::atom_indexed(AtomIndex::pack(erl_atom("discover"), 0, 0)),
-            Term::pid(from.clone()),
-            Term::int(1),
-        ]);
-        let discover = dreamvm_term::OffHeapTerm::detach(&discover);
-        node.send_pg_protocol(&peer_node, SCOPE, &discover, &from)
-            .await
-            .expect("send_pg_protocol flushes a REG_SEND");
-
-        // The erly peer observes the inbound REG_SEND to its scope name.
-        let mut got_reg_send = false;
-        for _ in 0..50 {
-            for ev in peer_conn.poll().await.expect("poll erly peer") {
-                if let DistEvent::Message(msg) = ev
-                    && matches!(msg.as_ref(), DistMessage::RegSend { .. })
-                {
-                    got_reg_send = true;
-                }
-            }
-            if got_reg_send {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            got_reg_send,
-            "the peer must receive the outbound pg-protocol REG_SEND to the scope name"
-        );
-
-        node.disconnect(&peer_node).await;
-    });
-    shutdown_handle.shutdown();
 }

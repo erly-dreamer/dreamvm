@@ -2521,6 +2521,7 @@ impl PeerConnection {
     ///
     /// Returns `Err` if `to_name` is not a valid atom, ETF encoding fails, or
     /// the underlying transport write fails.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_reg(
         &mut self,
         to_name: &str,

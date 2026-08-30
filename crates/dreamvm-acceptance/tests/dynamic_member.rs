@@ -99,11 +99,8 @@ fn erl_atom(name: &str) -> ErlAtom {
 ///
 /// # Why the node needs one
 ///
-/// Today's pg host talks only to its own Mode-A erly `Node`, so it emits no
-/// host ops and a bare process owner with nothing draining it is survivable.
-/// That stops being true with the substrate move
-/// (`docs/process/backlog.md`, "Move the pg host onto `DreamSubstrateTx`"):
-/// each scope gets a real resident pid, which makes scope creation a
+/// The pg host drives DREAM's substrate, so every scope gets a real resident
+/// pid and scope creation is a
 /// `SpawnChildRequest` round-trip. With nothing draining that request this test
 /// would *hang* on the reply rather than fail, and a hanging preflight is far
 /// worse than a failing one.
@@ -429,7 +426,7 @@ impl MeshPgNode {
 
         // Spawn the pg host task (block_on-safe outside async).
         let scope_atom = erl_atom(SCOPE);
-        let (pg, _events, outbound) = PgHostHandle::spawn_in_domain(
+        let (pg, _events) = PgHostHandle::spawn_in_domain(
             identity_domain.clone(),
             scope_atom.clone(),
             sched.wiring(),
@@ -454,7 +451,7 @@ impl MeshPgNode {
             assert!(bound, "the pg host never registered its scope name");
         }
 
-        node.attach_pg_host(pg.clone(), outbound)
+        node.attach_pg_host(pg.clone())
             .expect("pg host shares the node's exact identity");
 
         let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);

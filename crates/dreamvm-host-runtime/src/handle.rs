@@ -42,7 +42,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
-use crate::command::{HostCommand, HostEvent, PgOutbound, ScopeSnapshot};
+use crate::command::{HostCommand, HostEvent, ScopeSnapshot};
 use crate::error::HostRuntimeError;
 use crate::task::{self, PgInbound};
 
@@ -142,9 +142,8 @@ impl PgHostHandle {
     ///
     /// # Returns
     ///
-    /// The driving handle, the membership-notification receiver
-    /// ([`PgHostEvents`], the scheduler drains it), and the outbound-protocol
-    /// receiver ([`PgOutboundEvents`]).
+    /// The driving handle and the membership-notification receiver
+    /// ([`PgHostEvents`], which the scheduler drains).
     ///
     /// # Errors
     ///
@@ -155,22 +154,11 @@ impl PgHostHandle {
         scope: Atom,
         wiring: PgSchedulerWiring,
         runtime: Handle,
-    ) -> Result<(Self, PgHostEvents, PgOutboundEvents), HostRuntimeError> {
+    ) -> Result<(Self, PgHostEvents), HostRuntimeError> {
         let bound_identity = active_identity(&identity_domain)?;
 
         let (command_tx, command_rx) = unbounded_channel::<HostCommand>();
         let (event_tx, event_rx): (StdSender<HostEvent>, StdReceiver<HostEvent>) = std_channel();
-        // The outbound-capture leg retired with the host's private erly node:
-        // each scope's substrate now queues its `discover` / `local_data` /
-        // `update` sends straight into the scheduler's own distribution queue
-        // (`HostOp::Send` with a remote `SendDest`), so re-emitting them through
-        // the coordinator would send each twice. The receiver stays so the
-        // coordinator's drain compiles and runs unchanged; it simply has nothing
-        // to carry. See [`PgOutboundEvents`].
-        let (outbound_tx, outbound_rx): (StdSender<PgOutbound>, StdReceiver<PgOutbound>) =
-            std_channel();
-        drop(outbound_tx);
-
         // P2 exit-to-peers: unlike the mint-pid-first hosts (file/code/io/
         // global/net_kernel/erpc), the pg host's BEAM-visible resident pid
         // is NOT minted here -- it is minted caller-side by wrapping this handle
@@ -201,7 +189,6 @@ impl PgHostHandle {
                 default_scope,
             },
             PgHostEvents { rx: event_rx },
-            PgOutboundEvents { rx: outbound_rx },
         ))
     }
 
@@ -756,42 +743,6 @@ impl PgHostEvents {
         let mut out = Vec::new();
         while let Ok(event) = self.rx.try_recv() {
             out.push(event);
-        }
-        out
-    }
-}
-
-/// The coordinator-side receiver for the host's self-initiated outbound pg
-/// protocol sends ([`PgOutbound`]).
-///
-/// The node coordinator (`dreamvm-node`) drains this each service cycle and
-/// re-emits each [`PgOutbound`] as a `DOP_REG_SEND` to the scope name on the
-/// peer over DREAM's distribution.
-///
-/// # Currently empty by construction
-///
-/// This existed because the host's own erly node had no peer transport: it
-/// dropped every `discover` / `local_data` / `update` the registry sent, and the
-/// coordinator had to re-emit them from a capture queue.
-/// Now that each scope drives DREAM's substrate directly, those sends are
-/// `HostOp::Send` values with a remote `SendDest` and enter the same
-/// distribution queue a BEAM `!` uses. Feeding this channel as well would put
-/// each protocol term on the wire twice, so nothing is fed into it. The type and
-/// the coordinator's drain remain so the wiring is unchanged while the
-/// coordinator-side retirement lands separately.
-pub struct PgOutboundEvents {
-    rx: StdReceiver<PgOutbound>,
-}
-
-impl PgOutboundEvents {
-    /// Drain all currently-buffered outbound pg sends. Never blocks.
-    ///
-    /// Returns the sends in arrival order. An empty `Vec` means none are
-    /// pending (or the host task has stopped).
-    pub fn drain(&self) -> Vec<PgOutbound> {
-        let mut out = Vec::new();
-        while let Ok(send) = self.rx.try_recv() {
-            out.push(send);
         }
         out
     }
