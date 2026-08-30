@@ -80,6 +80,13 @@ pub use dreamvm_code_server::CodePath;
 pub use dreamvm_error::{Class, Exception};
 pub use dreamvm_term::{AtomIndex, ReprView, Term};
 
+/// Heap-independent value returned by the low-level execution facade.
+///
+/// Default builds retain the legacy [`Term`] result. The selected term kernel
+/// returns an exact immutable [`dreamvm_term::OwnedTerm`] owner after scheduler
+/// teardown, so no resident execution word escapes the call.
+pub type VmRunValue = dreamvm_sched::SchedulerRunValue;
+
 /// Reviewed BIF-cost replacements embedded in production executables.
 ///
 /// No rows have been accepted yet. Keeping the production value explicit
@@ -88,13 +95,51 @@ pub use dreamvm_term::{AtomIndex, ReprView, Term};
 const EMBEDDED_BIF_COST_OVERLAY: dreamvm_error::EmbeddedBifCostOverlay =
     dreamvm_error::EmbeddedBifCostOverlay::EMPTY;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+macro_rules! extend_legacy_bif_entries {
+    ($table:expr, $entries:expr) => {
+        $table.extend_entries($entries)
+    };
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+macro_rules! extend_legacy_bif_entries {
+    ($table:expr, $entries:expr) => {};
+}
+
+#[cfg(all(unix, not(feature = "term-heap-kernel-migration")))]
+macro_rules! extend_legacy_unix_bif_entries {
+    ($table:expr, $entries:expr) => {
+        $table.extend_entries($entries)
+    };
+}
+
+#[cfg(any(not(unix), feature = "term-heap-kernel-migration"))]
+macro_rules! extend_legacy_unix_bif_entries {
+    ($table:expr, $entries:expr) => {};
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+macro_rules! register_legacy_fiber_bif {
+    ($table:expr) => {
+        dreamvm_sched::fiber::register_fiber_bif($table)
+    };
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+macro_rules! register_legacy_fiber_bif {
+    ($table:expr) => {};
+}
+
 /// Build the full merged BIF dispatch table.
 ///
-/// The table starts with every `#[bif]` registration linked into the final
-/// executable, then adds the built-in DREAM registries explicitly so linker
-/// dead stripping cannot hide them. Duplicate registrations are skipped.
-/// Stateful operations such as ETS and code loading are dispatched through
-/// their owning runtime contexts instead of this stateless table.
+/// The table starts with every active stateless inventory registration linked
+/// into the final executable. Default builds then add DREAM's legacy built-in
+/// registries explicitly so linker dead stripping cannot hide them. The
+/// selected term-kernel build adds no callback extensions and retains only its
+/// linked lexical inventory. Duplicate registrations are skipped. Stateful
+/// operations such as ETS and code loading are dispatched through their
+/// owning runtime contexts instead of this stateless table.
 pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
     build_bif_table_with_capabilities(&[])
 }
@@ -122,131 +167,163 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
         cost_overlay,
     );
 
+    // Legacy registries store detached `[Term]` callbacks. The selected pole
+    // admits only the active lexical BifRegistration inventory; it never
+    // clones or converts these legacy arrays at the composition root.
     // --- lists:* ---
-    table.extend_entries(dreamvm_bif_lists::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-bif-lists",
-            "dreamvm_bif_lists::dispatch::BIF_REGISTRY",
-        )
-    }));
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_bif_lists::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-lists",
+                "dreamvm_bif_lists::dispatch::BIF_REGISTRY",
+            )
+        })
+    );
 
     // --- maps:* ---
-    table.extend_entries(dreamvm_bif_maps::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-bif-maps",
-            "dreamvm_bif_maps::dispatch::BIF_REGISTRY",
-        )
-    }));
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_bif_maps::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-maps",
+                "dreamvm_bif_maps::dispatch::BIF_REGISTRY",
+            )
+        })
+    );
 
     // --- crypto:* ---
-    table.extend_entries(dreamvm_bif_crypto::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-bif-crypto",
-            "dreamvm_bif_crypto::dispatch::BIF_REGISTRY",
-        )
-    }));
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_bif_crypto::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-crypto",
+                "dreamvm_bif_crypto::dispatch::BIF_REGISTRY",
+            )
+        })
+    );
 
     // --- zstd:* ---
-    table.extend_entries(dreamvm_bif_zstd::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-bif-zstd",
-            "dreamvm_bif_zstd::dispatch::BIF_REGISTRY",
-        )
-    }));
+    #[cfg(feature = "default-only-providers")]
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_bif_zstd::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-zstd",
+                "dreamvm_bif_zstd::dispatch::BIF_REGISTRY",
+            )
+        })
+    );
 
     // --- persistent_term:* ---
-    table.extend_entries(dreamvm_persistent_term::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            e.cost_metadata,
-            "dreamvm-persistent-term",
-            "dreamvm_persistent_term::dispatch::BIF_REGISTRY",
-        )
-    }));
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_persistent_term::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                e.cost_metadata,
+                "dreamvm-persistent-term",
+                "dreamvm_persistent_term::dispatch::BIF_REGISTRY",
+            )
+        })
+    );
 
     // --- asn1rt_nif:* ---
-    table.extend_entries(dreamvm_bif_asn1::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-bif-asn1",
-            "dreamvm_bif_asn1::dispatch::BIF_REGISTRY",
-        )
-    }));
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_bif_asn1::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-asn1",
+                "dreamvm_bif_asn1::dispatch::BIF_REGISTRY",
+            )
+        })
+    );
 
     // --- gen_tcp:* and inet:* ---
-    table.extend_entries(dreamvm_bif_inet::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-bif-inet",
-            "dreamvm_bif_inet::dispatch::BIF_REGISTRY",
-        )
-    }));
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_bif_inet::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-inet",
+                "dreamvm_bif_inet::dispatch::BIF_REGISTRY",
+            )
+        })
+    );
 
     // --- ssl:* ---
-    table.extend_entries(dreamvm_bif_ssl::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-bif-ssl",
-            "dreamvm_bif_ssl::dispatch::BIF_REGISTRY",
-        )
-    }));
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_bif_ssl::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-ssl",
+                "dreamvm_bif_ssl::dispatch::BIF_REGISTRY",
+            )
+        })
+    );
 
     // --- jiffy:* ---
-    table.extend_entries(dreamvm_bif_jiffy::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-bif-jiffy",
-            "dreamvm_bif_jiffy::BIF_REGISTRY",
-        )
-    }));
+    #[cfg(feature = "default-only-providers")]
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_bif_jiffy::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-jiffy",
+                "dreamvm_bif_jiffy::BIF_REGISTRY",
+            )
+        })
+    );
 
     // --- dreamvm-logging BIF registry ---
     // All `logger:*` chain-bypassing BIFs removed. OTP's `logger.beam` drives
@@ -255,92 +332,106 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
     // `error_logger:*` SASL shims remain for legacy OTP behaviour crash reports.
     // `Scheduler::init_otp_logger_ets` ensures the logger ETS table exists when
     // `logger.beam`'s `log_allowed` runs without a live `logger_server`.
-    table.extend_entries(dreamvm_logging::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-logging",
-            "dreamvm_logging::dispatch::BIF_REGISTRY",
-        )
-    }));
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_logging::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-logging",
+                "dreamvm_logging::dispatch::BIF_REGISTRY",
+            )
+        })
+    );
 
     // --- prim_file:* + erl_prim_loader:read_file/1 ---
     // The boot-path file BIFs: application:load/1 reads its .app through
     // `application_controller:prim_consult` -> `erl_prim_loader:read_file` ->
     // `prim_file:read_file`, all wired here. Backed by erly-file-host-core's
     // pub fs_ops + posix modules per the erly-first boundary.
-    table.extend_entries(dreamvm_bif_file::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-bif-file",
-            "dreamvm_bif_file::dispatch::BIF_REGISTRY",
-        )
-    }));
-    #[cfg(unix)]
-    table.extend_entries(dreamvm_bif_file::PRIVATE_NIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-bif-file",
-            "dreamvm_bif_file::dispatch::PRIVATE_NIF_REGISTRY",
-        )
-        .private_nif()
-    }));
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_bif_file::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-file",
+                "dreamvm_bif_file::dispatch::BIF_REGISTRY",
+            )
+        })
+    );
+    extend_legacy_unix_bif_entries!(
+        table,
+        dreamvm_bif_file::PRIVATE_NIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-file",
+                "dreamvm_bif_file::dispatch::PRIVATE_NIF_REGISTRY",
+            )
+            .private_nif()
+        })
+    );
 
     // --- Elixir.Bcrypt.Base:* + Elixir.Argon2.Base:* ---
     // The community wrappers' NIF-stub MFAs are registered
     // here so the interp's `try_intercept_password_nif` routes them to the
     // native Argon2id/bcrypt kernels. Pure-Elixir wrapper bytecode runs
     // unchanged; only the C kernel is replaced. ---
-    table.extend_entries(dreamvm_bif_password::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-bif-password",
-            "dreamvm_bif_password::dispatch::BIF_REGISTRY",
-        )
-    }));
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_bif_password::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-password",
+                "dreamvm_bif_password::dispatch::BIF_REGISTRY",
+            )
+        })
+    );
 
     // --- os_mon:init/1 + stop/1 ---
     // These application callbacks install native cpu_sup, memsup, and disksup
     // child specs. Public metric functions stay as OTP bytecode and call the
     // registered services through os_mon:call/3. ---
-    table.extend_entries(dreamvm_bif_os_mon::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            "dreamvm-bif-os-mon",
-            "dreamvm_bif_os_mon::dispatch::BIF_REGISTRY",
-        )
-    }));
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_bif_os_mon::BIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-os-mon",
+                "dreamvm_bif_os_mon::dispatch::BIF_REGISTRY",
+            )
+        })
+    );
 
     // The scheduler installs the synthetic `dreamvm_fiber:boot/1` module, but
     // lowering and AOT identity are fixed before scheduler construction. Keep
     // its bootstrap BIF in the canonical composition table so both phases see
     // the same dense ABI inventory. Scheduler construction repeats this
     // idempotent registration for direct low-level users.
-    dreamvm_sched::fiber::register_fiber_bif(&mut table);
+    register_legacy_fiber_bif!(&mut table);
 
     // Populate the resolver-only index so that BifTable::resolve_bif
     // (called at IR-lowering time) returns Some(BifRef) for every
@@ -370,38 +461,11 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
     table
 }
 
-/// Adapter that makes [`dreamvm_atom_table::AtomTable`] implement
-/// [`dreamvm_ir::AtomLowerer`].
-///
-/// Runtime-owned atoms use the infallible entry point. Atoms read from a
-/// `.beam` file use `try_lower_atom`, which preserves admission failures as
-/// [`dreamvm_ir::IrError::AtomLowering`].
-struct TableLowerer<'a>(&'a dreamvm_atom_table::AtomTable);
-
-impl<'a> dreamvm_ir::AtomLowerer for TableLowerer<'a> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0
-            .intern(atom.as_str())
-            .expect("atom table cap exceeded in IR lowering")
-    }
-
-    fn try_lower_atom(&self, atom: &erly_symbols::Atom) -> Result<AtomIndex, dreamvm_ir::IrError> {
-        self.0
-            .intern(atom.as_str())
-            .map_err(|e| dreamvm_ir::IrError::AtomLowering {
-                atom: atom.as_str().to_string(),
-                reason: e.to_string(),
-            })
-    }
-}
-
 /// Stores the lowered form of each loaded module.
 ///
-/// The lowered form is held behind an `Arc` because every consumer needs one:
-/// [`Vm::call`] builds a cross-module resolution table of
-/// `Arc<DreamModule>` per call, and each scheduler construction registers one
-/// per module. Storing the value inline made both of those deep-copy every
-/// instruction vector of every loaded module.
+/// These portable owners are preactivation input only. Each scheduler build
+/// consumes cloned handles into its exact code-server activation domain, then
+/// publishes one activated registry transaction before execution can begin.
 struct ModuleStore {
     by_name: HashMap<AtomIndex, Arc<dreamvm_ir::DreamModule>>,
 }
@@ -453,6 +517,15 @@ pub enum VmError {
     /// The atom table reached its configured limit or rejected an atom name.
     #[error("atom table error: {0}")]
     AtomTableError(#[from] dreamvm_atom_table::AtomTableError),
+
+    /// Portable scheduler-seed activation or atomic registry publication
+    /// failed before execution began.
+    #[error("module activation error: {0}")]
+    ModuleActivation(#[from] dreamvm_sched::PortableModuleBatchActivationError),
+
+    /// Exact direct-process admission rejected the validated entry.
+    #[error("direct scheduler admission error: {0}")]
+    DirectSpawn(#[from] dreamvm_sched::DirectSpawnError),
 }
 
 /// Runtime-free state used to assemble a persistent scheduler.
@@ -578,9 +651,26 @@ impl SchedulerSeed {
     }
 
     /// Build a persistent scheduler without an explicit BEAM environment.
+    #[cfg(test)]
     #[must_use]
     fn build_persistent_scheduler(&self) -> dreamvm_sched::Scheduler {
-        self.build_persistent_scheduler_with(None)
+        let (scheduler, snapshot) = self
+            .try_build_persistent_scheduler()
+            .expect("a direct SchedulerSeed carries no portable module input");
+        debug_assert!(snapshot.is_empty());
+        scheduler
+    }
+
+    fn try_build_persistent_scheduler(
+        &self,
+    ) -> Result<
+        (
+            dreamvm_sched::Scheduler,
+            dreamvm_sched::ModuleDispatchSnapshot,
+        ),
+        dreamvm_sched::PortableModuleBatchActivationError,
+    > {
+        self.try_build_persistent_scheduler_with(None)
     }
 
     /// Build a persistent scheduler with an explicitly owned BEAM environment.
@@ -589,13 +679,23 @@ impl SchedulerSeed {
         &self,
         environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
     ) -> dreamvm_sched::Scheduler {
-        self.build_persistent_scheduler_with(Some(environment))
+        let (scheduler, snapshot) = self
+            .try_build_persistent_scheduler_with(Some(environment))
+            .expect("a public SchedulerSeed carries no portable module input");
+        debug_assert!(snapshot.is_empty());
+        scheduler
     }
 
-    fn build_persistent_scheduler_with(
+    fn try_build_persistent_scheduler_with(
         &self,
         environment: Option<std::sync::Arc<dreamvm_resources::env_store::EnvStore>>,
-    ) -> dreamvm_sched::Scheduler {
+    ) -> Result<
+        (
+            dreamvm_sched::Scheduler,
+            dreamvm_sched::ModuleDispatchSnapshot,
+        ),
+        dreamvm_sched::PortableModuleBatchActivationError,
+    > {
         // ADR 0036: the construction-time capability set gates which
         // capability-tagged `#[bif]`s enter this VM's table. Empty on production,
         // so the table is byte-identical to the default there. ADR 0037 adds the
@@ -644,13 +744,16 @@ impl SchedulerSeed {
         if !self.code_path.is_empty() {
             *sched.code_path_mut() = self.code_path.clone();
         }
-        // This Scheduler is still private construction state. Joined
-        // registration validates strict native imports, then publishes the
-        // callable record and exact dispatch/ETF mirrors before the Scheduler
-        // can escape to execution.
-        for dream_mod in self.modules.by_name.values() {
-            sched.register_module(Arc::clone(dream_mod));
-        }
+        // This Scheduler is still private construction state. Portable source
+        // owners are consumed only as activation input. The complete exact
+        // owner cohort validates first, publishes through one registry
+        // transaction, then reloads the immutable execution snapshot.
+        let mut portable = Vec::new();
+        portable
+            .try_reserve_exact(self.modules.by_name.len())
+            .map_err(|_| dreamvm_sched::PortableModuleBatchActivationError::Storage)?;
+        portable.extend(self.modules.by_name.values().cloned());
+        let dispatch = sched.activate_portable_module_batch(portable)?;
         // ADR 0036: record the capability set on the VM so introspection
         // (`function_exported/3`) reports the gated verbs as present only here,
         // and install each tag's scheduler-owned effect. `clock` admits the
@@ -668,7 +771,7 @@ impl SchedulerSeed {
             sched.enable_dream_extensions();
         }
         sched.init_otp_logger_ets();
-        sched
+        Ok((sched, dispatch))
     }
 }
 
@@ -812,8 +915,7 @@ impl Vm {
     ///
     pub fn load(&mut self, path: impl AsRef<Path>) -> Result<(), VmError> {
         let module_repr = dreamvm_loader::load_beam(path)?;
-        let lowerer = TableLowerer(&self.seed.atom_table);
-        let dream_module = dreamvm_ir::lower(&module_repr, &lowerer, &self.bif_table)?;
+        let dream_module = dreamvm_ir::lower(&module_repr, &self.bif_table)?;
         // Intern the module name to get the AtomIndex key. The name comes from
         // a loaded `.beam`; a cap/length failure here is a typed error, never
         // a VM panic (resilience.md `unwrap` discipline).
@@ -838,8 +940,7 @@ impl Vm {
     ///   unknown BIF, malformed operand).
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<(), VmError> {
         let module_repr = dreamvm_loader::parse_beam(bytes)?;
-        let lowerer = TableLowerer(&self.seed.atom_table);
-        let dream_module = dreamvm_ir::lower(&module_repr, &lowerer, &self.bif_table)?;
+        let dream_module = dreamvm_ir::lower(&module_repr, &self.bif_table)?;
         let name_idx = self.seed.atom_table.intern(module_repr.name.as_str())?;
         self.seed
             .modules
@@ -850,9 +951,9 @@ impl Vm {
 
     /// Call an exported function by module, function, and argument list.
     ///
-    /// The function runs synchronously as one process on the calling thread.
-    /// Use [`Vm::run_scheduled`] if the code spawns processes or communicates
-    /// through mailboxes.
+    /// The function runs synchronously through a private scheduler on the
+    /// calling thread. The scheduler activates the facade's complete portable
+    /// module cohort in one registry transaction before admitting the entry.
     ///
     /// # Errors
     ///
@@ -862,69 +963,21 @@ impl Vm {
     ///   matching `(function, args.len())`.
     /// - [`VmError::CallError`]: uncaught exception or interpreter fault.
     ///
-    pub fn call(&self, module: &str, function: &str, args: &[Term]) -> Result<Term, VmError> {
+    pub fn call(&self, module: &str, function: &str, args: &[Term]) -> Result<VmRunValue, VmError> {
         // Enter the VM runtime handle so async BIFs (gen_tcp/ssl) can resolve
         // `Handle::current()` and `block_on`. The interpreter runs on this
         // (non-worker) thread, so `block_on` is valid here. The guard is held
         // for the duration of the call.
         let _guard = self.runtime.handle().enter();
 
-        // `module` and `function` are caller-supplied; a cap/length failure is
-        // a typed error, never a VM panic (resilience.md `unwrap` discipline).
-        let module_idx = self.seed.atom_table.intern(module)?;
-
-        let dream_module = self
-            .seed
-            .modules
-            .by_name
-            .get(&module_idx)
-            .ok_or_else(|| VmError::UnknownModule(module.to_string()))?;
-
-        let function_idx = self.seed.atom_table.intern(function)?;
-
-        let arity = args.len() as u32;
-
-        // Single-process calls still need every explicitly loaded module for
-        // cross-module calls and closure application.
-        let module_table = self.build_module_table();
-
-        dreamvm_interp::call_function_with_modules::<dreamvm_interp::LatencyPolicy>(
-            dream_module,
-            function_idx,
-            args,
-            &self.bif_table,
-            module_table,
-        )
-        .map_err(|e| match e {
-            dreamvm_interp::InterpError::FunctionNotFound { .. } => VmError::UnknownFunction {
-                module: module.to_string(),
-                function: function.to_string(),
-                arity,
-            },
-            other => VmError::CallError(other),
-        })
-    }
-
-    /// Build the cross-module resolution table for the single-process
-    /// [`Vm::call`] path.
-    ///
-    /// The table is built per call because module loads can replace entries.
-    fn build_module_table(&self) -> Arc<HashMap<AtomIndex, Arc<dreamvm_ir::DreamModule>>> {
-        let table: HashMap<AtomIndex, Arc<dreamvm_ir::DreamModule>> = self
-            .seed
-            .modules
-            .by_name
-            .iter()
-            .map(|(name, dream_mod)| (name.clone(), Arc::clone(dream_mod)))
-            .collect();
-        Arc::new(table)
+        self.execute_entry(module, function, args)
     }
 
     /// Spawn an entry process and drive the scheduler until it exits.
     ///
-    /// Use this instead of [`Vm::call`] when the function uses `spawn/3`, send
-    /// (`!`), or `receive`. [`Vm::call`] runs a single process without
-    /// a scheduler and cannot service inter-process communication.
+    /// This is the explicitly scheduled spelling of [`Vm::call`]. Both entry
+    /// points now use the same exact activated-owner path and can service
+    /// process messaging.
     ///
     /// # Errors
     ///
@@ -938,56 +991,67 @@ impl Vm {
         module: &str,
         function: &str,
         args: &[Term],
-    ) -> Result<Term, VmError> {
+    ) -> Result<VmRunValue, VmError> {
         // Enter the VM runtime handle so async BIFs (gen_tcp/ssl) invoked by
         // scheduled processes can resolve `Handle::current()` and `block_on`.
         // The scheduler drives processes synchronously on this (non-worker)
         // thread, so `block_on` is valid. The guard is held for the run.
         let _guard = self.runtime.handle().enter();
 
-        // `module` and `function` are caller-supplied; a cap/length failure is
-        // a typed error, never a VM panic (resilience.md `unwrap` discipline).
-        let module_idx = self.seed.atom_table.intern(module)?;
+        self.execute_entry(module, function, args)
+    }
 
-        let dream_module = self
+    /// Resolve, activate, and run one exact entry owner.
+    ///
+    /// The private scheduler is the sole activation and publication host for
+    /// this call. Portable modules remain only in the facade's source store;
+    /// execution resolves the entry from the postpublication registry
+    /// snapshot returned by the same batch transaction.
+    fn execute_entry(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[Term],
+    ) -> Result<VmRunValue, VmError> {
+        let module_idx = self.seed.atom_table.intern(module)?;
+        let portable = self
             .seed
             .modules
             .by_name
             .get(&module_idx)
-            .ok_or_else(|| VmError::UnknownModule(module.to_string()))?;
-
+            .ok_or_else(|| VmError::UnknownModule(module.to_owned()))?;
         let function_idx = self.seed.atom_table.intern(function)?;
-
-        let arity = args.len() as u32;
-
-        // Verify the function is exported before spawning.
-        let found = dream_module
-            .functions
-            .iter()
-            .any(|f| f.name == function_idx && f.arity == arity);
-        if !found {
+        let arity = u32::try_from(args.len()).map_err(|_| {
+            VmError::DirectSpawn(dreamvm_sched::DirectSpawnError::ArityOverflow {
+                arity: args.len(),
+            })
+        })?;
+        if portable
+            .resolve_exported_function(function_idx.atom(), arity)
+            .is_none()
+        {
             return Err(VmError::UnknownFunction {
-                module: module.to_string(),
-                function: function.to_string(),
+                module: module.to_owned(),
+                function: function.to_owned(),
                 arity,
             });
         }
 
-        // Module lowering and scheduled execution are one VM admission domain.
-        // Sharing the table prevents repeated scheduler construction from
-        // granting another copy of the configured atom allowance.
-        let mut sched = self.seed.build_persistent_scheduler();
-
-        let entry_pid = sched.spawn_module_arc(
-            Arc::clone(dream_module),
+        let (mut scheduler, dispatch) = self.seed.try_build_persistent_scheduler()?;
+        let activated = dispatch
+            .get(&module_idx)
+            .map(Arc::clone)
+            .expect("the published scheduler-seed snapshot retains every source module");
+        let entry_pid = scheduler.try_spawn_activated_module(
+            activated,
             dreamvm_sched::EntryPoint {
                 function: function_idx,
                 args: args.to_vec(),
             },
             dreamvm_sched::SpawnOpts::default(),
-        );
+        )?;
 
-        sched.run_entry(&entry_pid).map_err(|e| match e {
+        scheduler.run_entry(&entry_pid).map_err(|e| match e {
             dreamvm_interp::InterpError::FunctionNotFound { .. } => VmError::UnknownFunction {
                 module: module.to_string(),
                 function: function.to_string(),
@@ -1009,8 +1073,9 @@ impl Vm {
     /// This is hidden because it is runtime plumbing rather than the embedding
     /// API. Applications use `dreamvm-native::Vm::start`.
     #[doc(hidden)]
-    pub fn build_persistent_scheduler(&self) -> dreamvm_sched::Scheduler {
-        self.seed.build_persistent_scheduler()
+    pub fn build_persistent_scheduler(&self) -> Result<dreamvm_sched::Scheduler, VmError> {
+        let (scheduler, _) = self.seed.try_build_persistent_scheduler()?;
+        Ok(scheduler)
     }
 }
 
@@ -1296,8 +1361,8 @@ mod tests {
     fn configured_atom_limit_is_shared_by_seeded_schedulers() {
         let limit = AtomLimit::new(32_768).expect("supported atom limit");
         let vm = Vm::with_atom_limit(limit);
-        let first = vm.build_persistent_scheduler();
-        let second = vm.build_persistent_scheduler();
+        let first = vm.build_persistent_scheduler().unwrap();
+        let second = vm.build_persistent_scheduler().unwrap();
 
         assert_eq!(first.atom_table().capacity(), limit.get());
         assert_eq!(second.atom_table().capacity(), limit.get());
@@ -1305,6 +1370,61 @@ mod tests {
             &first.arc_atom_table(),
             &second.arc_atom_table()
         ));
+    }
+
+    #[test]
+    fn scheduler_seed_reacquires_exact_owners_and_reactivates_each_build() {
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("factorial"))
+            .expect("the real factorial fixture loads as portable input");
+        let module = vm
+            .seed
+            .atom_table
+            .existing("factorial")
+            .expect("loading interns the portable module name");
+
+        let (first_scheduler, first_snapshot) = vm
+            .seed
+            .try_build_persistent_scheduler()
+            .expect("the first exact activation batch publishes");
+        let first = first_snapshot
+            .get(&module)
+            .expect("the first committed snapshot contains factorial");
+        let first_current = first_scheduler
+            .acquire_current_dispatch_module(&module)
+            .expect("the first registry exposes its committed owner");
+        assert!(std::sync::Arc::ptr_eq(first, &first_current));
+
+        let (second_scheduler, second_snapshot) = vm
+            .seed
+            .try_build_persistent_scheduler()
+            .expect("the second exact activation batch publishes");
+        let second = second_snapshot
+            .get(&module)
+            .expect("the second committed snapshot contains factorial");
+        let second_current = second_scheduler
+            .acquire_current_dispatch_module(&module)
+            .expect("the second registry exposes its committed owner");
+        assert!(std::sync::Arc::ptr_eq(second, &second_current));
+        assert!(
+            !std::sync::Arc::ptr_eq(first, second),
+            "separate scheduler builds must not reuse activation identity"
+        );
+
+        let lowered_min = vm
+            .bif_table
+            .lookup("erlang", "min", 2)
+            .expect("the facade lowering table contains erlang:min/2");
+        let running_min = first_scheduler
+            .arc_environment()
+            .bifs
+            .bif_table
+            .lookup("erlang", "min", 2)
+            .expect("the scheduler dispatch table contains erlang:min/2");
+        assert_eq!(
+            lowered_min, running_min,
+            "portable BIF operands retain the scheduler table's canonical index"
+        );
     }
 
     #[test]
@@ -1636,8 +1756,12 @@ mod tests {
     #[test]
     fn separate_vms_keep_independent_atom_tables() {
         let limit = AtomLimit::new(32_768).expect("supported atom limit");
-        let first = Vm::with_atom_limit(limit).build_persistent_scheduler();
-        let second = Vm::with_atom_limit(limit).build_persistent_scheduler();
+        let first = Vm::with_atom_limit(limit)
+            .build_persistent_scheduler()
+            .unwrap();
+        let second = Vm::with_atom_limit(limit)
+            .build_persistent_scheduler()
+            .unwrap();
 
         assert!(!std::sync::Arc::ptr_eq(
             &first.arc_atom_table(),

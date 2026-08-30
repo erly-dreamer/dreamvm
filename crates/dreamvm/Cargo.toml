@@ -11,13 +11,37 @@ description = "Low-level embeddable BEAM-compatible virtual machine for DREAM"
 # `docs/crates/dreamvm-gc.md` for its ownership and verification contracts.
 #
 # The feature-off path stays buildable as the safe snapshot reference collector.
-default = ["unsafe-arena"]
+default = ["unsafe-arena", "default-only-providers"]
+# Providers that still expose only the legacy `Term` callback ABI. They remain
+# part of the default facade and are absent from the selected link graph until
+# a complete selected producer and consumer boundary replaces that ABI.
+default-only-providers = ["dep:dreamvm-bif-jiffy", "dep:dreamvm-bif-zstd"]
 # Forwards to `dreamvm-sched/unsafe-arena` so a flip crate's whole differential
 # runs under the arena collector.
 unsafe-arena = ["dreamvm-sched/unsafe-arena"]
 # Temporary V0 non-owning term-kernel vertical. The runtime forwards the one
 # build-wide selection to the scheduler and its process/heap stack.
-term-heap-kernel-migration = ["dreamvm-sched/term-heap-kernel-migration"]
+term-heap-kernel-migration = [
+    "dreamvm-bif-asn1/term-heap-kernel-migration",
+    "dreamvm-bif-crypto/term-heap-kernel-migration",
+    "dreamvm-bif-erlang/term-heap-kernel-migration",
+    "dreamvm-bif-file/term-heap-kernel-migration",
+    "dreamvm-bif-inet/term-heap-kernel-migration",
+    "dreamvm-bif-lists/term-heap-kernel-migration",
+    "dreamvm-bif-maps/term-heap-kernel-migration",
+    "dreamvm-bif-os-mon/term-heap-kernel-migration",
+    "dreamvm-bif-password/term-heap-kernel-migration",
+    "dreamvm-bif-ssl/term-heap-kernel-migration",
+    "dreamvm-code-server/term-heap-kernel-migration",
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-ets/term-heap-kernel-migration",
+    "dreamvm-interp/term-heap-kernel-migration",
+    "dreamvm-logging/term-heap-kernel-migration",
+    "dreamvm-persistent-term/term-heap-kernel-migration",
+    "dreamvm-resources/term-heap-kernel-migration",
+    "dreamvm-sched/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
 # TEST-ONLY leaf-JIT wiring. The VM library (layer 7) must NOT depend on
 # `dreamvm-jit-cranelift` (layer 8) in its RUNTIME graph -- the production factory
 # is wired at the `dreamvm-cli` composition root (layer 9). But the JIT
@@ -46,11 +70,11 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
-dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd" }
+dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd", optional = true }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
-dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
+dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy", optional = true }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }

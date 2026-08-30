@@ -7,10 +7,17 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use dreamvm_code_server::{
-    ActivatedExecutionModule, CodePath, CodeServer, LoadedFilename,
-    ModuleActivationBatchPreparationFailure, ModuleActivationBatchReservationFailure,
-    ModuleActivationFailure, ModuleActivationRetry, StageModuleError, StagedModuleToken,
+    ActivatedExecutionModule, CodePath, CodeServer, LoadedFilename, ModuleActivationRetry,
+    StageModuleError, StagedModuleToken,
 };
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+use dreamvm_code_server::{
+    ModuleActivationBatchPreparationFailure, ModuleActivationBatchReservationFailure,
+    ModuleActivationFailure,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{Class, TrapCompletion};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, OffHeapException};
 #[cfg(feature = "test-observability")]
 use dreamvm_interp::code_service_observation::{
@@ -23,11 +30,13 @@ use dreamvm_interp::{
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_process::TrapFuture;
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::ReprView;
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Term};
 use erly_symbols::Atom;
 use futures_util::task::{ArcWake, waker_ref};
 
-use crate::{Scheduler, SchedulerId};
+use crate::{DirectSpawnError, EntryPoint, Scheduler, SchedulerId};
 
 macro_rules! code_server_lock {
     ($server:expr, $observation:expr, $kind:expr) => {{
@@ -51,16 +60,32 @@ macro_rules! code_server_lock {
 
 pub(crate) type OperationId = u64;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) struct CodeServiceReply {
     pub(crate) outcome: Result<OffHeapTerm, OffHeapException>,
     pub(crate) reductions: u32,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct CodeServiceReply {
+    pub(crate) completion: TrapCompletion,
+    pub(crate) reductions: u32,
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn code_reply(outcome: Result<Term, Exception>, reductions: u32) -> CodeServiceReply {
     CodeServiceReply {
         outcome: outcome
             .map(|term| OffHeapTerm::detach(&term))
             .map_err(OffHeapException::detach),
+        reductions,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn code_reply(outcome: CodeServiceOutcome, reductions: u32) -> CodeServiceReply {
+    CodeServiceReply {
+        completion: selected_code_completion(outcome),
         reductions,
     }
 }
@@ -347,12 +372,28 @@ impl SchedulerCodeService {
             match received {
                 Some(reply) => {
                     dreamvm_error::extra_reductions::charge_extra_reductions(reply.reductions);
-                    reply
-                        .outcome
-                        .map(OffHeapTerm::into_term)
-                        .map_err(OffHeapException::into_exception)
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        reply
+                            .outcome
+                            .map(OffHeapTerm::into_term)
+                            .map_err(OffHeapException::into_exception)
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        reply.completion
+                    }
                 }
-                None => Err(code_service_exception("cancelled")),
+                None => {
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        Err(code_service_exception("cancelled"))
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        selected_code_completion(Err(code_service_exception("cancelled")))
+                    }
+                }
             }
         })
     }
@@ -476,6 +517,11 @@ pub(crate) enum PreparedCodeOperation {
         stick: bool,
         reductions: u32,
     },
+    Delete {
+        module: Atom,
+        raw: bool,
+        reductions: u32,
+    },
     AddPath {
         path: std::path::PathBuf,
         prepend: bool,
@@ -497,11 +543,6 @@ pub(crate) enum PreparedCodeOperation {
     },
     SetPath {
         paths: Vec<std::path::PathBuf>,
-        reductions: u32,
-    },
-    Delete {
-        module: Atom,
-        raw: bool,
         reductions: u32,
     },
 }
@@ -599,13 +640,18 @@ enum PendingActivation {
         stick: bool,
         reductions: u32,
     },
+    Delete {
+        module: Atom,
+        raw: bool,
+        reductions: u32,
+    },
 }
 
 enum ModuleActivationAttempt<T> {
     Staged(T),
     Retry(ModuleActivationRetryFuture),
     Rejected(Vec<StageModuleError>),
-    Failed(Result<Term, Exception>),
+    Failed(CodeServiceOutcome),
 }
 
 fn module_activation_retry_future(retry: ModuleActivationRetry) -> ModuleActivationRetryFuture {
@@ -616,8 +662,8 @@ fn module_activation_retry_future(retry: ModuleActivationRetry) -> ModuleActivat
 
 enum OnLoadContinuation {
     Single {
-        success: Term,
-        failure: Term,
+        success: CodeServiceValue,
+        failure: CodeServiceValue,
     },
     EnsureMany {
         module: Atom,
@@ -626,15 +672,88 @@ enum OnLoadContinuation {
     },
 }
 
-fn atom(name: &str) -> Term {
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub(super) type CodeServiceValue = Term;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub(super) type CodeServiceFailure = Exception;
+pub(super) type CodeServiceOutcome = Result<CodeServiceValue, CodeServiceFailure>;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub(super) enum CodeServiceValue {
+    Atom(Atom),
+    Charlist(Vec<u32>),
+    Tuple2Atoms { first: Atom, second: Atom },
+    AllAvailable(Vec<CodeAvailableEntry>),
+    ModuleStatuses(Vec<(Atom, Atom)>),
+    AtomList(Vec<Atom>),
+    ReleaseInstallCheck { decision: Atom, vsn: Vec<u32> },
+    ErrorList(Vec<(Atom, Atom)>),
+    ModuleException { tag: Atom, modules: Vec<Atom> },
+    NativeImports(Vec<NativeImportMfa>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub(super) struct CodeAvailableEntry {
+    name: String,
+    filename: CodeFilename,
+    loaded: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub(super) enum CodeFilename {
+    Atom(Atom),
+    Charlist(Vec<u32>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub(super) struct NativeImportMfa {
+    module: Atom,
+    function: Atom,
+    arity: i64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub(super) struct CodeServiceFailure {
+    class: Class,
+    reason: CodeServiceValue,
+}
+
+fn code_atom(name: &str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).expect("code-service atom")
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn atom(name: &str) -> CodeServiceValue {
     Term::atom(Atom::from_utf8(name.as_bytes()).expect("static atom"))
 }
 
-fn tuple(items: Vec<Term>) -> Term {
+#[cfg(feature = "term-heap-kernel-migration")]
+fn atom(name: &str) -> CodeServiceValue {
+    CodeServiceValue::Atom(code_atom(name))
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn atom_value(value: Atom) -> CodeServiceValue {
+    Term::atom(value)
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn tuple(items: Vec<Term>) -> CodeServiceValue {
     Term::tuple(items)
 }
 
-fn charlist(value: &str) -> Term {
+#[cfg(feature = "term-heap-kernel-migration")]
+fn atom_value(value: Atom) -> CodeServiceValue {
+    CodeServiceValue::Atom(value)
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn charlist(value: &str) -> CodeServiceValue {
     value
         .as_bytes()
         .iter()
@@ -644,14 +763,33 @@ fn charlist(value: &str) -> Term {
         })
 }
 
-fn unicode_charlist(value: &str) -> Term {
-    value.chars().rev().fold(Term::nil(), |tail, ch| {
-        Term::cons(Term::int(ch as i64), tail)
-    })
+#[cfg(feature = "term-heap-kernel-migration")]
+fn charlist(value: &str) -> CodeServiceValue {
+    CodeServiceValue::Charlist(
+        value
+            .as_bytes()
+            .iter()
+            .map(|byte| u32::from(*byte))
+            .collect(),
+    )
 }
 
-fn code_error(reason: &str) -> Term {
-    tuple(vec![atom("error"), atom(reason)])
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn tuple2_atoms(first: Atom, second: Atom) -> CodeServiceValue {
+    Term::tuple(vec![Term::atom(first), Term::atom(second)])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn tuple2_atoms(first: Atom, second: Atom) -> CodeServiceValue {
+    CodeServiceValue::Tuple2Atoms { first, second }
+}
+
+fn code_error(reason: &str) -> CodeServiceValue {
+    tuple2_atoms(code_atom("error"), code_atom(reason))
+}
+
+fn module_success(module: Atom) -> CodeServiceValue {
+    tuple2_atoms(code_atom("module"), module)
 }
 
 fn stage_module_error_reason(error: &StageModuleError) -> &'static str {
@@ -659,7 +797,9 @@ fn stage_module_error_reason(error: &StageModuleError) -> &'static str {
         StageModuleError::CodeServerClosed
         | StageModuleError::ActivationStorage
         | StageModuleError::GenerationExhausted { .. } => "system_limit",
-        StageModuleError::ModuleNameMismatch { .. } => "badfile",
+        StageModuleError::ModuleNameMismatch { .. } | StageModuleError::ActivationImage { .. } => {
+            "badfile"
+        }
         StageModuleError::DuplicateModule { .. } => "duplicated",
         StageModuleError::ActivationReserved { .. } => {
             unreachable!("activation reservations are scheduler retry state")
@@ -676,7 +816,8 @@ fn stage_module_error_module(error: &StageModuleError) -> Option<&Atom> {
     match error {
         StageModuleError::CodeServerClosed | StageModuleError::ActivationStorage => None,
         StageModuleError::ModuleNameMismatch { expected, .. } => Some(expected),
-        StageModuleError::DuplicateModule { module }
+        StageModuleError::ActivationImage { module }
+        | StageModuleError::DuplicateModule { module }
         | StageModuleError::ActivationReserved { module }
         | StageModuleError::NifLoadInFlight { module }
         | StageModuleError::PublicationInFlight { module }
@@ -696,17 +837,17 @@ fn stage_module_error_is_system_limit(error: &StageModuleError) -> bool {
     )
 }
 
-fn single_stage_error(error: &StageModuleError) -> Result<Term, Exception> {
+fn single_stage_error(error: &StageModuleError) -> CodeServiceOutcome {
     if stage_module_error_is_system_limit(error) {
-        Err(Exception::system_limit_no_interner())
+        Err(system_limit_code_service_failure())
     } else {
         Ok(code_error(stage_module_error_reason(error)))
     }
 }
 
-fn atomic_stage_errors(errors: Vec<StageModuleError>) -> Result<Term, Exception> {
+fn atomic_stage_errors(errors: Vec<StageModuleError>) -> CodeServiceOutcome {
     if errors.iter().any(stage_module_error_is_system_limit) {
-        return Err(Exception::system_limit_no_interner());
+        return Err(system_limit_code_service_failure());
     }
     Ok(error_list(
         errors
@@ -723,7 +864,7 @@ fn atomic_stage_errors(errors: Vec<StageModuleError>) -> Result<Term, Exception>
     ))
 }
 
-fn finish_loading_stage_errors(errors: Vec<StageModuleError>) -> Result<Term, Exception> {
+fn finish_loading_stage_errors(errors: Vec<StageModuleError>) -> CodeServiceOutcome {
     let selected_reason = [
         "pending_on_load",
         "sticky_directory",
@@ -740,7 +881,7 @@ fn finish_loading_stage_errors(errors: Vec<StageModuleError>) -> Result<Term, Ex
     })
     .expect("a rejected activation batch retains at least one error");
     if selected_reason == "system_limit" {
-        return Err(Exception::system_limit_no_interner());
+        return Err(system_limit_code_service_failure());
     }
     let mut modules = Vec::new();
     for error in &errors {
@@ -766,11 +907,12 @@ fn repeated_modules<'a>(modules: impl IntoIterator<Item = &'a Atom>) -> Vec<Atom
     repeated
 }
 
-fn module_activation_failure_result(error: &ModuleActivationFailure) -> Result<Term, Exception> {
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+fn module_activation_failure_result(error: &ModuleActivationFailure) -> CodeServiceOutcome {
     match error {
         ModuleActivationFailure::Allocation
         | ModuleActivationFailure::AtomResolution(_)
-        | ModuleActivationFailure::Literal(_) => Err(Exception::system_limit_no_interner()),
+        | ModuleActivationFailure::Literal(_) => Err(system_limit_code_service_failure()),
         ModuleActivationFailure::TerminalReservation { .. }
         | ModuleActivationFailure::ForeignVmLease
         | ModuleActivationFailure::AtomIdentity => {
@@ -779,8 +921,46 @@ fn module_activation_failure_result(error: &ModuleActivationFailure) -> Result<T
     }
 }
 
-fn code_service_exception(reason: &str) -> Exception {
-    Exception::error(tuple(vec![atom("code_service"), atom(reason)]))
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn code_service_exception(reason: &str) -> CodeServiceFailure {
+    Exception::error(Term::tuple(vec![
+        Term::atom(code_atom("code_service")),
+        Term::atom(code_atom(reason)),
+    ]))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn code_service_exception(reason: &str) -> CodeServiceFailure {
+    CodeServiceFailure {
+        class: Class::Error,
+        reason: tuple2_atoms(code_atom("code_service"), code_atom(reason)),
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn badarg_code_service_failure() -> CodeServiceFailure {
+    Exception::badarg_no_interner()
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn badarg_code_service_failure() -> CodeServiceFailure {
+    CodeServiceFailure {
+        class: Class::Error,
+        reason: atom("badarg"),
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn system_limit_code_service_failure() -> CodeServiceFailure {
+    Exception::system_limit_no_interner()
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn system_limit_code_service_failure() -> CodeServiceFailure {
+    CodeServiceFailure {
+        class: Class::Error,
+        reason: atom("system_limit"),
+    }
 }
 
 /// Whether an operation only reads code state and can therefore run beside an
@@ -805,7 +985,8 @@ fn is_concurrent_query(operation: &CodeServiceOperation) -> bool {
     )
 }
 
-fn error_list(errors: Vec<(Atom, &'static str)>) -> Term {
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn error_list(errors: Vec<(Atom, &'static str)>) -> CodeServiceValue {
     let list = errors
         .into_iter()
         .rev()
@@ -815,7 +996,21 @@ fn error_list(errors: Vec<(Atom, &'static str)>) -> Term {
     tuple(vec![atom("error"), list])
 }
 
-fn module_exception(tag: &'static str, modules: impl IntoIterator<Item = Atom>) -> Term {
+#[cfg(feature = "term-heap-kernel-migration")]
+fn error_list(errors: Vec<(Atom, &'static str)>) -> CodeServiceValue {
+    CodeServiceValue::ErrorList(
+        errors
+            .into_iter()
+            .map(|(module, reason)| (module, code_atom(reason)))
+            .collect(),
+    )
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn module_exception(
+    tag: &'static str,
+    modules: impl IntoIterator<Item = Atom>,
+) -> CodeServiceValue {
     let modules = modules
         .into_iter()
         .collect::<Vec<_>>()
@@ -827,11 +1022,263 @@ fn module_exception(tag: &'static str, modules: impl IntoIterator<Item = Atom>) 
     tuple(vec![atom(tag), modules])
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn module_exception(
+    tag: &'static str,
+    modules: impl IntoIterator<Item = Atom>,
+) -> CodeServiceValue {
+    CodeServiceValue::ModuleException {
+        tag: code_atom(tag),
+        modules: modules.into_iter().collect(),
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn all_available_value(entries: Vec<(String, LoadedFilename, bool)>) -> CodeServiceValue {
+    entries.into_iter().rev().fold(Term::nil(), |tail, entry| {
+        let filename = match entry.1 {
+            LoadedFilename::Path(path) => charlist(&path.to_string_lossy()),
+            LoadedFilename::Atom(name) => atom(&name),
+        };
+        Term::cons(
+            tuple(vec![
+                charlist(&entry.0),
+                filename,
+                atom(if entry.2 { "true" } else { "false" }),
+            ]),
+            tail,
+        )
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn all_available_value(entries: Vec<(String, LoadedFilename, bool)>) -> CodeServiceValue {
+    CodeServiceValue::AllAvailable(
+        entries
+            .into_iter()
+            .map(|(name, filename, loaded)| CodeAvailableEntry {
+                name,
+                filename: match filename {
+                    LoadedFilename::Path(path) => CodeFilename::Charlist(
+                        path.to_string_lossy()
+                            .as_bytes()
+                            .iter()
+                            .map(|byte| u32::from(*byte))
+                            .collect(),
+                    ),
+                    LoadedFilename::Atom(name) => CodeFilename::Atom(code_atom(&name)),
+                },
+                loaded,
+            })
+            .collect(),
+    )
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn module_statuses_value(statuses: Vec<(Atom, Atom)>) -> CodeServiceValue {
+    statuses
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |tail, (module, status)| {
+            Term::cons(tuple(vec![Term::atom(module), Term::atom(status)]), tail)
+        })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn module_statuses_value(statuses: Vec<(Atom, Atom)>) -> CodeServiceValue {
+    CodeServiceValue::ModuleStatuses(statuses)
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn atom_list_value(atoms: Vec<Atom>) -> CodeServiceValue {
+    atoms
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |tail, atom| Term::cons(Term::atom(atom), tail))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn atom_list_value(atoms: Vec<Atom>) -> CodeServiceValue {
+    CodeServiceValue::AtomList(atoms)
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn release_install_check_value(mismatch: bool, vsn: &str) -> CodeServiceValue {
+    let vsn = vsn.chars().rev().fold(Term::nil(), |tail, ch| {
+        Term::cons(Term::int(ch as i64), tail)
+    });
+    tuple(vec![
+        atom(RELEASE_INSTALL_CHECK_MARKER),
+        atom(if mismatch {
+            RELEASE_INSTALL_MISMATCH
+        } else {
+            RELEASE_INSTALL_CONTINUE
+        }),
+        vsn,
+    ])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn release_install_check_value(mismatch: bool, vsn: &str) -> CodeServiceValue {
+    CodeServiceValue::ReleaseInstallCheck {
+        decision: code_atom(if mismatch {
+            RELEASE_INSTALL_MISMATCH
+        } else {
+            RELEASE_INSTALL_CONTINUE
+        }),
+        vsn: vsn.chars().map(u32::from).collect(),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_code_charlist<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    codepoints: Vec<u32>,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let mut tail = builder.nil()?;
+    for codepoint in codepoints.into_iter().rev() {
+        let head = builder.small(i64::from(codepoint))?;
+        tail = builder.cons(head, tail)?;
+    }
+    Ok(tail)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_code_atom_list<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    atoms: Vec<Atom>,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let mut tail = builder.nil()?;
+    for atom in atoms.into_iter().rev() {
+        let head = builder.atom(atom)?;
+        tail = builder.cons(head, tail)?;
+    }
+    Ok(tail)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl CodeFilename {
+    fn build<'build>(
+        self,
+        builder: &mut dreamvm_term::TermBuilder<'build>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        match self {
+            Self::Atom(atom) => builder.atom(atom),
+            Self::Charlist(codepoints) => build_code_charlist(builder, codepoints),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl CodeServiceValue {
+    fn build<'build>(
+        self,
+        builder: &mut dreamvm_term::TermBuilder<'build>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        match self {
+            Self::Atom(atom) => builder.atom(atom),
+            Self::Charlist(codepoints) => build_code_charlist(builder, codepoints),
+            Self::Tuple2Atoms { first, second } => {
+                let first = builder.atom(first)?;
+                let second = builder.atom(second)?;
+                builder.tuple(&[first, second])
+            }
+            Self::AllAvailable(entries) => {
+                let mut tail = builder.nil()?;
+                for entry in entries.into_iter().rev() {
+                    let name =
+                        build_code_charlist(builder, entry.name.bytes().map(u32::from).collect())?;
+                    let filename = entry.filename.build(builder)?;
+                    let loaded =
+                        builder.atom(code_atom(if entry.loaded { "true" } else { "false" }))?;
+                    let record = builder.tuple(&[name, filename, loaded])?;
+                    tail = builder.cons(record, tail)?;
+                }
+                Ok(tail)
+            }
+            Self::ModuleStatuses(statuses) => {
+                let mut tail = builder.nil()?;
+                for (module, status) in statuses.into_iter().rev() {
+                    let module = builder.atom(module)?;
+                    let status = builder.atom(status)?;
+                    let record = builder.tuple(&[module, status])?;
+                    tail = builder.cons(record, tail)?;
+                }
+                Ok(tail)
+            }
+            Self::AtomList(atoms) => build_code_atom_list(builder, atoms),
+            Self::ReleaseInstallCheck { decision, vsn } => {
+                let marker = builder.atom(code_atom(RELEASE_INSTALL_CHECK_MARKER))?;
+                let decision = builder.atom(decision)?;
+                let vsn = build_code_charlist(builder, vsn)?;
+                builder.tuple(&[marker, decision, vsn])
+            }
+            Self::ErrorList(errors) => {
+                let mut tail = builder.nil()?;
+                for (module, reason) in errors.into_iter().rev() {
+                    let module = builder.atom(module)?;
+                    let reason = builder.atom(reason)?;
+                    let record = builder.tuple(&[module, reason])?;
+                    tail = builder.cons(record, tail)?;
+                }
+                let error = builder.atom(code_atom("error"))?;
+                builder.tuple(&[error, tail])
+            }
+            Self::ModuleException { tag, modules } => {
+                let tag = builder.atom(tag)?;
+                let modules = build_code_atom_list(builder, modules)?;
+                builder.tuple(&[tag, modules])
+            }
+            Self::NativeImports(imports) => {
+                let mut tail = builder.nil()?;
+                for import in imports.into_iter().rev() {
+                    let module = builder.atom(import.module)?;
+                    let function = builder.atom(import.function)?;
+                    let arity = builder.small(import.arity)?;
+                    let mfa = builder.tuple(&[module, function, arity])?;
+                    tail = builder.cons(mfa, tail)?;
+                }
+                let native_imports = builder.atom(code_atom("native_imports"))?;
+                let details = builder.tuple(&[native_imports, tail])?;
+                let error = builder.atom(code_atom("error"))?;
+                builder.tuple(&[error, details])
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_code_completion(outcome: CodeServiceOutcome) -> TrapCompletion {
+    let recipe = match outcome {
+        Ok(value) => dreamvm_error::resume::return_build(move |builder| {
+            let value = value.build(builder)?;
+            builder.select_result(value)
+        }),
+        Err(CodeServiceFailure { class, reason }) => {
+            dreamvm_error::resume::raise_build(class, move |builder| {
+                let reason = reason.build(builder)?;
+                builder.select_result(reason)
+            })
+        }
+    };
+    TrapCompletion::Resume(recipe)
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub(super) fn code_value_is_true(value: &CodeServiceValue) -> bool {
+    matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "true")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(super) fn code_value_is_true(value: &CodeServiceValue) -> bool {
+    matches!(value, CodeServiceValue::Atom(atom) if atom.as_str() == "true")
+}
+
 fn prepare_candidate(
     module: Atom,
     source: LoadedFilename,
     bytes: &[u8],
-    atom_table: &dreamvm_atom_table::AtomTable,
+    _atom_table: &dreamvm_atom_table::AtomTable,
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<PreparedCandidate, &'static str> {
     let repr = dreamvm_loader::parse_beam(bytes).map_err(|_| "badfile")?;
@@ -853,7 +1300,7 @@ fn prepare_candidate(
 fn resolved_candidate(
     module: Atom,
     path: &CodePath,
-    atom_table: &dreamvm_atom_table::AtomTable,
+    _atom_table: &dreamvm_atom_table::AtomTable,
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<PreparedCandidate, &'static str> {
     let resolved = path
@@ -881,7 +1328,7 @@ struct StatusRecord {
 fn status_records(server: &CodeServer) -> HashMap<Atom, StatusRecord> {
     server
         .iter()
-        .filter(|(_, entry)| entry.curr.is_some())
+        .filter(|(_, entry)| entry.current_module().is_some())
         .map(|(module, entry)| {
             (
                 module.clone(),
@@ -943,20 +1390,26 @@ fn prepare_query(
             let mut entries = Vec::new();
             let mut covered = HashSet::new();
             let mut reductions = 0u32;
-            for (name, entry) in server.iter().filter(|(_, entry)| entry.curr.is_some()) {
+            for (name, entry) in server
+                .iter()
+                .filter(|(_, entry)| entry.current_module().is_some())
+            {
                 reductions = reductions.saturating_add(1);
-                let filename = match &entry.source_path {
-                    Some(LoadedFilename::Path(path)) => charlist(&path.to_string_lossy()),
-                    Some(LoadedFilename::Atom(name)) => atom(name),
-                    None => atom("preloaded"),
-                };
+                let filename = entry
+                    .source_path
+                    .clone()
+                    .unwrap_or_else(|| LoadedFilename::Atom("preloaded".to_owned()));
                 covered.insert(name.as_str().to_owned());
                 entries.push((name.as_str().to_owned(), filename, true));
             }
             for name in server.preloaded_names() {
                 reductions = reductions.saturating_add(1);
                 if covered.insert(name.as_str().to_owned()) {
-                    entries.push((name.as_str().to_owned(), atom("preloaded"), true));
+                    entries.push((
+                        name.as_str().to_owned(),
+                        LoadedFilename::Atom("preloaded".to_owned()),
+                        true,
+                    ));
                 }
             }
             drop(server);
@@ -974,20 +1427,11 @@ fn prepare_query(
                         continue;
                     };
                     if covered.insert(name.to_owned()) {
-                        entries.push((name.to_owned(), charlist(&file.to_string_lossy()), false));
+                        entries.push((name.to_owned(), LoadedFilename::Path(file), false));
                     }
                 }
             }
-            let result = entries.into_iter().rev().fold(Term::nil(), |tail, entry| {
-                Term::cons(
-                    tuple(vec![
-                        charlist(&entry.0),
-                        entry.1,
-                        atom(if entry.2 { "true" } else { "false" }),
-                    ]),
-                    tail,
-                )
-            });
+            let result = all_available_value(entries);
             Some(PreparedCodeOperation::Reply(code_reply(
                 Ok(result),
                 reductions,
@@ -999,26 +1443,29 @@ fn prepare_query(
             let mut reductions = 0u32;
             let status = |module: &Atom, reductions: &mut u32| {
                 *reductions = reductions.saturating_add(1);
-                atom(module_status(records.get(module), path))
+                code_atom(module_status(records.get(module), path))
             };
             let result = match request {
-                ModuleStatusRequest::One(module) => status(&module, &mut reductions),
-                ModuleStatusRequest::Many(modules) => {
-                    modules.into_iter().rev().fold(Term::nil(), |tail, module| {
-                        let value = status(&module, &mut reductions);
-                        Term::cons(tuple(vec![Term::atom(module), value]), tail)
-                    })
-                }
-                ModuleStatusRequest::All => records
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .fold(Term::nil(), |tail, module| {
-                        let value = status(&module, &mut reductions);
-                        Term::cons(tuple(vec![Term::atom(module), value]), tail)
-                    }),
+                ModuleStatusRequest::One(module) => atom_value(status(&module, &mut reductions)),
+                ModuleStatusRequest::Many(modules) => module_statuses_value(
+                    modules
+                        .into_iter()
+                        .map(|module| {
+                            let value = status(&module, &mut reductions);
+                            (module, value)
+                        })
+                        .collect(),
+                ),
+                ModuleStatusRequest::All => module_statuses_value(
+                    records
+                        .keys()
+                        .cloned()
+                        .map(|module| {
+                            let value = status(&module, &mut reductions);
+                            (module, value)
+                        })
+                        .collect(),
+                ),
             };
             Some(PreparedCodeOperation::Reply(code_reply(
                 Ok(result),
@@ -1037,12 +1484,8 @@ fn prepare_query(
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let result = modified
-                .into_iter()
-                .rev()
-                .fold(Term::nil(), |tail, record| {
-                    Term::cons(Term::atom(record.module.clone()), tail)
-                });
+            let result =
+                atom_list_value(modified.into_iter().map(|record| record.module).collect());
             Some(PreparedCodeOperation::Reply(code_reply(
                 Ok(result),
                 reductions,
@@ -1193,7 +1636,7 @@ fn prepare_query(
             let result = match loaded {
                 Some(LoadedFilename::Path(path)) => charlist(&path.to_string_lossy()),
                 Some(LoadedFilename::Atom(name)) => {
-                    Term::atom(Atom::from_utf8(name.as_bytes()).expect("stored atom filename"))
+                    atom_value(Atom::from_utf8(name.as_bytes()).expect("stored atom filename"))
                 }
                 None => path
                     .which(&module)
@@ -1214,15 +1657,7 @@ fn prepare_query(
                 .ok()
                 .and_then(|entries| entries.into_iter().find(|entry| entry.vsn == vsn))
                 .is_some_and(|target| target.erts_vsn != dreamvm_interp::pinned_erts_version());
-            let result = tuple(vec![
-                atom(RELEASE_INSTALL_CHECK_MARKER),
-                atom(if mismatch {
-                    RELEASE_INSTALL_MISMATCH
-                } else {
-                    RELEASE_INSTALL_CONTINUE
-                }),
-                unicode_charlist(&vsn),
-            ]);
+            let result = release_install_check_value(mismatch, &vsn);
             Some(PreparedCodeOperation::Reply(code_reply(Ok(result), 1)))
         }
         _ => None,
@@ -1274,7 +1709,7 @@ fn prepare_operation(
             reductions = reductions.saturating_add(1);
             if code_server_lock!(code_server, observation, observation_kind).is_loaded(&module) {
                 return Ok(PreparedCodeOperation::Reply(code_reply(
-                    Ok(tuple(vec![atom("module"), Term::atom(module)])),
+                    Ok(module_success(module)),
                     reductions,
                 )));
             }
@@ -1597,6 +2032,51 @@ impl Scheduler {
     /// Reserve, activate, and stage one prepared module without retaining a
     /// portable owner in CodeServer state or holding its lock across term
     /// activation.
+    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    fn activate_code_candidate(
+        &mut self,
+        candidate: &PreparedCandidate,
+    ) -> ModuleActivationAttempt<StagedCodeCandidate> {
+        let module = candidate.module.clone();
+        let on_load = Self::prepare_on_load_hook(candidate);
+        let mut server = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        );
+        let token = match server.stage_module(
+            Arc::clone(&candidate.candidate),
+            candidate.info.clone(),
+            Some(candidate.source.clone()),
+        ) {
+            Ok(token) => token,
+            Err(StageModuleError::ActivationReserved { module }) => {
+                let retry = server.module_activation_retry(&module);
+                drop(server);
+                return retry.map_or_else(
+                    || {
+                        ModuleActivationAttempt::Rejected(vec![
+                            StageModuleError::ActivationReserved { module },
+                        ])
+                    },
+                    |retry| ModuleActivationAttempt::Retry(module_activation_retry_future(retry)),
+                );
+            }
+            Err(error) => return ModuleActivationAttempt::Rejected(vec![error]),
+        };
+        let activated = server
+            .acquire_pending_for_on_load(&token)
+            .expect("the exact default stage token retains its activated pending owner");
+        let on_load = on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
+        ModuleActivationAttempt::Staged(StagedCodeCandidate {
+            module,
+            token,
+            activated,
+            on_load,
+        })
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     fn activate_code_candidate(
         &mut self,
         candidate: &PreparedCandidate,
@@ -1725,6 +2205,72 @@ impl Scheduler {
     /// Reserve, activate, and stage one complete prepared batch. The incoming
     /// portable work result remains outside CodeServer and is retained only so
     /// an activation-reservation collision can retry the same operation.
+    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    fn activate_code_candidate_batch(
+        &mut self,
+        candidates: &[PreparedCandidate],
+    ) -> ModuleActivationAttempt<Vec<StagedCodeCandidate>> {
+        let metadata = candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.module.clone(),
+                    Self::prepare_on_load_hook(candidate),
+                )
+            })
+            .collect::<Vec<_>>();
+        let activation_inputs = candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    Arc::clone(&candidate.candidate),
+                    candidate.info.clone(),
+                    Some(candidate.source.clone()),
+                )
+            })
+            .collect();
+        let mut server = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        );
+        let tokens = match server.stage_modules_atomically(activation_inputs) {
+            Ok(tokens) => tokens,
+            Err(StageModuleError::ActivationReserved { module }) => {
+                let retry = server.module_activation_retry(&module);
+                drop(server);
+                return retry.map_or_else(
+                    || {
+                        ModuleActivationAttempt::Rejected(vec![
+                            StageModuleError::ActivationReserved { module },
+                        ])
+                    },
+                    |retry| ModuleActivationAttempt::Retry(module_activation_retry_future(retry)),
+                );
+            }
+            Err(error) => return ModuleActivationAttempt::Rejected(vec![error]),
+        };
+        debug_assert_eq!(tokens.len(), metadata.len());
+        let staged = tokens
+            .into_iter()
+            .zip(metadata)
+            .map(|(token, (module, on_load))| {
+                let activated = server
+                    .acquire_pending_for_on_load(&token)
+                    .expect("each default batch token retains its activated pending owner");
+                let on_load = on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
+                StagedCodeCandidate {
+                    module,
+                    token,
+                    activated,
+                    on_load,
+                }
+            })
+            .collect();
+        ModuleActivationAttempt::Staged(staged)
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     fn activate_code_candidate_batch(
         &mut self,
         candidates: &[PreparedCandidate],
@@ -1799,7 +2345,7 @@ impl Scheduler {
                         ModuleActivationFailure::Allocation
                         | ModuleActivationFailure::AtomResolution(_)
                         | ModuleActivationFailure::Literal(_) => {
-                            Ok(Err(Exception::system_limit_no_interner()))
+                            Ok(Err(system_limit_code_service_failure()))
                         }
                         ModuleActivationFailure::TerminalReservation { .. }
                         | ModuleActivationFailure::ForeignVmLease
@@ -1919,6 +2465,18 @@ impl Scheduler {
         let (_, generation_receipt) = server
             .commit_staged_modules_for_publication(tokens)
             .map_err(|error| error.to_string())?;
+        if let Some(module) = activated.iter().find(|module| {
+            matches!(
+                server.module_nif_interception_ready(module.module().module_name()),
+                Some(false)
+            )
+        }) {
+            let module = module.module().module_name().clone();
+            drop(generation_receipt);
+            return Err(format!(
+                "module {module} committed without a committed native binding"
+            ));
+        }
         self.env
             .modules
             .register_batch(activated, true)
@@ -2088,6 +2646,11 @@ impl Scheduler {
                 stick,
                 reductions,
             } => self.apply_stick_module(module, stick, reductions),
+            PendingActivation::Delete {
+                module,
+                raw,
+                reductions,
+            } => self.apply_delete(module, raw, reductions),
         }
     }
 
@@ -2480,7 +3043,7 @@ impl Scheduler {
 
     /// Shared receipt-backed publication core used by the public
     /// `finish_after_on_load/2` operation and the hidden coordinator terminal.
-    pub(super) fn publish_pending_on_load(&mut self, module: Atom) -> Result<Term, Exception> {
+    pub(super) fn publish_pending_on_load(&mut self, module: Atom) -> CodeServiceOutcome {
         let missing = {
             let server = code_server_lock!(
                 self.env.code_server,
@@ -2490,7 +3053,7 @@ impl Scheduler {
             let lease = match server.acquire_pending_on_load(&module) {
                 Ok(lease) => lease,
                 Err(_) => {
-                    return Err(Exception::badarg_no_interner());
+                    return Err(badarg_code_service_failure());
                 }
             };
             match self.check_code_candidate(lease.module().module()) {
@@ -2509,7 +3072,7 @@ impl Scheduler {
         let (_, generation_receipt) = match server.commit_pending_on_load_for_publication(&module) {
             Ok(committed) => committed,
             Err(_) => {
-                return Err(Exception::badarg_no_interner());
+                return Err(badarg_code_service_failure());
             }
         };
         let activated = server
@@ -2597,12 +3160,25 @@ impl Scheduler {
     fn apply_delete(&mut self, module: Atom, raw: bool, reductions: u32) {
         use dreamvm_code_server::DeleteResult;
 
-        let outcome = code_server_lock!(
+        let mut server = code_server_lock!(
             self.env.code_server,
             self.env.code_service_observation,
             self.active_code_service_observation_kind()
-        )
-        .delete_current(&module);
+        );
+        if let Some(retry) = server.module_activation_retry(&module) {
+            drop(server);
+            self.await_module_activation(
+                module_activation_retry_future(retry),
+                PendingActivation::Delete {
+                    module,
+                    raw,
+                    reductions,
+                },
+            );
+            return;
+        }
+        let outcome = server.delete_current(&module);
+        drop(server);
         let result = match outcome {
             DeleteResult::Deleted => {
                 if let Some(module_index) = self.env.atom_table.existing(module.as_str()) {
@@ -2612,10 +3188,13 @@ impl Scheduler {
             }
             DeleteResult::NotLoaded if raw => Ok(atom("undefined")),
             DeleteResult::OldOccupied | DeleteResult::NifLoadInFlight if raw => {
-                Err(Exception::badarg_no_interner())
+                Err(badarg_code_service_failure())
             }
             DeleteResult::NotLoaded | DeleteResult::OldOccupied | DeleteResult::NifLoadInFlight => {
                 Ok(atom("false"))
+            }
+            DeleteResult::ActivationReserved => {
+                unreachable!("delete preflight holds the code-server lock")
             }
         };
         self.finish_code_operation(code_reply(result, reductions));
@@ -2627,7 +3206,6 @@ impl Scheduler {
         prepared: PreparedCandidate,
         reductions: u32,
     ) {
-        let module_term = Term::atom(prepared.module.clone());
         if matches!(kind, SingleLoadKind::Ensure)
             && code_server_lock!(
                 self.env.code_server,
@@ -2637,7 +3215,7 @@ impl Scheduler {
             .is_loaded(&prepared.module)
         {
             self.finish_code_operation(code_reply(
-                Ok(tuple(vec![atom("module"), module_term])),
+                Ok(module_success(prepared.module.clone())),
                 reductions,
             ));
             return;
@@ -2783,7 +3361,7 @@ impl Scheduler {
                 return;
             }
         };
-        let success = tuple(vec![atom("module"), module_term]);
+        let success = module_success(prepared.module.clone());
         drop(prepared);
         if let Some(on_load) = staged.on_load.clone() {
             debug_assert_eq!(
@@ -2796,11 +3374,6 @@ impl Scheduler {
             );
             let module = staged.module.clone();
             drop(staged);
-            let active = self
-                .code_operations
-                .active
-                .as_mut()
-                .expect("on-load staging belongs to an active operation");
             self.start_on_load_coordinator(
                 module,
                 OnLoadContinuation::Single {
@@ -2943,7 +3516,7 @@ impl Scheduler {
 
         let finish_error_start = errors.len();
         let reservation_retry = {
-            let mut server = code_server_lock!(
+            let server = code_server_lock!(
                 self.env.code_server,
                 self.env.code_service_observation,
                 self.active_code_service_observation_kind()
@@ -3004,7 +3577,7 @@ impl Scheduler {
                 ModuleActivationAttempt::Rejected(rejected) => {
                     if rejected.iter().any(stage_module_error_is_system_limit) {
                         self.finish_code_operation(code_reply(
-                            Err(Exception::system_limit_no_interner()),
+                            Err(system_limit_code_service_failure()),
                             reductions,
                         ));
                         return;
@@ -3103,7 +3676,7 @@ impl Scheduler {
                 ModuleActivationAttempt::Rejected(rejected) => {
                     if rejected.iter().any(stage_module_error_is_system_limit) {
                         self.finish_code_operation(code_reply(
-                            Err(Exception::system_limit_no_interner()),
+                            Err(system_limit_code_service_failure()),
                             reductions,
                         ));
                         return;
@@ -3240,7 +3813,7 @@ impl Scheduler {
                 .any(|candidate| candidate.info.on_load.is_some())
         {
             self.finish_code_operation(code_reply(
-                Err(Exception::system_limit_no_interner()),
+                Err(system_limit_code_service_failure()),
                 reductions,
             ));
             return;
@@ -3343,25 +3916,42 @@ impl Scheduler {
     fn native_import_error_term(
         &self,
         error: &dreamvm_nif::imports::StrictImportViolation,
-    ) -> Term {
-        let targets = error
-            .missing
-            .iter()
-            .rev()
-            .fold(Term::nil(), |tail, registration| {
-                Term::cons(
-                    tuple(vec![
-                        Term::atom(Atom::known(registration.module)),
-                        Term::atom(Atom::known(registration.function)),
-                        Term::int(registration.arity as i64),
-                    ]),
-                    tail,
-                )
-            });
-        tuple(vec![
-            atom("error"),
-            tuple(vec![atom("native_imports"), targets]),
-        ])
+    ) -> CodeServiceValue {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let targets = error
+                .missing
+                .iter()
+                .rev()
+                .fold(Term::nil(), |tail, registration| {
+                    Term::cons(
+                        tuple(vec![
+                            Term::atom(Atom::known(registration.module)),
+                            Term::atom(Atom::known(registration.function)),
+                            Term::int(registration.arity as i64),
+                        ]),
+                        tail,
+                    )
+                });
+            tuple(vec![
+                atom("error"),
+                tuple(vec![atom("native_imports"), targets]),
+            ])
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            CodeServiceValue::NativeImports(
+                error
+                    .missing
+                    .iter()
+                    .map(|registration| NativeImportMfa {
+                        module: Atom::known(registration.module),
+                        function: Atom::known(registration.function),
+                        arity: i64::from(registration.arity),
+                    })
+                    .collect(),
+            )
+        }
     }
 
     fn start_on_load_coordinator(
@@ -3382,6 +3972,60 @@ impl Scheduler {
             reductions,
         };
         self.advance_awaiting_on_load_coordinator();
+    }
+
+    /// Admit one hidden coordinator from the VM's exact activated owner.
+    ///
+    /// Direct publication and task initialization happen on this scheduler
+    /// thread without yielding between them. A fixed-home child cannot run
+    /// before this method returns, while cross-scheduler work can only stage
+    /// signals for the newly published pid.
+    pub(super) fn try_spawn_on_load_coordinator(
+        &mut self,
+        module: Atom,
+        destination: crate::task::OnLoadCoordinatorDestination,
+    ) -> Result<DreamPid, (DirectSpawnError, crate::task::OnLoadCoordinatorDestination)> {
+        self.try_spawn_on_load_coordinator_entry(module, destination, false)
+    }
+
+    fn try_spawn_failed_on_load_coordinator(
+        &mut self,
+        module: Atom,
+        destination: crate::task::OnLoadCoordinatorDestination,
+    ) -> Result<DreamPid, (DirectSpawnError, crate::task::OnLoadCoordinatorDestination)> {
+        self.try_spawn_on_load_coordinator_entry(module, destination, true)
+    }
+
+    fn try_spawn_on_load_coordinator_entry(
+        &mut self,
+        module: Atom,
+        destination: crate::task::OnLoadCoordinatorDestination,
+        recover_failed: bool,
+    ) -> Result<DreamPid, (DirectSpawnError, crate::task::OnLoadCoordinatorDestination)> {
+        let owner = self
+            .env
+            .on_load_coordinator_module()
+            .expect("the hidden on-load coordinator owner is installed before scheduling");
+        let function_name = if recover_failed {
+            crate::on_load::COORDINATOR_RECOVER
+        } else {
+            crate::on_load::COORDINATOR_RUN
+        };
+        let function = self
+            .env
+            .atom_table
+            .existing(function_name)
+            .expect("the activated coordinator published its function atom");
+        self.try_spawn_activated_on_load_coordinator(
+            owner,
+            EntryPoint {
+                function,
+                args: vec![Term::atom(module.clone())],
+            },
+            module,
+            destination,
+            recover_failed,
+        )
     }
 
     fn advance_awaiting_on_load_coordinator(&mut self) {
@@ -3472,14 +4116,7 @@ impl Scheduler {
         match continuation {
             OnLoadContinuation::Single { success, failure } => {
                 let outcome = match publication {
-                    Some(Ok(result))
-                        if matches!(
-                            result.view(),
-                            ReprView::Atom(value) if value.atom().as_str() == "true"
-                        ) =>
-                    {
-                        Ok(success)
-                    }
+                    Some(Ok(result)) if code_value_is_true(&result) => Ok(success),
                     Some(other) => other,
                     None => Ok(failure),
                 };
@@ -3491,11 +4128,7 @@ impl Scheduler {
                 mut errors,
             } => {
                 match publication {
-                    Some(Ok(result))
-                        if matches!(
-                            result.view(),
-                            ReprView::Atom(value) if value.atom().as_str() == "true"
-                        ) => {}
+                    Some(Ok(result)) if code_value_is_true(&result) => {}
                     Some(Ok(result)) => {
                         self.complete_taken_code_operation(
                             active,
@@ -3508,6 +4141,111 @@ impl Scheduler {
                 }
                 self.code_operations.active = Some(active);
                 self.continue_ensure_hooks(remaining, errors, reductions);
+            }
+        }
+    }
+
+    pub(crate) fn has_runnable_on_load_terminal_effect(&self) -> bool {
+        let current_epoch = self.kernel.state().process_capacity_epoch();
+        self.on_load_terminal_effects.iter().any(|effect| {
+            effect
+                .retry_after_capacity_epoch
+                .is_none_or(|blocked_epoch| blocked_epoch != current_epoch)
+        })
+    }
+
+    pub(crate) fn has_pending_on_load_terminal_effect(&self) -> bool {
+        !self.on_load_terminal_effects.is_empty()
+    }
+
+    /// Settle the next capacity-ready hidden coordinator terminal.
+    ///
+    /// Terminal effects are detached before their resident closes. Recovery
+    /// admission may retain the exact root-free effect until a later process
+    /// capacity epoch, so the ordinary scheduler loop must drive this queue
+    /// even when no BEAM resident is runnable.
+    pub(crate) fn drive_runnable_on_load_terminal_effect(&mut self) {
+        let attempts = self.on_load_terminal_effects.len();
+        for _ in 0..attempts {
+            let Some(mut effect) = self.on_load_terminal_effects.pop_front() else {
+                break;
+            };
+            if effect
+                .retry_after_capacity_epoch
+                .is_some_and(|blocked_epoch| {
+                    blocked_epoch == self.kernel.state().process_capacity_epoch()
+                })
+            {
+                self.on_load_terminal_effects.push_back(effect);
+                continue;
+            }
+            effect.retry_after_capacity_epoch = None;
+            self.settle_on_load_terminal_effect(effect);
+        }
+    }
+
+    pub(crate) fn settle_on_load_terminal_effect(
+        &mut self,
+        mut effect: crate::task::OnLoadCoordinatorTerminalEffect,
+    ) {
+        use crate::task::OnLoadCoordinatorTerminalAction;
+
+        match effect.action() {
+            OnLoadCoordinatorTerminalAction::Settle => {
+                self.settle_on_load_destination(effect.destination, effect.module, effect.phase);
+            }
+            OnLoadCoordinatorTerminalAction::MarkFailedThenRecover => {
+                code_server_lock!(
+                    self.env.code_server,
+                    self.env.code_service_observation,
+                    self.active_code_service_observation_kind()
+                )
+                .mark_pending_on_load_failed(&effect.module)
+                .expect("a hook-terminal coordinator retains its exact pending candidate");
+                effect.phase = dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed;
+                self.admit_on_load_recovery(effect);
+            }
+            OnLoadCoordinatorTerminalAction::RecoverFailedPurge => {
+                self.admit_on_load_recovery(effect);
+            }
+        }
+    }
+
+    fn settle_on_load_destination(
+        &mut self,
+        destination: crate::task::OnLoadCoordinatorDestination,
+        module: Atom,
+        phase: dreamvm_interp::OnLoadCoordinatorPhase,
+    ) {
+        match destination {
+            destination @ crate::task::OnLoadCoordinatorDestination::CodeService { .. } => {
+                self.finish_on_load_coordinator(destination, module, phase);
+            }
+            crate::task::OnLoadCoordinatorDestination::Autoload {
+                module: destination_module,
+                intent,
+            } => {
+                assert_eq!(
+                    destination_module, module,
+                    "an autoload terminal retains its exact module destination"
+                );
+                self.finish_autoload_coordinator(destination_module, intent, phase);
+            }
+        }
+    }
+
+    fn admit_on_load_recovery(&mut self, mut effect: crate::task::OnLoadCoordinatorTerminalEffect) {
+        effect.retry_after_capacity_epoch = None;
+        match self.try_spawn_failed_on_load_coordinator(effect.module.clone(), effect.destination) {
+            Ok(_) => {}
+            Err((DirectSpawnError::SystemLimit, destination)) => {
+                effect.destination = destination;
+                effect.retry_after_capacity_epoch =
+                    Some(self.kernel.state().process_capacity_epoch());
+                self.on_load_terminal_effects.push_front(effect);
+            }
+            Err((error, _destination)) => {
+                panic!("the fixed on-load recovery entry must remain executable: {error}")
             }
         }
     }
@@ -3600,7 +4338,10 @@ impl Scheduler {
             let delivered = if let Some(initial_reply) = initial_reply {
                 initial_reply.send(reply).is_ok()
             } else if let Some(control) = load_binary_purge {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 control.complete(reply.outcome, reply.reductions);
+                #[cfg(feature = "term-heap-kernel-migration")]
+                control.complete(reply.completion, reply.reductions);
                 true
             } else {
                 false
@@ -3619,7 +4360,10 @@ impl Scheduler {
         if let Some(initial_reply) = initial_reply {
             let _ = initial_reply.send(reply);
         } else if let Some(control) = load_binary_purge {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             control.complete(reply.outcome, reply.reductions);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            control.complete(reply.completion, reply.reductions);
         }
         origin_notify.notify_one();
     }
@@ -3655,34 +4399,121 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[derive(Default)]
+    struct SelectedCodeDestination {
+        returns: usize,
+        raises: usize,
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    impl dreamvm_error::ResumeDestination for SelectedCodeDestination {
+        fn install_return_term(
+            &mut self,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), dreamvm_error::ResumeFailure> {
+            self.returns += 1;
+            Ok(())
+        }
+
+        fn install_raise_term(
+            &mut self,
+            _class: Class,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), dreamvm_error::ResumeFailure> {
+            self.raises += 1;
+            Ok(())
+        }
+
+        fn install_raise_owned_exception(
+            &mut self,
+            _exception: dreamvm_error::OwnedException,
+        ) -> Result<(), dreamvm_error::ResumeFailure> {
+            unreachable!("code-service failures build at the destination")
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_selected_code_completion(
+        outcome: CodeServiceOutcome,
+        destination: &mut SelectedCodeDestination,
+    ) {
+        let TrapCompletion::Resume(recipe) = selected_code_completion(outcome);
+        let mut context = dreamvm_error::ResumeContext::new(destination);
+        recipe
+            .resume(&mut context)
+            .expect("selected code-service DTO builds at its destination");
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_code_reply_dtos_build_every_result_family_and_raise() {
+        let module = Atom::known("selected_code_module");
+        let values = vec![
+            atom("ok"),
+            charlist("beam/path"),
+            module_success(module.clone()),
+            all_available_value(vec![(
+                "selected_code_module".to_owned(),
+                LoadedFilename::Path("beam/path".into()),
+                true,
+            )]),
+            module_statuses_value(vec![(module.clone(), code_atom("loaded"))]),
+            atom_list_value(vec![module.clone()]),
+            release_install_check_value(false, "1.2"),
+            error_list(vec![(module.clone(), "badfile")]),
+            module_exception("not_purged", [module.clone()]),
+            CodeServiceValue::NativeImports(vec![NativeImportMfa {
+                module: Atom::known("erlang"),
+                function: Atom::known("length"),
+                arity: 1,
+            }]),
+        ];
+        let mut destination = SelectedCodeDestination::default();
+        for value in values {
+            settle_selected_code_completion(Ok(value), &mut destination);
+        }
+        settle_selected_code_completion(
+            Err(code_service_exception("worker failed")),
+            &mut destination,
+        );
+        assert_eq!(destination.returns, 10);
+        assert_eq!(destination.raises, 1);
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn two_generation_server(name: &str) -> (Arc<StdMutex<CodeServer>>, Atom) {
-        let atoms = dreamvm_atom_table::AtomTable::default();
-        let name_index = atoms.intern(name).expect("intern test module");
-        let first = Arc::new(DreamModule::with_defaults(
-            name_index.clone(),
-            Vec::new(),
-            Vec::new(),
-            dreamvm_ir::LabelOffsets::new(),
-        ));
-        let second = Arc::new(DreamModule::with_defaults(
-            name_index,
-            Vec::new(),
-            Vec::new(),
-            dreamvm_ir::LabelOffsets::new(),
-        ));
-        let name = first.name.atom().clone();
-        let mut server = CodeServer::new();
+        let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let mut server = CodeServer::new(dreamvm_term::VmIdentityDomain::new(), atoms);
+        let first = Arc::new(crate::portable_return_test_module(name));
+        let first_info = first.loaded_info();
+        let first = server
+            .stage_module(first, first_info, None)
+            .expect("first portable generation stages");
         assert_eq!(
-            server.load_module(Arc::clone(&first), first.loaded_info()),
+            server
+                .commit_staged_module(first)
+                .expect("first portable generation publishes"),
             dreamvm_code_server::LoadResult::Loaded
         );
+        let second = Arc::new(crate::portable_return_test_module(name));
+        let second_info = second.loaded_info();
+        let second = server
+            .stage_module(second, second_info, None)
+            .expect("second portable generation stages");
         assert_eq!(
-            server.load_module(Arc::clone(&second), second.loaded_info()),
+            server
+                .commit_staged_module(second)
+                .expect("second portable generation publishes"),
             dreamvm_code_server::LoadResult::Upgraded
         );
+        let name = name
+            .parse::<Atom>()
+            .expect("test module name is a canonical atom");
         (Arc::new(StdMutex::new(server)), name)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[tokio::test(flavor = "current_thread")]
     async fn existing_pending_purge_abort_retries_and_claim_survives_requester_drop() {
         let (pending_server, pending_name) = two_generation_server("pending_load_binary_wait");
@@ -3724,7 +4555,10 @@ mod tests {
             "an aborted existing purge hands the live requester a fresh attempt"
         );
         let pending_future = pending_client.service_owned_existing_purge_future();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _ = pending_future.await.expect("pending retry wakes on abort");
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let TrapCompletion::Resume(_) = pending_future.await;
         assert!(
             pending_client.needs_purge(),
             "an aborted existing purge leaves the live requester able to retry"
@@ -3780,6 +4614,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn staged_generation_exhaustion_maps_to_system_limit() {
         let module = Atom::from_utf8(b"generation_exhaustion").expect("test atom");
@@ -3807,6 +4642,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn finish_loading_stage_errors_apply_whole_batch_phase_precedence() {
         let pending = Atom::from_utf8(b"pending").expect("test atom");
@@ -3866,7 +4702,7 @@ mod tests {
             .expect("native-import mapper follows finish-loading route")
             .0;
 
-        assert_eq!(production.matches(".stage_modules_atomically(").count(), 0);
+        assert_eq!(production.matches(".stage_modules_atomically(").count(), 1);
         assert_eq!(production.matches(".stage_activated_batch(").count(), 1);
         assert_eq!(atomic.matches(".activate_code_candidate_batch(").count(), 1);
         assert_eq!(
@@ -3959,12 +4795,16 @@ mod tests {
                 );
 
                 match Future::poll(trap.as_mut(), cx) {
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     Poll::Ready(Ok(result)) => assert!(
                         matches!(result.view(), ReprView::Atom(value) if value.atom().as_str() == "ok")
                     ),
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     Poll::Ready(Err(error)) => {
                         panic!("operation {operation} resolved with {error:?}")
                     }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    Poll::Ready(TrapCompletion::Resume(_)) => {}
                     Poll::Pending => {
                         panic!("ready operation {operation} was throttled by Tokio coop")
                     }

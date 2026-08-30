@@ -7,8 +7,7 @@
 //! # Quick start
 //!
 //! ```no_run
-//! use dreamvm_test_harness::Harness;
-//! use dreamvm::Term;
+//! use dreamvm_test_harness::{Harness, Term};
 //!
 //! let mut harness = Harness::new();
 //! harness.load_fixture("factorial").unwrap();
@@ -58,13 +57,20 @@
 //! Synchronous. Direct and scheduled calls block until the VM returns. The
 //! crate creates no Tokio or async-std runtime. [`init_tracing`] installs a
 //! `tracing` subscriber when `DREAM_LOG` is set, and [`Harness::new`] calls
-//! it automatically. There are no Cargo feature flags.
+//! it automatically. The default `runtime` feature provides this VM-driving
+//! API. A leaf oracle test may disable default features to use only the term
+//! parser and oracle schema without pulling the VM and interpreter graph.
 
 use std::path::Path;
+#[cfg(feature = "runtime")]
 use std::sync::OnceLock;
 
+#[cfg(feature = "runtime")]
 pub use dreamvm::Term;
+#[cfg(feature = "runtime")]
 use dreamvm::{Vm, VmError};
+#[cfg(not(feature = "runtime"))]
+pub use dreamvm_term::Term;
 /// Structured TOML error returned when an oracle file cannot be decoded.
 pub use toml::de::Error as OracleParseError;
 
@@ -87,6 +93,7 @@ pub use toml::de::Error as OracleParseError;
 ///
 /// [`Harness::new`] calls this automatically, so individual test functions do
 /// not need to call it explicitly.
+#[cfg(feature = "runtime")]
 pub fn init_tracing() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
@@ -119,10 +126,12 @@ pub fn init_tracing() {
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
     /// No fixture with the given name is registered in `dreamvm-test-fixtures`.
+    #[cfg(feature = "runtime")]
     #[error("fixture not found: {0}")]
     FixtureNotFound(String),
 
     /// The VM rejected a load or call.
+    #[cfg(feature = "runtime")]
     #[error("VM error: {0}")]
     VmError(#[from] VmError),
 
@@ -144,10 +153,12 @@ pub enum HarnessError {
 /// Construct with [`Harness::new`], load fixtures with [`Harness::load_fixture`],
 /// then drive calls via [`Harness::call`] or the BDD-shaped fluent helpers
 /// starting with [`Harness::given_module`].
+#[cfg(feature = "runtime")]
 pub struct Harness {
     vm: Vm,
 }
 
+#[cfg(feature = "runtime")]
 impl Harness {
     /// Construct a new harness with a fresh [`Vm`].
     ///
@@ -242,6 +253,7 @@ impl Harness {
     }
 }
 
+#[cfg(feature = "runtime")]
 impl Default for Harness {
     fn default() -> Self {
         Self::new()
@@ -258,11 +270,13 @@ impl Default for Harness {
 /// `expect_value`) take `self` and panic with a descriptive message on
 /// mismatch, which is the intended use inside `#[test]` functions.
 #[derive(Debug)]
+#[cfg(feature = "runtime")]
 pub struct CallResult {
     /// The raw result from [`Vm::call`].
     pub result: Result<Term, VmError>,
 }
 
+#[cfg(feature = "runtime")]
 impl CallResult {
     /// Assert the call succeeded and return the value.
     ///
@@ -326,11 +340,13 @@ impl CallResult {
 ///
 /// Carries a reference to the harness and the module name.  Call
 /// [`ModuleContext::when_called`] to record the function and arguments.
+#[cfg(feature = "runtime")]
 pub struct ModuleContext<'a> {
     harness: &'a Harness,
     module: String,
 }
 
+#[cfg(feature = "runtime")]
 impl<'a> ModuleContext<'a> {
     /// Record the function name and arguments; return a [`CallBuilder`].
     pub fn when_called(self, function: &str, args: &[Term]) -> CallBuilder<'a> {
@@ -347,6 +363,7 @@ impl<'a> ModuleContext<'a> {
 ///
 /// Call [`CallBuilder::then_returns`] or [`CallBuilder::then_exception`] to
 /// drive the call and assert the outcome.
+#[cfg(feature = "runtime")]
 pub struct CallBuilder<'a> {
     harness: &'a Harness,
     module: String,
@@ -354,6 +371,7 @@ pub struct CallBuilder<'a> {
     args: Vec<Term>,
 }
 
+#[cfg(feature = "runtime")]
 impl<'a> CallBuilder<'a> {
     /// Assert the call returns `expected`.
     ///
@@ -476,6 +494,7 @@ pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
 /// fail to parse. Entries that carry live pid or ref placeholders cannot be
 /// checked through this function; call [`parse_term_with_bindings`] from the
 /// consuming test instead.
+#[cfg(feature = "runtime")]
 pub fn assert_matches_oracle(call_result: &CallResult, entry: &OracleEntry) {
     match (
         &call_result.result,
@@ -1503,7 +1522,7 @@ pub mod gen_oracle_input {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 mod tests {
     use super::*;
 

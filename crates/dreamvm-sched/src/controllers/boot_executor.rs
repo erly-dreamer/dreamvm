@@ -483,7 +483,7 @@ fn start_boot_driver(
         .atom_table()
         .intern(BOOT_DRIVER_FUNCTION)
         .expect("atom table cap exceeded interning boot driver function");
-    let driver_pid = scheduler.spawn_boot_driver(
+    let driver_pid = scheduler.spawn_activated_boot_driver(
         driver_module,
         EntryPoint {
             function: function_idx,
@@ -1314,7 +1314,7 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
-    use dreamvm_ir::{DreamModule, lower};
+    use dreamvm_ir::lower;
     use dreamvm_process::SpawnOpts;
     use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
 
@@ -1385,8 +1385,7 @@ mod tests {
         // round-trip rather than an `undef` failure.
         seed_otp_stdlib_code_path(&sched);
 
-        let module = load_beam(&mut sched, &dir, "gltest_child_io");
-        sched.register_module(Arc::new(module));
+        load_beam(&mut sched, &dir, "gltest_child_io");
 
         BootExecutor::new(&mut sched)
             .with_apply_slot_budget(2_000_000)
@@ -1454,8 +1453,7 @@ mod tests {
         // than an unavailable formatter.
         seed_otp_stdlib_code_path(&sched);
 
-        let module = load_beam(&mut sched, &dir, "tilde_s_latin1");
-        sched.register_module(Arc::new(module));
+        load_beam(&mut sched, &dir, "tilde_s_latin1");
 
         BootExecutor::new(&mut sched)
             .with_apply_slot_budget(2_000_000)
@@ -1500,8 +1498,7 @@ mod tests {
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let _user_pid = bring_up_user_io(&mut sched);
 
-        let module = load_beam(&mut sched, &dir, "gltest_gl_user");
-        sched.register_module(Arc::new(module));
+        load_beam(&mut sched, &dir, "gltest_gl_user");
 
         BootExecutor::new(&mut sched)
             .run(&apply_script("gltest_gl_user", "go"))
@@ -1592,8 +1589,7 @@ mod tests {
                 other => panic!("init must be registered to a pid after bring-up, got {other:?}"),
             };
 
-        let module = load_beam(&mut sched, &dir, "gltest_gl_init");
-        sched.register_module(Arc::new(module));
+        load_beam(&mut sched, &dir, "gltest_gl_init");
 
         BootExecutor::new(&mut sched)
             .run(&apply_script("gltest_gl_init", "go"))
@@ -1716,10 +1712,17 @@ mod tests {
         p
     }
 
-    fn load_beam(sched: &mut Scheduler, dir: &Path, name: &str) -> DreamModule {
+    fn load_beam(
+        sched: &mut Scheduler,
+        dir: &Path,
+        name: &str,
+    ) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
         let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read .beam");
         let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-        lower(&repr, &BifTable::new()).expect("lower .beam")
+        let module = lower(&repr, &BifTable::new()).expect("lower .beam");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("portable fixture activates and publishes atomically")
     }
 
     /// The optional progress hook is absent from ordinary boot execution and,
@@ -1744,11 +1747,10 @@ mod tests {
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let module = load_beam(&mut sched, &dir, "boot_progress_hook");
-        sched.register_module(Arc::new(module.clone()));
         let go_idx = sched.atom_table().intern("go").expect("intern go");
 
-        let ordinary_target = sched.spawn(
-            module.clone(),
+        let ordinary_target = sched.spawn_activated_module(
+            Arc::clone(&module),
             EntryPoint {
                 function: go_idx.clone(),
                 args: vec![],
@@ -1767,7 +1769,7 @@ mod tests {
             DriveOutcome::BudgetExceeded
         ));
 
-        let hooked_target = sched.spawn(
+        let hooked_target = sched.spawn_activated_module(
             module,
             EntryPoint {
                 function: go_idx,
@@ -1827,10 +1829,9 @@ mod tests {
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let module = load_beam(&mut sched, &dir, "boot_socket_race");
-        sched.register_module(Arc::new(module.clone()));
 
         let go_idx = sched.atom_table().intern("go").expect("intern go");
-        let target = sched.spawn(
+        let target = sched.spawn_activated_module(
             module,
             EntryPoint {
                 function: go_idx,
@@ -1939,10 +1940,9 @@ mod tests {
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let module = load_beam(&mut sched, &dir, "boot_idle_streak");
-        sched.register_module(Arc::new(module.clone()));
 
         let go_idx = sched.atom_table().intern("go").expect("intern go");
-        let target = sched.spawn(
+        let target = sched.spawn_activated_module(
             module,
             EntryPoint {
                 function: go_idx,
@@ -2013,10 +2013,9 @@ mod tests {
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let module = load_beam(&mut sched, &dir, "boot_wakeup_loss");
-        sched.register_module(Arc::new(module.clone()));
 
         let go_idx = sched.atom_table().intern("go").expect("intern go");
-        let target = sched.spawn(
+        let target = sched.spawn_activated_module(
             module,
             EntryPoint {
                 function: go_idx,
@@ -2121,10 +2120,9 @@ mod tests {
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let module = load_beam(&mut sched, &dir, "boot_timer_park");
-        sched.register_module(Arc::new(module.clone()));
 
         let go_idx = sched.atom_table().intern("go").expect("intern go");
-        let target = sched.spawn(
+        let target = sched.spawn_activated_module(
             module,
             EntryPoint {
                 function: go_idx,
@@ -2234,8 +2232,7 @@ mod tests {
         );
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-        let module = load_beam(&mut sched, &dir, "boot_spawn_port_live");
-        sched.register_module(Arc::new(module));
+        load_beam(&mut sched, &dir, "boot_spawn_port_live");
 
         let outcome = BootExecutor::new(&mut sched)
             .with_apply_slot_budget(2_000_000)
@@ -2503,9 +2500,8 @@ mod tests {
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let module = load_beam(&mut sched, &dir, "boot_timer_budget");
-        sched.register_module(Arc::new(module.clone()));
         let go_idx = sched.atom_table().intern("go").expect("intern go");
-        let target = sched.spawn(
+        let target = sched.spawn_activated_module(
             module,
             EntryPoint {
                 function: go_idx,
@@ -2572,9 +2568,8 @@ mod tests {
                 latch_hosted_ingress(&mut sched);
             }
             let module = load_beam(&mut sched, &dir, "boot_wedge_waiter");
-            sched.register_module(Arc::new(module.clone()));
             let go_idx = sched.atom_table().intern("go").expect("intern go");
-            let target = sched.spawn(
+            let target = sched.spawn_activated_module(
                 module,
                 EntryPoint {
                     function: go_idx,

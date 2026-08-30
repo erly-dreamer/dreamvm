@@ -1754,6 +1754,7 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-boot-image",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-native-code",

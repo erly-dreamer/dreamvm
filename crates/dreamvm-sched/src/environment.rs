@@ -9,7 +9,8 @@
 //!
 //! Any acquisition that inverts this order is a deadlock.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock, RwLock,
     atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering},
@@ -273,26 +274,40 @@ impl BifDispatch {
     /// more than one authority. Its trampoline still enters the ordinary
     /// native dispatcher, whose intercept and table precedence stays
     /// authoritative for the selected body.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     pub(crate) fn native_mfa_inventory(&self) -> BTreeSet<Mfa> {
-        let inventory = dreamvm_interp::iter_native_entry_intercept_mfas()
-            .chain(self.process_bif_table.iter_native_mfas())
-            .chain(self.bif_table.iter_native_mfas())
-            .chain(self.lists_ho_bif_table.iter_native_mfas())
-            .chain(self.maps_ho_bif_table.iter_native_mfas())
-            .chain(self.ets_bif_table.iter_native_mfas())
-            .chain(self.ets_ho_bif_table.iter_native_mfas())
-            .chain(self.ssl_ho_bif_table.iter_native_mfas());
-
+        let mut inventory = BTreeSet::new();
+        let mut insert = |module: &str, function: &str, arity: u32| {
+            let module = Atom::from_utf8(module.as_bytes())
+                .expect("a registered native module name is a valid BEAM atom");
+            let function = Atom::from_utf8(function.as_bytes())
+                .expect("a registered native function name is a valid BEAM atom");
+            inventory.insert(Mfa::new(module, function, arity));
+        };
+        for (module, function, arity) in dreamvm_interp::iter_native_entry_intercept_mfas() {
+            insert(module, function, arity);
+        }
+        for (module, function, arity) in self.process_bif_table.iter_native_mfas() {
+            insert(module, function, arity);
+        }
+        for (module, function, arity) in self.bif_table.iter_native_mfas() {
+            insert(module, function, arity);
+        }
+        for (module, function, arity) in self.lists_ho_bif_table.iter_native_mfas() {
+            insert(module, function, arity);
+        }
+        for (module, function, arity) in self.maps_ho_bif_table.iter_native_mfas() {
+            insert(module, function, arity);
+        }
+        for (module, function, arity) in self.ets_bif_table.iter_native_mfas() {
+            insert(module, function, arity);
+        }
+        for (module, function, arity) in self.ets_ho_bif_table.iter_native_mfas() {
+            insert(module, function, arity);
+        }
+        for (module, function, arity) in self.ssl_ho_bif_table.iter_native_mfas() {
+            insert(module, function, arity);
+        }
         inventory
-            .map(|(module, function, arity)| {
-                let module = Atom::from_utf8(module.as_bytes())
-                    .expect("a registered native module name is a valid BEAM atom");
-                let function = Atom::from_utf8(function.as_bytes())
-                    .expect("a registered native function name is a valid BEAM atom");
-                Mfa::new(module, function, arity)
-            })
-            .collect()
     }
 }
 
@@ -821,7 +836,6 @@ impl Environment {
     }
 
     /// Install the complete activated native-entry catalog once.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     pub(crate) fn install_native_entries(
         &self,
         entries: Vec<(Mfa, Arc<ActivatedExecutionModule>, usize)>,

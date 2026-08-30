@@ -1,0 +1,116 @@
+//! Selected facade provider-feature closure.
+
+use std::path::{Path, PathBuf};
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("dreamvm crate belongs to the workspace")
+        .to_path_buf()
+}
+
+fn manifest(crate_name: &str) -> String {
+    std::fs::read_to_string(
+        workspace_root()
+            .join("crates")
+            .join(crate_name)
+            .join("Cargo.toml"),
+    )
+    .unwrap_or_else(|error| panic!("read {crate_name} manifest: {error}"))
+}
+
+fn selected_feature_body(manifest: &str) -> &str {
+    manifest
+        .split_once("term-heap-kernel-migration = [")
+        .expect("selected feature declaration")
+        .1
+        .split_once(']')
+        .expect("selected feature list terminator")
+        .0
+}
+
+#[test]
+fn selected_facade_forwards_every_live_provider_boundary() {
+    let facade = manifest("dreamvm");
+    let selected = selected_feature_body(&facade);
+    for provider in [
+        "dreamvm-bif-asn1",
+        "dreamvm-bif-crypto",
+        "dreamvm-bif-erlang",
+        "dreamvm-bif-file",
+        "dreamvm-bif-inet",
+        "dreamvm-bif-lists",
+        "dreamvm-bif-maps",
+        "dreamvm-bif-os-mon",
+        "dreamvm-bif-password",
+        "dreamvm-bif-ssl",
+        "dreamvm-code-server",
+        "dreamvm-error",
+        "dreamvm-ets",
+        "dreamvm-interp",
+        "dreamvm-logging",
+        "dreamvm-persistent-term",
+        "dreamvm-resources",
+        "dreamvm-sched",
+        "dreamvm-term",
+    ] {
+        let provider_manifest = manifest(provider);
+        assert!(
+            provider_manifest.contains("term-heap-kernel-migration = ["),
+            "{provider} must expose the selected boundary before facade forwarding"
+        );
+        assert!(
+            selected.contains(&format!("\"{provider}/term-heap-kernel-migration\"")),
+            "selected facade omitted {provider}"
+        );
+    }
+}
+
+#[test]
+fn providers_without_a_selected_boundary_are_not_silently_forwarded() {
+    let facade = manifest("dreamvm");
+    let selected = selected_feature_body(&facade);
+    for deferred in ["dreamvm-bif-jiffy", "dreamvm-bif-zstd"] {
+        assert!(
+            !manifest(deferred).contains("term-heap-kernel-migration = ["),
+            "{deferred} now has a selected boundary and must join the closure"
+        );
+        assert!(
+            !selected.contains(&format!("{deferred}/term-heap-kernel-migration")),
+            "the facade cannot forward an absent {deferred} boundary"
+        );
+        assert!(
+            facade.contains(&format!(
+                "{deferred} = {{ path = \"../{deferred}\", optional = true }}"
+            )),
+            "{deferred} must be absent from the selected facade link graph"
+        );
+    }
+}
+
+#[test]
+fn selected_scheduler_tests_use_the_selected_facade_graph() {
+    let harness = manifest("dreamvm-test-harness");
+    let harness_selected = selected_feature_body(&harness);
+    for forwarded in ["dreamvm", "dreamvm-error", "dreamvm-interp", "dreamvm-term"] {
+        assert!(
+            harness_selected.contains(&format!("\"{forwarded}/term-heap-kernel-migration\"")),
+            "selected test harness omitted {forwarded}"
+        );
+    }
+    assert!(harness_selected.contains("\"runtime\""));
+
+    let scheduler = manifest("dreamvm-sched");
+    let scheduler_selected = selected_feature_body(&scheduler);
+    assert!(
+        scheduler_selected.contains("\"dreamvm-test-harness/term-heap-kernel-migration\""),
+        "selected scheduler tests must not reintroduce the default facade graph"
+    );
+    assert!(
+        scheduler.contains(
+            "dreamvm-test-harness = { path = \"../dreamvm-test-harness\", default-features = false, features = [\"runtime\"] }"
+        ),
+        "scheduler dev composition must name its runtime harness explicitly"
+    );
+}

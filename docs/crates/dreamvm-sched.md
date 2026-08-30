@@ -28,6 +28,9 @@ mutually exclusive
 `term-heap-kernel-migration` feature. The matrix asserts both sides of that
 feature graph before running the tests, so a future dev-dependency cannot
 silently restore `unsafe-arena` or `legacy-owning-term-abi`.
+The scheduler selected feature forwards the same selection through the test
+harness and its facade runtime. Providers without a selected boundary remain
+absent instead of linking a default callback into the selected graph.
 
 The BEAM `Scheduler` contains `ProcessKernel` as the common owner of
 ProcessState, ResidentStore, host ingress, native attachments, the nonresident
@@ -218,6 +221,31 @@ publication tail, which is a handful of statements. What the tail also needs is
 disjoint from the resident body: directory activation and placement
 capabilities are owned handles rather than borrows of the Store. The whole tail
 therefore stays inside the visit and the seat's borrow is the visit's own.
+
+The environment publishes callable code through one composite module
+registry. Each entry owns an exact `Arc<ActivatedExecutionModule>`, and one
+immutable snapshot joins those dispatch owners with exported functions and ETF
+entry state. A BEAM slot acquires that snapshot once and lends it to the
+interpreter for the slot. A load publishes its activated owner directly into
+the composite registry; there is no slot-local loaded-module list or later
+portable-module mirror. Instruction-pointer observations likewise borrow the
+exact activated dispatch owner, while portable `DreamModule` metadata remains
+an observation and lowering surface rather than execution authority.
+
+Facade and low-level seed assembly publish portable modules as one validated
+batch. Portable owners are only preactivation input. The scheduler activates
+the full cohort in its own identity domain and stages it as non-callable code.
+While holding the CodeServer lock, it prepares both the callable-current
+transaction and the complete successor dispatch snapshot. Preparation failure
+aborts every exact staged member before either current authority changes. The
+allocation-free tail commits and seals CodeServer current, verifies that each
+callable generation retained the exact owner in the successor snapshot, then
+publishes that snapshot before releasing the CodeServer lock. ModuleRegistry
+remains the sole dispatch snapshot, while CodeServer current remains the sole
+local-fun and callable-generation lifecycle authority. Entry spawns consume
+owners from the committed snapshot. A second scheduler built from the same
+seed receives fresh activated identities rather than reusing the first
+scheduler's owners.
 
 The two nonresident boundaries, the file-device bridge and the NIF resource
 callback environment, name an owner rather than a table. Each genuinely needs

@@ -5255,7 +5255,13 @@ mod tests {
         let retained_candidates = lowered
             .functions
             .iter()
-            .filter(|function| function.name.atom().as_str() == case.retained_function)
+            .filter(|function| {
+                lowered
+                    .atom(function.name)
+                    .expect("function atom belongs to the module image")
+                    .as_str()
+                    == case.retained_function
+            })
             .collect::<Vec<_>>();
         let retained = retained_candidates
             .iter()
@@ -6240,7 +6246,14 @@ mod tests {
         let retained = lowered
             .functions
             .iter()
-            .find(|function| function.name.atom().as_str() == "version" && function.arity == 0)
+            .find(|function| {
+                lowered
+                    .atom(function.name)
+                    .expect("function atom belongs to the module image")
+                    .as_str()
+                    == "version"
+                    && function.arity == 0
+            })
             .expect("old fixture contains version/0");
         let artifact_root = generated.join(".dreamvm/aot");
         let manifest_path = std::fs::read_dir(artifact_root.join("manifests"))

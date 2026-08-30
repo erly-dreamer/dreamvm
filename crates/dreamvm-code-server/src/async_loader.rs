@@ -72,7 +72,7 @@ pub enum AsyncLoaderError {
 /// # Caller responsibilities
 ///
 /// This function returns the loader-level `ModuleRepr`. The caller must:
-/// 1. Lower to IR: `dreamvm_ir::lower(&repr, &atom_table, &bif_resolver)`.
+/// 1. Lower to portable IR: `dreamvm_ir::lower(&repr, &bif_resolver)`.
 /// 2. Derive `repr.loaded_info()` and register it with the lowered module.
 ///
 /// Separating load from register keeps the registry mutation synchronous

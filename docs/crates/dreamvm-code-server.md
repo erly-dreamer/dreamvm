@@ -42,23 +42,31 @@ it does not look up every call through the code-server mutex.
 and at most one non-callable pending candidate per module. Hook-aware loaders
 use an explicit transaction:
 
-- `stage_module` installs a pending candidate without changing `curr` or
-  `old`. A loaded sticky module, a pending candidate, or two occupied callable
-  slots rejects the stage without mutation. A deleted module has only `old`, so
-  its empty current slot remains available for reload. As in OTP, a sticky flag
+- In the default runtime, `stage_module` activates a raw portable
+  `Arc<DreamModule>` and installs the resulting exact executable owner as a
+  pending candidate without changing `curr` or `old`. The selected 64-bit
+  runtime omits this entry point and accepts only a prepared candidate through
+  `stage_activated`.
+- A loaded sticky module, a pending candidate, or two occupied callable slots
+  rejects a stage without mutation. A deleted module has only `old`, so its
+  empty current slot remains available for reload. As in OTP, a sticky flag
   alone does not block the first load of a module that is not yet loaded.
 - `pending_module` lets the hook runner inspect the candidate without making it
   current.
 - `commit_staged_module` moves the complete current generation to `old`, when
   present, then publishes the complete candidate as `curr`.
-- `commit_staged_modules_for_publication` prevalidates a complete single or
+- `prepare_staged_modules_for_publication` prevalidates a complete single or
   batch transaction, reserves its native generation records and container
   capacity, allocates metadata for the complete batch, then opens NIF resource
-  rows before the first interpreter mutation. A precommit validation or
-  NIF-publication failure rolls back every opened resource row and
-  terminal-aborts each exact offered candidate whose token the operation
-  consumed. A foreign or stale token cannot abort a newer candidate. Success
-  returns a non-cloneable exact postcommit receipt with the load results.
+  rows before the first interpreter mutation. Its move-only result retains the
+  sole mutable CodeServer borrow. Dropping it rolls back every opened resource
+  row and terminal-aborts each exact offered candidate. Its commit only moves
+  preallocated values. `commit_staged_modules_for_publication` is the
+  convenience preparation plus commit boundary for ordinary code loading.
+  Joined scheduler seed publication retains the prepared borrow while it
+  prepares the dispatch-registry successor, then commits callable current and
+  its native seals without a fallible second leg. A foreign or stale token
+  cannot abort a newer candidate.
 - `abort_staged_module` drops only the candidate. A first-load abort leaves no
   registered or callable module; an upgrade abort leaves the previous current
   untouched.
@@ -81,13 +89,40 @@ result contract. Candidate-generation exhaustion therefore collapses to
 `NotPurged` only on this older compatibility surface; hook-aware staged callers
 retain the precise error.
 
+Both feature modes converge on `ActivatedExecutionModule` before registry
+storage. The default runtime resolves the complete portable atom image to one
+dense packed-atom image, converts the complete portable term image to its
+default detached representation, and binds both to the code-server identity
+and candidate generation while `stage_module` still owns the registry
+transaction. The selected runtime performs its fallible activation outside
+the registry lock as described below. In both modes, `PendingModule`, current,
+old, callable records, native generation records, on-load leases, and direct
+dispatch retain the same exact `Arc<ActivatedExecutionModule>`.
+
+The raw `Arc<DreamModule>` is preactivation input and remains private source
+storage inside the activated wrapper. `ActivatedExecutionModule::module`
+lends portable IR for execution and reflection, but no API recovers its owning
+`Arc<DreamModule>` or turns that borrow into generation authority. After a
+candidate is staged, a raw module, module name, digest, or equal source image
+cannot authorize dispatch, NIF lookup, native publication, rollback, or purge.
+
 Selected VM activation reserves the complete module name before atom or
 literal work begins. `reserve_module_activation` burns a nonwrapping
 generation and returns one move-only `ModuleActivationClaim`. The claim admits
 the portable atom image and activates the complete term image outside the
-registry lock, then becomes an allocation-complete prepared candidate.
-`stage_activated` consumes that candidate without ordinary user-data failure.
-Batch reservation, preparation, stage, and abort remain all-or-none.
+registry lock under an exact scheduler term lease. Preparation binds the
+activated atom image and literal cohort to the claim's VM, code-server
+identity, and reserved generation, then becomes an allocation-complete
+prepared candidate. `stage_activated` validates that exact reservation and
+consumes the already built `Arc<ActivatedExecutionModule>` without ordinary
+user-data failure. Batch reservation, preparation, stage, and abort remain
+all-or-none.
+
+`activate_default_direct` and `complete_activated_direct` support internal
+execution owners that must not enter registry publication. They still return
+an exact `Arc<ActivatedExecutionModule>` and consume a candidate generation;
+they do not make the module pending, current, old, callable, native-capable,
+NIF-associated, or visible to ordinary code queries.
 
 While a reservation is live, mutations of that module return the exact
 `ModuleActivationRetry`; read-only queries continue to observe committed
@@ -114,8 +149,9 @@ Its receipt holds only a weak, one-shot reference, so retaining a receipt cannot
 pin a torn-down code server, module owner, or VM pairing. Receipt abandonment
 and every route change terminalize a still-unissued record. Finishing compares
 the exact record allocation and its still-prepared state as well as the module
-owner and VM pairing. Replacing and rolling back the same `Arc<DreamModule>`
-therefore cannot resurrect stale publication authority.
+owner and VM pairing. Replacing and rolling back the same
+`Arc<ActivatedExecutionModule>` therefore cannot resurrect stale publication
+authority.
 
 The receipt cannot be reconstructed from a module name, current lookup, source
 digest, or numeric epoch. Raw `commit_staged_module`, immediate `load_module`,
@@ -134,7 +170,7 @@ invocation into it. Unlike the native seal above, this exists in every VM,
 including one with no native-code service, because interpreter execution is what
 it admits.
 
-Publication creates one private `CallableGenerationRecord` per generation,
+Staging creates one private `CallableGenerationRecord` per generation,
 keyed by this code server's identity and the nonwrapping candidate generation.
 Two loads of identical bytes therefore remain distinct lifecycle records, and
 the same portable module activated in two code servers does not share
@@ -196,10 +232,11 @@ Under the selected native execution contract, current and old generations
 receive separate VM-local `CodeBinding` objects even when their raw source
 bytes and compatible `TextArtifact` are identical. The code server owns each
 generation's lifecycle, exact module and literal owner, and post-commit
-capability. Its implemented seal record retains the exact `Arc<DreamModule>`,
-including that generation's literal state, and follows distinct `Current`,
-`Old`, `Replaced`, `Purging`, and `Retired` transitions under a checked,
-nonwrapping revision. Identical reload bytes still receive distinct records.
+capability. Its implemented seal record retains the exact
+`Arc<ActivatedExecutionModule>`, including that generation's private portable
+IR and activated literal state, and follows distinct `Current`, `Old`,
+`Replaced`, `Purging`, and `Retired` transitions under a checked, nonwrapping
+revision. Identical reload bytes still receive distinct records.
 There is deliberately no name-based or current-lookup API that takes the
 unissued seal. The later VM-local `NativeCodeService` binding directory must
 consume a non-cloneable, one-shot `BindingOpen`, revalidate lifecycle, and
@@ -212,16 +249,15 @@ generation. Aborting a first load, rejecting an immediately committed first
 load after `on_load`, or purging the old generation of a deleted module removes
 the entry instead of retaining an uncallable module name.
 
-`ensure_loaded` is the eager loading path. It short-circuits when a current
-generation exists; otherwise it resolves `<module>.beam`, reads and parses the
-bytes, asks the caller to lower the parsed module with VM-owned atom and BIF
-state, registers the result, and records the resolved filename. A missing file
-is `CodeServerError::NoFile`, while a source that exists but cannot be read is
-`CodeServerError::SourceRead` with its source kind, path, archive entry, and
-stable failure category preserved. OTP-facing `code` operations deliberately
-normalize both cases to OTP's public `nofile` or `error` result. Boot and direct
-`code:ensure_loaded/1` use this synchronous path. Hot scheduler paths can use
-`async_loader::load_beam_file` and commit the result separately.
+Code-path resolution and generation publication are deliberately separate.
+`CodePath::resolve_module` returns the exact source location, and the owning
+scheduler reads, parses, lowers, activates, and publishes that module through
+its code-service transaction. The registry does not accept a caller-provided
+atom lowerer and exposes no eager `ensure_loaded` method. OTP-facing
+`code:ensure_loaded/1` remains BEAM behavior implemented by the scheduler code
+service, which normalizes typed resolution and source failures to OTP's public
+result shapes. Scheduler-sensitive file reads use
+`async_loader::load_beam_file`.
 
 ERTS preloaded modules are current before OTP starts the code server. DREAM
 registers their loaded-state and decoded export metadata during runtime setup,
@@ -230,8 +266,8 @@ immediately. Registration also marks them sticky, matching OTP's code-server
 startup table. Executable Erlang wrapper bodies remain lazily lowered on first
 dispatch; native BIFs do not need those bodies. That first internal wrapper
 activation is not a code replacement and may populate the empty current slot
-without clearing stickiness, whether scheduler autoload or eager
-`ensure_loaded` performs it. Once the current slot is populated, replacing
+without clearing stickiness when the scheduler code service performs it. Once
+the current slot is populated, replacing
 preloaded code through the ordinary loading surface requires explicitly
 unsticking the module. An installed wrapper without a more specific loaded
 filename retains the module's `preloaded` identity for `code:is_loaded/1` and
@@ -417,10 +453,10 @@ ADR 0039 assigns this crate the admission boundary for a BootImage
 paired with an exact embedded archive. Ordinary code-path resolution must
 select the archive entry first; the image participates only as an optimization
 candidate for that exact source, not as another path entry or a
-module-name-precedence table. Current measurement rejects its activation as a
-net startup accelerator.
-Filesystem, `.ez`, escript, explicit byte-loading, and path mutation behavior
-therefore remain unchanged.
+module-name-precedence table. Normal runtime construction leaves the optional
+image detached, and no startup-acceleration claim is attached to explicit
+admission. Filesystem, `.ez`, escript, explicit byte-loading, and path mutation
+behavior remain unchanged.
 
 Before VM activation, the code server validates the envelope, exact archive and
 raw BEAM identities, module metadata, complete portable atom image, symbolic
@@ -450,10 +486,9 @@ must not be added together. Preparation records `accepted`,
 `raw_fallback`, or `not_considered`. Publication counts committed code-server
 generations, not scheduler directives or transient preparation. These
 conditional maintainer events let cold-start reports attribute the load path
-without adding default-on timing to ordinary execution. The 2026-07-22
-quiet-host closeout shows that the current accepted-image path removes most raw
-parse/lower work but does not recover total attachment and admission cost; it
-must not be described as a startup accelerator.
+without adding default-on timing to ordinary execution. The accepted-image
+path is an exact-source correctness optimization and must not be described as
+a startup accelerator.
 
 `RuntimeBundle` can carry the optional OTP image independently from its required
 raw archive and attach it after registering archive handles, without changing
@@ -467,8 +502,7 @@ raw archives, and application payloads remain unchanged. The CLI producer and
 generated-project assembly verify and copy the exact archive/image pair for OTP
 and Elixir profiles, while the minimal profile carries neither. This remains a
 correctness-tested artifact workflow, not an image-only runtime, a user-facing
-control, or a startup-performance claim. Its measured-regressing automatic
-activation has been removed; dormant producer/carriage cleanup remains.
+control, or a startup-performance claim.
 
 ## Boot and release artifacts
 
@@ -521,8 +555,9 @@ This registry is metadata and diagnostics. The interpreter owns the actual
 `load_nif/2` interception and native dispatch.
 
 Module-keyed Rustler declarations use a second, narrower path because no shared
-library basename exists. The exact executing `DreamModule` identifies pending,
-current, or old code. While an `on_load` candidate exists, OTP targets that
+library basename exists. The exact executing `ActivatedExecutionModule`
+identifies pending, current, or old code. While an `on_load` candidate exists,
+OTP targets that
 candidate even if current code made the direct call; old or foreign code is
 still rejected before mutation. Initial load attaches the declaration only
 when the same native crate owns at least one linked BIF, automatic resource
@@ -547,9 +582,10 @@ attempt. Success installs one immutable resource-registration set with the
 loaded generation; failure removes only the attempt state. Each `CodeServer`
 owns an opaque native-resource domain, so finalization binds the staged set to
 that VM before publishing its one canonical `Arc`. An exact-module lookup
-returns the set only when the supplied `DreamModule` object is the owned
-pending, current, or old generation; a same-named foreign object cannot borrow
-the binding. Future resource allocations retain a type lease into that `Arc`.
+returns the set only when the supplied `ActivatedExecutionModule` object is the
+owned pending, current, or old generation; a same-named foreign object cannot
+borrow the binding. Future resource allocations retain a type lease into that
+`Arc`.
 The binding follows its generation through pending/current/old transitions;
 delete moves it to old and purge removes the registry's reference, while an
 already-issued lease keeps the bounded type metadata and VM-domain identity
@@ -674,9 +710,9 @@ transactional store, not an executor or worker pool.
 - Cross-node atomic reload is not a property of this registry. The experimental
   coordinator lives in `dreamvm-code-server-cluster`; its live transport driver
   remains tracked in `docs/process/backlog.md`.
-- The synchronous `ensure_loaded` path is suitable for boot and eager control
-  operations, not arbitrary blocking I/O in a scheduler BIF body. Use the async
-  loader seam for scheduler-sensitive reads.
+- Code-path resolution itself performs no generation mutation. The owning
+  scheduler must complete activation and registry publication before exposing
+  the generation. Use the async loader seam for scheduler-sensitive reads.
 - Typed module resolution is intentionally narrower than arbitrary resource
   reads. The embedded and primary-archive `.app`, header, and `priv` facades
   still use their existing optional read contracts; generalizing those APIs is

@@ -164,7 +164,7 @@ impl LiveVm {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn start(vm: crate::Vm) -> Self {
-        Self::start_scheduler(vm.into_inner().build_persistent_scheduler())
+        Self::start_scheduler(vm.into_inner().build_persistent_scheduler()?)
     }
 
     /// Start a persistent runtime from a configured test [`Vm`](crate::Vm) with
@@ -193,7 +193,7 @@ impl LiveVm {
         // clock. `start_scheduler` then captures the handle via `test_clock`.
         let mut inner = vm.into_inner();
         inner.enable_test_capability("clock");
-        Self::start_scheduler(inner.build_persistent_scheduler())
+        Self::start_scheduler(inner.build_persistent_scheduler()?)
     }
 
     fn start_scheduler(mut scheduler: dreamvm_sched::Scheduler) -> Self {

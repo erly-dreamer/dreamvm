@@ -83,6 +83,12 @@ expression bytes.
 | `build` | Assemble selected Rust and BEAM projects into an application-specific executable. |
 | `lint` | Scan native Rust source for DREAM-specific mistakes. |
 
+`inspect ir` lowers directly to DREAM's portable module image. It resolves
+function names through that image's canonical atom coordinates and creates no
+VM atom table or executable owner. Runtime startup separately activates the
+complete portable module cohort and reports a typed startup error if exact
+activation or direct entry admission fails.
+
 The `crashdump` OTP-text path preserves atom identity rather than the source
 display token. For example, `'X'` and `'\\'` in `erl_crash.dump` become
 JSON strings `"X"` and `"\\"`; quote delimiters and escapes do not leak into

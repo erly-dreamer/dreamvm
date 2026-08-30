@@ -123,6 +123,7 @@ define_root_categories! {
     ResidentSelectVal => (MutableSlots, "resident_select_val"),
     ResidentPutRecord => (MutableSlots, "resident_put_record"),
     ResidentModuleInfo => (MutableSlots, "resident_module_info"),
+    ResidentStatelessBif => (MutableSlots, "resident_stateless_bif"),
     ResidentIntrospectSource => (MutableSlots, "resident_introspect_source"),
     ActiveSeqTraceLabel => (MutableSlots, "active_seq_trace_label"),
     InboxMessage => (MutableSlots, "inbox_message"),
@@ -1434,6 +1435,10 @@ impl RootCountPlan {
                 RootCategory::ResidentModuleInfo,
             ),
             (
+                InterpreterExecutionRootRole::ResidentStatelessBif,
+                RootCategory::ResidentStatelessBif,
+            ),
+            (
                 InterpreterExecutionRootRole::ResidentIntrospectSource,
                 RootCategory::ResidentIntrospectSource,
             ),
@@ -2152,6 +2157,9 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
             InterpreterExecutionRootRole::ResidentSelectVal => RootCategory::ResidentSelectVal,
             InterpreterExecutionRootRole::ResidentPutRecord => RootCategory::ResidentPutRecord,
             InterpreterExecutionRootRole::ResidentModuleInfo => RootCategory::ResidentModuleInfo,
+            InterpreterExecutionRootRole::ResidentStatelessBif => {
+                RootCategory::ResidentStatelessBif
+            }
             InterpreterExecutionRootRole::ResidentIntrospectSource => {
                 RootCategory::ResidentIntrospectSource
             }
@@ -2637,6 +2645,20 @@ mod tests {
             let ordinal = category.index();
             assert!(ordinal < RootCategory::COUNT, "{category:?}");
             assert!(!seen[ordinal], "duplicate ordinal for {category:?}");
+            seen[ordinal] = true;
+        }
+
+        assert!(seen.into_iter().all(|present| present));
+    }
+
+    #[test]
+    fn interpreter_execution_role_table_is_an_exact_ordinal_bijection() {
+        let mut seen = [false; InterpreterExecutionRootRole::ALL.len()];
+
+        for role in InterpreterExecutionRootRole::ALL {
+            let ordinal = role as usize;
+            assert!(ordinal < seen.len(), "{role:?}");
+            assert!(!seen[ordinal], "duplicate ordinal for {role:?}");
             seen[ordinal] = true;
         }
 

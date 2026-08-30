@@ -83,6 +83,7 @@ term-heap-kernel-migration = [
     "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-node-substrate/term-heap-kernel-migration",
     "dreamvm-bif-lists/term-heap-kernel-migration",
+    "dreamvm-test-harness/term-heap-kernel-migration",
 ]
 # Compile the unsafe-JIT interpreter integration. Inline native continuation is
 # conservatively disabled because the former type-erased scheduler probe could
@@ -186,7 +187,7 @@ dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false, features = ["runtime"] }
 # Resolve the pinned reference compiler and OTP application paths without a
 # dependency back-edge through the default BEAM test facade. Live
 # differentials also use this leaf to prove the resolved oracle is C BEAM.

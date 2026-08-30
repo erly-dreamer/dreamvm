@@ -454,14 +454,17 @@ impl Scheduler {
             .filter_map(|pid| {
                 self.kernel
                     .with_beam_task(pid, |task| {
-                        let module = task.interp.current_dispatch_module()?;
+                        let owner = task.interp.current_dispatch_activated_module()?;
+                        let module = owner.module();
                         let function = module.function_at_ip(task.interp.ip)?;
+                        let module_name = owner.atom(module.name)?;
+                        let function_name = owner.atom(function.name)?;
                         Some((
                             pid.to_string(),
                             format!(
                                 "{}:{}/{}",
-                                module.name.atom().as_str(),
-                                function.name.atom().as_str(),
+                                module_name.atom().as_str(),
+                                function_name.atom().as_str(),
                                 function.arity
                             ),
                         ))

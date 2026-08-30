@@ -9,9 +9,11 @@ use std::task::Context;
 use dreamvm_code_server::{CodePath, LoadedFilename};
 #[cfg(test)]
 use dreamvm_process::SpawnOpts;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::ReprView;
 #[cfg(test)]
 use dreamvm_term::Term;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView};
+use dreamvm_term::{AtomIndex, Pid as DreamPid};
 
 use crate::Scheduler;
 use crate::autoload::{
@@ -56,7 +58,7 @@ impl ArcWake for AutoloadRetryWake {
 fn prepare_autoload_module(
     module: &AtomIndex,
     path: CodePath,
-    atom_table: Arc<dreamvm_atom_table::AtomTable>,
+    _atom_table: Arc<dreamvm_atom_table::AtomTable>,
     bif_table: Arc<dreamvm_bif_erlang::BifTable>,
 ) -> Result<PreparedModule, AutoloadCompletion> {
     let erl_atom = module.atom();
@@ -117,13 +119,7 @@ impl Scheduler {
         module: &AtomIndex,
         caller: &DreamPid,
     ) -> AutoloadRequest {
-        let in_dispatch = self
-            .env
-            .modules
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(module);
-        if in_dispatch {
+        if self.module_is_ready_for_dispatch(module) {
             return AutoloadRequest::Ready;
         }
 
@@ -162,13 +158,7 @@ impl Scheduler {
         module: &AtomIndex,
         intent: ModuleLoadIntentId,
     ) -> AutoloadRequest {
-        let in_dispatch = self
-            .env
-            .modules
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(module);
-        if in_dispatch {
+        if self.module_is_ready_for_dispatch(module) {
             return AutoloadRequest::Ready;
         }
 
@@ -190,6 +180,27 @@ impl Scheduler {
                 AutoloadRequest::Parked
             }
         }
+    }
+
+    /// A dispatch owner is ready unless its exact linked wrapper still lacks
+    /// a committed native binding.
+    ///
+    /// The ModuleRegistry remains the sole execution lookup authority. This
+    /// additional CodeServer observation applies only to module-keyed Rustler
+    /// interception, whose wrapper can be present before its native resource
+    /// transaction commits.
+    fn module_is_ready_for_dispatch(&self, module: &AtomIndex) -> bool {
+        if !self.env.modules.contains(module) {
+            return false;
+        }
+        !matches!(
+            self.env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .module_nif_interception_ready(module.atom()),
+            Some(false)
+        )
     }
 
     /// Retain one host apply until its defining module reaches a load terminal.
@@ -512,6 +523,14 @@ impl Scheduler {
         flight: FlightId,
         prepared: PreparedModule,
     ) {
+        // Another scheduler may have completed the exact registry transaction
+        // while this worker was lowering the same source. Execution readiness
+        // is decided only by the postcommit ModuleRegistry snapshot, never by
+        // CodeServer's source-generation state.
+        if self.module_is_ready_for_dispatch(&module) {
+            self.finish_autoload_flight(&module, flight, AutoloadCompletion::Loaded);
+            return;
+        }
         let PreparedModule {
             candidate,
             info,
@@ -576,7 +595,7 @@ impl Scheduler {
         &self,
         module: &Arc<dreamvm_ir::DreamModule>,
     ) -> Result<(), String> {
-        let module_name = module.name.atom().as_str();
+        let module_name = module.module_name().as_str();
         let missing = self
             .env
             .native_imports
@@ -586,7 +605,12 @@ impl Scheduler {
                     .exports
                     .iter()
                     .any(|(export, export_arity)| {
-                        export.atom().as_str() == function && *export_arity == arity
+                        module
+                            .atom(*export)
+                            .expect("an export belongs to its module atom image")
+                            .as_str()
+                            == function
+                            && *export_arity == arity
                     })
                 {
                     dreamvm_nif::imports::ImportTargetStatus::Ok
@@ -621,13 +645,18 @@ impl Scheduler {
     ) -> Result<(), String> {
         self.env
             .native_imports
-            .check_module_reload(module.name.atom().as_str(), |_, function, arity| {
+            .check_module_reload(module.module_name().as_str(), |_, function, arity| {
                 if module
                     .metadata
                     .exports
                     .iter()
                     .any(|(export, export_arity)| {
-                        export.atom().as_str() == function && *export_arity == arity
+                        module
+                            .atom(*export)
+                            .expect("an export belongs to its module atom image")
+                            .as_str()
+                            == function
+                            && *export_arity == arity
                     })
                 {
                     dreamvm_nif::imports::ImportTargetStatus::Ok
@@ -689,21 +718,34 @@ impl Scheduler {
         }
     }
 
-    pub(super) fn finish_autoload_coordinator(
+    pub(crate) fn finish_autoload_coordinator(
         &mut self,
         module: erly_symbols::Atom,
         flight: FlightId,
         phase: dreamvm_interp::OnLoadCoordinatorPhase,
     ) {
-        let module = AtomIndex::pack(module, 0, 0);
+        let module_index = self
+            .env
+            .atom_table
+            .existing(module.as_str())
+            .expect("an autoload coordinator module belongs to the VM atom table");
         let completion = match phase {
             dreamvm_interp::OnLoadCoordinatorPhase::PublishReady => {
-                match self.publish_pending_on_load(module.atom().clone()) {
+                match self.publish_pending_on_load(module.clone()) {
                     Ok(result)
-                        if matches!(
-                            result.view(),
-                            ReprView::Atom(value) if value.atom().as_str() == "true"
-                        ) =>
+                        if {
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            {
+                                matches!(
+                                    result.view(),
+                                    ReprView::Atom(value) if value.atom().as_str() == "true"
+                                )
+                            }
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            {
+                                crate::code_service::code_value_is_true(&result)
+                            }
+                        } =>
                     {
                         AutoloadCompletion::Loaded
                     }
@@ -723,7 +765,7 @@ impl Scheduler {
                 AutoloadCompletion::Failed("on_load coordinator stopped".to_owned())
             }
         };
-        self.finish_autoload_flight(&module, flight, completion);
+        self.finish_autoload_flight(&module_index, flight, completion);
     }
 }
 
@@ -867,23 +909,14 @@ mod tests {
     }
 
     fn intercepted_wrapper_fixture(
-        scheduler: &Scheduler,
         md5_byte: u8,
     ) -> (
         Arc<dreamvm_ir::DreamModule>,
         dreamvm_loader::LoadedModuleInfo,
     ) {
-        let name = scheduler
-            .env
-            .atom_table
-            .intern(INTERCEPTED_WRAPPER)
-            .unwrap();
-        let module = Arc::new(dreamvm_ir::DreamModule::with_defaults(
-            name,
-            Vec::new(),
-            Vec::new(),
-            dreamvm_ir::LabelOffsets::new(),
-        ));
+        let mut module = crate::portable_return_test_module(INTERCEPTED_WRAPPER);
+        module.metadata.md5 = [md5_byte; 16];
+        let module = Arc::new(module);
         let info = dreamvm_loader::LoadedModuleInfo {
             name: erly_symbols::Atom::from_utf8(INTERCEPTED_WRAPPER.as_bytes()).unwrap(),
             md5: [md5_byte; 16],
@@ -949,7 +982,7 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
-        let module = scheduler.env.atom_table.intern("on_load_ok").unwrap();
+        let module = scheduler.env.atom_table.intern("factorial").unwrap();
         let waiter = caller(&scheduler, 1);
         let flight = match scheduler
             .env
@@ -961,25 +994,19 @@ mod tests {
             BeginFlight::Leader(flight) => flight,
             other => panic!("unexpected flight result: {other:?}"),
         };
-        let prepared = prepared_fixture(&scheduler, "on_load_ok");
-        let token = scheduler
-            .env
-            .code_server
-            .lock()
-            .unwrap()
-            .stage_module(Arc::clone(&prepared.candidate), prepared.info.clone(), None)
-            .unwrap();
-        scheduler
-            .env
-            .code_server
-            .lock()
-            .unwrap()
-            .commit_staged_module(token)
-            .unwrap();
+        let prepared = prepared_fixture(&scheduler, "factorial");
+        let published = scheduler
+            .activate_portable_module(Arc::clone(&prepared.candidate))
+            .expect("the competing loader publishes one exact dispatch owner");
 
         scheduler.install_prepared_autoload(module.clone(), flight, prepared);
 
-        assert!(scheduler.env.modules.read().unwrap().contains(&module));
+        let observed = scheduler
+            .env
+            .modules
+            .acquire_current_dispatch(&module)
+            .expect("late preparation joins the published dispatch owner");
+        assert!(Arc::ptr_eq(&observed, &published));
         assert!(matches!(
             scheduler
                 .env
@@ -1079,28 +1106,6 @@ mod tests {
     }
 
     #[test]
-    fn slot_end_registry_mirror_does_not_publish_a_later_staged_stub() {
-        let mut scheduler = Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
-        let candidate = prepared_fixture(&scheduler, "factorial").candidate;
-        scheduler.register_module(Arc::clone(&candidate));
-
-        let registry = scheduler.env.modules.read().unwrap().export_registry();
-        let module = erly_symbols::Atom::from_utf8(b"mirror_staged_module").unwrap();
-        let function = erly_symbols::Atom::from_utf8(b"mirror_staged_function").unwrap();
-        registry.stage_etf_entries(&[(module.clone(), function.clone(), 7)]);
-
-        scheduler.register_module_mirror(candidate);
-        assert!(!registry.is_etf_entry_active(&module, &function, 7));
-
-        let unrelated = prepared_fixture(&scheduler, "on_load_fail").candidate;
-        scheduler.register_module(unrelated);
-        assert!(registry.is_etf_entry_active(&module, &function, 7));
-    }
-
-    #[test]
     fn batch_and_atomic_publication_commit_one_aggregate_etf_flip() {
         let scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
@@ -1108,25 +1113,70 @@ mod tests {
         );
         let first = prepared_fixture(&scheduler, "factorial").candidate;
         let second = prepared_fixture(&scheduler, "on_load_fail").candidate;
-        let modules = scheduler.env.modules.read().unwrap();
-        let registry = modules.export_registry();
+        let registry = scheduler.env.modules.export_lookup();
         let staged_module = erly_symbols::Atom::from_utf8(b"aggregate_staged_module").unwrap();
         let staged_function = erly_symbols::Atom::from_utf8(b"aggregate_staged_function").unwrap();
-        registry.stage_etf_entries(&[(staged_module.clone(), staged_function.clone(), 0)]);
+        registry.stage_etf_export_entries(&[(staged_module.clone(), staged_function.clone(), 0)]);
 
-        modules.commit_etf_entries_for_modules([first.as_ref(), second.as_ref()]);
+        let mut entries = Vec::new();
+        for module in [first.as_ref(), second.as_ref()] {
+            let module_name = module.module_name().clone();
+            entries.extend(module.metadata.exports.iter().map(|(function, arity)| {
+                (
+                    module_name.clone(),
+                    module
+                        .atom(*function)
+                        .expect("an export belongs to its module atom image")
+                        .clone(),
+                    *arity,
+                )
+            }));
+            entries.extend(
+                module
+                    .imports
+                    .iter()
+                    .map(|(import_module, function, arity)| {
+                        (
+                            module
+                                .atom(*import_module)
+                                .expect("an import module belongs to its module atom image")
+                                .clone(),
+                            module
+                                .atom(*function)
+                                .expect("an import function belongs to its module atom image")
+                                .clone(),
+                            *arity,
+                        )
+                    }),
+            );
+        }
+        registry.commit_etf_export_entries(&entries);
 
-        assert!(registry.is_etf_entry_active(&staged_module, &staged_function, 0));
+        assert!(registry.is_etf_export_entry_active(&staged_module, &staged_function, 0));
         for module in [first, second] {
             for (function, arity) in &module.metadata.exports {
-                assert!(registry.is_etf_entry_active(module.name.atom(), function.atom(), *arity,));
+                assert!(
+                    registry.is_etf_export_entry_active(
+                        module.module_name(),
+                        module
+                            .atom(*function)
+                            .expect("an export belongs to its module atom image"),
+                        *arity,
+                    )
+                );
             }
             for (import_module, function, arity) in &module.imports {
-                assert!(registry.is_etf_entry_active(
-                    import_module.atom(),
-                    function.atom(),
-                    *arity,
-                ));
+                assert!(
+                    registry.is_etf_export_entry_active(
+                        module
+                            .atom(*import_module)
+                            .expect("an import module belongs to its module atom image"),
+                        module
+                            .atom(*function)
+                            .expect("an import function belongs to its module atom image"),
+                        *arity,
+                    )
+                );
             }
         }
     }
@@ -1135,7 +1185,11 @@ mod tests {
     fn failed_on_load_leaves_callback_stub_staged_until_the_next_flip() {
         let mut scheduler = native_scheduler(dreamvm_bif_erlang::BifTable::new());
         let prepared = prepared_fixture(&scheduler, "on_load_fail");
-        let module_name = prepared.candidate.name.clone();
+        let module_name = scheduler
+            .env
+            .atom_table
+            .intern(prepared.info.name.as_str())
+            .expect("fixture module atom belongs to the scheduler VM");
         let module_atom = prepared.info.name.clone();
         let waiter = caller(&scheduler, 20);
         let flight = match scheduler
@@ -1150,10 +1204,10 @@ mod tests {
         };
         scheduler.install_prepared_autoload(module_name, flight, prepared);
 
-        let registry = scheduler.env.modules.read().unwrap().export_registry();
+        let registry = scheduler.env.modules.export_lookup();
         let staged_module = erly_symbols::Atom::from_utf8(b"failed_hook_module").unwrap();
         let staged_function = erly_symbols::Atom::from_utf8(b"failed_hook_function").unwrap();
-        registry.stage_etf_entries(&[(staged_module.clone(), staged_function.clone(), 0)]);
+        registry.stage_etf_export_entries(&[(staged_module.clone(), staged_function.clone(), 0)]);
 
         assert!(matches!(
             drive_autoload_completion(&mut scheduler, &waiter),
@@ -1172,18 +1226,27 @@ mod tests {
             None,
             "a failed on_load transaction cannot mint a native generation seal",
         );
-        assert!(!registry.is_etf_entry_active(&staged_module, &staged_function, 0));
+        assert!(!registry.is_etf_export_entry_active(&staged_module, &staged_function, 0));
 
         let unrelated = prepared_fixture(&scheduler, "factorial").candidate;
-        scheduler.register_module(unrelated);
-        assert!(registry.is_etf_entry_active(&staged_module, &staged_function, 0));
+        let unrelated = Arc::try_unwrap(unrelated)
+            .ok()
+            .expect("the unrelated fixture has one portable owner");
+        scheduler
+            .activate_portable_module(Arc::new(unrelated))
+            .expect("the unrelated fixture publishes atomically");
+        assert!(registry.is_etf_export_entry_active(&staged_module, &staged_function, 0));
     }
 
     #[test]
     fn successful_on_load_promotes_callback_stub_in_its_commit() {
         let mut scheduler = native_scheduler(bif_table_with_persistent_term());
         let prepared = prepared_fixture(&scheduler, "on_load_ok");
-        let module_name = prepared.candidate.name.clone();
+        let module_name = scheduler
+            .env
+            .atom_table
+            .intern(prepared.info.name.as_str())
+            .expect("fixture module atom belongs to the scheduler VM");
         let module_atom = prepared.info.name.clone();
         let waiter = caller(&scheduler, 21);
         let flight = match scheduler
@@ -1198,16 +1261,16 @@ mod tests {
         };
         scheduler.install_prepared_autoload(module_name, flight, prepared);
 
-        let registry = scheduler.env.modules.read().unwrap().export_registry();
+        let registry = scheduler.env.modules.export_lookup();
         let staged_module = erly_symbols::Atom::from_utf8(b"successful_hook_module").unwrap();
         let staged_function = erly_symbols::Atom::from_utf8(b"successful_hook_function").unwrap();
-        registry.stage_etf_entries(&[(staged_module.clone(), staged_function.clone(), 0)]);
+        registry.stage_etf_export_entries(&[(staged_module.clone(), staged_function.clone(), 0)]);
 
         assert!(matches!(
             drive_autoload_completion(&mut scheduler, &waiter),
             AutoloadCompletion::Loaded
         ));
-        assert!(registry.is_etf_entry_active(&staged_module, &staged_function, 0));
+        assert!(registry.is_etf_export_entry_active(&staged_module, &staged_function, 0));
         assert_eq!(
             scheduler
                 .env
@@ -1273,8 +1336,16 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
-        let (wrapper, _) = intercepted_wrapper_fixture(&scheduler, 1);
-        let module = wrapper.name.clone();
+        let (wrapper, _) = intercepted_wrapper_fixture(1);
+        let module = scheduler
+            .env
+            .atom_table
+            .intern(wrapper.module_name().as_str())
+            .expect("wrapper module atom belongs to the scheduler VM");
+        let wrapper = Arc::try_unwrap(wrapper)
+            .ok()
+            .expect("the wrapper fixture has one portable owner");
+        let wrapper = scheduler.activate_test_module_unpublished(wrapper);
         scheduler.register_module(wrapper);
 
         assert_eq!(
@@ -1298,15 +1369,27 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
-        let (current, info) = intercepted_wrapper_fixture(&scheduler, 1);
-        let module = current.name.clone();
+        let (current, info) = intercepted_wrapper_fixture(1);
+        let module = scheduler
+            .env
+            .atom_table
+            .intern(info.name.as_str())
+            .expect("wrapper module atom belongs to the scheduler VM");
+        let current_token = scheduler
+            .env
+            .code_server
+            .lock()
+            .unwrap()
+            .stage_module(Arc::clone(&current), info, None)
+            .expect("wrapper generation stages");
         assert_eq!(
             scheduler
                 .env
                 .code_server
                 .lock()
                 .unwrap()
-                .load_module(Arc::clone(&current), info),
+                .commit_staged_module(current_token)
+                .expect("wrapper generation publishes"),
             dreamvm_code_server::LoadResult::Loaded
         );
 
@@ -1321,7 +1404,7 @@ mod tests {
             BeginFlight::Leader(flight) => flight,
             other => panic!("unexpected flight result: {other:?}"),
         };
-        let (_, prepared_info) = intercepted_wrapper_fixture(&scheduler, 2);
+        let (_, prepared_info) = intercepted_wrapper_fixture(2);
         scheduler.install_prepared_autoload(
             module.clone(),
             flight,
@@ -1332,7 +1415,7 @@ mod tests {
             },
         );
 
-        assert!(!scheduler.env.modules.read().unwrap().contains(&module));
+        assert!(!scheduler.env.modules.contains(&module));
         assert!(matches!(
             scheduler
                 .env
@@ -1343,6 +1426,6 @@ mod tests {
             Some((_, AutoloadCompletion::Failed(detail)))
                 if detail.contains("without a committed native binding")
         ));
-        assert!(!scheduler.env.modules.read().unwrap().contains(&module));
+        assert!(!scheduler.env.modules.contains(&module));
     }
 }

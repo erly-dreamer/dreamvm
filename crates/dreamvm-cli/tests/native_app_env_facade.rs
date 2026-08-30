@@ -125,10 +125,12 @@ fn generated_accessor_reads_changes_from_the_live_application_controller() {
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse app-env probe fixture");
     let module: DreamModule =
         lower(&repr, &dreamvm::build_bif_table()).expect("lower app-env probe fixture");
-    scheduler.register_module(Arc::new(module.clone()));
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("portable app-env fixture activates");
 
     let run = scheduler.atom_table().intern("run").expect("intern run");
-    let entry = scheduler.spawn(
+    let entry = scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function: run,

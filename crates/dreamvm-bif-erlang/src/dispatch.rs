@@ -529,6 +529,22 @@ pub struct BifTable {
 }
 
 impl BifTable {
+    /// Iterate the exact public MFA surface admitted by this table.
+    ///
+    /// The iterator follows the private nested index and therefore promises no
+    /// persistent order. Construction-time consumers that assign positions
+    /// must sort the canonical identities before publication.
+    #[doc(hidden)]
+    pub fn iter_native_mfas(&self) -> impl Iterator<Item = (&str, &str, u32)> + '_ {
+        self.by_mfa.iter().flat_map(|(module, functions)| {
+            functions.iter().flat_map(move |(function, arities)| {
+                arities
+                    .keys()
+                    .map(move |arity| (*module, *function, *arity))
+            })
+        })
+    }
+
     /// Build the dispatch table by walking
     /// the active stateless `inventory::iter::<BifRegistration>()`.
     ///

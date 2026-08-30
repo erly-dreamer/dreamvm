@@ -95,7 +95,13 @@ use dreamvm_bif_erlang::dirty_rustler_vm::{
     RustlerDirtyProcessEffectError, RustlerDirtyProcessQueryError,
 };
 use dreamvm_code_server::{
-    ActivatedExecutionModule, CodePath, CodeServer, LoadResult, StagedModuleToken,
+    ActivatedExecutionModule, CodePath, CodeServer, GenerationCommitError, LoadResult,
+    StageModuleError, StagedModuleToken,
+};
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+use dreamvm_code_server::{
+    ModuleActivationBatchPreparationFailure, ModuleActivationBatchReservationFailure,
+    StageModuleInvariantError,
 };
 use dreamvm_config::BootMode;
 use dreamvm_ets::EtsRegistry;
@@ -111,7 +117,6 @@ use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 #[cfg(test)]
 use dreamvm_term::VmWireIdentity;
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 use erly_symbols::Mfa;
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
@@ -531,12 +536,93 @@ pub enum DirectSpawnError {
 #[derive(Debug, thiserror::Error)]
 pub enum SchedulerModuleRegistrationError {
     /// The activated execution owner belongs to another VM.
-    #[error(transparent)]
-    ForeignVm(#[from] crate::module_registry::ForeignDispatchModule),
+    #[error("activated module {module} belongs to another VM")]
+    ForeignVm {
+        /// Canonical module identity carried by the foreign owner.
+        module: erly_symbols::Atom,
+    },
     /// Strict linked-import validation rejected the candidate before either
     /// module authority changed.
     #[error(transparent)]
     StrictImport(#[from] dreamvm_nif::imports::StrictImportViolation),
+}
+
+/// Failure to bind and publish one portable module batch for direct execution.
+///
+/// Portable [`DreamModule`] owners are preactivation input only. Success
+/// returns the exact immutable snapshot reloaded from the scheduler's single
+/// dispatch registry after one composite publication.
+#[doc(hidden)]
+#[derive(Debug, thiserror::Error)]
+pub enum PortableModuleBatchActivationError {
+    /// Host storage for the exact activated-owner cohort could not be retained.
+    #[error("portable module activation cohort storage allocation failed")]
+    Storage,
+    /// One portable batch named the same canonical module more than once.
+    #[error("portable module activation batch repeats module {module}")]
+    DuplicateModule {
+        /// Canonical repeated module name.
+        module: erly_symbols::Atom,
+    },
+    /// Default-runtime staging rejected the complete portable cohort.
+    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    #[error("portable module batch staging failed: {source}")]
+    Staging {
+        /// Exact code-server staging failure.
+        #[source]
+        source: StageModuleError,
+    },
+    /// Selected batch reservation rejected the complete portable cohort.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[error("portable module batch reservation failed: {source}")]
+    BatchReservation {
+        /// Complete reservation diagnosis.
+        #[source]
+        source: ModuleActivationBatchReservationFailure,
+    },
+    /// Selected destination activation rejected one batch member.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[error("portable module batch activation failed: {source}")]
+    BatchPreparation {
+        /// Exact destination activation failure.
+        #[source]
+        source: ModuleActivationBatchPreparationFailure,
+    },
+    /// Selected activation failed and exact batch retirement also failed.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[error("portable module batch activation failed ({preparation}) and abort failed: {abort}")]
+    BatchPreparationAbort {
+        /// First activation failure.
+        preparation: ModuleActivationBatchPreparationFailure,
+        /// Exact reservation-abort failure.
+        abort: StageModuleInvariantError,
+    },
+    /// Allocation-complete selected staging rejected an internal invariant.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[error("portable module batch completion failed: {source}")]
+    BatchCompletion {
+        /// Exact candidate invariant rejection.
+        #[source]
+        source: StageModuleInvariantError,
+    },
+    /// CodeServer prepublication validation rejected the staged cohort.
+    #[error("portable module batch callable publication failed: {source}")]
+    CallablePublication {
+        /// Exact generation commit rejection.
+        #[source]
+        source: GenerationCommitError,
+    },
+    /// The complete activated cohort failed registry validation before publish.
+    #[error(transparent)]
+    Registration(#[from] SchedulerModuleRegistrationError),
+}
+
+impl From<crate::module_registry::ForeignDispatchModule> for SchedulerModuleRegistrationError {
+    fn from(error: crate::module_registry::ForeignDispatchModule) -> Self {
+        Self::ForeignVm {
+            module: error.module,
+        }
+    }
 }
 
 impl std::fmt::Display for DirectSpawnError {
@@ -783,7 +869,9 @@ impl SchedulerId {
 // Scheduler
 // ---------------------------------------------------------------------------
 
-type ModuleDispatchSnapshot = Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>;
+/// Immutable exact-owner dispatch snapshot acquired from one scheduler VM.
+#[doc(hidden)]
+pub type ModuleDispatchSnapshot = Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>;
 type PlacementHomeResolver = Box<dyn Fn(&DreamPid) -> Option<usize> + Send + Sync>;
 
 struct SlotContextCache {
@@ -806,13 +894,6 @@ impl SlotContextCache {
             init_args_generation,
             init_args,
         }
-    }
-
-    fn acquire_current_dispatch_snapshot(
-        &self,
-        env: &Environment,
-    ) -> crate::module_registry::CurrentDispatchSnapshot {
-        env.modules.acquire_current_dispatch_snapshot()
     }
 
     fn init_args(&mut self, env: &Environment) -> Arc<dreamvm_interp::InitArgs> {
@@ -1503,7 +1584,6 @@ impl Scheduler {
         // (the workspace shipped a broken .beam fixture); fail-fast at
         // construction so the daemon / tests crash loud rather than silently
         // degrading at the first application:start.
-        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
         let support_modules = controllers::fixtures::preload_dream_fixtures(&bif_table);
 
         // `ac_tab` is not pre-created by `Scheduler::new`. The real OTP
@@ -1665,16 +1745,12 @@ impl Scheduler {
             _identity_runtime_owner: identity_runtime_owner,
         };
         sched.register_socket_delivery_waker();
-        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
         sched.install_native_entry_catalog();
-        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
         sched.install_initial_support_modules(support_modules);
         // Install the synthetic fiber module now that the atom table and module
         // registry exist and ordinary support generations are current.
         // Siblings share the environment and inherit it.
-        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
         crate::fiber::install_fiber_module(&mut sched);
-        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
         crate::on_load::install_on_load_coordinator_module(&mut sched);
         sched
     }
@@ -2476,13 +2552,23 @@ impl Scheduler {
     /// `erlang:function_exported/3` must observe them before their first call.
     /// DREAM still lowers executable Erlang wrapper bytecode lazily; this
     /// startup method does not add the module to the dispatch table.
-    pub fn register_preloaded_module_metadata(&mut self, module: &dreamvm_loader::ModuleRepr) {
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact activation retry if an invisible code-server
+    /// candidate already owns this module name. Export metadata remains
+    /// unpublished in that disposition.
+    pub fn register_preloaded_module_metadata(
+        &mut self,
+        module: &dreamvm_loader::ModuleRepr,
+    ) -> Result<(), dreamvm_code_server::ModuleActivationRetry> {
         self.env
             .code_server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register_preloaded(module.name.clone());
+            .register_preloaded(module.name.clone())?;
         self.env.modules.register_preloaded_metadata(module);
+        Ok(())
     }
 
     /// This scheduler's one-based identity.
@@ -2533,7 +2619,6 @@ impl Scheduler {
     /// through the exact CodeServer reservation, term-lease preparation, and
     /// private direct completion sequence before the immutable Environment
     /// catalog becomes visible.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     fn install_native_entry_catalog(&mut self) {
         let inventory = self.env.bifs.native_mfa_inventory();
         let mut grouped = std::collections::BTreeMap::<erly_symbols::Atom, Vec<Mfa>>::new();
@@ -2548,6 +2633,15 @@ impl Scheduler {
                 DreamModule::native_entry_module(&module_name, mfas.clone())
                     .expect("the canonical native inventory builds one portable module"),
             );
+            #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+            let activated = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .activate_default_direct(portable)
+                .expect("the fixed native-entry module activates in its VM");
+            #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
             let activated = self.activate_hidden_module(portable);
             for mfa in mfas {
                 let entry_ip = activated
@@ -2629,6 +2723,212 @@ impl Scheduler {
         &mut self.io.port_table
     }
 
+    /// Stage a complete portable batch without publishing callable current or
+    /// scheduler dispatch state.
+    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    fn stage_portable_module_batch(
+        &mut self,
+        modules: Vec<Arc<DreamModule>>,
+    ) -> Result<Vec<StagedModuleToken>, PortableModuleBatchActivationError> {
+        let mut candidates = Vec::new();
+        candidates
+            .try_reserve_exact(modules.len())
+            .map_err(|_| PortableModuleBatchActivationError::Storage)?;
+        for module in modules {
+            let info = module.loaded_info();
+            candidates.push((module, info, None));
+        }
+        self.env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stage_modules_atomically(candidates)
+            .map_err(|source| PortableModuleBatchActivationError::Staging { source })
+    }
+
+    /// Stage a complete selected portable batch without publishing callable
+    /// current or scheduler dispatch state.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn stage_portable_module_batch(
+        &mut self,
+        modules: Vec<Arc<DreamModule>>,
+    ) -> Result<Vec<StagedModuleToken>, PortableModuleBatchActivationError> {
+        let mut candidates = Vec::new();
+        candidates
+            .try_reserve_exact(modules.len())
+            .map_err(|_| PortableModuleBatchActivationError::Storage)?;
+        for module in modules {
+            let info = module.loaded_info();
+            candidates.push((module, info, None));
+        }
+
+        let claim = self
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reserve_module_activation_batch(candidates)
+            .map_err(
+                |rejection| PortableModuleBatchActivationError::BatchReservation {
+                    source: rejection.failure().clone(),
+                },
+            )?;
+        let activated = match claim.prepare_all(self.kernel.state().term_domain_lease()) {
+            Ok(activated) => activated,
+            Err(rejection) => {
+                let (preparation, mut batch) = rejection.into_failure_and_batch();
+                let abort = self
+                    .env
+                    .code_server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .abort_module_activation_batch(&mut batch);
+                drop(batch);
+                return match abort {
+                    Ok(()) => Err(PortableModuleBatchActivationError::BatchPreparation {
+                        source: preparation,
+                    }),
+                    Err(abort) => Err(PortableModuleBatchActivationError::BatchPreparationAbort {
+                        preparation,
+                        abort,
+                    }),
+                };
+            }
+        };
+        let staged = self
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stage_activated_batch(activated.into_prepared());
+        staged.map_err(
+            |rejection| PortableModuleBatchActivationError::BatchCompletion {
+                source: rejection.error().clone(),
+            },
+        )
+    }
+
+    /// Activate and publish one complete portable scheduler-seed batch.
+    ///
+    /// Every portable owner is consumed as preactivation input. Strict import
+    /// and exact-VM validation cover the full activated cohort. Callable
+    /// current and the dispatch successor are both prepared before the
+    /// allocation-free joined commit publishes them with the same exact
+    /// owners. The returned snapshot is the snapshot installed by that commit,
+    /// so callers cannot execute through a parallel table.
+    #[doc(hidden)]
+    pub fn activate_portable_module_batch(
+        &mut self,
+        modules: Vec<Arc<DreamModule>>,
+    ) -> Result<ModuleDispatchSnapshot, PortableModuleBatchActivationError> {
+        for (position, module) in modules.iter().enumerate() {
+            if modules[..position]
+                .iter()
+                .any(|earlier| earlier.module_name() == module.module_name())
+            {
+                return Err(PortableModuleBatchActivationError::DuplicateModule {
+                    module: module.module_name().clone(),
+                });
+            }
+        }
+
+        if modules.is_empty() {
+            return Ok(self.acquire_current_dispatch_snapshot());
+        }
+
+        let mut pending = Vec::new();
+        pending
+            .try_reserve_exact(modules.len())
+            .map_err(|_| PortableModuleBatchActivationError::Storage)?;
+        let tokens = self.stage_portable_module_batch(modules)?;
+        let mut server = self
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for token in &tokens {
+            pending.push(
+                server
+                    .acquire_pending_for_on_load(token)
+                    .expect("the exact staged portable token retains its pending owner"),
+            );
+        }
+
+        if let Err(error) = pending.iter().try_for_each(|module| {
+            self.validate_module_vm(module)?;
+            self.validate_module_registration(module)?;
+            Ok::<(), SchedulerModuleRegistrationError>(())
+        }) {
+            for token in tokens {
+                server
+                    .abort_staged_module(token)
+                    .expect("prepublication validation retains every exact staged token");
+            }
+            drop(server);
+            drop(pending);
+            return Err(error.into());
+        }
+
+        let prepared_callable = server
+            .prepare_staged_modules_for_publication(tokens)
+            .map_err(|source| PortableModuleBatchActivationError::CallablePublication { source })?;
+        let prepared_registration =
+            match self.env.modules.prepare_registration_batch(&pending, true) {
+                Ok(prepared) => prepared,
+                Err(crate::module_registry::ModuleRegistrationBatchPreparationError::Foreign(
+                    error,
+                )) => {
+                    drop(prepared_callable);
+                    drop(server);
+                    drop(pending);
+                    return Err(SchedulerModuleRegistrationError::from(error).into());
+                }
+                Err(crate::module_registry::ModuleRegistrationBatchPreparationError::Storage) => {
+                    drop(prepared_callable);
+                    drop(server);
+                    drop(pending);
+                    return Err(PortableModuleBatchActivationError::Storage);
+                }
+            };
+
+        let _ = prepared_callable.commit_and_seal();
+        for pending_owner in &pending {
+            let current = server
+                .acquire_current_for_dispatch(pending_owner.module().module_name())
+                .expect("the joined CodeServer commit installs every staged portable owner");
+            assert!(
+                Arc::ptr_eq(pending_owner, &current),
+                "the callable and dispatch publications retain one exact owner",
+            );
+        }
+        let snapshot = prepared_registration.commit();
+        drop(server);
+        Ok(snapshot.dispatch)
+    }
+
+    /// Activate and publish one portable module, returning its registry owner.
+    ///
+    /// This single-module convenience entry delegates to the same atomic batch
+    /// transaction used by facade assembly. The returned owner comes from the
+    /// exact committed dispatch snapshot and is never raw preactivation input.
+    #[doc(hidden)]
+    pub fn activate_portable_module(
+        &mut self,
+        module: Arc<DreamModule>,
+    ) -> Result<Arc<ActivatedExecutionModule>, PortableModuleBatchActivationError> {
+        let portable_name = module.module_name().clone();
+        let snapshot = self.activate_portable_module_batch(vec![module])?;
+        let name = self
+            .env
+            .atom_table
+            .existing(portable_name.as_str())
+            .expect("portable activation admits the canonical module atom");
+        Ok(snapshot
+            .get(&name)
+            .expect("the committed single-module batch appears in its registry snapshot")
+            .clone())
+    }
+
     /// Reserve, activate, and stage one portable module through this
     /// scheduler's exact CodeServer and term lease.
     #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
@@ -2682,6 +2982,27 @@ impl Scheduler {
                 rejection.error()
             )
         })
+    }
+
+    /// Reserve, activate, and atomically stage one complete portable batch.
+    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    fn stage_module_activation_batch(
+        &mut self,
+        modules: Vec<Arc<DreamModule>>,
+    ) -> Vec<StagedModuleToken> {
+        let candidates = modules
+            .into_iter()
+            .map(|module| {
+                let info = module.loaded_info();
+                (module, info, None)
+            })
+            .collect();
+        self.env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stage_modules_atomically(candidates)
+            .unwrap_or_else(|error| panic!("module batch reservation failed: {error}"))
     }
 
     /// Reserve, activate, and atomically stage one complete portable batch.
@@ -2755,7 +3076,6 @@ impl Scheduler {
     }
 
     /// Activate, commit, and publish the complete embedded support batch.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     fn install_initial_support_modules(&mut self, modules: Vec<Arc<DreamModule>>) {
         let names: Vec<_> = modules
             .iter()
@@ -2863,37 +3183,6 @@ impl Scheduler {
         self.validate_module_vm(&module)?;
         self.validate_module_registration(&module)?;
         self.publish_module_registration(module, true)?;
-        Ok(())
-    }
-
-    /// Mirror a generation whose producer already committed its ETF table
-    /// flip. Slot-end registration must not promote stubs staged afterward.
-    #[cfg(test)]
-    pub(crate) fn register_module_mirror(&mut self, module: Arc<ActivatedExecutionModule>) {
-        if let Err(error) = self.try_register_module_inner(module, false) {
-            tracing::error!(error = %error, "module rejected by strict native import validation");
-        }
-    }
-
-    /// Publish a loader-committed generation without repeating its ETF flip.
-    ///
-    /// The transactional loader is the sole caller. Hidden noncallable runtime
-    /// modules do not enter this dispatch registry.
-    pub(crate) fn try_register_dispatch_only_module(
-        &mut self,
-        module: Arc<ActivatedExecutionModule>,
-    ) -> Result<(), SchedulerModuleRegistrationError> {
-        self.try_register_module_inner(module, false)
-    }
-
-    fn try_register_module_inner(
-        &mut self,
-        module: Arc<ActivatedExecutionModule>,
-        publish_etf_entries: bool,
-    ) -> Result<(), SchedulerModuleRegistrationError> {
-        self.validate_module_vm(&module)?;
-        self.validate_module_registration(&module)?;
-        self.publish_module_registration(module, publish_etf_entries)?;
         Ok(())
     }
 
@@ -3210,24 +3499,27 @@ impl Scheduler {
                 .as_ref()
                 .filter(|_| owner == ExecutionOwner::Beam)
                 .and_then(|pid| {
-                    self.kernel.with_beam_task(pid, |task| {
-                        let module = task.interp.current_dispatch_module();
-                        let module_name = match module {
-                            Some(module) => {
-                                let name = module.name.atom().as_str();
-                                match module.function_at_ip(task.interp.ip) {
-                                    Some(func) => format!(
-                                        "{name}:{}/{}",
-                                        func.name.atom().as_str(),
-                                        func.arity
-                                    ),
-                                    None => name.to_owned(),
+                    self.kernel
+                        .with_beam_task(pid, |task| {
+                            let owner = task.interp.current_dispatch_activated_module();
+                            let module_name = match owner {
+                                Some(owner) => {
+                                    let module = owner.module();
+                                    let name = owner.atom(module.name)?.atom().as_str();
+                                    match module.function_at_ip(task.interp.ip) {
+                                        Some(func) => format!(
+                                            "{name}:{}/{}",
+                                            owner.atom(func.name)?.atom().as_str(),
+                                            func.arity
+                                        ),
+                                        None => name.to_owned(),
+                                    }
                                 }
-                            }
-                            None => "<no-module>".to_string(),
-                        };
-                        (module_name, task.interp.ip, "task")
-                    })
+                                None => "<no-module>".to_string(),
+                            };
+                            Some((module_name, task.interp.ip, "task"))
+                        })
+                        .flatten()
                 }) {
                 Some(location) => location,
                 None => {
@@ -3336,23 +3628,32 @@ impl Scheduler {
         /// Enough frames to identify the request a generic server is serving
         /// without letting a deep recursion bury the rest of the snapshot.
         const MAX_FRAMES: usize = 8;
-        let mut module = task.interp.current_dispatch_module();
+        let mut module = task.interp.current_dispatch_activated_module();
         let mut frames = Vec::new();
         for frame in task.interp.call_stack.iter().rev() {
             if frames.len() == MAX_FRAMES {
                 frames.push("...".to_owned());
                 break;
             }
-            if frame.return_module().is_some() {
-                module = frame.return_module();
+            if frame.return_activated_module().is_some() {
+                module = frame.return_activated_module();
             }
             let Some(owner) = module else {
                 frames.push("<no-module>".to_owned());
                 continue;
             };
-            let name = owner.name.atom().as_str();
-            frames.push(match owner.function_at_ip(frame.return_ip) {
-                Some(func) => format!("{name}:{}/{}", func.name.atom().as_str(), func.arity),
+            let portable = owner.module();
+            let Some(name) = owner.atom(portable.name).map(|atom| atom.atom().as_str()) else {
+                frames.push("<invalid-module-atom>".to_owned());
+                continue;
+            };
+            frames.push(match portable.function_at_ip(frame.return_ip) {
+                Some(func) => match owner.atom(func.name) {
+                    Some(function) => {
+                        format!("{name}:{}/{}", function.atom().as_str(), func.arity)
+                    }
+                    None => "<invalid-function-atom>".to_owned(),
+                },
                 None => name.to_owned(),
             });
         }
@@ -5642,14 +5943,23 @@ impl Scheduler {
         });
 
         // Spawn Mod:Fun(shutdown) as an ordinary transient process.
-        let hook_pid = self.spawn(
+        let hook_pid = match self.try_spawn_activated_module(
             dm,
             EntryPoint {
                 function: fun_idx,
                 args: vec![shutdown_arg],
             },
             SpawnOpts::default(),
-        );
+        ) {
+            Ok(pid) => pid,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "shutdown_func {mod_name}:{fun_name}/1 could not be spawned; skipping hook"
+                );
+                return true;
+            }
+        };
 
         // Drive until the hook process exits or the slot budget is exhausted.
         // OTP uses `catch`, so any exit reason (normal or abnormal) is fine.
@@ -5713,6 +6023,117 @@ impl Scheduler {
     pub fn is_resident_store_empty(&self) -> bool {
         self.kernel.has_no_residents()
     }
+
+    /// Activate a portable unit-test module without publishing it.
+    #[cfg(test)]
+    pub(crate) fn activate_test_module_unpublished(
+        &mut self,
+        module: DreamModule,
+    ) -> Arc<ActivatedExecutionModule> {
+        activate_test_module_for_state(self.kernel.state(), module)
+    }
+}
+
+/// Activate one portable test module in an exact process-state VM domain.
+///
+/// Unit fixtures that construct a `Task` without a full `Scheduler` still
+/// require the same activated execution owner as production. This helper
+/// creates no dispatch or callable publication authority.
+#[cfg(test)]
+pub(crate) fn activate_test_module_for_state(
+    state: &dreamvm_process::ProcessState,
+    module: DreamModule,
+) -> Arc<ActivatedExecutionModule> {
+    let module = Arc::new(module);
+    let mut code_server = CodeServer::new(state.identity_domain().clone(), state.arc_atom_table());
+
+    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    {
+        code_server
+            .activate_default_direct(module)
+            .expect("portable test module activates in its exact VM domain")
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    {
+        let info = module.loaded_info();
+        let mut claim = code_server
+            .reserve_module_activation(module, info, None)
+            .expect("portable test module reserves its exact activation");
+        claim
+            .prepare_activation(state.term_domain_lease())
+            .expect("portable test module prepares its selected image");
+        let candidate = claim
+            .into_prepared()
+            .expect("prepared test activation retains its exact candidate");
+        code_server
+            .complete_activated_direct(candidate)
+            .unwrap_or_else(|rejection| {
+                panic!(
+                    "portable test module activation must complete: {}",
+                    rejection.error()
+                )
+            })
+    }
+}
+
+/// Activate one portable test module in an exact process-table VM domain.
+#[cfg(test)]
+pub(crate) fn activate_test_module_for_table(
+    table: &dreamvm_process::ProcessTable,
+    module: DreamModule,
+) -> Arc<ActivatedExecutionModule> {
+    let module = Arc::new(module);
+    let mut code_server = CodeServer::new(table.identity_domain().clone(), table.arc_atom_table());
+
+    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    {
+        code_server
+            .activate_default_direct(module)
+            .expect("portable test module activates in its exact VM domain")
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    {
+        let info = module.loaded_info();
+        let mut claim = code_server
+            .reserve_module_activation(module, info, None)
+            .expect("portable test module reserves its exact activation");
+        claim
+            .prepare_activation(table.term_domain_lease())
+            .expect("portable test module prepares its selected image");
+        let candidate = claim
+            .into_prepared()
+            .expect("prepared test activation retains its exact candidate");
+        code_server
+            .complete_activated_direct(candidate)
+            .unwrap_or_else(|rejection| {
+                panic!(
+                    "portable test module activation must complete: {}",
+                    rejection.error()
+                )
+            })
+    }
+}
+
+/// Build the minimal portable module used by scheduler ownership fixtures.
+#[cfg(test)]
+pub(crate) fn portable_return_test_module(name: &str) -> DreamModule {
+    let module_name = name
+        .parse::<erly_symbols::Atom>()
+        .expect("test module name is a canonical atom");
+    let atom_image = dreamvm_ir::PortableModuleAtomImage::new(vec![module_name.clone()])
+        .expect("test module atom image contains one canonical identity");
+    let module_locus = atom_image
+        .locus_of(&module_name)
+        .expect("test module name belongs to its atom image");
+    DreamModule::with_defaults(
+        atom_image,
+        module_locus,
+        vec![],
+        vec![dreamvm_ir::Instruction::Return],
+        dreamvm_ir::LabelOffsets::from_iter([(dreamvm_ir::Label(1), 0)]),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -5722,12 +6143,15 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
-    use std::sync::{Barrier, Mutex, mpsc};
+    use std::sync::{Mutex, mpsc};
 
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
-    use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
+    use dreamvm_ir::{
+        DreamModule, ExtFunc, FunctionIr, Instruction, Label, ModuleAtomIndex, ModuleValue,
+        Operand, PortableModuleAtomImage, Register,
+    };
     use dreamvm_process::{OffVmRemoteAction, ProcessPriority, SpawnOpts};
     use dreamvm_resources::{DistEvent, NifResource, OnOwnerDown, Resource, ResourceOwnerError};
     use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Term};
@@ -6203,8 +6627,8 @@ mod tests {
     }
 
     macro_rules! lit {
-        ($term:expr) => {
-            Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+        ($value:expr) => {
+            Operand::Literal(Box::new(ModuleValue::Small($value)))
         };
     }
 
@@ -6229,7 +6653,50 @@ mod tests {
         entry_label: u32,
         instructions: Vec<Instruction>,
     ) -> (DreamModule, AtomIndex) {
-        let name_idx = atom_table.intern(name).unwrap();
+        make_module_with_atoms(atom_table, name, func_name, arity, entry_label, [], |_| {
+            instructions
+        })
+    }
+
+    /// Assemble a portable test module whose instructions name additional
+    /// atoms in the same exact image as the module and entry function.
+    fn make_module_with_atoms<const N: usize>(
+        atom_table: &AtomTable,
+        name: &str,
+        func_name: &str,
+        arity: u32,
+        entry_label: u32,
+        atom_names: [&str; N],
+        build_instructions: impl FnOnce([ModuleAtomIndex; N]) -> Vec<Instruction>,
+    ) -> (DreamModule, AtomIndex) {
+        let module_atom = name
+            .parse::<erly_symbols::Atom>()
+            .expect("test module name is a canonical atom");
+        let function_atom = func_name
+            .parse::<erly_symbols::Atom>()
+            .expect("test function name is a canonical atom");
+        let additional_atoms = atom_names.map(|name| {
+            name.parse::<erly_symbols::Atom>()
+                .expect("test instruction atom is canonical")
+        });
+        let atom_image = PortableModuleAtomImage::deduplicated(
+            std::iter::once(module_atom.clone())
+                .chain(std::iter::once(function_atom.clone()))
+                .chain(additional_atoms.iter().cloned()),
+        )
+        .expect("test module atom image");
+        let module_locus = atom_image
+            .locus_of(&module_atom)
+            .expect("test module name belongs to its image");
+        let function_locus = atom_image
+            .locus_of(&function_atom)
+            .expect("test function name belongs to its image");
+        let additional_loci = additional_atoms.map(|atom| {
+            atom_image
+                .locus_of(&atom)
+                .expect("test instruction atom belongs to its image")
+        });
+        let instructions = build_instructions(additional_loci);
         let func_idx = atom_table.intern(func_name).unwrap();
 
         let mut label_offsets = dreamvm_ir::LabelOffsets::new();
@@ -6241,14 +6708,68 @@ mod tests {
 
         let entry = Label(entry_label);
         let functions = vec![FunctionIr {
-            name: func_idx.clone(),
+            name: function_locus,
             arity,
             entry,
         }];
 
-        let module = DreamModule::with_defaults(name_idx, functions, instructions, label_offsets);
+        let module = DreamModule::with_defaults(
+            atom_image,
+            module_locus,
+            functions,
+            instructions,
+            label_offsets,
+        );
 
         (module, func_idx)
+    }
+
+    /// Activate one portable test module in the scheduler's exact VM without
+    /// publishing it to callable or dispatch state.
+    fn activate_test_module(
+        scheduler: &mut Scheduler,
+        module: DreamModule,
+    ) -> Arc<ActivatedExecutionModule> {
+        let module = Arc::new(module);
+        #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+        {
+            return scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .activate_default_direct(module)
+                .expect("test module activates in the scheduler VM");
+        }
+        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+        {
+            let info = module.loaded_info();
+            let mut claim = scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reserve_module_activation(module, info, None)
+                .expect("test module activation reserves its exact owner");
+            claim
+                .prepare_activation(scheduler.kernel.state().term_domain_lease())
+                .expect("test module activation prepares its exact image");
+            let candidate = claim
+                .into_prepared()
+                .expect("prepared test activation retains its exact candidate");
+            return scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .complete_activated_direct(candidate)
+                .unwrap_or_else(|rejection| {
+                    panic!(
+                        "test module activation must complete: {}",
+                        rejection.error()
+                    )
+                });
+        }
     }
 
     /// Build a trivial "return a constant" module.
@@ -6262,7 +6783,7 @@ mod tests {
             vec![
                 Instruction::Label { n: 1 },
                 Instruction::Move {
-                    src: lit!(Term::from(value)),
+                    src: lit!(value),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -6305,32 +6826,32 @@ mod tests {
     /// reduction boundary and the process yields the slot -- proving the
     /// `yield/0` interp-side hookup (A.3).
     fn yield_once_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-        let erlang = atom_table.intern("erlang").unwrap();
-        let yield_fn = atom_table.intern("yield").unwrap();
-        let ok = atom_table.intern("ok").unwrap();
-        make_module(
+        make_module_with_atoms(
             atom_table,
             "yielder",
             "run",
             0,
             1,
-            vec![
-                Instruction::Label { n: 1 },
-                Instruction::CallExt {
-                    arity: 0,
-                    dest: ExtFunc {
-                        module: erlang,
-                        function: yield_fn,
+            ["erlang", "yield", "ok"],
+            |[erlang, yield_fn, ok]| {
+                vec![
+                    Instruction::Label { n: 1 },
+                    Instruction::CallExt {
                         arity: 0,
-                        bif_slot: None,
+                        dest: ExtFunc {
+                            module: erlang,
+                            function: yield_fn,
+                            arity: 0,
+                            bif_slot: None,
+                        },
                     },
-                },
-                Instruction::Move {
-                    src: lit!(Term::atom_indexed(ok)),
-                    dst: Register::X(0),
-                },
-                Instruction::Return,
-            ],
+                    Instruction::Move {
+                        src: Operand::Literal(Box::new(ModuleValue::Atom(ok))),
+                        dst: Register::X(0),
+                    },
+                    Instruction::Return,
+                ]
+            },
         )
     }
 
@@ -6361,40 +6882,41 @@ mod tests {
     /// declared cost of 2 takes it to -1. The loop never returns; the scheduler
     /// preempts it at the reduction boundary.
     fn timestamp_loop_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
-        let os = atom_table.intern("os").unwrap();
-        let timestamp_fn = atom_table.intern("timestamp").unwrap();
-        make_module(
+        make_module_with_atoms(
             atom_table,
             name,
             "run",
             0,
             1,
-            vec![
-                Instruction::Label { n: 1 },
-                Instruction::CallOnly {
-                    arity: 0,
-                    label: Label(2),
-                },
-                Instruction::Label { n: 2 },
-                Instruction::CallOnly {
-                    arity: 0,
-                    label: Label(3),
-                },
-                Instruction::Label { n: 3 },
-                Instruction::CallExt {
-                    arity: 0,
-                    dest: ExtFunc {
-                        module: os,
-                        function: timestamp_fn,
+            ["os", "timestamp"],
+            |[os, timestamp_fn]| {
+                vec![
+                    Instruction::Label { n: 1 },
+                    Instruction::CallOnly {
                         arity: 0,
-                        bif_slot: None,
+                        label: Label(2),
                     },
-                },
-                Instruction::CallOnly {
-                    arity: 0,
-                    label: Label(3),
-                },
-            ],
+                    Instruction::Label { n: 2 },
+                    Instruction::CallOnly {
+                        arity: 0,
+                        label: Label(3),
+                    },
+                    Instruction::Label { n: 3 },
+                    Instruction::CallExt {
+                        arity: 0,
+                        dest: ExtFunc {
+                            module: os,
+                            function: timestamp_fn,
+                            arity: 0,
+                            bif_slot: None,
+                        },
+                    },
+                    Instruction::CallOnly {
+                        arity: 0,
+                        label: Label(3),
+                    },
+                ]
+            },
         )
     }
 
@@ -6547,93 +7069,101 @@ mod tests {
     }
 
     #[test]
-    fn joined_registration_rejects_third_generation_without_mirror_drift() {
+    fn portable_registration_replaces_dispatch_without_a_code_server_mirror() {
         let atom_table = AtomTable::default();
         let (first, _) = trivial_module(&atom_table, "joined_register_limit", 1);
         let (second, _) = trivial_module(&atom_table, "joined_register_limit", 2);
         let (third, _) = trivial_module(&atom_table, "joined_register_limit", 3);
-        let name = first.name.clone();
-        let first = Arc::new(first);
-        let second = Arc::new(second);
-        let third = Arc::new(third);
         let mut scheduler = make_scheduler_with_atom_table(atom_table);
-
-        scheduler
-            .try_register_module(Arc::clone(&first))
+        let name = scheduler
+            .atom_table()
+            .intern("joined_register_limit")
+            .expect("test module atom");
+        let first = scheduler
+            .activate_portable_module(Arc::new(first))
             .expect("first generation joins both authorities");
-        scheduler
-            .try_register_module(Arc::clone(&second))
+        let second = scheduler
+            .activate_portable_module(Arc::new(second))
             .expect("second generation joins both authorities");
-        let error = scheduler
-            .try_register_module(third)
-            .expect_err("an occupied old slot rejects a third generation");
-        assert!(matches!(
-            error,
-            SchedulerModuleRegistrationError::NotPurged { .. }
-        ));
+        let third = scheduler
+            .activate_portable_module(Arc::new(third))
+            .expect("a third portable owner replaces the current dispatch owner");
 
         let dispatch = scheduler
-            .module_table()
-            .get(&name)
-            .cloned()
-            .expect("second generation remains dispatchable");
-        let current = scheduler
-            .code_server()
-            .lookup_current(name.atom())
-            .expect("second generation remains callable");
-        assert!(Arc::ptr_eq(&dispatch, &second));
-        assert!(Arc::ptr_eq(&current, &second));
+            .acquire_current_dispatch_module(&name)
+            .expect("third generation is the sole current dispatch owner");
+        assert!(Arc::ptr_eq(&dispatch, &third));
+        assert!(!Arc::ptr_eq(&dispatch, &second));
+        assert!(!Arc::ptr_eq(&dispatch, &first));
+        assert!(
+            scheduler
+                .code_server()
+                .acquire_current_for_dispatch(name.atom())
+                .is_none(),
+            "portable scheduler seeds do not create a parallel CodeServer current generation"
+        );
     }
 
     #[test]
-    fn sibling_joined_registration_keeps_callable_and_dispatch_arc_equal() {
+    fn sibling_registration_reads_the_same_exact_dispatch_owner() {
         let atom_table = AtomTable::default();
         let (first, _) = trivial_module(&atom_table, "joined_register_siblings", 1);
         let (second, _) = trivial_module(&atom_table, "joined_register_siblings", 2);
-        let name = first.name.clone();
-        let first = Arc::new(first);
-        let second = Arc::new(second);
-        let set = SchedulerSet::build(make_scheduler_with_atom_table(atom_table), 2);
+        let mut scheduler = make_scheduler_with_atom_table(atom_table);
+        let name = scheduler
+            .atom_table()
+            .intern("joined_register_siblings")
+            .expect("test module atom");
+        let first = scheduler
+            .activate_portable_module(Arc::new(first))
+            .expect("first generation joins both authorities");
+        let second = scheduler
+            .activate_portable_module(Arc::new(second))
+            .expect("second generation joins both authorities");
+        let set = SchedulerSet::build(scheduler, 2);
         let mut schedulers = set.into_schedulers();
         let left = schedulers.remove(0);
         let right = schedulers.remove(0);
-        let start = Arc::new(Barrier::new(3));
 
-        let (left, right) = std::thread::scope(|scope| {
-            let left_start = Arc::clone(&start);
-            let left_module = Arc::clone(&first);
-            let left_worker = scope.spawn(move || {
-                let mut left = left;
-                left_start.wait();
-                left.register_module(left_module);
-                left
-            });
-            let right_start = Arc::clone(&start);
-            let right_module = Arc::clone(&second);
-            let right_worker = scope.spawn(move || {
-                let mut right = right;
-                right_start.wait();
-                right.register_module(right_module);
-                right
-            });
-            start.wait();
-            (
-                left_worker.join().expect("left scheduler registration"),
-                right_worker.join().expect("right scheduler registration"),
-            )
-        });
-
-        let dispatch = left
-            .module_table()
-            .get(&name)
-            .cloned()
+        let left_dispatch = left
+            .acquire_current_dispatch_module(&name)
             .expect("one sibling generation remains dispatchable");
-        let current = right
-            .code_server()
-            .lookup_current(name.atom())
-            .expect("the same sibling generation remains callable");
-        assert!(Arc::ptr_eq(&dispatch, &current));
-        assert!(Arc::ptr_eq(&current, &first) || Arc::ptr_eq(&current, &second));
+        let right_dispatch = right
+            .acquire_current_dispatch_module(&name)
+            .expect("the sibling registry exposes the same current owner");
+        assert!(Arc::ptr_eq(&left_dispatch, &right_dispatch));
+        assert!(Arc::ptr_eq(&right_dispatch, &second));
+        assert!(!Arc::ptr_eq(&right_dispatch, &first));
+    }
+
+    #[test]
+    fn unpublished_activation_is_not_executable_until_registry_commit() {
+        let atom_table = AtomTable::default();
+        let (first, _) = trivial_module(&atom_table, "portable_publish_barrier", 1);
+        let (second, _) = trivial_module(&atom_table, "portable_publish_barrier", 2);
+        let mut scheduler = make_scheduler_with_atom_table(atom_table);
+        let name = scheduler
+            .atom_table()
+            .intern("portable_publish_barrier")
+            .expect("test module atom");
+        let first = scheduler
+            .activate_portable_module(Arc::new(first))
+            .expect("first generation enters the dispatch registry");
+        let second = scheduler.activate_test_module_unpublished(second);
+
+        let before = scheduler
+            .acquire_current_dispatch_module(&name)
+            .expect("the first generation remains current before publication");
+        assert!(Arc::ptr_eq(&before, &first));
+        assert!(!Arc::ptr_eq(&before, &second));
+
+        scheduler
+            .publish_module_registration_batch(vec![Arc::clone(&second)])
+            .expect("the exact activated owner publishes atomically");
+        let after = scheduler
+            .acquire_current_dispatch_module(&name)
+            .expect("the published generation becomes current");
+        assert!(Arc::ptr_eq(&after, &second));
     }
 
     #[test]
@@ -6780,29 +7310,26 @@ mod tests {
     /// A contained panic that unwound while holding a shared environment lock
     /// must not make the VM unusable for every scheduler that follows.
     ///
-    /// The code server, module table, and code path are held by every
-    /// scheduler on the module-miss and code-loading paths. Resolving a
-    /// poisoned one with `unwrap` re-raised the original panic on whichever
-    /// scheduler thread arrived next, outside any `catch_unwind`, turning one
-    /// contained `rust_panic` into a permanent VM-wide failure. Their critical
-    /// sections are plain container work, so recovery is correct; see the
-    /// "Mutex poisoning" section of `docs/stewardship/resilience.md`.
+    /// The code server and code path are held by every scheduler on module-miss
+    /// and code-loading paths. Resolving a poisoned one with `unwrap` re-raised
+    /// the original panic on whichever scheduler thread arrived next, outside
+    /// any `catch_unwind`, turning one contained `rust_panic` into a permanent
+    /// VM-wide failure. Their critical sections are plain container work, so
+    /// recovery is correct; see the "Mutex poisoning" section of
+    /// `docs/stewardship/resilience.md`. Dispatch publication is lock-free and
+    /// remains independently observable after either panic.
     #[test]
-    fn poisoned_environment_locks_still_serve_module_and_code_queries() {
+    fn poisoned_environment_locks_still_serve_code_queries() {
         let sched = make_scheduler_with_atom_table(AtomTable::default());
         let env = Arc::clone(&sched.env);
 
-        for poison in [0usize, 1, 2] {
+        for poison in [0usize, 1] {
             let env = Arc::clone(&env);
             let panicked = std::thread::spawn(move || {
                 match poison {
                     0 => {
                         let _g = env.code_server.lock().unwrap();
                         panic!("contained panic while holding the code server");
-                    }
-                    1 => {
-                        let _g = env.modules.write().unwrap();
-                        panic!("contained panic while holding the module table");
                     }
                     _ => {
                         let _g = env.code_path.write().unwrap();
@@ -6816,8 +7343,7 @@ mod tests {
 
         // Every reader still answers rather than re-raising the panic.
         let missing = sched.atom_table().intern("nope").expect("atom capacity");
-        let dispatch = sched.module_table();
-        assert!(!dispatch.contains_key(&missing));
+        assert!(sched.acquire_current_dispatch_module(&missing).is_none());
         let _path = sched.code_path();
         let _server = sched.code_server();
     }
@@ -6975,17 +7501,184 @@ mod tests {
     }
 
     #[test]
+    fn portable_batch_returns_the_exact_postpublication_registry_snapshot() {
+        let atom_table = AtomTable::default();
+        let (first, _) = trivial_module(&atom_table, "portable_batch_first", 1);
+        let (second, _) = trivial_module(&atom_table, "portable_batch_second", 2);
+        let first = Arc::new(first);
+        let second = Arc::new(second);
+        let mut scheduler = make_scheduler_with_atom_table(atom_table);
+        let first_name = scheduler
+            .atom_table()
+            .intern("portable_batch_first")
+            .expect("test atom capacity");
+        let second_name = scheduler
+            .atom_table()
+            .intern("portable_batch_second")
+            .expect("test atom capacity");
+
+        let snapshot = scheduler
+            .activate_portable_module_batch(vec![Arc::clone(&first), Arc::clone(&second)])
+            .expect("the portable batch activates and publishes atomically");
+
+        for (name, source) in [(first_name, first), (second_name, second)] {
+            let from_batch = snapshot
+                .get(&name)
+                .expect("the committed snapshot contains every batch member");
+            let from_registry = scheduler
+                .acquire_current_dispatch_module(&name)
+                .expect("the exact batch member is current");
+            assert!(Arc::ptr_eq(from_batch, &from_registry));
+            assert!(std::ptr::eq(from_batch.module(), source.as_ref()));
+        }
+    }
+
+    #[test]
+    fn portable_batch_joins_callable_and_dispatch_owner_identity() {
+        let atom_table = AtomTable::default();
+        let (first, _) = trivial_module(&atom_table, "portable_joined_owner", 1);
+        let (second, _) = trivial_module(&atom_table, "portable_joined_owner", 2);
+        let mut scheduler = make_scheduler_with_atom_table(atom_table);
+        let name = scheduler
+            .atom_table()
+            .intern("portable_joined_owner")
+            .expect("test atom capacity");
+
+        let first = scheduler
+            .activate_portable_module(Arc::new(first))
+            .expect("the first generation joins both publication owners");
+        let first_lease = scheduler
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admit_current_module(name.atom())
+            .expect("the first generation is callable current");
+        assert!(std::ptr::eq(first_lease.module(), first.as_ref()));
+
+        let second = scheduler
+            .activate_portable_module(Arc::new(second))
+            .expect("the replacement joins both publication owners");
+        let second_lease = scheduler
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admit_current_module(name.atom())
+            .expect("the replacement is callable current");
+        let dispatch = scheduler
+            .acquire_current_dispatch_module(&name)
+            .expect("the replacement is dispatch current");
+        assert!(std::ptr::eq(second_lease.module(), second.as_ref()));
+        assert!(Arc::ptr_eq(&dispatch, &second));
+        assert!(std::ptr::eq(first_lease.module(), first.as_ref()));
+        assert!(!std::ptr::eq(first_lease.module(), second_lease.module()));
+
+        let stale = dreamvm_term::FunClosure {
+            module: name.clone(),
+            function: name,
+            arity: 0,
+            fun_label: 1,
+            env: Vec::new(),
+            index: 0,
+            old_index: 0,
+            old_uniq: 0,
+            new_uniq: Some(Box::new([0x5a; 16])),
+            kind: dreamvm_term::FunKind::Local,
+            creator: None,
+        };
+        assert!(matches!(
+            scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .admit_local_fun(&stale),
+            dreamvm_code_server::CallableGenerationAdmission::Unloaded
+        ));
+    }
+
+    #[test]
+    fn portable_batch_precommit_failure_preserves_both_current_owners() {
+        let atom_table = AtomTable::default();
+        let (first, _) = trivial_module(&atom_table, "portable_join_failure", 1);
+        let (rejected, _) = trivial_module(&atom_table, "portable_join_failure", 2);
+        let (retry, _) = trivial_module(&atom_table, "portable_join_failure", 3);
+        let mut scheduler = make_scheduler_with_atom_table(atom_table);
+        let name = scheduler
+            .atom_table()
+            .intern("portable_join_failure")
+            .expect("test atom capacity");
+        let first = scheduler
+            .activate_portable_module(Arc::new(first))
+            .expect("the first generation joins both publication owners");
+
+        crate::module_registry::reject_next_module_registration_preparation();
+        assert!(matches!(
+            scheduler.activate_portable_module(Arc::new(rejected)),
+            Err(PortableModuleBatchActivationError::Storage)
+        ));
+        let dispatch = scheduler
+            .acquire_current_dispatch_module(&name)
+            .expect("registry current survives precommit rejection");
+        let callable = scheduler
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .acquire_current_for_dispatch(name.atom())
+            .expect("callable current survives precommit rejection");
+        assert!(Arc::ptr_eq(&dispatch, &first));
+        assert!(Arc::ptr_eq(&callable, &first));
+
+        let retry = scheduler
+            .activate_portable_module(Arc::new(retry))
+            .expect("the rejected staged candidate leaves no mutation lane occupied");
+        let callable = scheduler
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .acquire_current_for_dispatch(name.atom())
+            .expect("the retry is callable current");
+        assert!(Arc::ptr_eq(&callable, &retry));
+    }
+
+    #[test]
+    fn portable_batch_rejects_duplicate_input_before_registry_publication() {
+        let atom_table = AtomTable::default();
+        let (module, _) = trivial_module(&atom_table, "portable_batch_duplicate", 1);
+        let module = Arc::new(module);
+        let mut scheduler = make_scheduler_with_atom_table(atom_table);
+        let name = scheduler
+            .atom_table()
+            .intern("portable_batch_duplicate")
+            .expect("test atom capacity");
+
+        let error = scheduler
+            .activate_portable_module_batch(vec![Arc::clone(&module), module])
+            .expect_err("duplicate portable input must be rejected");
+
+        assert!(matches!(
+            error,
+            PortableModuleBatchActivationError::DuplicateModule { .. }
+        ));
+        assert!(scheduler.acquire_current_dispatch_module(&name).is_none());
+    }
+
+    #[test]
     fn process_exit_scrubs_static_placement_before_key_reuse() {
         let atom_table = AtomTable::default();
         let (module, function) = trivial_module(&atom_table, "placed_exit", 42);
+        let module = Arc::new(module);
         let set = SchedulerSet::build(make_scheduler_with_atom_table(atom_table), 2);
         let mut schedulers = set.into_schedulers();
         let mut scheduler = schedulers.remove(0);
         let home = scheduler.scheduler_id().get() as usize - 1;
 
         let placed = loop {
-            let pid = scheduler.spawn(
-                module.clone(),
+            let pid = scheduler.spawn_module_arc(
+                Arc::clone(&module),
                 EntryPoint {
                     function: function.clone(),
                     args: vec![],
@@ -7050,7 +7743,7 @@ mod tests {
             arm_direct_admission_failpoint(stage);
             let error = scheduler
                 .try_spawn(
-                    module.clone(),
+                    module,
                     EntryPoint {
                         function: function.clone(),
                         args: vec![],
@@ -7154,6 +7847,9 @@ mod tests {
         let atom_table = AtomTable::default();
         let (module, function) = trivial_module(&atom_table, "reserved_boot_driver", 42);
         let mut scheduler = make_scheduler_with_atom_table(atom_table);
+        let module = scheduler
+            .activate_direct_execution_owner(Arc::new(module))
+            .expect("the boot fixture activates in the scheduler VM");
         let baseline_live = scheduler.test_resident_pids();
         let baseline_admission = scheduler.test_resident_count() as u32;
         let baseline_tasks = scheduler.process_count();
@@ -7161,7 +7857,7 @@ mod tests {
 
         arm_direct_admission_failpoint(DirectAdmissionFailpoint::BeforePublication);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scheduler.spawn_boot_driver(
+            scheduler.spawn_activated_boot_driver(
                 module.clone(),
                 EntryPoint {
                     function: function.clone(),
@@ -7826,7 +8522,7 @@ mod tests {
         let (module, _real_fn) = trivial_module(&atom_table, "has_run", 7);
         // Resolve an atom that is NOT a function in the module.
         let missing_fn = atom_table.intern("does_not_exist").unwrap();
-        let module_name = module.name.clone();
+        let module_name = atom_table.intern("has_run").expect("test module atom");
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
         let live_before = sched.test_resident_pids();
@@ -7866,31 +8562,31 @@ mod tests {
     /// `erlang:exit(normal)` raises an exit-class exception with reason
     /// `normal`, which the scheduler must surface as a clean `Exited`.
     fn exit_normal_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-        let erlang = atom_table.intern("erlang").unwrap();
-        let exit_fn = atom_table.intern("exit").unwrap();
-        let normal = atom_table.intern("normal").unwrap();
-        make_module(
+        make_module_with_atoms(
             atom_table,
             "exiter",
             "run",
             0,
             1,
-            vec![
-                Instruction::Label { n: 1 },
-                Instruction::Move {
-                    src: lit!(Term::atom_indexed(normal)),
-                    dst: Register::X(0),
-                },
-                Instruction::CallExt {
-                    arity: 1,
-                    dest: ExtFunc {
-                        module: erlang,
-                        function: exit_fn,
-                        arity: 1,
-                        bif_slot: None,
+            ["erlang", "exit", "normal"],
+            |[erlang, exit_fn, normal]| {
+                vec![
+                    Instruction::Label { n: 1 },
+                    Instruction::Move {
+                        src: Operand::Literal(Box::new(ModuleValue::Atom(normal))),
+                        dst: Register::X(0),
                     },
-                },
-            ],
+                    Instruction::CallExt {
+                        arity: 1,
+                        dest: ExtFunc {
+                            module: erlang,
+                            function: exit_fn,
+                            arity: 1,
+                            bif_slot: None,
+                        },
+                    },
+                ]
+            },
         )
     }
 
@@ -12382,26 +13078,27 @@ mod tests {
 
         // Module `caller`: tail-call into ghost:run/0.
         // Label 1: CallExtOnly ghost:run/0
-        let ghost_mod = atom_table.intern("ghost").unwrap();
-        let run_fn = atom_table.intern("run").unwrap();
-        let (caller_mod, caller_fn) = make_module(
+        let (caller_mod, caller_fn) = make_module_with_atoms(
             &atom_table,
             "caller",
             "start",
             0,
             1,
-            vec![
-                Instruction::Label { n: 1 },
-                Instruction::CallExtOnly {
-                    arity: 0,
-                    dest: ExtFunc {
-                        module: ghost_mod,
-                        function: run_fn,
+            ["ghost", "run"],
+            |[ghost_mod, run_fn]| {
+                vec![
+                    Instruction::Label { n: 1 },
+                    Instruction::CallExtOnly {
                         arity: 0,
-                        bif_slot: None,
+                        dest: ExtFunc {
+                            module: ghost_mod,
+                            function: run_fn,
+                            arity: 0,
+                            bif_slot: None,
+                        },
                     },
-                },
-            ],
+                ]
+            },
         );
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -12494,24 +13191,26 @@ mod tests {
 
         // Build a trivial module for the two observers.
         let (observer_module, _obs_fn_idx) = trivial_module(&atom_table, "observer_mod", 1);
+        let observer_module = Arc::new(observer_module);
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         // Register the child module so drain_spawn_intents can resolve it.
-        sched.register_module(std::sync::Arc::new(child_module));
+        let child_module = activate_test_module(&mut sched, child_module);
+        sched.register_module(child_module);
 
         // Spawn observer_a and observer_b via the normal path so they are in
         // the run queue immediately.
-        let observer_a = sched.spawn(
-            observer_module.clone(),
+        let observer_a = sched.spawn_module_arc(
+            Arc::clone(&observer_module),
             EntryPoint {
                 function: sched.env.atom_table.intern("run").unwrap(),
                 args: vec![],
             },
             SpawnOpts::default(),
         );
-        let observer_b = sched.spawn(
-            observer_module.clone(),
+        let observer_b = sched.spawn_module_arc(
+            Arc::clone(&observer_module),
             EntryPoint {
                 function: sched.env.atom_table.intern("run").unwrap(),
                 args: vec![],
@@ -12657,9 +13356,11 @@ mod tests {
 
         // A module for the "driver" slots -- exits immediately (trivial_module).
         let (driver_module, _) = trivial_module(&atom_table, "driver_mod", 0);
+        let driver_module = Arc::new(driver_module);
 
         // A module for B / driver2 -- same shape, distinct name for clarity.
         let (observer_module, _) = trivial_module(&atom_table, "observer_mod", 1);
+        let observer_module = Arc::new(observer_module);
 
         // A module for the children.
         let child_mod_name = "child_mod";
@@ -12669,19 +13370,20 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         // Register child module so drain_spawn_intents can resolve it.
-        sched.register_module(std::sync::Arc::new(child_module));
+        let child_module = activate_test_module(&mut sched, child_module);
+        sched.register_module(child_module);
 
         // Enqueue `driver` and B via the normal path.
-        let driver = sched.spawn(
-            driver_module.clone(),
+        let driver = sched.spawn_module_arc(
+            Arc::clone(&driver_module),
             EntryPoint {
                 function: sched.env.atom_table.intern("run").unwrap(),
                 args: vec![],
             },
             SpawnOpts::default(),
         );
-        let b = sched.spawn(
-            observer_module.clone(),
+        let b = sched.spawn_module_arc(
+            Arc::clone(&observer_module),
             EntryPoint {
                 function: sched.env.atom_table.intern("run").unwrap(),
                 args: vec![],
@@ -12749,7 +13451,8 @@ mod tests {
         let (d_child_module, d_fn_idx) =
             trivial_module(&sched.env.atom_table.clone(), d_mod_name, 3);
         let d_mod_name_idx = sched.env.atom_table.intern(d_mod_name).unwrap();
-        sched.register_module(std::sync::Arc::new(d_child_module));
+        let d_child_module = activate_test_module(&mut sched, d_child_module);
+        sched.register_module(d_child_module);
 
         let mut d_child_pids: Vec<DreamPid> = Vec::with_capacity(10);
         for _ in 0..10 {
@@ -12767,7 +13470,7 @@ mod tests {
         }
 
         // driver2 is enqueued AFTER B; it will be pushed back by the D batch.
-        let driver2 = sched.spawn(
+        let driver2 = sched.spawn_module_arc(
             driver_module,
             EntryPoint {
                 function: sched.env.atom_table.intern("run").unwrap(),

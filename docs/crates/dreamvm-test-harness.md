@@ -12,15 +12,27 @@ oracle files.
 This is a test-only crate. Production crates do not use it to start or operate
 an embedded VM.
 
-## Collector feature selection
+## Feature selection
 
-The facade's explicit default `unsafe-arena` feature preserves its historical
-standalone and workspace test composition by forwarding to
-`dreamvm/unsafe-arena`. The underlying `dreamvm` dependency has implicit
-defaults disabled so a feature-matrix consumer can depend on the harness with
-`default-features = false` without silently restoring the legacy heap
-authority. This is test composition only; the harness does not select a
-collector at runtime.
+The default `runtime` feature provides the VM-driving harness, fixture loader,
+call assertions, and tracing support. The default `unsafe-arena` feature
+preserves the historical standalone and workspace test composition by
+forwarding to `dreamvm/unsafe-arena`. The underlying `dreamvm` dependency has
+implicit defaults disabled.
+
+Leaf BIF crates whose direct tests need only oracle decoding and term notation
+depend on the harness with `default-features = false`. That graph retains the
+schema, parser, and canonical `Term` identity but does not pull `dreamvm`, the
+interpreter, or fixtures back into a selected term-kernel test. A consumer that
+needs `Harness` without the arena enables `features = ["runtime"]` explicitly.
+This is test composition only; the harness does not select a collector at
+runtime.
+
+The `term-heap-kernel-migration` feature is the mutually exclusive selected
+runtime composition. It enables `runtime` and forwards the same selection
+through `dreamvm`, `dreamvm-error`, `dreamvm-interp`, and `dreamvm-term`. A
+scheduler selected test therefore cannot pull the default facade or callback
+ABI back through this dev dependency.
 
 ## VM harness
 
@@ -156,6 +168,12 @@ files decode and match DREAM execution. Run:
 ```bash
 cargo nextest run -p dreamvm-test-harness
 cargo test -p dreamvm-test-harness --doc
+```
+
+The parser-only graph is checked separately:
+
+```bash
+cargo check -p dreamvm-test-harness --no-default-features --lib
 ```
 
 Use `just gate` before committing workspace changes.

@@ -1,5 +1,7 @@
 //! Census guard for the first explicit reduction charge-owner annotations.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_error::{BifCostMetadata, BifSchedule, ReductionChargeOwner};
 use dreamvm_term::BifRef;
 

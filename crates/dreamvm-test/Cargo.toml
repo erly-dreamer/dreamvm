@@ -26,7 +26,7 @@ dreamvm-messaging = { path = "../dreamvm-messaging" }
 # The `#[dreamvm_test::test]` attribute (re-exported as `dreamvm_test::test`).
 dreamvm-test-macro = { path = "../dreamvm-test-macro" }
 # Owns the committed-oracle format, term parser, and assertion behavior.
-dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false, features = ["runtime"] }
 # Shared OTP discovery is a leaf so low-level crates can use the same rule
 # without depending back on this facade.
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }

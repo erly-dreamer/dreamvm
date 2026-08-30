@@ -10,8 +10,8 @@
 //! # Example
 //!
 //! Constructing a registry and a code path performs no I/O. Loading modules
-//! from disk happens lazily through [`CodePath::resolve_module`] and
-//! [`CodeServer::ensure_loaded`].
+//! from disk starts with [`CodePath::resolve_module`]; an owning scheduler then
+//! prepares, activates, and publishes the resolved generation.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -98,10 +98,10 @@ pub mod runtime_bundle;
 pub use activated_module::ActivatedExecutionModule;
 #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
-pub use activated_module::ActivatedModuleOperandRejection;
+pub use activated_module::ActivatedNifDescriptor;
 #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
-pub use activated_module::ActivatedNifDescriptor;
+pub use activated_module::{ActivatedModuleOperandRef, ActivatedModuleOperandRejection};
 pub use application_bundle::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundle, ApplicationBundleError,
     EmbeddedApplication, MAX_APP_RESOURCE_BYTES, MAX_APPLICATION_FILE_BYTES, MAX_APPLICATION_FILES,
@@ -141,14 +141,13 @@ pub use registry::{
 pub use registry::{
     CallableGenerationAdmission, CallableGenerationLease, CallableGenerationLifecycle,
     CallableGenerationRetry, CallableGenerationSnapshot, CallablePurgeResolution,
-    CallablePurgeToken, CallablePurgeTokenError, CodeServer, CodeServerError,
-    CommittedGenerationLifecycle, CommittedGenerationSnapshot, DeleteResult, EnsureLoaded,
-    GenerationCommitError, GenerationCommitReceipt, GenerationSealCompletion, GenerationSealError,
-    LoadBinaryStageState, LoadResult, LoadedFilename, ModuleActivationResolution,
-    ModuleActivationRetry, ModuleEntry, ModuleGeneration, ModuleSnapshot, OldCodeScanIdentity,
-    PendingModule, PendingModuleError, PendingOnLoadExecutionLease, PendingOnLoadState,
-    PrepareCallablePurge, PrepareFailedOnLoadPurgeError, RollbackResult, StageModuleError,
-    StagedModuleToken,
+    CallablePurgeToken, CallablePurgeTokenError, CodeServer, CommittedGenerationLifecycle,
+    CommittedGenerationSnapshot, DeleteResult, GenerationCommitError, GenerationCommitReceipt,
+    GenerationSealCompletion, GenerationSealError, LoadBinaryStageState, LoadResult,
+    LoadedFilename, ModuleActivationResolution, ModuleActivationRetry, ModuleEntry,
+    ModuleGeneration, ModuleSnapshot, OldCodeScanIdentity, PendingModule, PendingModuleError,
+    PendingOnLoadExecutionLease, PendingOnLoadState, PrepareCallablePurge,
+    PrepareFailedOnLoadPurgeError, RollbackResult, StageModuleError, StagedModuleToken,
 };
 /// Rustler module-keyed `init!` load-transaction compatibility types.
 ///

@@ -9,7 +9,6 @@
 
 use std::sync::Arc;
 
-use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{
     DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, ModuleValue, Operand,
     PortableModuleAtomImage, Register,
@@ -55,6 +54,7 @@ fn build_on_load_coordinator_module() -> DreamModule {
     let finish_locus = locus(&finish_name);
     let erlang_locus = locus(&erlang_name);
     let call_locus = locus(&call_name);
+    let failed_locus = locus(&failed_name);
     let finish = ExtFunc {
         module: module_locus,
         function: finish_locus,
@@ -117,7 +117,7 @@ fn build_on_load_coordinator_module() -> DreamModule {
         Instruction::Return,
         Instruction::Label { n: 3 },
         Instruction::Move {
-            src: Operand::Literal(Box::new(ModuleValue::Atom(failed_name))),
+            src: Operand::Literal(Box::new(ModuleValue::Atom(failed_locus))),
             dst: Register::X(1),
         },
         Instruction::CallExt {
@@ -160,37 +160,79 @@ fn build_on_load_coordinator_module() -> DreamModule {
 
 pub(crate) fn install_on_load_coordinator_module(sched: &mut Scheduler) {
     let module = Arc::new(build_on_load_coordinator_module());
-    let info = module.loaded_info();
-    let mut claim = {
-        let mut server = sched
-            .env
-            .code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        server
-            .reserve_module_activation(module, info, None)
-            .expect("the fresh VM reserves its hidden on-load coordinator")
-    };
-    claim
-        .prepare_activation(sched.kernel.state().term_domain_lease())
-        .expect("the fixed on-load coordinator activates in its VM");
-    let candidate = claim
-        .into_prepared()
-        .expect("coordinator activation produces a prepared candidate");
+    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
     let activated = sched
         .env
         .code_server
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .complete_activated_direct(candidate)
-        .unwrap_or_else(|rejection| {
-            panic!(
-                "the exact coordinator candidate must complete: {}",
-                rejection.error()
-            )
-        });
+        .activate_default_direct(module)
+        .expect("the fixed on-load coordinator activates in its VM");
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    let activated = {
+        let info = module.loaded_info();
+        let mut claim = {
+            let mut server = sched
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            server
+                .reserve_module_activation(module, info, None)
+                .expect("the fresh VM reserves its hidden on-load coordinator")
+        };
+        claim
+            .prepare_activation(sched.kernel.state().term_domain_lease())
+            .expect("the fixed on-load coordinator activates in its VM");
+        let candidate = claim
+            .into_prepared()
+            .expect("coordinator activation produces a prepared candidate");
+        sched
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .complete_activated_direct(candidate)
+            .unwrap_or_else(|rejection| {
+                panic!(
+                    "the exact coordinator candidate must complete: {}",
+                    rejection.error()
+                )
+            })
+    };
     sched
         .env
         .install_on_load_coordinator_module(activated)
         .unwrap_or_else(|_| panic!("the hidden on-load coordinator is installed exactly once"));
+}
+
+#[cfg(all(
+    test,
+    feature = "term-heap-kernel-migration",
+    target_pointer_width = "64"
+))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_recovery_literal_is_a_portable_module_atom_coordinate() {
+        let module = build_on_load_coordinator_module();
+        let failed = module
+            .instructions
+            .iter()
+            .filter_map(|instruction| match instruction {
+                Instruction::Move {
+                    src: Operand::Literal(value),
+                    ..
+                } => match value.as_ref() {
+                    ModuleValue::Atom(index) => module.atom(*index),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .find(|atom| atom.as_str() == "failed")
+            .expect("the recovery entry retains its failed atom in the module image");
+        assert_eq!(failed.as_str(), "failed");
+    }
 }

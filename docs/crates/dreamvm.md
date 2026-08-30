@@ -28,10 +28,10 @@ paths.
 - `Vm::load_bytes` loads a `.beam` image already held in memory.
 - `Vm::configure_code_path` supplies directories and embedded archives for
   lazy cross-module loading.
-- `Vm::call` executes one process synchronously. It is suitable for code that
-  does not need process scheduling.
-- `Vm::run_scheduled` creates an entry process and drives the scheduler until
-  that process returns. Use it for code that spawns, sends, or receives.
+- `Vm::call` activates the loaded portable cohort, admits one entry process,
+  and drives its private scheduler synchronously.
+- `Vm::run_scheduled` is the explicitly scheduled spelling of the same exact
+  activated-owner path.
 - `build_bif_table` assembles the BIF resolver used by both execution paths.
 
 The crate re-exports `Term`, `AtomIndex`, `ReprView`, `Class`, `Exception`,
@@ -41,18 +41,18 @@ identities exposed by `dreamvm-native`.
 
 ## Execution paths
 
-Both call paths use modules lowered through `dreamvm-loader` and `dreamvm-ir`.
-They differ in process ownership:
+Both call paths use modules lowered through `dreamvm-loader` and `dreamvm-ir`,
+then activate the complete portable cohort before entry admission:
 
 ```text
 Vm::call
-    -> one Process
-    -> dreamvm-interp
+    -> private dreamvm-sched
+    -> exact activated entry process
     -> result
 
 Vm::run_scheduled
-    -> dreamvm-sched
-    -> entry and spawned processes
+    -> private dreamvm-sched
+    -> exact activated entry process
     -> result of the entry process
 ```
 
@@ -99,13 +99,20 @@ joins its bounded worker before the term domain begins closing. Concurrent
 scheduler shutdown callers wait for that completion rather than treating a
 moved-out owner as already closed.
 
-The module store holds each lowered module behind an `Arc`. Every consumer
-wants a shared handle: `Vm::call` assembles a cross-module resolution table of
-`Arc<DreamModule>` on each call, scheduler construction registers one handle
-per module, and `Vm::run_scheduled` spawns its entry process against one. Held
-by value, each of those deep-copied every instruction vector of every loaded
-module: over 60 fixture modules, 200 table builds cost 112 ms of memcpy against
-0.17 ms for the shared handles.
+The module store holds portable lowered modules behind `Arc` only as
+preactivation input. Each scheduler build activates the complete cohort in its
+own VM identity domain. One joined scheduler transaction prepares CodeServer
+callable current and the ModuleRegistry successor before either becomes
+visible, then commits both with the same exact activated owners. The facade
+uses the immutable committed dispatch snapshot to resolve and spawn the entry
+process. It never builds a parallel portable dispatch table, and rebuilding
+from the same seed creates fresh activated owner identities. Activation and
+direct-process admission failures remain typed as `VmError::ModuleActivation`
+and `VmError::DirectSpawn`.
+
+`Vm::call` and `Vm::run_scheduled` share this private scheduler path. The
+private scheduler owns the sole activation and publication authority for that
+invocation, so no second facade registry can coexist with its exact owners.
 
 ## BIF composition
 
@@ -118,6 +125,20 @@ scheduled runtime have the same dense ABI inventory. The historical
 five-tuple extension remains conservative explicit/descriptor/normal metadata;
 families with meaningful cold metadata, currently `persistent_term`, use the
 structured extension path so it survives aggregation.
+
+The selected term-kernel build admits only active lexical inventories and adds
+no legacy callback extension. The facade forwards the build selection to every
+direct provider that exposes a selected boundary, including ASN.1, crypto,
+file, network, list, map, operating-system monitor, password, SSL, logging,
+persistent-term, ETS, and the scheduler stack. Each provider therefore owns
+the shape of its reachable selected rows; the facade cannot accidentally unify
+a default `[Term]` callback with the selected error and term ABI.
+
+`jiffy` and `zstd` do not yet expose selected provider boundaries, so the
+selected composition does not link, forward, or revive them. The default
+facade enables both optional legacy providers explicitly. They remain
+shared-boundary stops until their complete producers and consumers move to a
+purpose-specific selected authority.
 
 The composition root also owns the production embedded BIF-cost overlay. It is
 currently empty: no measured value has passed scheduler-semantics review. The

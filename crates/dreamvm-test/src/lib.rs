@@ -601,8 +601,9 @@ impl Vm {
         timeout: std::time::Duration,
     ) -> Result<Term, TestVmError> {
         let started = std::time::Instant::now();
-        let runtime =
-            dreamvm_host_runtime::SchedulerRuntime::spawn(self.inner.build_persistent_scheduler())?;
+        let runtime = dreamvm_host_runtime::SchedulerRuntime::spawn(
+            self.inner.build_persistent_scheduler()?,
+        )?;
         let args = args.iter().map(dreamvm_nif::OwnedTerm::from_raw).collect();
         let remaining = timeout.saturating_sub(started.elapsed());
         let result = runtime

@@ -431,7 +431,7 @@ pub(crate) fn run_with_bundle_and_native_text_plan(
     dreamvm_bif_erlang::prim_tty::force_restore_tty();
     match result {
         Ok(code) => std::process::ExitCode::from(code),
-        Err(DaemonError { code, message }) => {
+        Err(DaemonError { code, message, .. }) => {
             eprintln!("error: {message}");
             std::process::ExitCode::from(code)
         }
@@ -493,7 +493,7 @@ pub(crate) fn run_as_erl_tool_with_bundle_and_native_text_plan(
     // unimplemented Elixir flag raises + records rather than silently mis-running.
     if matches!(tool, "elixir" | "elixirc" | "iex" | "mix")
         && let Some(extra) = erl_flags.iter().position(|t| t == "-extra")
-        && let Err(DaemonError { code, message }) =
+        && let Err(DaemonError { code, message, .. }) =
             check_elixir_cli_flag_support(tool, &erl_flags[extra + 1..])
     {
         eprintln!("error: {message}");
@@ -605,7 +605,7 @@ pub(crate) fn run_as_erl_tool_with_bundle_and_native_text_plan(
     dreamvm_bif_erlang::prim_tty::force_restore_tty();
     match result {
         Ok(code) => std::process::ExitCode::from(code),
-        Err(DaemonError { code, message }) => {
+        Err(DaemonError { code, message, .. }) => {
             eprintln!("error: {message}");
             std::process::ExitCode::from(code)
         }
@@ -626,7 +626,7 @@ pub(crate) fn prepare_erlexec_args(
 ) -> Result<Vec<String>, std::process::ExitCode> {
     let environment = match erlexec_environment_sources() {
         Ok(environment) => environment,
-        Err(DaemonError { code, message }) => {
+        Err(DaemonError { code, message, .. }) => {
             eprintln!("error: {message}");
             return Err(std::process::ExitCode::from(code));
         }
@@ -634,14 +634,16 @@ pub(crate) fn prepare_erlexec_args(
     match massage_erlexec_args(command_line, environment) {
         Ok(massaged) => {
             let prepared = normalize_erlexec_mode_flags_inner(massaged, false).0;
-            if let Err(DaemonError { code, message }) = check_compat_flag_support(tool, &prepared) {
+            if let Err(DaemonError { code, message, .. }) =
+                check_compat_flag_support(tool, &prepared)
+            {
                 eprintln!("error: {message}");
                 Err(std::process::ExitCode::from(code))
             } else {
                 Ok(prepared)
             }
         }
-        Err(DaemonError { code, message }) => {
+        Err(DaemonError { code, message, .. }) => {
             eprintln!("error: {message}");
             Err(std::process::ExitCode::from(code))
         }
@@ -1284,7 +1286,7 @@ fn dispatch_erlexec_man(tokens: &[String]) -> Option<u8> {
 
             let environment = match erlexec_man_environment(tokens, i) {
                 Ok(environment) => environment,
-                Err(DaemonError { code, message }) => {
+                Err(DaemonError { code, message, .. }) => {
                     eprintln!("error: {message}");
                     return Some(code);
                 }
@@ -1927,6 +1929,46 @@ fn elixir_cli_flag_class(tok: &str) -> Option<(CompatFlagSupport, usize)> {
 struct DaemonError {
     code: u8,
     message: String,
+    source: Option<PreloadedModuleActivationRetry>,
+}
+
+struct PreloadedModuleActivationRetry {
+    module: erly_symbols::Atom,
+    _retry: dreamvm_code_server::ModuleActivationRetry,
+}
+
+impl std::fmt::Debug for PreloadedModuleActivationRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreloadedModuleActivationRetry")
+            .field("module", &self.module)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Display for PreloadedModuleActivationRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "preloaded module {} collided with an activation in progress",
+            self.module
+        )
+    }
+}
+
+impl std::error::Error for PreloadedModuleActivationRetry {}
+
+impl std::fmt::Display for DaemonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DaemonError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_ref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
+    }
 }
 
 impl DaemonError {
@@ -1934,18 +1976,36 @@ impl DaemonError {
         Self {
             code: EXIT_EXCEPTION,
             message: message.into(),
+            source: None,
         }
     }
     fn usage(message: impl Into<String>) -> Self {
         Self {
             code: EXIT_USAGE,
             message: message.into(),
+            source: None,
         }
     }
     fn load(message: impl Into<String>) -> Self {
         Self {
             code: EXIT_LOAD_ERROR,
             message: message.into(),
+            source: None,
+        }
+    }
+
+    fn preloaded_activation(
+        module: erly_symbols::Atom,
+        retry: dreamvm_code_server::ModuleActivationRetry,
+    ) -> Self {
+        let source = PreloadedModuleActivationRetry {
+            module,
+            _retry: retry,
+        };
+        Self {
+            code: EXIT_LOAD_ERROR,
+            message: source.to_string(),
+            source: Some(source),
         }
     }
 }
@@ -5939,7 +5999,9 @@ fn init_otp_sticky_and_preloaded(
             };
             // Every module in an OTP lib dir is sticky (OTP sticks all lib
             // dirs at code_server init).
-            scheduler.code_server().stick_module(atom.clone());
+            if let Err(retry) = scheduler.code_server().stick_module(atom.clone()) {
+                return Err(DaemonError::preloaded_activation(atom, retry));
+            }
             // ERTS preloaded modules also publish their decoded export table.
             // This changes metadata visibility only; executable wrappers still
             // lower on first dispatch.
@@ -5973,7 +6035,11 @@ fn init_otp_sticky_and_preloaded(
                         module.name.as_str()
                     )));
                 }
-                scheduler.register_preloaded_module_metadata(&module);
+                scheduler
+                    .register_preloaded_module_metadata(&module)
+                    .map_err(|retry| {
+                        DaemonError::preloaded_activation(module.name.clone(), retry)
+                    })?;
             }
         }
     }
@@ -11984,10 +12050,10 @@ fn stop_on_demand_dist(
                         );
                     }
                     match scheduler.run_one() {
-                        RunResult::ProcessCapacityWait(wait) => {
+                        dreamvm_sched::RunResult::ProcessCapacityWait(wait) => {
                             scheduler.park_for_process_capacity(wait);
                         }
-                        RunResult::Drained => std::thread::yield_now(),
+                        dreamvm_sched::RunResult::Drained => std::thread::yield_now(),
                         _ => {}
                     }
                 }
@@ -19182,7 +19248,9 @@ port_please(_Name, _Ip) -> {{port, {port}, 6}}.
             let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
             let repr = dreamvm_loader::parse_beam(beam).expect("parse .beam");
             let lowered: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-            sched.register_module(Arc::new(lowered));
+            let _module = sched
+                .activate_portable_module(Arc::new(lowered))
+                .expect("portable EPMD fixture activates");
             sched
         };
 

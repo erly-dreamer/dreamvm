@@ -5,7 +5,6 @@
 //! `on_load` hook, or taking the code-server and dispatch locks.
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::sync::Arc;
 
 use dreamvm_code_server::LoadedFilename;
@@ -66,7 +65,6 @@ pub(crate) struct AutoloadPrepared {
     pub(crate) result: Result<PreparedModule, AutoloadCompletion>,
 }
 
-#[derive(Debug)]
 enum FlightPhase {
     Loading,
     ActivationRetry {
@@ -77,7 +75,6 @@ enum FlightPhase {
     CoordinatorRunning,
 }
 
-#[derive(Debug)]
 struct Flight {
     id: FlightId,
     waiters: HashMap<LocalPidKey, DreamPid>,
@@ -260,12 +257,14 @@ impl AutoloadCoordinator {
             .flights
             .iter_mut()
             .filter_map(|(module, flight)| match &mut flight.phase {
-                FlightPhase::ActivationRetry { retry, .. }
-                    if retry.as_mut().poll(context).is_ready() =>
-                {
-                    Some(module.clone())
-                }
-                _ => None,
+                FlightPhase::ActivationRetry { retry, .. } => retry
+                    .as_mut()
+                    .poll(context)
+                    .is_ready()
+                    .then(|| module.clone()),
+                FlightPhase::Loading
+                | FlightPhase::CoordinatorAdmission
+                | FlightPhase::CoordinatorRunning => None,
             })
             .collect::<Vec<_>>();
         let mut prepared = Vec::with_capacity(ready.len());

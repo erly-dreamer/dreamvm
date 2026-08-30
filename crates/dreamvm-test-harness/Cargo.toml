@@ -9,22 +9,40 @@ description = "Differential testing, fixture loading, and assertions for DREAM"
 [features]
 # Preserve the standalone harness's historical production-arena default while
 # letting feature-matrix consumers disable it explicitly.
-default = ["unsafe-arena"]
-unsafe-arena = ["dreamvm/unsafe-arena"]
+default = ["runtime", "unsafe-arena"]
+# VM-driving fixture and assertion support. Leaf crates that need only the
+# term-notation parser and oracle schema disable default features so their
+# selected feature graph does not pull the default runtime back in.
+runtime = [
+    "dep:dreamvm",
+    "dep:dreamvm-error",
+    "dep:dreamvm-interp",
+    "dep:dreamvm-test-fixtures",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+]
+unsafe-arena = ["runtime", "dreamvm/unsafe-arena"]
+term-heap-kernel-migration = [
+    "runtime",
+    "dreamvm/term-heap-kernel-migration",
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-interp/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
 
 [dependencies]
-dreamvm = { path = "../dreamvm", default-features = false }
-dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-interp = { path = "../dreamvm-interp" }
+dreamvm = { path = "../dreamvm", default-features = false, optional = true }
+dreamvm-error = { path = "../dreamvm-error", optional = true }
+dreamvm-interp = { path = "../dreamvm-interp", optional = true }
 dreamvm-term = { path = "../dreamvm-term" }
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures", optional = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 
 [lints]
 workspace = true
