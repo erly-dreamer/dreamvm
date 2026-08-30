@@ -19290,7 +19290,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let plan = PreparedTermBuildPlan::build(3, |builder, roots| {
             let module = builder.existing(
                 roots
-                    .first()
+                    .get(0)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
             let function = builder.existing(
