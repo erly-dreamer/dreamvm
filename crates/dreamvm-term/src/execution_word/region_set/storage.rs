@@ -1592,6 +1592,19 @@ enum TermBuildNode {
     Pid {
         identity: Pid,
     },
+    Fun {
+        module: usize,
+        function: usize,
+        creator: Option<Pid>,
+        env: Box<[usize]>,
+        new_uniq: Option<[u8; 16]>,
+        arity: u32,
+        fun_label: u32,
+        index: u32,
+        old_index: i32,
+        old_uniq: u32,
+        kind: FunKind,
+    },
     Cons {
         head: usize,
         tail: usize,
@@ -4326,6 +4339,7 @@ impl TermBuildSemanticSource<'_> {
                     identity.creation(),
                 )),
             )),
+            Some(TermBuildNode::Fun { .. }) => Ok(SemanticValue::Object(node)),
             Some(TermBuildNode::BigInt { sign, limbs }) => Ok(SemanticValue::Scalar(
                 SemanticScalar::BigInt(CanonicalBigInt::from_borrowed(
                     matches!(sign, ResidentBigIntSign::Negative),
@@ -4373,6 +4387,29 @@ impl ExactMapKeySemanticSource for TermBuildSemanticSource<'_> {
     ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
         match self.nodes.get(object) {
             Some(TermBuildNode::Cons { .. }) => Ok(SemanticObjectHeader::Cons),
+            Some(TermBuildNode::Fun {
+                module,
+                function,
+                arity,
+                index,
+                old_uniq,
+                env,
+                kind,
+                ..
+            }) => match kind {
+                FunKind::Local => Ok(SemanticObjectHeader::FunLocal {
+                    module: self.atom_name(*module)?,
+                    index: *index,
+                    old_uniq: *old_uniq,
+                    arity: *arity,
+                    env_count: env.len(),
+                }),
+                FunKind::External => Ok(SemanticObjectHeader::FunExternal {
+                    module: self.atom_name(*module)?,
+                    function: self.atom_name(*function)?,
+                    arity: *arity,
+                }),
+            },
             Some(TermBuildNode::Tuple { fields }) => Ok(SemanticObjectHeader::Tuple {
                 arity: fields.len(),
             }),
@@ -4425,6 +4462,9 @@ impl ExactMapKeySemanticSource for TermBuildSemanticSource<'_> {
                 1 => *tail,
                 _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
             },
+            Some(TermBuildNode::Fun { env, .. }) => *env
+                .get(index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
             Some(TermBuildNode::Tuple { fields }) => *fields
                 .get(index)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
@@ -4541,7 +4581,8 @@ fn canonical_map_semantic_source_work(
                 let node = nodes
                     .get(*node)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let mut push = |child: usize| {
+                let mut push = |child: usize, extra_work: usize| {
+                    charge(&mut work, extra_work, maximum)?;
                     charge(&mut work, 1, maximum)?;
                     stack.push(child);
                     Ok::<(), RegionSetTermBuildRejection>(())
@@ -4556,18 +4597,36 @@ fn canonical_map_semantic_source_work(
                     TermBuildNode::Pid { identity } => {
                         charge(&mut work, identity.node_atom().as_str().len(), maximum)?;
                     }
+                    TermBuildNode::Fun {
+                        module,
+                        function,
+                        creator,
+                        env,
+                        ..
+                    } => {
+                        push(
+                            *module,
+                            creator
+                                .as_ref()
+                                .map_or(0, |creator| creator.node_atom().as_str().len()),
+                        )?;
+                        push(*function, 0)?;
+                        for child in env.iter().copied() {
+                            push(child, 0)?;
+                        }
+                    }
                     TermBuildNode::Resource { descriptor } => {
                         if descriptor.is_none() {
                             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                         }
                     }
                     TermBuildNode::Cons { head, tail } => {
-                        push(*head)?;
-                        push(*tail)?;
+                        push(*head, 0)?;
+                        push(*tail, 0)?;
                     }
                     TermBuildNode::Tuple { fields } => {
                         for field in fields.iter().copied() {
-                            push(field)?;
+                            push(field, 0)?;
                         }
                     }
                     TermBuildNode::NativeRecord {
@@ -4577,18 +4636,18 @@ fn canonical_map_semantic_source_work(
                         fields,
                         ..
                     } => {
-                        push(*module)?;
-                        push(*name)?;
+                        push(*module, 0)?;
+                        push(*name, 0)?;
                         for field_name in field_names.iter().copied() {
-                            push(field_name)?;
+                            push(field_name, 0)?;
                         }
                         for field in fields.iter().copied() {
-                            push(field)?;
+                            push(field, 0)?;
                         }
                     }
                     TermBuildNode::FlatMap { children, .. } => {
                         for child in children.iter().copied() {
-                            push(child)?;
+                            push(child, 0)?;
                         }
                     }
                     TermBuildNode::BigInt { limbs, .. } => {
@@ -4802,6 +4861,118 @@ impl<'build> TermBuilder<'build> {
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let node = self.nodes.len();
         self.nodes.push(TermBuildNode::Pid { identity });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
+    /// Stage one external `fun M:F/A` identity.
+    #[doc(hidden)]
+    pub fn external_fun(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arity: u32,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let module = self.atom(module)?;
+        let function = self.atom(function)?;
+        self.stage_fun(
+            module,
+            function,
+            None,
+            &[],
+            None,
+            arity,
+            u32::MAX,
+            0,
+            0,
+            0,
+            FunKind::External,
+        )
+    }
+
+    /// Stage one wire-decoded local fun with its exact logical identity.
+    ///
+    /// The descriptor remains value-only. Invocation qualifies the module,
+    /// digest, index, and old uniqueness against one callable activated
+    /// generation before entering code.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn local_fun(
+        &mut self,
+        module: Atom,
+        creator: Pid,
+        arity: u32,
+        index: u32,
+        old_index: i32,
+        old_uniq: u32,
+        new_uniq: [u8; 16],
+        env: &[BuiltTerm<'build>],
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if arity > u32::from(u8::MAX) || env.len() > usize::from(u8::MAX) {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        let module = self.atom(module)?;
+        let function = module;
+        self.stage_fun(
+            module,
+            function,
+            Some(creator),
+            env,
+            Some(new_uniq),
+            arity,
+            u32::MAX,
+            index,
+            old_index,
+            old_uniq,
+            FunKind::Local,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_fun(
+        &mut self,
+        module: BuiltTerm<'build>,
+        function: BuiltTerm<'build>,
+        creator: Option<Pid>,
+        env: &[BuiltTerm<'build>],
+        new_uniq: Option<[u8; 16]>,
+        arity: u32,
+        fun_label: u32,
+        index: u32,
+        old_index: i32,
+        old_uniq: u32,
+        kind: FunKind,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let module = self.validate_value(module)?;
+        let function = self.validate_value(function)?;
+        let mut children = Vec::new();
+        children
+            .try_reserve_exact(env.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_capacity(&children, env.len()) {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        for child in env.iter().copied() {
+            children.push(self.validate_value(child)?);
+        }
+        let env = finish_exact_box(children, env.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::Fun {
+            module,
+            function,
+            creator,
+            env,
+            new_uniq,
+            arity,
+            fun_label,
+            index,
+            old_index,
+            old_uniq,
+            kind,
+        });
         self.push_value(TermBuildValue::Node(node))
     }
 
@@ -5480,6 +5651,18 @@ impl<'build> TermBuilder<'build> {
                         visit(field)?;
                     }
                 }
+                TermBuildNode::Fun {
+                    module,
+                    function,
+                    env,
+                    ..
+                } => {
+                    visit(*module)?;
+                    visit(*function)?;
+                    for child in env.iter().copied() {
+                        visit(child)?;
+                    }
+                }
                 TermBuildNode::NativeRecord {
                     module,
                     name,
@@ -5549,7 +5732,8 @@ impl<'build> TermBuilder<'build> {
                 TermBuildNode::Ref { .. }
                 | TermBuildNode::Port { .. }
                 | TermBuildNode::Resource { .. }
-                | TermBuildNode::Pid { .. } => {
+                | TermBuildNode::Pid { .. }
+                | TermBuildNode::Fun { .. } => {
                     placements.push(TermBuildNodePlacement::Cold {
                         ordinal: cold_descriptors,
                     });
@@ -5644,7 +5828,8 @@ impl<'build> TermBuilder<'build> {
                 TermBuildNode::Ref { .. }
                 | TermBuildNode::Port { .. }
                 | TermBuildNode::Resource { .. }
-                | TermBuildNode::Pid { .. } => continue,
+                | TermBuildNode::Pid { .. }
+                | TermBuildNode::Fun { .. } => continue,
                 TermBuildNode::BigInt { .. } => continue,
                 TermBuildNode::Float { .. } => continue,
                 TermBuildNode::FlatMap { .. } => continue,
@@ -6089,6 +6274,31 @@ impl PreparedTermBuildPlan {
                 }),
                 TermBuildNode::Pid { identity } => Ok(TermBuildNode::Pid {
                     identity: identity.clone(),
+                }),
+                TermBuildNode::Fun {
+                    module,
+                    function,
+                    creator,
+                    env,
+                    new_uniq,
+                    arity,
+                    fun_label,
+                    index,
+                    old_index,
+                    old_uniq,
+                    kind,
+                } => Ok(TermBuildNode::Fun {
+                    module: *module,
+                    function: *function,
+                    creator: creator.clone(),
+                    env: exact_copy_box(env)?,
+                    new_uniq: *new_uniq,
+                    arity: *arity,
+                    fun_label: *fun_label,
+                    index: *index,
+                    old_index: *old_index,
+                    old_uniq: *old_uniq,
+                    kind: *kind,
                 }),
                 TermBuildNode::Cons { head, tail } => Ok(TermBuildNode::Cons {
                     head: *head,
@@ -13421,6 +13631,9 @@ impl RegionSetOwner {
                 TermBuildNode::Pid { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentPid);
                 }
+                TermBuildNode::Fun { .. } => {
+                    record_kinds.push(DescriptorRecordKind::ResidentFun);
+                }
                 TermBuildNode::BigInt { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentBigInt);
                 }
@@ -13512,6 +13725,7 @@ impl RegionSetOwner {
                 ),
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
+                | TermBuildNode::Fun { .. }
                 | TermBuildNode::FlatMap { .. }
                 | TermBuildNode::NativeRecord { .. }
                 | TermBuildNode::Ref { .. }
@@ -13539,6 +13753,7 @@ impl RegionSetOwner {
                 TermBuildNode::Ref { .. }
                 | TermBuildNode::Port { .. }
                 | TermBuildNode::Pid { .. }
+                | TermBuildNode::Fun { .. }
                 | TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
                 | TermBuildNode::FlatMap { .. }
@@ -13660,6 +13875,47 @@ impl RegionSetOwner {
                         &faults,
                     )
                     .map_err(map_term_build_relocation_rejection)?;
+                }
+                TermBuildNode::Fun {
+                    module,
+                    function,
+                    creator,
+                    env,
+                    new_uniq,
+                    arity,
+                    fun_label,
+                    index,
+                    old_index,
+                    old_uniq,
+                    kind,
+                } => {
+                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    initialize_term_build_fun(
+                        &mut draft,
+                        &source,
+                        &destination,
+                        &plan,
+                        existing_roots,
+                        &[],
+                        *module,
+                        *function,
+                        creator.as_ref(),
+                        env,
+                        *new_uniq,
+                        *arity,
+                        *fun_label,
+                        *index,
+                        *old_index,
+                        *old_uniq,
+                        *kind,
+                        source.descriptor.young_len,
+                        source.descriptor.cold_len,
+                        ordinal,
+                        &faults,
+                        &mut work,
+                    )?;
                 }
                 TermBuildNode::Cons { head, tail } => {
                     let TermBuildNodePlacement::Direct {
@@ -14498,6 +14754,9 @@ impl RegionSetOwner {
                         }
                         TermBuildNode::Pid { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentPid);
+                        }
+                        TermBuildNode::Fun { .. } => {
+                            record_kinds.push(DescriptorRecordKind::ResidentFun);
                         }
                         TermBuildNode::BigInt { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentBigInt);
@@ -18799,6 +19058,14 @@ fn validate_term_build_identities(
                 identity.internal_domain(),
                 RegionSetTermBuildRejection::PidIdentity,
             ),
+            TermBuildNode::Fun {
+                creator: Some(creator),
+                ..
+            } => (
+                creator.internal_domain(),
+                RegionSetTermBuildRejection::PidIdentity,
+            ),
+            TermBuildNode::Fun { creator: None, .. } => continue,
             TermBuildNode::Resource { .. }
             | TermBuildNode::Cons { .. }
             | TermBuildNode::Tuple { .. }
@@ -19105,6 +19372,101 @@ fn initialize_term_build_native_record(
 
 #[allow(
     clippy::too_many_arguments,
+    reason = "one fun descriptor keeps logical identity, environment, and relocation evidence explicit"
+)]
+fn initialize_term_build_fun(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    destination: &DirectLayout,
+    plan: &PreparedTermBuild,
+    existing_roots: &[ExecutionWord],
+    imported_module_literals: &[ExecutionWord],
+    module: usize,
+    function: usize,
+    creator: Option<&Pid>,
+    env: &[usize],
+    new_uniq: Option<[u8; 16]>,
+    arity: u32,
+    fun_label: u32,
+    index: u32,
+    old_index: i32,
+    old_uniq: u32,
+    kind: FunKind,
+    first_direct_index: usize,
+    first_descriptor_index: usize,
+    descriptor_ordinal: usize,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let destination_index = first_descriptor_index
+        .checked_add(descriptor_ordinal)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let one_based_slot = destination_index
+        .checked_add(1)
+        .and_then(|slot| u32::try_from(slot).ok())
+        .and_then(NonZeroU32::new)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let mut children = Vec::new();
+    children
+        .try_reserve_exact(env.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    if !has_exact_capacity(&children, env.len()) {
+        return Err(RegionSetTermBuildRejection::Allocation);
+    }
+    for (child_index, child) in env.iter().copied().enumerate() {
+        children.push(resolve_term_build_value(
+            plan,
+            existing_roots,
+            imported_module_literals,
+            child,
+            source,
+            draft.base(),
+            destination,
+            first_direct_index,
+            first_descriptor_index,
+            RelocationWordLocation::DescriptorChild {
+                one_based_slot,
+                index: child_index,
+            },
+            work,
+        )?);
+    }
+    let children = finish_exact_box(children, env.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let descriptor = ResidentFunDescriptor {
+        module: resolve_term_build_atom(plan, module)?,
+        function: resolve_term_build_atom(plan, function)?,
+        creator: creator.cloned(),
+        children: ResidentChildren::new(children),
+        new_uniq,
+        arity,
+        fun_label,
+        index,
+        old_index,
+        old_uniq,
+        kind,
+    };
+    descriptor
+        .validate_marker(source.marker())
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    let destination_plan = write_resident_descriptor_record(
+        draft,
+        destination_index,
+        ResidentDescriptorInput::Fun(descriptor),
+    )
+    .map_err(map_term_build_build_rejection)?;
+    initialize_relocated_descriptor_slot(
+        draft,
+        destination_index,
+        DescriptorSlotGeneration::INITIAL,
+        destination_plan,
+        faults,
+    )
+    .map_err(map_term_build_relocation_rejection)
+}
+
+#[allow(
+    clippy::too_many_arguments,
     reason = "one flat-map descriptor keeps its destination and relocation evidence explicit"
 )]
 fn initialize_term_build_flat_map(
@@ -19216,6 +19578,7 @@ fn initialize_term_build_nodes(
             ),
             TermBuildNode::Cons { .. }
             | TermBuildNode::Tuple { .. }
+            | TermBuildNode::Fun { .. }
             | TermBuildNode::FlatMap { .. }
             | TermBuildNode::NativeRecord { .. }
             | TermBuildNode::Ref { .. }
@@ -19243,6 +19606,7 @@ fn initialize_term_build_nodes(
             TermBuildNode::Ref { .. }
             | TermBuildNode::Port { .. }
             | TermBuildNode::Pid { .. }
+            | TermBuildNode::Fun { .. }
             | TermBuildNode::Cons { .. }
             | TermBuildNode::Tuple { .. }
             | TermBuildNode::FlatMap { .. }
@@ -19356,6 +19720,47 @@ fn initialize_term_build_nodes(
                     faults,
                 )
                 .map_err(map_term_build_relocation_rejection)?;
+            }
+            TermBuildNode::Fun {
+                module,
+                function,
+                creator,
+                env,
+                new_uniq,
+                arity,
+                fun_label,
+                index,
+                old_index,
+                old_uniq,
+                kind,
+            } => {
+                let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                initialize_term_build_fun(
+                    draft,
+                    source,
+                    destination,
+                    plan,
+                    existing_roots,
+                    imported_module_literals,
+                    *module,
+                    *function,
+                    creator.as_ref(),
+                    env,
+                    *new_uniq,
+                    *arity,
+                    *fun_label,
+                    *index,
+                    *old_index,
+                    *old_uniq,
+                    *kind,
+                    first_direct_index,
+                    first_descriptor_index,
+                    ordinal,
+                    faults,
+                    work,
+                )?;
             }
             TermBuildNode::Cons { head, tail } => {
                 let TermBuildNodePlacement::Direct {
@@ -40158,6 +40563,67 @@ mod tests {
                             })
                             .unwrap()
                             .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn direct_term_builder_installs_external_and_wire_local_funs() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let creator = domain.vm.mint_pid(0, 0).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let external = builder.external_fun(
+                Atom::from_utf8(b"lists").unwrap(),
+                Atom::from_utf8(b"reverse").unwrap(),
+                1,
+            )?;
+            let captured = builder.small(41)?;
+            let local = builder.local_fun(
+                Atom::from_utf8(b"wire_fun").unwrap(),
+                creator,
+                2,
+                7,
+                5,
+                91,
+                [0x5a; 16],
+                &[captured],
+            )?;
+            let result = builder.tuple(&[external, local])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| -> Result<AtomIndex, core::convert::Infallible> {
+                Ok(atom_registry::intern_atom(&atom))
+            },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        owner
+            .with_owner_term_ref(commit.exported_root, |tuple| {
+                tuple
+                    .with_tuple_element(0, |external| {
+                        assert_eq!(external.callable_arity().unwrap(), Some(1));
+                    })
+                    .unwrap()
+                    .unwrap();
+                tuple
+                    .with_tuple_element(1, |local| {
+                        assert_eq!(local.callable_arity().unwrap(), Some(2));
                     })
                     .unwrap()
                     .unwrap();

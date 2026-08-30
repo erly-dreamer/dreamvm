@@ -1020,7 +1020,11 @@ projection without a raw word, owner, storage address, or escaping borrow.
 `PreparedTermBuildPlan` is constructed without a heap borrow, then resolved
 and installed only through `ProcessTermScope::prepare_term_build`. A general
 public `TermScope`, `TermRef`, or `BifArgs` boundary remains outside this lower
-checkpoint.
+checkpoint. The selected builder admits external funs and wire-decoded local
+funs as value-only nodes, including the local environment and complete wire
+identity metadata. It does not grant callable authority. Local invocation must
+still qualify that metadata against one exact callable activated generation
+before code entry.
 
 `OwnedTerm` is exactly a portable small integer, atom, or nil, or one shared
 sealed Fragment root. Every compound or boxed owner is Fragment-backed, with
