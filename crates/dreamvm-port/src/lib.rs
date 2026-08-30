@@ -132,7 +132,8 @@ pub use selected::{
     ResidentPortInfoItem, ResidentPortInfoSnapshot, ResidentPortOpen, ResidentPortOpenError,
     ResidentPortReturnRole, ResidentPortSendReturn, ResidentPortSettlementPlan,
     decode_owned_port_command_policy, decode_owned_port_iodata, decode_owned_port_open,
-    invoke_resident_port_call, prepare_selected_busy_port_plan, prepare_selected_port_message_plan,
+    invoke_resident_port_call, prepare_selected_busy_dist_port_plan,
+    prepare_selected_busy_port_plan, prepare_selected_port_message_plan,
     prepare_selected_port_monitor_down_plan, validate_owned_port_send_options,
 };
 #[cfg(feature = "term-heap-kernel-migration")]

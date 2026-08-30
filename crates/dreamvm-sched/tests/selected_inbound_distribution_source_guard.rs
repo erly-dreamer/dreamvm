@@ -141,6 +141,53 @@ fn inbound_group_leader_reserves_identity_signal_before_fifo_advance() {
 }
 
 #[test]
+fn inbound_busy_dist_port_retains_the_fifo_front_until_monitor_publication() {
+    let port = include_str!("../../dreamvm-port/src/selected.rs");
+    let plan = rust_item(port, "pub fn prepare_selected_busy_dist_port_plan(");
+    assert!(plan.contains("prepare_selected_busy_monitor_plan"));
+    assert!(plan.contains("Atom::known(\"busy_dist_port\")"));
+
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let selected = rust_item(drain, "fn apply_selected_dist_event(");
+    let busy = selected
+        .split("DistEvent::BusyDistPort { sus_pid, dist_port } =>")
+        .nth(1)
+        .expect("selected busy distribution port arm")
+        .split("_ => Err(event)")
+        .next()
+        .expect("busy distribution port arm boundary");
+    for required in [
+        "local_pid_key(sus_pid)",
+        "is_local_port(dist_port)",
+        "snapshot.busy_dist_port",
+        "prepare_selected_busy_dist_port_plan",
+        "publish_selected_message_build_plan(&monitor, plan, true)",
+        "Err(_) => Err(event)",
+    ] {
+        assert!(busy.contains(required), "missing busy FIFO law: {required}");
+    }
+    for forbidden in ["OffHeapTerm", "Term::", "build_busy_port_monitor_msg"] {
+        assert!(
+            !busy.contains(forbidden),
+            "legacy busy monitor authority escaped: {forbidden}"
+        );
+    }
+
+    let producer = include_str!("../../dreamvm-node/tests/daemon_busy_dist_drain.rs");
+    for required in [
+        "EPMD daemon",
+        "node.drain_busy_dist_suspends(&tx)",
+        "DistEvent::BusyDistPort { sus_pid, dist_port }",
+        "one oversized send crossing +zdbbl",
+    ] {
+        assert!(
+            producer.contains(required),
+            "missing live busy producer evidence: {required}"
+        );
+    }
+}
+
+#[test]
 fn inbound_pid_exit_reserves_builds_and_publishes_one_signal() {
     let process = include_str!("../../dreamvm-process/src/inbox.rs");
     let recipe = rust_item(process, "pub fn selected_inbound_dist_exit(");

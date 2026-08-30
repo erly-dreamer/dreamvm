@@ -8477,6 +8477,44 @@ impl Scheduler {
                     }
                 }
             }
+            DistEvent::BusyDistPort { sus_pid, dist_port } => {
+                if self.local_pid_key(sus_pid).is_none() || !self.is_local_port(dist_port) {
+                    return Ok(());
+                }
+                let snapshot = dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(
+                    &self.env.vm_registries,
+                );
+                if !snapshot.busy_dist_port {
+                    return Ok(());
+                }
+                let Some(monitor) = snapshot.pid else {
+                    return Ok(());
+                };
+                let plan = match dreamvm_port::prepare_selected_busy_dist_port_plan(
+                    sus_pid, dist_port,
+                ) {
+                    Ok(plan) => plan,
+                    Err(_) => return Err(event),
+                };
+                match self
+                    .kernel
+                    .publish_selected_message_build_plan(&monitor, plan, true)
+                {
+                    Ok(publication) => {
+                        if publication
+                            .as_ref()
+                            .is_some_and(|outcome| outcome.retirement_incident)
+                        {
+                            tracing::error!(
+                                target: "dreamvm_sched::distribution",
+                                "busy distribution port monitor publication contained a retirement panic"
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(_) => Err(event),
+                }
+            }
             _ => Err(event),
         }
     }

@@ -154,6 +154,23 @@ pub fn prepare_selected_busy_port_plan(
     suspended: &Pid,
     port: &Port,
 ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+    prepare_selected_busy_monitor_plan(suspended, port, Atom::known("busy_port"))
+}
+
+/// Prepare `{monitor, SusPid, busy_dist_port, Port}` for the system monitor.
+#[doc(hidden)]
+pub fn prepare_selected_busy_dist_port_plan(
+    suspended: &Pid,
+    port: &Port,
+) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+    prepare_selected_busy_monitor_plan(suspended, port, Atom::known("busy_dist_port"))
+}
+
+fn prepare_selected_busy_monitor_plan(
+    suspended: &Pid,
+    port: &Port,
+    tag: Atom,
+) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
     let suspended = suspended.clone();
     let port = port.clone();
     PreparedTermBuildPlan::build(0, move |builder, roots| {
@@ -162,7 +179,7 @@ pub fn prepare_selected_busy_port_plan(
         }
         let monitor = builder.atom(Atom::known("monitor"))?;
         let suspended = builder.pid(suspended)?;
-        let busy_port = builder.atom(Atom::known("busy_port"))?;
+        let busy_port = builder.atom(tag)?;
         let port = builder.port(port)?;
         let result = builder.tuple(&[monitor, suspended, busy_port, port])?;
         builder.select_result(result)

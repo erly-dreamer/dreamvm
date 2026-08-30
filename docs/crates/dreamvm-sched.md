@@ -1948,6 +1948,14 @@ before advancing the distribution front. A missing target is a settled no-op;
 route or signal capacity restores the unchanged event, and successful
 publication remains ordered with every other signal for that process.
 
+An inbound busy-distribution-port observation also retains its exact FIFO
+front until the system-monitor destination is ready. The scheduler validates
+the local sender and distribution-controller identities, snapshots the
+`busy_dist_port` monitor setting, and prepares the rootless OTP monitor tuple
+before mailbox publication. Plan or destination capacity restores the event;
+an unarmed monitor or vanished destination settles it without leaving a retry
+owner behind.
+
 Inbound pid and registered-name monitors share that one-front transaction.
 The scheduler reserves the exact `noproc` outcome before preparing the target's
 monitor signal. Name routing performs one authoritative lookup, then retains an
