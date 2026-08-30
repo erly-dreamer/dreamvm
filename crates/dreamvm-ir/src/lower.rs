@@ -1660,8 +1660,17 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 4)?;
             let fail = require_label(op, args, 0, "fail")?;
             let rec = lower_operand(op, args, 1, "rec", atom_table)?;
-            let module = lower_operand(op, args, 2, "module", atom_table)?;
-            let name = lower_operand(op, args, 3, "name", atom_table)?;
+            if !matches!(rec, Operand::Register(_)) {
+                return Err(mismatch(
+                    op,
+                    "rec",
+                    "is_native_record source must be an X or Y register",
+                ));
+            }
+            let module = require_atom(op, args, 2, "module")?;
+            let name = require_atom(op, args, 3, "name")?;
+            let module = portable_operand(portable_atom_value(atom_table, &module)?);
+            let name = portable_operand(portable_atom_value(atom_table, &name)?);
             out.push(Instruction::IsNativeRecord {
                 fail,
                 rec,

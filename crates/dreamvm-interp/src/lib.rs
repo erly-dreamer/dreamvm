@@ -44187,20 +44187,64 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         rec: &Operand,
         rec_module: &Operand,
         name: &Operand,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
-        let rec_term = eval_operand(rec, self.process, self.cur_module.as_ref())?;
-        let want_module = self.operand_atom(rec_module)?;
-        let want_name = self.operand_atom(name)?;
-        let is_match = rec_term
-            .as_native_record()
-            .is_some_and(|r| r.module == want_module && r.name == want_name);
-        if is_match {
-            self.process.ip += 1;
-            return Ok(DispatchStep::Continue);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let (Operand::Literal(rec_module), Operand::Literal(name)) = (rec_module, name) else {
+                return Err(InterpError::MalformedLexicalOperand);
+            };
+            let (ModuleValue::Atom(rec_module), ModuleValue::Atom(name)) =
+                (rec_module.as_ref(), name.as_ref())
+            else {
+                return Err(InterpError::MalformedLexicalOperand);
+            };
+            let want_module = module.atom(*rec_module);
+            let want_name = module.atom(*name);
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|context| context.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let is_match = with_lexical_operand(
+                rec,
+                self.process,
+                module.activated_module(),
+                terms,
+                |term| match term {
+                    LexicalOperandRef::Resident(term) => term
+                        .with_native_record(|record| {
+                            record.module() == want_module.atom()
+                                && record.name() == want_name.atom()
+                        })
+                        .map(|matched| matched.unwrap_or(false))
+                        .map_err(|_| InterpError::MalformedLexicalOperand),
+                    LexicalOperandRef::Activated(_) => Ok(false),
+                },
+            )?;
+            return if is_match {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            } else {
+                self.record_guard_fail(fail)
+            };
         }
-        self.record_guard_fail(fail)
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let _ = module;
+            let rec_term = eval_operand(rec, self.process, self.cur_module.as_ref())?;
+            let want_module = self.operand_atom(rec_module)?;
+            let want_name = self.operand_atom(name)?;
+            let is_match = rec_term
+                .as_native_record()
+                .is_some_and(|r| r.module == want_module && r.name == want_name);
+            if is_match {
+                self.process.ip += 1;
+                return Ok(DispatchStep::Continue);
+            }
+            self.record_guard_fail(fail)
+        }
     }
 
     /// get_record_elements {fail, rec, [field, dst, ...]} -- OTP-29 native-record

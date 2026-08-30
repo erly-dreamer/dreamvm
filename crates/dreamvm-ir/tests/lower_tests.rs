@@ -6395,10 +6395,76 @@ fn is_native_record_lowers_typed_operands() {
         .iter()
         .find(|i| matches!(i, Instruction::IsNativeRecord { .. }))
         .unwrap();
-    if let Instruction::IsNativeRecord { fail, rec, .. } = found {
+    if let Instruction::IsNativeRecord {
+        fail,
+        rec,
+        module,
+        name,
+    } = found
+    {
         assert_eq!(*fail, Label(4));
         assert_eq!(*rec, Operand::Register(Register::X(0)));
+        assert!(
+            matches!(module, Operand::Literal(value) if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(_)))
+        );
+        assert!(
+            matches!(name, Operand::Literal(value) if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(_)))
+        );
     }
+}
+
+#[test]
+fn is_native_record_rejects_nonregister_source_and_dynamic_identity() {
+    use std::str::FromStr;
+
+    let build = |rec, module| {
+        one_function_module(
+            "m",
+            "f",
+            1,
+            2,
+            vec![
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+                instr(
+                    opcode("func_info", 2, 3),
+                    vec![
+                        DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                        DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                        DisasmOperand::U(1),
+                    ],
+                ),
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+                instr(
+                    opcode("is_native_record", 187, 4),
+                    vec![
+                        DisasmOperand::Label(4),
+                        rec,
+                        module,
+                        DisasmOperand::Atom(Some(Atom::from_str("my_rec").unwrap())),
+                    ],
+                ),
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(4)]),
+                instr(opcode("return", 19, 0), vec![]),
+            ],
+        )
+    };
+
+    let literal_source = build(
+        DisasmOperand::Atom(Some(Atom::from_str("not_a_register").unwrap())),
+        DisasmOperand::Atom(Some(Atom::from_str("my_mod").unwrap())),
+    );
+    let error = lower(&literal_source, &make_bif_table())
+        .expect_err("is_native_record source must retain an exact register");
+    assert!(
+        matches!(error, IrError::OperandMismatch { ref reason, .. } if reason.contains("operand rec"))
+    );
+
+    let dynamic_module = build(DisasmOperand::XReg(0), DisasmOperand::XReg(1));
+    let error = lower(&dynamic_module, &make_bif_table())
+        .expect_err("is_native_record module must be a literal atom");
+    assert!(
+        matches!(error, IrError::OperandMismatch { ref reason, .. } if reason.contains("operand module"))
+    );
 }
 
 #[test]

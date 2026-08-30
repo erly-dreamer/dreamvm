@@ -1,4 +1,4 @@
-//! Real-BEAM differential for selected OTP 29 native-record updates.
+//! Real-BEAM differential for selected OTP 29 native-record operations.
 
 #![cfg(feature = "term-heap-kernel-migration")]
 
@@ -113,10 +113,13 @@ fn run_pinned_otp() -> Option<String> {
     let fixture_stem = fixture.with_extension("");
     let eval = format!(
         "{{module,native_records}} = code:load_abs(\"{}\"), \
-         io:format(\"~0p~n~0p~n~0p~n\", \
+         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
          [native_records:update(1,7), \
           native_records:err_badfield_update(1), \
-          native_records:err_badrecord_update(notrec)]), halt().",
+          native_records:err_badrecord_update(notrec), \
+          native_records:rname(a), \
+          native_records:rname(b), \
+          native_records:rname(other)]), halt().",
         fixture_stem.display()
     );
     let output = Command::new(erl)
@@ -133,7 +136,7 @@ fn run_pinned_otp() -> Option<String> {
 }
 
 #[test]
-fn selected_native_record_update_matches_pinned_otp() {
+fn selected_native_records_match_pinned_otp() {
     let mut scenario = Scenario::new();
     assert_eq!(
         scenario.run("update", vec![Term::int(1), Term::int(7)]),
@@ -175,6 +178,18 @@ fn selected_native_record_update_matches_pinned_otp() {
             Token::End,
         ]
     );
+    assert_eq!(
+        scenario.run("rname", vec![Term::atom(Atom::known("a"))]),
+        vec![Token::Atom("point".to_owned())]
+    );
+    assert_eq!(
+        scenario.run("rname", vec![Term::atom(Atom::known("b"))]),
+        vec![Token::Atom("pt3".to_owned())]
+    );
+    assert_eq!(
+        scenario.run("rname", vec![Term::atom(Atom::known("other"))]),
+        vec![Token::Atom("other".to_owned())]
+    );
 
     let Some(otp) = run_pinned_otp() else {
         eprintln!("skipping OTP leg: pinned OTP 29.0.5 is unavailable");
@@ -182,6 +197,6 @@ fn selected_native_record_update_matches_pinned_otp() {
     };
     assert_eq!(
         otp,
-        "{7,99}\n{badfield,{{native_records,pt3},bad}}\n{badrecord,{a,b,c}}\n"
+        "{7,99}\n{badfield,{{native_records,pt3},bad}}\n{badrecord,{a,b,c}}\npoint\npt3\nother\n"
     );
 }
