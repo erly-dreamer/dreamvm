@@ -3365,6 +3365,29 @@ impl Scheduler {
                                 }
                             }
                         }
+                        PendingResidentMaterialization::FiberTimerArm(pending) => {
+                            match active_kernel.prepare_running_selected_fiber_timer(
+                                task,
+                                &mut heap_scope,
+                                pending,
+                            ) {
+                                crate::process_kernel::RunningResidentFiberTimerSettlement::Ready(
+                                    deliver,
+                                ) => PendingResidentMaterializationAttempt::FiberDeliver(deliver),
+                                crate::process_kernel::RunningResidentFiberTimerSettlement::Retry(
+                                    pending,
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::FiberTimerArm(pending),
+                                ),
+                                crate::process_kernel::RunningResidentFiberTimerSettlement::Fatal => {
+                                    PendingResidentMaterializationAttempt::Fatal(
+                                        InterpError::SelectedSendFailed(
+                                            dreamvm_interp::SelectedSendFailure::Detach,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
                         PendingResidentMaterialization::FiberGenCall(pending) => {
                             match active_kernel.prepare_running_selected_fiber_gen_call(
                                 task,

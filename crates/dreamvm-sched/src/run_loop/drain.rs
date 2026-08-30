@@ -8996,35 +8996,40 @@ impl Scheduler {
                 msg,
                 wrapped,
             } => {
-                let outcome = match self.kernel.state().normalize_fiber_timer_dest(&dest) {
-                    Ok(dest) => {
-                        // The wheel mints the ref so it carries this scheduler's
-                        // arming-home stamp; a cross-scheduler `cancel_timer` on
-                        // the returned ref then routes back here.
-                        let (timer_ref, wake_in_ms) = match when {
-                            TimerDeadline::After(delay_ms) => (
-                                self.kernel
-                                    .state_mut()
-                                    .arm_native_timer(&dest, delay_ms, msg, wrapped)
-                                    .expect("normalized fiber timer destination is local"),
-                                delay_ms,
-                            ),
-                            TimerDeadline::At(deadline_ms) => (
-                                self.kernel
-                                    .state_mut()
-                                    .arm_native_timer_abs(&dest, deadline_ms, msg, wrapped)
-                                    .expect("normalized fiber timer destination is local"),
-                                deadline_ms.saturating_sub(dreamvm_timer::now_ms()),
-                            ),
-                        };
-                        self.schedule_timer_wake(wake_in_ms);
-                        FiberDeliver::TimerArmed(timer_ref)
-                    }
-                    Err(_) => FiberDeliver::EffectRemoteUnsupported,
-                };
-                self.kernel.with_resident_mut(pid, |proc| {
-                    proc.set_fiber_park(FiberPark::Deliver(outcome));
-                });
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.apply_selected_fiber_timer(pid, dest, when, msg, wrapped);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let outcome = match self.kernel.state().normalize_fiber_timer_dest(&dest) {
+                        Ok(dest) => {
+                            // The wheel mints the ref so it carries this scheduler's
+                            // arming-home stamp; a cross-scheduler `cancel_timer` on
+                            // the returned ref then routes back here.
+                            let (timer_ref, wake_in_ms) = match when {
+                                TimerDeadline::After(delay_ms) => (
+                                    self.kernel
+                                        .state_mut()
+                                        .arm_native_timer(&dest, delay_ms, msg, wrapped)
+                                        .expect("normalized fiber timer destination is local"),
+                                    delay_ms,
+                                ),
+                                TimerDeadline::At(deadline_ms) => (
+                                    self.kernel
+                                        .state_mut()
+                                        .arm_native_timer_abs(&dest, deadline_ms, msg, wrapped)
+                                        .expect("normalized fiber timer destination is local"),
+                                    deadline_ms.saturating_sub(dreamvm_timer::now_ms()),
+                                ),
+                            };
+                            self.schedule_timer_wake(wake_in_ms);
+                            FiberDeliver::TimerArmed(timer_ref)
+                        }
+                        Err(_) => FiberDeliver::EffectRemoteUnsupported,
+                    };
+                    self.kernel.with_resident_mut(pid, |proc| {
+                        proc.set_fiber_park(FiberPark::Deliver(outcome));
+                    });
+                }
             }
             Desire::AccessTimer { ref_, cancel } => {
                 let remaining = self.kernel.state_mut().access_native_timer(&ref_, cancel);
@@ -9362,6 +9367,94 @@ impl Scheduler {
                 server,
             });
         });
+    }
+
+    /// Admit one selected timer arm without exposing a resident word or legacy
+    /// term holder outside the active BEAM-fiber transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_selected_fiber_timer(
+        &mut self,
+        pid: &DreamPid,
+        destination: dreamvm_messaging::Dest,
+        when: TimerDeadline,
+        message: dreamvm_nif::SelectedEncodeRecipe,
+        wrapped: bool,
+    ) {
+        use crate::task::{PendingResidentFiberTimerArm, PendingResidentMaterialization};
+
+        fn retire_rejected(
+            destination: dreamvm_messaging::Dest,
+            message: dreamvm_nif::SelectedEncodeRecipe,
+        ) {
+            fn retire_one<T>(source: T) {
+                if let Err(incident) = std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| drop(source)),
+                ) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+            retire_one(message);
+            retire_one(destination);
+        }
+
+        let destination = match destination {
+            dreamvm_messaging::Dest::Pid(target)
+                if target
+                    .local_parts(self.kernel.state().identity_domain())
+                    .is_some() =>
+            {
+                dreamvm_timer::SelectedTimerDestination::Pid(target)
+            }
+            dreamvm_messaging::Dest::Name(name) => {
+                dreamvm_timer::SelectedTimerDestination::Name(name)
+            }
+            dreamvm_messaging::Dest::NameOnNode(name, node)
+                if self.kernel.services.is_local_node(node.atom()) =>
+            {
+                dreamvm_timer::SelectedTimerDestination::Name(name)
+            }
+            rejected => {
+                retire_rejected(rejected, message);
+                self.kernel.with_resident_mut(pid, |process| {
+                    process
+                        .set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectRemoteUnsupported));
+                });
+                return;
+            }
+        };
+        let now = dreamvm_timer::now_ms();
+        let (deadline, wake_in_ms) = match when {
+            TimerDeadline::After(delay) => (now.saturating_add(delay), delay),
+            TimerDeadline::At(deadline) => (deadline, deadline.saturating_sub(now)),
+        };
+        let timer_ref = self.kernel.state().reserve_selected_timer_ref();
+        let kind = if wrapped {
+            dreamvm_timer::DeliveryKind::Wrapped
+        } else {
+            dreamvm_timer::DeliveryKind::Bare
+        };
+        let pending =
+            PendingResidentFiberTimerArm::new(destination, deadline, timer_ref, kind, message);
+        let installed = self.kernel.with_beam_task_mut(pid, |task| {
+            assert!(
+                task.pending_resident_materialization.is_none(),
+                "one parked fiber retains at most one timer arm transaction"
+            );
+            task.pending_resident_materialization =
+                Some(PendingResidentMaterialization::FiberTimerArm(pending));
+        });
+        if installed.is_none() {
+            return;
+        }
+        self.schedule_timer_wake(wake_in_ms);
+        self.kernel.with_resident_mut(pid, |process| {
+            process.status = ProcessStatus::Runnable;
+        });
+        let fiber = self
+            .kernel
+            .resident_pid(pid)
+            .expect("an admitted selected timer arm retains its fiber resident");
+        self.kernel.queue_wakeup(fiber);
     }
 
     /// Admit one selected local gen-call without exposing a mailbox or term

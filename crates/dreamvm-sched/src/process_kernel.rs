@@ -256,6 +256,17 @@ enum RunningNativeEncodeBuild {
     Fatal,
 }
 
+/// One bounded selected fiber timer-arm pass.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningResidentFiberTimerSettlement {
+    /// The canonical payload was committed to the wheel.
+    Ready(dreamvm_process::FiberDeliver),
+    /// No wheel entry became visible and the exact source must retry.
+    Retry(crate::task::PendingResidentFiberTimerArm),
+    /// Source construction failed and every formed owner was contained.
+    Fatal,
+}
+
 /// One prepublication selected fiber gen-call preparation pass.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RunningResidentFiberGenCallSettlement {
@@ -10097,6 +10108,173 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         match attempt {
             Ok(attempt) => attempt,
             Err(_) => RunningNativeEncodeBuild::retry(&mut owned, &mut plan),
+        }
+    }
+
+    /// Build and arm one selected native-fiber timer under the running owner.
+    ///
+    /// A bare timer reserves wheel storage before its sole payload build. A
+    /// wrapped timer first builds the application message, then seals the
+    /// `{timeout, Ref, Msg}` recipe on a later pass, and reserves wheel storage
+    /// before the final envelope build. Every retry therefore performs at most
+    /// one process-heap build and leaves the wheel unchanged.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_running_selected_fiber_timer(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        pending: crate::task::PendingResidentFiberTimerArm,
+    ) -> RunningResidentFiberTimerSettlement {
+        use crate::task::{
+            PendingNativeResidentSendSource, PendingResidentFiberTimerArm,
+            PendingResidentFiberTimerSource,
+        };
+        use dreamvm_nif::{SelectedEncodeRecipe, SelectedEncodeRejection};
+
+        fn retire_contained<T>(source: T) {
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+
+        let (destination, deadline, timer_ref, kind, source) = pending.into_parts();
+        if let PendingResidentFiberTimerSource::Wrap(payload) = source {
+            let encoded = SelectedEncodeRecipe::try_from_owned((
+                erly_symbols::Atom::known("timeout"),
+                timer_ref.clone(),
+                payload,
+            ));
+            return match encoded {
+                Ok(recipe) => RunningResidentFiberTimerSettlement::Retry(
+                    PendingResidentFiberTimerArm::from_parts(
+                        destination,
+                        deadline,
+                        timer_ref,
+                        kind,
+                        PendingResidentFiberTimerSource::Final(
+                            PendingNativeResidentSendSource::Encode(recipe),
+                        ),
+                    ),
+                ),
+                Err(failure) => {
+                    let dreamvm_nif::SelectedEncodeFailure {
+                        source: (_, _, payload),
+                        owned_roles,
+                        rejection,
+                    } = failure;
+                    retire_contained(owned_roles);
+                    if matches!(rejection, SelectedEncodeRejection::Storage) {
+                        RunningResidentFiberTimerSettlement::Retry(
+                            PendingResidentFiberTimerArm::from_parts(
+                                destination,
+                                deadline,
+                                timer_ref,
+                                kind,
+                                PendingResidentFiberTimerSource::Wrap(payload),
+                            ),
+                        )
+                    } else {
+                        retire_contained(payload);
+                        RunningResidentFiberTimerSettlement::Fatal
+                    }
+                }
+            };
+        }
+
+        let (source, final_payload) = match source {
+            PendingResidentFiberTimerSource::Payload(source) => {
+                (source, matches!(kind, dreamvm_timer::DeliveryKind::Bare))
+            }
+            PendingResidentFiberTimerSource::Final(source) => (source, true),
+            PendingResidentFiberTimerSource::Wrap(_) => unreachable!("handled above"),
+        };
+        if final_payload
+            && self
+                .context
+                .state_mut()
+                .reserve_selected_timer_insertion()
+                .is_err()
+        {
+            let source = if matches!(kind, dreamvm_timer::DeliveryKind::Bare) {
+                PendingResidentFiberTimerSource::Payload(source)
+            } else {
+                PendingResidentFiberTimerSource::Final(source)
+            };
+            return RunningResidentFiberTimerSettlement::Retry(
+                PendingResidentFiberTimerArm::from_parts(
+                    destination,
+                    deadline,
+                    timer_ref,
+                    kind,
+                    source,
+                ),
+            );
+        }
+
+        let payload = match self.build_running_native_send_source(task, heap_scope, source) {
+            RunningNativeEncodeBuild::Ready {
+                source,
+                retirement_incident: false,
+            } => source,
+            RunningNativeEncodeBuild::Ready {
+                source,
+                retirement_incident: true,
+            } => {
+                retire_contained(source);
+                return RunningResidentFiberTimerSettlement::Fatal;
+            }
+            RunningNativeEncodeBuild::Retry(source) => {
+                let source = if final_payload {
+                    if matches!(kind, dreamvm_timer::DeliveryKind::Bare) {
+                        PendingResidentFiberTimerSource::Payload(source)
+                    } else {
+                        PendingResidentFiberTimerSource::Final(source)
+                    }
+                } else {
+                    PendingResidentFiberTimerSource::Payload(source)
+                };
+                return RunningResidentFiberTimerSettlement::Retry(
+                    PendingResidentFiberTimerArm::from_parts(
+                        destination,
+                        deadline,
+                        timer_ref,
+                        kind,
+                        source,
+                    ),
+                );
+            }
+            RunningNativeEncodeBuild::Fatal => {
+                return RunningResidentFiberTimerSettlement::Fatal;
+            }
+        };
+
+        if !final_payload {
+            return RunningResidentFiberTimerSettlement::Retry(
+                PendingResidentFiberTimerArm::from_parts(
+                    destination,
+                    deadline,
+                    timer_ref,
+                    kind,
+                    PendingResidentFiberTimerSource::Wrap(payload),
+                ),
+            );
+        }
+        match self.context.state_mut().commit_selected_timer(
+            timer_ref.clone(),
+            deadline,
+            destination,
+            payload,
+            kind,
+        ) {
+            Ok(()) => RunningResidentFiberTimerSettlement::Ready(
+                dreamvm_process::FiberDeliver::TimerArmed(timer_ref),
+            ),
+            Err((_timer_ref, _destination, payload)) => {
+                retire_contained(payload);
+                RunningResidentFiberTimerSettlement::Fatal
+            }
         }
     }
 
