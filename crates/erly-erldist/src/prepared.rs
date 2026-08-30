@@ -107,7 +107,12 @@ pub enum PreparedDistSendTarget {
     /// A remote process identifier.
     Pid(Pid),
     /// A remote process alias.
-    Alias(Ref),
+    Alias {
+        /// Remote process alias.
+        alias: Ref,
+        /// EEP-76 priority-send request.
+        priority: bool,
+    },
 }
 
 /// One source-conserving distribution send whose ETF terms are already encoded.
@@ -458,7 +463,10 @@ pub(crate) fn prepare_dist_send(
     owner: Arc<PreparedFrameOwner>,
     send: PreparedDistSend,
 ) -> Result<PreparedDistFrame, PreparedDistSendFailure> {
-    if matches!(send.target, PreparedDistSendTarget::Alias(_)) && !flags.contains(DFlag::Alias) {
+    if matches!(send.target, PreparedDistSendTarget::Alias { .. })
+        && !flags.contains(DFlag::AltactSig)
+        && !flags.contains(DFlag::Alias)
+    {
         return Err(PreparedDistSendFailure {
             kind: PreparedDistSendFailureKind::FeatureNotNegotiated(DFlag::Alias),
             send,
@@ -522,7 +530,10 @@ fn control_prefix_len(flags: DFlags, send: &PreparedDistSend) -> usize {
             tuple_and_op + pid_encoded_len(&send.from) + pid_encoded_len(to)
         }
         PreparedDistSendTarget::Pid(to) => tuple_and_op + 2 + pid_encoded_len(to),
-        PreparedDistSendTarget::Alias(alias) => {
+        PreparedDistSendTarget::Alias { alias, .. } if flags.contains(DFlag::AltactSig) => {
+            tuple_and_op + 2 + pid_encoded_len(&send.from) + ref_encoded_len(alias)
+        }
+        PreparedDistSendTarget::Alias { alias, .. } => {
             tuple_and_op + pid_encoded_len(&send.from) + ref_encoded_len(alias)
         }
     }
@@ -530,7 +541,13 @@ fn control_prefix_len(flags: DFlags, send: &PreparedDistSend) -> usize {
 
 fn write_control_prefix(flags: DFlags, send: &PreparedDistSend, out: &mut Vec<u8>) {
     let traced = send.trace_token.is_some();
-    let arity = if traced { 4 } else { 3 };
+    let alias_uses_altact = matches!(send.target, PreparedDistSendTarget::Alias { .. })
+        && flags.contains(DFlag::AltactSig);
+    let arity = match (alias_uses_altact, traced) {
+        (true, true) => 5,
+        (true, false) | (false, true) => 4,
+        (false, false) => 3,
+    };
     out.extend_from_slice(&[TAG_SMALL_TUPLE_EXT, arity, TAG_SMALL_INTEGER_EXT]);
     match &send.target {
         PreparedDistSendTarget::Pid(to) if flags.contains(DFlag::SendSender) => {
@@ -543,7 +560,20 @@ fn write_control_prefix(flags: DFlags, send: &PreparedDistSend, out: &mut Vec<u8
             out.extend_from_slice(&[TAG_SMALL_ATOM_UTF8_EXT, 0]);
             write_pid(to, out);
         }
-        PreparedDistSendTarget::Alias(alias) => {
+        PreparedDistSendTarget::Alias { alias, priority } if flags.contains(DFlag::AltactSig) => {
+            out.push(37);
+            let mut signal_flags = 0x04;
+            if *priority {
+                signal_flags |= 0x01;
+            }
+            if traced {
+                signal_flags |= 0x02;
+            }
+            out.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, signal_flags]);
+            write_pid(&send.from, out);
+            write_ref(alias, out);
+        }
+        PreparedDistSendTarget::Alias { alias, .. } => {
             out.push(if traced { 34 } else { 33 });
             write_pid(&send.from, out);
             write_ref(alias, out);

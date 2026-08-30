@@ -88,12 +88,15 @@ fn prepared_alias_send_round_trips_through_empty_distribution_header() {
     let from = pid(&node, 7);
     let alias = Ref::new(node, 1, &[11, 12, 0, 0, 0]).expect("alias ref");
     let message = Term::Binary(vec![0xa5; 17]);
-    let flags = DFlags::default();
+    let flags = DFlags::default().clear(DFlag::AltactSig);
     let sender = Connection::establish(flags, 1, 1);
     let frame = sender
         .prepare_preencoded_send(PreparedDistSend::new(
             from.clone(),
-            PreparedDistSendTarget::Alias(alias.clone()),
+            PreparedDistSendTarget::Alias {
+                alias: alias.clone(),
+                priority: false,
+            },
             None,
             preencoded(&message, Some(7)),
         ))
@@ -119,17 +122,65 @@ fn prepared_alias_send_round_trips_through_empty_distribution_header() {
 }
 
 #[test]
+fn prepared_priority_alias_uses_altact_and_keeps_trace_token() {
+    let node = Atom::known("sender@host");
+    let from = pid(&node, 7);
+    let alias = Ref::new(node, 1, &[11, 12, 0, 0, 0]).expect("alias ref");
+    let message = Term::Binary(vec![0xa5; 17]);
+    let token = Term::Tuple(vec![Term::SmallInteger(3), Term::SmallInteger(4)]);
+    let flags = DFlags::default().set(DFlag::AltactSig);
+    let sender = Connection::establish(flags, 1, 1);
+    let frame = sender
+        .prepare_preencoded_send(PreparedDistSend::new(
+            from.clone(),
+            PreparedDistSendTarget::Alias {
+                alias: alias.clone(),
+                priority: true,
+            },
+            Some(preencoded(&token, Some(2))),
+            preencoded(&message, Some(7)),
+        ))
+        .expect("prepared priority alias send frames");
+
+    let mut receiver = Connection::establish(flags, 1, 1);
+    let events = receiver.feed_bytes(&frame_bytes(&frame));
+    assert_eq!(events.len(), 1);
+    let DistEvent::Message(decoded) = &events[0] else {
+        panic!(
+            "expected prepared altact alias message, got {:?}",
+            events[0]
+        );
+    };
+    assert_eq!(
+        decoded.as_ref(),
+        &DistMessage::AltactSigSend {
+            from,
+            to: erly_erldist::AltactTarget::Alias(alias),
+            is_exit: false,
+            prio: true,
+            payload: message,
+            trace_token: Some(token),
+        }
+    );
+}
+
+#[test]
 fn prepared_alias_rejection_returns_the_exact_source() {
     let node = Atom::known("sender@host");
     let from = pid(&node, 7);
     let alias = Ref::new(node, 1, &[11]).expect("alias ref");
     let message = Term::Atom(Atom::known("payload"));
-    let flags = DFlags::default().clear(DFlag::Alias);
+    let flags = DFlags::default()
+        .clear(DFlag::AltactSig)
+        .clear(DFlag::Alias);
     let sender = Connection::establish(flags, 1, 1);
     let failure = sender
         .prepare_preencoded_send(PreparedDistSend::new(
             from,
-            PreparedDistSendTarget::Alias(alias),
+            PreparedDistSendTarget::Alias {
+                alias,
+                priority: false,
+            },
             None,
             preencoded(&message, None),
         ))
