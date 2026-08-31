@@ -313,6 +313,79 @@ fn selected_external_fun_export_misses_use_the_resident_exception_terminal() {
 }
 
 #[test]
+fn selected_apply_last_export_miss_uses_the_resident_exception_terminal() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let apply_last = declaration_body(interp, "fn op_apply_last(");
+    let selected = selected_undef_branches(apply_last);
+    assert_eq!(
+        selected.len(),
+        1,
+        "ApplyLast has one selected loaded-module export-miss terminal"
+    );
+    for required in [
+        "try_dispatch_error_handler(",
+        "try_dispatch_module_undefined_handler(",
+        "if dispatched_to_handler",
+        "shrink_stack_words((*dealloc as usize).saturating_add(1))",
+        "request_synthetic_undef_materialization(",
+        "mod_idx.atom().clone()",
+        "fun_idx.atom().clone()",
+        "*arity as usize",
+        "true",
+        "InterpError::ResidentExceptionMaterializationFailed",
+    ] {
+        assert!(
+            selected[0].contains(required),
+            "selected ApplyLast export miss lost {required}"
+        );
+    }
+    for old_authority in [
+        "Term::",
+        "args_list_for_undef",
+        "Exception::",
+        "InterpError::Exception",
+    ] {
+        assert!(
+            !selected[0].contains(old_authority),
+            "selected ApplyLast export miss retains {old_authority}"
+        );
+    }
+    let handler = selected[0]
+        .find("try_dispatch_error_handler(")
+        .expect("selected ApplyLast checks the custom handler");
+    let deallocate = selected[0]
+        .find("shrink_stack_words((*dealloc as usize).saturating_add(1))")
+        .expect("successful selected handler reroute deallocates");
+    let request = selected[0]
+        .find("request_synthetic_undef_materialization(")
+        .expect("selected ApplyLast requests the undef terminal");
+    assert!(handler < deallocate);
+    assert!(deallocate < request);
+
+    assert_eq!(
+        apply_last
+            .matches("Exception::undef_with_mfa_no_interner(")
+            .count(),
+        1,
+        "only cfg-default ApplyLast retains the raw undef exception"
+    );
+    assert_eq!(
+        apply_last
+            .matches("self.args_list_for_undef(*arity)")
+            .count(),
+        1,
+        "only cfg-default ApplyLast retains the raw argument-list authority"
+    );
+    let default_deallocate = apply_last
+        .find("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n                {")
+        .expect("cfg-default ApplyLast deallocation");
+    let resolve = apply_last
+        .find("match target_module.resolve_exported_function")
+        .expect("ApplyLast export lookup");
+    assert!(default_deallocate < resolve);
+}
+
+#[test]
 fn selected_present_module_export_misses_use_the_resident_exception_terminal() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
     let functions = [

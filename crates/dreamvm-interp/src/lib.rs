@@ -51916,9 +51916,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // Deallocate Y-slots before the tail-jump into the callee, which
                 // expects the caller's frame already popped. Move the watermark
                 // down; do NOT truncate y_stack (latent data is preserved).
-                self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
-                self.process
-                    .shrink_stack_words((*dealloc as usize).saturating_add(1));
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
+                    self.process
+                        .shrink_stack_words((*dealloc as usize).saturating_add(1));
+                }
                 // O(1) MFA -> entry_ip resolution (per-module lazy cache);
                 // replaces the per-apply `functions.iter().find(...)` scan.
                 // Export-gated: `apply_last` is cross-module, so it reaches
@@ -51926,6 +51929,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // (`apply(?MODULE, Priv, A)` raises undef on the C BEAM).
                 match target_module.resolve_exported_function(fun_idx.atom(), *arity) {
                     Some(entry_ip) => {
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        {
+                            self.process.y_top =
+                                self.process.y_top.saturating_sub(*dealloc as usize);
+                            self.process
+                                .shrink_stack_words((*dealloc as usize).saturating_add(1));
+                        }
                         trace_dispatch(
                             "ApplyLast",
                             &mod_name_str,
@@ -51953,23 +51963,59 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.process.ip = entry_ip;
                     }
                     None => {
-                        trace_dispatch(
-                            "ApplyLast",
-                            &mod_name_str,
-                            &fun_name_str,
-                            *arity,
-                            DispatchOutcome::Undef,
-                        );
-                        // Tail `apply` (apply_last) discarded the caller's CP --
-                        // omit the raise-site frame so the trace matches OTP.
-                        return Err(InterpError::Exception(
-                            dreamvm_error::Exception::undef_with_mfa_no_interner(
-                                Term::atom_indexed(mod_idx.clone()),
-                                Term::atom_indexed(fun_idx.clone()),
-                                self.args_list_for_undef(*arity),
-                            )
-                            .with_omitted_raise_site_frame(),
-                        ));
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        {
+                            let dispatched_to_handler = self
+                                .try_dispatch_error_handler(&mod_idx, &fun_idx, *arity, true)?
+                                || self.try_dispatch_module_undefined_handler(
+                                    &mod_idx, &fun_idx, *arity, true,
+                                )?;
+                            if dispatched_to_handler {
+                                self.process.y_top =
+                                    self.process.y_top.saturating_sub(*dealloc as usize);
+                                self.process
+                                    .shrink_stack_words((*dealloc as usize).saturating_add(1));
+                                return Ok(DispatchStep::Continue);
+                            }
+                            trace_dispatch(
+                                "ApplyLast",
+                                &mod_name_str,
+                                &fun_name_str,
+                                *arity,
+                                DispatchOutcome::Undef,
+                            );
+                            return Err(self
+                                .process
+                                .request_synthetic_undef_materialization(
+                                    mod_idx.atom().clone(),
+                                    fun_idx.atom().clone(),
+                                    *arity as usize,
+                                    true,
+                                )
+                                .unwrap_or_else(
+                                    InterpError::ResidentExceptionMaterializationFailed,
+                                ));
+                        }
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        {
+                            trace_dispatch(
+                                "ApplyLast",
+                                &mod_name_str,
+                                &fun_name_str,
+                                *arity,
+                                DispatchOutcome::Undef,
+                            );
+                            // Tail `apply` (apply_last) discarded the caller's CP --
+                            // omit the raise-site frame so the trace matches OTP.
+                            return Err(InterpError::Exception(
+                                dreamvm_error::Exception::undef_with_mfa_no_interner(
+                                    Term::atom_indexed(mod_idx.clone()),
+                                    Term::atom_indexed(fun_idx.clone()),
+                                    self.args_list_for_undef(*arity),
+                                )
+                                .with_omitted_raise_site_frame(),
+                            ));
+                        }
                     }
                 }
                 Ok(DispatchStep::Continue)
