@@ -35865,6 +35865,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let selected_where_is_file_operation = None;
         let selected_where_is_file = selected_where_is_file_operation.is_some();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_module_status_operation =
+            if module_name == "code" && func_name == "module_status" && arity == 1 {
+                let terms = self.proc_ctx.as_deref()?.term_context?;
+                let request =
+                    match with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                        value.as_atom().map_err(|_| ())?.ok_or(())
+                    }) {
+                        Ok(module) => ModuleStatusRequest::One(module),
+                        Err(()) => ModuleStatusRequest::Many(
+                            decode_selected_atom_list(terms, self.process.x_regs[0]).ok()?,
+                        ),
+                    };
+                Some(CodeServiceOperation::ModuleStatus(request))
+            } else {
+                None
+            };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let selected_module_status_operation = None;
+        let selected_module_status = selected_module_status_operation.is_some();
         let operation = if selected_ensure_loaded {
             selected_ensure_loaded_operation
         } else if selected_ensure_modules_loaded {
@@ -35879,6 +35899,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             selected_which_operation
         } else if selected_where_is_file {
             selected_where_is_file_operation
+        } else if selected_module_status {
+            selected_module_status_operation
         } else if module_name == "code" {
             self.normalized_code_service_operation(func_name, arity)
         } else if module_name == "erlang" && func_name == "delete_module" && arity == 1 {
@@ -35989,6 +36011,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if selected_where_is_file {
+            // Keep an unavailable selected query in interpreted code.beam;
+            // the synchronous raw-term query is not a selected fallback.
+            return None;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if selected_module_status {
             // Keep an unavailable selected query in interpreted code.beam;
             // the synchronous raw-term query is not a selected fallback.
             return None;
@@ -36157,6 +36185,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ("module_status", 0) => {
                 Some(CodeServiceOperation::ModuleStatus(ModuleStatusRequest::All))
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ("module_status", 1) => match args[0].view() {
                 ReprView::Atom(atom) => Some(CodeServiceOperation::ModuleStatus(
                     ModuleStatusRequest::One(atom.atom().clone()),

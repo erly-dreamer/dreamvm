@@ -1326,7 +1326,7 @@ struct StatusRecord {
 }
 
 fn status_records(server: &CodeServer) -> HashMap<Atom, StatusRecord> {
-    server
+    let mut records = server
         .iter()
         .filter(|(_, entry)| entry.current_module().is_some())
         .map(|(module, entry)| {
@@ -1339,7 +1339,17 @@ fn status_records(server: &CodeServer) -> HashMap<Atom, StatusRecord> {
                 },
             )
         })
-        .collect()
+        .collect::<HashMap<_, _>>();
+    for module in server.preloaded_names() {
+        records
+            .entry(module.clone())
+            .or_insert_with(|| StatusRecord {
+                module: module.clone(),
+                source: Some(LoadedFilename::Atom("preloaded".to_owned())),
+                md5: None,
+            });
+    }
+    records
 }
 
 fn module_status(record: Option<&StatusRecord>, path: &CodePath) -> &'static str {

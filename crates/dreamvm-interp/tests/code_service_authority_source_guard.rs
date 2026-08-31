@@ -358,6 +358,119 @@ fn selected_code_ensure_modules_loaded_uses_one_frozen_atom_list_transaction() {
 }
 
 #[test]
+fn selected_code_module_status_preserves_scalar_and_ordered_list_shapes() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
+    let funnel = source
+        .split_once("fn try_intercept_code(")
+        .expect("code intercept funnel remains present")
+        .1
+        .split_once("fn normalized_code_service_operation(")
+        .expect("normalization remains adjacent to the funnel")
+        .0;
+    let admission = funnel
+        .split_once("let selected_module_status_operation =")
+        .expect("selected module_status admission remains present")
+        .1
+        .split_once("let selected_module_status =")
+        .expect("selected module_status admission remains bounded")
+        .0;
+    for required in [
+        "module_name == \"code\"",
+        "func_name == \"module_status\"",
+        "arity == 1",
+        "with_selected_resident_term(",
+        "self.process.x_regs[0]",
+        "value.as_atom()",
+        "ModuleStatusRequest::One(module)",
+        "decode_selected_atom_list(terms, self.process.x_regs[0])",
+        "ModuleStatusRequest::Many(",
+        "CodeServiceOperation::ModuleStatus(request)",
+    ] {
+        assert!(
+            admission.contains(required),
+            "selected code:module_status/1 lost admission law: {required}"
+        );
+    }
+    for forbidden in [".view()", "Term::", "Exception::", "NativeOutcome"] {
+        assert!(
+            !admission.contains(forbidden),
+            "selected code:module_status/1 recovered raw authority: {forbidden}"
+        );
+    }
+    assert!(funnel.contains("service.submit(caller, operation)"));
+    assert!(funnel.contains(
+        "if selected_module_status {\n            // Keep an unavailable selected query"
+    ));
+
+    let normalized = source
+        .split_once("fn normalized_code_service_operation(")
+        .expect("code operation normalization remains present")
+        .1
+        .split_once("fn try_intercept_file(")
+        .expect("normalization remains bounded before the next intercept")
+        .0;
+    assert!(normalized.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            (\"module_status\", 1) =>"
+    ));
+
+    let scheduler = fs::read_to_string(
+        manifest
+            .parent()
+            .expect("workspace crates directory")
+            .join("dreamvm-sched/src/code_service.rs"),
+    )
+    .expect("scheduler code-service source");
+    let prepare = scheduler
+        .split_once("CodeServiceOperation::ModuleStatus(request) =>")
+        .expect("module-status query remains present")
+        .1
+        .split_once("CodeServiceOperation::ModifiedModules =>")
+        .expect("module-status query remains bounded")
+        .0;
+    for required in [
+        "status_records(&server)",
+        "ModuleStatusRequest::One(module)",
+        "ModuleStatusRequest::Many(modules)",
+        ".into_iter()",
+        "module_statuses_value(",
+        "code_reply(",
+        "Ok(result)",
+    ] {
+        assert!(
+            prepare.contains(required),
+            "scheduler lost module-status query law: {required}"
+        );
+    }
+    let completion = declaration_body(&scheduler, "fn selected_code_completion(");
+    assert!(completion.contains("dreamvm_error::resume::return_build"));
+    assert!(completion.contains("builder.select_result(value)"));
+
+    let snapshot = declaration_body(&scheduler, "fn status_records(");
+    for required in [
+        ".iter()",
+        "entry.current_module().is_some()",
+        "server.preloaded_names()",
+        ".entry(module.clone())",
+        ".or_insert_with(|| StatusRecord",
+        "LoadedFilename::Atom(\"preloaded\".to_owned())",
+        "md5: None",
+    ] {
+        assert!(
+            snapshot.contains(required),
+            "scheduler lost module-status snapshot law: {required}"
+        );
+    }
+    assert!(
+        snapshot.find(".iter()").expect("real-record snapshot")
+            < snapshot
+                .find("server.preloaded_names()")
+                .expect("preloaded overlay"),
+        "real current records must take precedence over preloaded status entries"
+    );
+}
+
+#[test]
 fn selected_code_load_file_uses_lexical_admission_and_the_code_service_terminal() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
