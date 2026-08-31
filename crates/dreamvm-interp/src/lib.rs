@@ -51653,6 +51653,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // OTP source: erts/emulator/beam/beam_common.c i_apply.
         let mod_name_str = mod_idx.atom().as_str().to_owned();
         let fun_name_str = fun_idx.atom().as_str().to_owned();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let args: Vec<Term> = (0..arity_usize)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
@@ -51751,30 +51752,62 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             self.process.ip = entry_ip;
                         }
                         None => {
-                            trace_dispatch(
-                                "Apply",
-                                &mod_name_str,
-                                &fun_name_str,
-                                *arity,
-                                DispatchOutcome::Undef,
-                            );
-                            // Use the actual args list (not integer arity) for the
-                            // synthetic undef top frame, matching OTP's `build_stacktrace`
-                            // behaviour for the top frame (OTP: `EXF_ARGLIST` flag).
-                            let args_term = {
-                                let mut list = Term::nil();
-                                for arg in args.iter().rev() {
-                                    list = Term::cons(arg.clone(), list);
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            {
+                                if self
+                                    .try_dispatch_error_handler(&mod_idx, &fun_idx, *arity, false)?
+                                    || self.try_dispatch_module_undefined_handler(
+                                        &mod_idx, &fun_idx, *arity, false,
+                                    )?
+                                {
+                                    return Ok(DispatchStep::Continue);
                                 }
-                                list
-                            };
-                            return Err(InterpError::Exception(
-                                dreamvm_error::Exception::undef_with_mfa_no_interner(
-                                    Term::atom_indexed(mod_idx.clone()),
-                                    Term::atom_indexed(fun_idx.clone()),
-                                    args_term,
-                                ),
-                            ));
+                                trace_dispatch(
+                                    "Apply",
+                                    &mod_name_str,
+                                    &fun_name_str,
+                                    *arity,
+                                    DispatchOutcome::Undef,
+                                );
+                                return Err(self
+                                    .process
+                                    .request_synthetic_undef_materialization(
+                                        mod_idx.atom().clone(),
+                                        fun_idx.atom().clone(),
+                                        *arity as usize,
+                                        false,
+                                    )
+                                    .unwrap_or_else(
+                                        InterpError::ResidentExceptionMaterializationFailed,
+                                    ));
+                            }
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            {
+                                trace_dispatch(
+                                    "Apply",
+                                    &mod_name_str,
+                                    &fun_name_str,
+                                    *arity,
+                                    DispatchOutcome::Undef,
+                                );
+                                // Use the actual args list (not integer arity) for the
+                                // synthetic undef top frame, matching OTP's `build_stacktrace`
+                                // behaviour for the top frame (OTP: `EXF_ARGLIST` flag).
+                                let args_term = {
+                                    let mut list = Term::nil();
+                                    for arg in args.iter().rev() {
+                                        list = Term::cons(arg.clone(), list);
+                                    }
+                                    list
+                                };
+                                return Err(InterpError::Exception(
+                                    dreamvm_error::Exception::undef_with_mfa_no_interner(
+                                        Term::atom_indexed(mod_idx.clone()),
+                                        Term::atom_indexed(fun_idx.clone()),
+                                        args_term,
+                                    ),
+                                ));
+                            }
                         }
                     }
                 } else if let Some(ctx) = self.proc_ctx.as_ref() {
@@ -51796,19 +51829,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         *arity,
                         DispatchOutcome::Undef,
                     );
-                    return Err(InterpError::Exception(
-                        dreamvm_error::Exception::undef_with_mfa_no_interner(
-                            Term::atom_indexed(mod_idx.clone()),
-                            Term::atom_indexed(fun_idx.clone()),
-                            {
-                                let mut list = Term::nil();
-                                for arg in args.iter().rev() {
-                                    list = Term::cons(arg.clone(), list);
-                                }
-                                list
-                            },
-                        ),
-                    ));
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    return Err(self
+                        .process
+                        .request_synthetic_undef_materialization(
+                            mod_idx.atom().clone(),
+                            fun_idx.atom().clone(),
+                            *arity as usize,
+                            false,
+                        )
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        return Err(InterpError::Exception(
+                            dreamvm_error::Exception::undef_with_mfa_no_interner(
+                                Term::atom_indexed(mod_idx.clone()),
+                                Term::atom_indexed(fun_idx.clone()),
+                                {
+                                    let mut list = Term::nil();
+                                    for arg in args.iter().rev() {
+                                        list = Term::cons(arg.clone(), list);
+                                    }
+                                    list
+                                },
+                            ),
+                        ));
+                    }
                 }
                 Ok(DispatchStep::Continue)
             }

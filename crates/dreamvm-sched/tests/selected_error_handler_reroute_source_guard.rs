@@ -386,6 +386,62 @@ fn selected_apply_last_export_miss_uses_the_resident_exception_terminal() {
 }
 
 #[test]
+fn selected_apply_export_misses_use_the_resident_exception_terminal() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let apply = declaration_body(interp, "fn op_apply(");
+    let selected = selected_undef_branches(apply);
+    assert_eq!(
+        selected.len(),
+        2,
+        "Apply has context-bearing and recursive loaded-module miss terminals"
+    );
+    for branch in &selected {
+        for required in [
+            "request_synthetic_undef_materialization(",
+            "mod_idx.atom().clone()",
+            "fun_idx.atom().clone()",
+            "*arity as usize",
+            "false",
+            "InterpError::ResidentExceptionMaterializationFailed",
+        ] {
+            assert!(
+                branch.contains(required),
+                "selected Apply export miss lost {required}"
+            );
+        }
+        for old_authority in [
+            "Term::",
+            "args.iter()",
+            "Exception::",
+            "InterpError::Exception",
+        ] {
+            assert!(
+                !branch.contains(old_authority),
+                "selected Apply export miss retains {old_authority}"
+            );
+        }
+    }
+
+    let first_selected = selected[0];
+    assert!(first_selected.contains("try_dispatch_error_handler("));
+    assert!(first_selected.contains("try_dispatch_module_undefined_handler("));
+    assert_eq!(
+        apply
+            .matches("Exception::undef_with_mfa_no_interner(")
+            .count(),
+        2,
+        "only cfg-default Apply branches retain raw undef exceptions"
+    );
+    let raw_args = apply
+        .find("let args: Vec<Term>")
+        .expect("cfg-default Apply retains its raw argument snapshot");
+    let raw_args_cfg = apply[..raw_args]
+        .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+        .expect("raw Apply argument snapshot is cfg-default");
+    assert!(raw_args - raw_args_cfg < 100);
+}
+
+#[test]
 fn selected_present_module_export_misses_use_the_resident_exception_terminal() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
     let functions = [
