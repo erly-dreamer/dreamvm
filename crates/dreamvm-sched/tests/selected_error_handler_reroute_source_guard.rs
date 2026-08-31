@@ -1,0 +1,204 @@
+//! Source laws for selected undefined-call reroutes through error handlers.
+
+fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
+    let start = source
+        .find(declaration)
+        .unwrap_or_else(|| panic!("missing declaration: {declaration}"));
+    let body_start = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("declaration body must open");
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
+        match *byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..body_start + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("declaration body must close: {declaration}")
+}
+
+fn cfg_block<'source>(source: &'source str, cfg: &str) -> &'source str {
+    let start = source
+        .find(cfg)
+        .unwrap_or_else(|| panic!("missing cfg: {cfg}"));
+    let body_start = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("cfg block must open");
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
+        match *byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..body_start + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("cfg block must close: {cfg}")
+}
+
+#[test]
+fn selected_error_handler_reroutes_snapshot_before_mutation() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let custom = declaration_body(interp, "fn try_dispatch_error_handler(");
+    let custom_selected = cfg_block(custom, "#[cfg(feature = \"term-heap-kernel-migration\")]");
+    for required in [
+        "replay_selected_error_handler_reroute_args(Register::X(2)",
+        ".atom_word(target_module)",
+        ".atom_word(target_function)",
+        "finish_selected_erl_debugger_reroute_args(Register::X(2))",
+        "self.process.x_regs[0] = target_module",
+        "self.process.x_regs[1] = target_function",
+    ] {
+        assert!(
+            custom_selected.contains(required),
+            "selected custom handler lost {required}"
+        );
+    }
+
+    let module = declaration_body(interp, "fn try_dispatch_module_undefined_handler(");
+    let module_selected = cfg_block(module, "#[cfg(feature = \"term-heap-kernel-migration\")]");
+    for required in [
+        "replay_selected_error_handler_reroute_args(Register::X(1)",
+        ".atom_word(target_function)",
+        "finish_selected_erl_debugger_reroute_args(Register::X(1))",
+        "self.process.x_regs[0] = target_function",
+    ] {
+        assert!(
+            module_selected.contains(required),
+            "selected module handler lost {required}"
+        );
+    }
+
+    for selected in [custom_selected, module_selected] {
+        for old_authority in ["args_list_for_undef", "Term::", ".view()", "Vec<Term>"] {
+            assert!(
+                !selected.contains(old_authority),
+                "selected error-handler reroute retains old authority: {old_authority}"
+            );
+        }
+        let reserve = selected
+            .find("replay_selected_error_handler_reroute_args")
+            .expect("the reroute must reserve and replay its argument list");
+        let atom = selected
+            .find(".atom_word")
+            .expect("the reroute must prepare its lexical atom words");
+        let publish = selected
+            .find("finish_selected_erl_debugger_reroute_args")
+            .expect("the reroute must publish its built list once");
+        let module_switch = selected
+            .find("ExecutionModuleOwner::activated")
+            .expect("the reroute must enter its selected handler generation");
+        assert!(reserve < atom);
+        assert!(atom < publish);
+        assert!(publish < module_switch);
+    }
+
+    let custom_default = cfg_block(
+        custom,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    assert!(custom_default.contains("self.args_list_for_undef(arity)"));
+    assert!(custom_default.contains("Term::atom_indexed(target_module.clone())"));
+    assert!(custom_default.contains("self.process.x_regs[2] = args_list"));
+
+    let module_default = cfg_block(
+        module,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    assert!(module_default.contains("self.args_list_for_undef(arity)"));
+    assert!(module_default.contains("Term::atom_indexed(target_function.clone())"));
+    assert!(module_default.contains("self.process.x_regs[1] = args_list"));
+}
+
+#[test]
+fn every_live_undefined_call_producer_propagates_the_holder_request() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let autoload = declaration_body(interp, "fn signal_autoload(");
+    assert!(autoload.contains("try_dispatch_error_handler("));
+    assert!(autoload.contains("arity, is_tail)?"));
+
+    let call_ext = declaration_body(
+        interp,
+        "fn op_call_ext_user_module_fallback<const JIT: bool>(",
+    );
+    assert!(call_ext.contains("try_dispatch_error_handler("));
+    assert!(call_ext.contains("try_dispatch_module_undefined_handler("));
+    assert!(call_ext.contains("dest_arity,"));
+    assert!(call_ext.contains("false,"));
+
+    let call_fun = declaration_body(interp, "fn dispatch_call_fun_term(");
+    assert!(call_fun.contains("try_dispatch_error_handler("));
+    assert!(call_fun.contains("try_dispatch_module_undefined_handler("));
+    assert!(call_fun.contains("arity,"));
+    assert!(call_fun.contains("false,"));
+
+    let replay = declaration_body(interp, "fn replay_selected_error_handler_reroute_args(");
+    for required in [
+        "selected_erl_debugger_reroute_args_replay_ready",
+        "reserve_selected_erl_debugger_reroute_args",
+        "destination",
+        "arity as usize",
+        "if !replay_ready",
+    ] {
+        assert!(replay.contains(required), "selected replay lost {required}");
+    }
+
+    let holder = declaration_body(interp, "fn reserve_selected_erl_debugger_reroute_args(");
+    assert!(holder.contains("arguments.extend_from_slice(&self.x_regs[..arity])"));
+    assert!(holder.contains("ResidentBifTarget::ErlDebuggerRerouteArgs"));
+    assert!(holder.contains("destination,"));
+
+    let invoke = declaration_body(interp, "pub fn invoke_resident_stateless_bif(");
+    assert!(invoke.contains("ResidentBifTarget::ErlDebuggerRerouteArgs"));
+    assert!(invoke.contains("PreparedTermBuildPlan::build(root_count"));
+    assert!(invoke.contains("list = builder.cons(value, list)"));
+    assert!(invoke.contains("ResidentStatelessBifStagedTerminal::ReturnBuild"));
+}
+
+#[test]
+fn real_beam_and_pinned_otp_pin_both_error_handler_consumers() {
+    let custom = include_str!("../../dreamvm-cli/tests/dream_custom_error_handler_diff.rs");
+    for required in [
+        "OTP 29.0.5",
+        "dream_custom_error_handler_dispatches_on_missing_module_like_otp",
+        "{custom_eh_called,really_undefined_module_xyz,foo,[1,2]}",
+        "R2={error,undef}",
+    ] {
+        assert!(
+            custom.contains(required),
+            "custom-handler oracle lost {required}"
+        );
+    }
+    assert!(
+        include_bytes!("../../dreamvm-cli/tests/fixtures/custom_error_handler/custom_eh.beam")
+            .starts_with(b"FOR1")
+    );
+
+    let external = include_str!("../../dreamvm-cli/tests/dream_external_fun_undef_diff.rs");
+    for required in [
+        "pinned OTP 29",
+        "dream_external_fun_misses_match_otp",
+        "'$handle_undefined_function'/2",
+        "no_function",
+        "no_module",
+        "private",
+        "handler",
+    ] {
+        assert!(
+            external.contains(required),
+            "external-fun oracle lost {required}"
+        );
+    }
+}

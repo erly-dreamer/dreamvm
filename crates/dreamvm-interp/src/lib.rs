@@ -18246,6 +18246,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn selected_erl_debugger_reroute_args_replay_ready(
         &self,
         site: ResidentStatelessBifSite,
+        destination: Register,
         tail: bool,
         owner: &ExecutionModuleDispatchBorrow,
         arity: usize,
@@ -18254,7 +18255,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.resume_ip == self.ip
                 && holder.target == ResidentBifTarget::ErlDebuggerRerouteArgs
                 && holder.site == site
-                && holder.destination == Register::X(2)
+                && holder.destination == destination
                 && holder.fail == Label::NO_FAIL
                 && holder.tail == tail
                 && holder.owner.same_dispatch_owner(owner)
@@ -18267,6 +18268,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn reserve_selected_erl_debugger_reroute_args(
         &mut self,
         site: ResidentStatelessBifSite,
+        destination: Register,
         tail: bool,
         owner: ExecutionModuleDispatchBorrow,
         arity: usize,
@@ -18285,7 +18287,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.reserve_resident_stateless_bif(
             ResidentBifTarget::ErlDebuggerRerouteArgs,
             site,
-            Register::X(2),
+            destination,
             Label::NO_FAIL,
             tail,
             owner,
@@ -18299,13 +18301,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn finish_selected_erl_debugger_reroute_args(
         &mut self,
+        destination: Register,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let mut holder = self
             .resident_stateless_bif
             .take()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.target != ResidentBifTarget::ErlDebuggerRerouteArgs
-            || holder.destination != Register::X(2)
+            || holder.destination != destination
             || !matches!(
                 holder.terminal.take(),
                 Some(ResidentStatelessBifTerminal::Return)
@@ -29560,6 +29563,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
+    /// Build one undefined-call argument list through the resident lexical
+    /// holder before an error-handler reroute mutates the module or call stack.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn replay_selected_error_handler_reroute_args(
+        &mut self,
+        destination: Register,
+        arity: u32,
+        is_tail: bool,
+    ) -> Result<(), InterpError> {
+        let site = if is_tail {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::CallExt
+        };
+        let owner = self.cur_module.owner().dispatch_borrow();
+        let replay_ready = self
+            .process
+            .selected_erl_debugger_reroute_args_replay_ready(
+                site,
+                destination,
+                is_tail,
+                &owner,
+                arity as usize,
+            );
+        self.process.reserve_selected_erl_debugger_reroute_args(
+            site,
+            destination,
+            is_tail,
+            owner,
+            arity as usize,
+        )?;
+        if !replay_ready {
+            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        }
+        Ok(())
+    }
+
     /// Attempt to dispatch an undefined `target_module:target_function/arity`
     /// call to a CUSTOM `process_flag(error_handler, Module)` handler's
     /// `undefined_function/3`, returning `true` if the call stack now points
@@ -29580,16 +29620,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         target_module: &AtomIndex,
         target_function: &AtomIndex,
         arity: u32,
-    ) -> bool {
+        is_tail: bool,
+    ) -> Result<bool, InterpError> {
         let Some(handler) = self
             .proc_ctx
             .as_ref()
             .and_then(|ctx| ctx.resident_ops.error_handler(&self.process.pid))
         else {
-            return false;
+            return Ok(false);
         };
         if handler.atom() == error_handler_atom_index().atom() {
-            return false;
+            return Ok(false);
         }
         let Some(handler_mod) = self
             .proc_ctx
@@ -29597,7 +29638,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .and_then(|c| c.module_table.as_ref())
             .and_then(|mt| mt.get(&handler).cloned())
         else {
-            return false;
+            return Ok(false);
         };
         let handler_ir = handler_mod.module();
         let entry_ip = handler_ir
@@ -29612,28 +29653,69 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .and_then(|f| handler_ir.label_offsets.get(&f.entry))
             .copied();
         let Some(ip) = entry_ip else {
-            return false;
+            return Ok(false);
         };
 
-        // Build Args list for undefined_function(Mod, Fun, Args) before
-        // mutating the call stack / current module.
-        let args_list = self.args_list_for_undef(arity);
-        let caller = self
-            .cur_module
-            .replace(ExecutionModuleOwner::activated(handler_mod));
-        self.process.call_stack.push(ReturnFrame {
-            return_ip: self.process.ip + 1,
-            return_module: Some(caller),
-            caller_y_top: self.process.y_top,
-            caller_stack_words: self.process.stack_words,
-            return_trace: None,
-        });
-        self.process.ip = ip;
-        // X[0] = Module, X[1] = Function, X[2] = Args.
-        self.process.x_regs[0] = Term::atom_indexed(target_module.clone());
-        self.process.x_regs[1] = Term::atom_indexed(target_function.clone());
-        self.process.x_regs[2] = args_list;
-        true
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.replay_selected_error_handler_reroute_args(Register::X(2), arity, is_tail)?;
+            let terms = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.term_context)
+                .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+            let target_module = terms
+                .atom_word(target_module)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            let target_function = terms
+                .atom_word(target_function)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            self.process
+                .finish_selected_erl_debugger_reroute_args(Register::X(2))?;
+
+            if is_tail {
+                self.enter_tail_module(ExecutionModuleOwner::activated(handler_mod));
+            } else {
+                let caller = self
+                    .cur_module
+                    .replace(ExecutionModuleOwner::activated(handler_mod));
+                self.process.call_stack.push(ReturnFrame {
+                    return_ip: self.process.ip + 1,
+                    return_module: Some(caller),
+                    caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
+                    return_trace: None,
+                });
+            }
+            self.process.ip = ip;
+            self.process.x_regs[0] = target_module;
+            self.process.x_regs[1] = target_function;
+            return Ok(true);
+        }
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let _ = is_tail;
+            // Build Args list for undefined_function(Mod, Fun, Args) before
+            // mutating the call stack / current module.
+            let args_list = self.args_list_for_undef(arity);
+            let caller = self
+                .cur_module
+                .replace(ExecutionModuleOwner::activated(handler_mod));
+            self.process.call_stack.push(ReturnFrame {
+                return_ip: self.process.ip + 1,
+                return_module: Some(caller),
+                caller_y_top: self.process.y_top,
+                caller_stack_words: self.process.stack_words,
+                return_trace: None,
+            });
+            self.process.ip = ip;
+            // X[0] = Module, X[1] = Function, X[2] = Args.
+            self.process.x_regs[0] = Term::atom_indexed(target_module.clone());
+            self.process.x_regs[1] = Term::atom_indexed(target_function.clone());
+            self.process.x_regs[2] = args_list;
+            Ok(true)
+        }
     }
 
     /// Dispatch to the target module's own `'$handle_undefined_function'/2`,
@@ -29670,7 +29752,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         target_module: &AtomIndex,
         target_function: &AtomIndex,
         arity: u32,
-    ) -> bool {
+        is_tail: bool,
+    ) -> Result<bool, InterpError> {
         let handler_name = handle_undefined_function_atom_index();
         let Some(module) = self
             .proc_ctx
@@ -29678,7 +29761,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .and_then(|c| c.module_table.as_ref())
             .and_then(|mt| mt.get(target_module).cloned())
         else {
-            return false;
+            return Ok(false);
         };
         // `function_exported/3`, not merely "defined": OTP consults the export
         // table, so a module with a *private* `'$handle_undefined_function'/2`
@@ -29687,7 +29770,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !module_ir.metadata.exports.iter().any(|(name, arity)| {
             module.atom(*name).is_some_and(|name| name == &handler_name) && *arity == 2
         }) {
-            return false;
+            return Ok(false);
         }
         let entry_ip = module_ir
             .functions
@@ -29701,26 +29784,63 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .and_then(|f| module_ir.label_offsets.get(&f.entry))
             .copied();
         let Some(ip) = entry_ip else {
-            return false;
+            return Ok(false);
         };
 
-        let args_list = self.args_list_for_undef(arity);
-        let caller = self
-            .cur_module
-            .replace(ExecutionModuleOwner::activated(module));
-        self.process.call_stack.push(ReturnFrame {
-            return_ip: self.process.ip + 1,
-            return_module: Some(caller),
-            caller_y_top: self.process.y_top,
-            caller_stack_words: self.process.stack_words,
-            return_trace: None,
-        });
-        self.process.ip = ip;
-        // X[0] = Func, X[1] = Args -- arity 2, not the 3 of
-        // `undefined_function/3`. The module is implicit in the callee.
-        self.process.x_regs[0] = Term::atom_indexed(target_function.clone());
-        self.process.x_regs[1] = args_list;
-        true
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.replay_selected_error_handler_reroute_args(Register::X(1), arity, is_tail)?;
+            let terms = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.term_context)
+                .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+            let target_function = terms
+                .atom_word(target_function)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            self.process
+                .finish_selected_erl_debugger_reroute_args(Register::X(1))?;
+
+            if is_tail {
+                self.enter_tail_module(ExecutionModuleOwner::activated(module));
+            } else {
+                let caller = self
+                    .cur_module
+                    .replace(ExecutionModuleOwner::activated(module));
+                self.process.call_stack.push(ReturnFrame {
+                    return_ip: self.process.ip + 1,
+                    return_module: Some(caller),
+                    caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
+                    return_trace: None,
+                });
+            }
+            self.process.ip = ip;
+            self.process.x_regs[0] = target_function;
+            return Ok(true);
+        }
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let _ = is_tail;
+            let args_list = self.args_list_for_undef(arity);
+            let caller = self
+                .cur_module
+                .replace(ExecutionModuleOwner::activated(module));
+            self.process.call_stack.push(ReturnFrame {
+                return_ip: self.process.ip + 1,
+                return_module: Some(caller),
+                caller_y_top: self.process.y_top,
+                caller_stack_words: self.process.stack_words,
+                return_trace: None,
+            });
+            self.process.ip = ip;
+            // X[0] = Func, X[1] = Args -- arity 2, not the 3 of
+            // `undefined_function/3`. The module is implicit in the callee.
+            self.process.x_regs[0] = Term::atom_indexed(target_function.clone());
+            self.process.x_regs[1] = args_list;
+            Ok(true)
+        }
     }
 
     /// Signal the D1b auto-load hook for a cross-module miss.
@@ -29749,7 +29869,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // `try_dispatch_error_handler`). The default handler is already
             // what this autoload dance simulates, so only a non-default
             // handler changes the outcome here.
-            if self.try_dispatch_error_handler(&target_module, &function_atom, arity) {
+            if self.try_dispatch_error_handler(&target_module, &function_atom, arity, is_tail)? {
                 return Ok(DispatchStep::Continue);
             }
             trace_dispatch(
@@ -42450,12 +42570,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .process
                 .selected_erl_debugger_reroute_args_replay_ready(
                     holder_site,
+                    Register::X(2),
                     is_tail,
                     &owner,
                     dest_arity as usize,
                 );
             if let Err(error) = self.process.reserve_selected_erl_debugger_reroute_args(
                 holder_site,
+                Register::X(2),
                 is_tail,
                 owner,
                 dest_arity as usize,
@@ -42491,7 +42613,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     )));
                 }
             };
-            if let Err(failure) = self.process.finish_selected_erl_debugger_reroute_args() {
+            if let Err(failure) = self
+                .process
+                .finish_selected_erl_debugger_reroute_args(Register::X(2))
+            {
                 return Some(MfaDispatchOutcome::Handled(Err(failure.into())));
             }
 
@@ -45302,13 +45427,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // A custom handler replaces `undefined_function/3` wholesale,
                 // so it is consulted first; only the DEFAULT handler goes on
                 // to the module's own `'$handle_undefined_function'/2`.
-                let dispatched_to_handler =
-                    self.try_dispatch_error_handler(&target_module, &target_function, dest_arity)
-                        || self.try_dispatch_module_undefined_handler(
-                            &target_module,
-                            &target_function,
-                            dest_arity,
-                        );
+                let dispatched_to_handler = self.try_dispatch_error_handler(
+                    &target_module,
+                    &target_function,
+                    dest_arity,
+                    false,
+                )? || self.try_dispatch_module_undefined_handler(
+                    &target_module,
+                    &target_function,
+                    dest_arity,
+                    false,
+                )?;
 
                 if dispatched_to_handler {
                     // error_handler dispatch succeeded; continue the dispatch loop.
@@ -51113,12 +51242,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 &closure.module,
                                 &closure.function,
                                 arity,
-                            ) || self
+                                false,
+                            )? || self
                                 .try_dispatch_module_undefined_handler(
                                     &closure.module,
                                     &closure.function,
                                     arity,
-                                );
+                                    false,
+                                )?;
                             if dispatched_to_handler {
                                 return Ok(DispatchStep::Continue);
                             }

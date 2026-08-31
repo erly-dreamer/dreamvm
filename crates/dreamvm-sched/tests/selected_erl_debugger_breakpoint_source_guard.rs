@@ -319,7 +319,9 @@ fn selected_interpreted_module_reroute_builds_args_through_the_live_terminal() {
     let reserve = declaration_body(interp, "fn reserve_selected_erl_debugger_reroute_args(");
     assert!(reserve.contains("arguments.extend_from_slice(&self.x_regs[..arity])"));
     assert!(reserve.contains("ResidentBifTarget::ErlDebuggerRerouteArgs"));
-    assert!(reserve.contains("Register::X(2)"));
+    assert!(reserve.contains("destination: Register"));
+    assert!(reserve.contains("destination,"));
+    assert!(selected.contains("Register::X(2)"));
 
     let invoke = declaration_body(interp, "pub fn invoke_resident_stateless_bif(");
     assert!(invoke.contains("ResidentBifTarget::ErlDebuggerRerouteArgs"));
