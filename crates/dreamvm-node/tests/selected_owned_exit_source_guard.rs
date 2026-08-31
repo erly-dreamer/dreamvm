@@ -186,6 +186,30 @@ fn selected_driver_routes_only_owned_exit_carriers() {
     );
     assert!(selected_spawn_link.contains(".send_spawn_link_exit_owned("));
     assert!(!selected_spawn_link.contains(".send_spawn_link_exit("));
+    assert!(selected_spawn_link.contains("DistError::Connection(_)"));
+    assert!(selected_spawn_link.contains("DistError::Tls(_)"));
+    assert!(selected_spawn_link.contains("node.fail_uncertain_connection("));
+    assert!(selected_spawn_link.contains("scheduler.dist_inbox_sender()"));
+    assert!(selected_spawn_link.contains("Ok(_) => {}"));
+
+    let bind = &spawn_link[spawn_link
+        .find("DetachedDistSpawnLinkOutcome::Bind")
+        .expect("bind branch")..];
+    assert!(
+        bind.find("node.bind_spawn_reply_link(").unwrap()
+            < bind.find("deliver_noconnection_link_exit(").unwrap()
+    );
+
+    let node = include_str!("../src/node.rs");
+    let failure = between(
+        node,
+        "pub(crate) fn fail_uncertain_connection(",
+        "/// Bind a reserved inbound registered-name monitor",
+    );
+    assert!(
+        failure.find("self.nodedown_fanout(").unwrap()
+            < failure.find("self.pool.remove(peer_node)").unwrap()
+    );
 }
 
 #[test]

@@ -66,11 +66,11 @@ use dreamvm_distribution::{DistClient, DistError, DistServer, DistTlsConfig};
 use dreamvm_process::{ProcessTable, SpawnOpts};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox};
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::Ref as DreamRef;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 use dreamvm_term::{ExternalNodeLease, NodeIdentityReservation, Pid as DreamPid, VmIdentityDomain};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{OwnedTerm, Ref as DreamRef};
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_erldist::{PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1079,6 +1079,32 @@ async fn tls_full_output_rejects_noproc_and_teardown_controls_atomically() {
         .expect_err("the saturated TLS queue rejects new link setup");
     assert!(matches!(
         link_error,
+        DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. })
+    ));
+
+    let cleanup_requester = DreamPid::external(ErlPid::new(
+        "dream_tls_noproc_init@127.0.0.1".parse().unwrap(),
+        41,
+        0,
+        0,
+    ));
+    let cleanup_child = DreamPid::external(ErlPid::new(
+        "dream_tls_noproc_acc@127.0.0.1".parse().unwrap(),
+        42,
+        0,
+        0,
+    ));
+    peer.bind_spawn_reply_link(&cleanup_requester, &cleanup_child);
+    let cleanup_error = peer
+        .send_spawn_link_exit_owned(
+            &cleanup_requester,
+            &cleanup_child,
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("abandoned")),
+        )
+        .await
+        .expect_err("the saturated TLS queue rejects spawn-link cleanup");
+    assert!(matches!(
+        cleanup_error,
         DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. })
     ));
 }

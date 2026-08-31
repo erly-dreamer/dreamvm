@@ -5076,6 +5076,40 @@ mod tests {
             !peer.dist_links.contains(&setup_local, &setup_remote),
             "a rejected link setup never becomes connection state"
         );
+
+        let cleanup_requester =
+            DreamPid::external(ErlPid::new("client@127.0.0.1".parse().unwrap(), 81, 0, 1));
+        let cleanup_child =
+            DreamPid::external(ErlPid::new("server@127.0.0.1".parse().unwrap(), 82, 0, 2));
+        peer.bind_spawn_reply_link(&cleanup_requester, &cleanup_child);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let cleanup_error = peer
+            .send_spawn_link_exit(
+                &cleanup_requester,
+                &cleanup_child,
+                &Term::atom(Atom::known("abandoned")),
+            )
+            .await
+            .expect_err("the saturated queue rejects spawn-link cleanup");
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let cleanup_error = peer
+            .send_spawn_link_exit_owned(
+                &cleanup_requester,
+                &cleanup_child,
+                OwnedTerm::portable_atom(Atom::known("abandoned")),
+            )
+            .await
+            .expect_err("the saturated queue rejects spawn-link cleanup");
+        assert!(matches!(
+            cleanup_error,
+            DistError::Connection(erly_erldist_tokio::DistTokioError::WriteBufferFull { .. })
+        ));
+        assert!(
+            !peer
+                .dist_links
+                .contains(&cleanup_requester, &cleanup_child.to_erly()),
+            "rejected spawn-link cleanup retires the exact confirmed link"
+        );
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]

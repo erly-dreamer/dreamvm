@@ -3781,39 +3781,43 @@ async fn flush_dist_spawn_link(
     match entry.outcome {
         DetachedDistSpawnLinkOutcome::Exit(reason) => {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
-            match node
+            let result = node
                 .send_spawn_link_exit(
                     &entry.peer_node,
                     &entry.requester,
                     &entry.child,
                     reason.as_term(),
                 )
-                .await
-            {
-                Ok(_) => {}
-                Err(error) => tracing::debug!(
-                    target: "dreamvm_node::dist_spawn_link",
-                    peer_node = %entry.peer_node,
-                    %error,
-                    "spawn link cleanup exit could not be sent"
-                ),
-            }
+                .await;
             #[cfg(feature = "term-heap-kernel-migration")]
-            match node
+            let result = node
                 .send_spawn_link_exit_owned(
                     &entry.peer_node,
                     &entry.requester,
                     &entry.child,
                     reason,
                 )
-                .await
-            {
+                .await;
+            match result {
                 Ok(_) => {}
+                Err(NodeCoordError::Transport(
+                    error @ (dreamvm_distribution::DistError::Connection(_)
+                    | dreamvm_distribution::DistError::Tls(_)),
+                )) => {
+                    let inbox = scheduler.dist_inbox_sender();
+                    node.fail_uncertain_connection(&entry.peer_node, &inbox);
+                    tracing::debug!(
+                        target: "dreamvm_node::dist_spawn_link",
+                        peer_node = %entry.peer_node,
+                        %error,
+                        "spawn link cleanup transport failed; peer retired"
+                    );
+                }
                 Err(error) => tracing::debug!(
                     target: "dreamvm_node::dist_spawn_link",
                     peer_node = %entry.peer_node,
                     %error,
-                    "selected spawn link cleanup exit could not be sent"
+                    "spawn link cleanup could not be prepared"
                 ),
             }
         }
