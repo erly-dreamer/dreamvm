@@ -667,7 +667,8 @@ impl DistributionRuntime {
                     crate::driver::flush_dist_demonitors(&mut self.node, batch, &inbox).await;
                 }
                 WorkerDistOp::Exits(batch) => {
-                    crate::driver::flush_dist_exits(&mut self.node, batch).await;
+                    let inbox = scheduler.dist_inbox_sender();
+                    crate::driver::flush_dist_exits(&mut self.node, batch, &inbox).await;
                 }
                 WorkerDistOp::SpawnRequests(batch) => {
                     crate::driver::flush_dist_spawn_requests(&mut self.node, batch, scheduler)
@@ -760,7 +761,8 @@ impl DistributionRuntime {
                     crate::driver::flush_dist_demonitors(&mut self.node, batch, &inbox).await;
                 }
                 WorkerDistOp::Exits(batch) => {
-                    crate::driver::flush_dist_exits(&mut self.node, batch).await;
+                    let inbox = scheduler.dist_inbox_sender();
+                    crate::driver::flush_dist_exits(&mut self.node, batch, &inbox).await;
                 }
                 WorkerDistOp::SpawnRequests(batch) => {
                     crate::driver::flush_dist_spawn_requests(&mut self.node, batch, scheduler)

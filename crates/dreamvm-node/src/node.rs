@@ -5894,6 +5894,106 @@ mod tests {
         assert!(node.pool.contains_key(&healthy));
     }
 
+    #[cfg(feature = "test-observability")]
+    #[tokio::test]
+    async fn direct_alias_exit_transport_failure_retires_peer_relationships() {
+        use dreamvm_process::{DistExitTarget, PendingDistExit};
+        use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        use dreamvm_term::OffHeapTerm;
+
+        let atoms = atom_table();
+        let mut node = dream_node(&atoms);
+        let (peer, _stalled_remote) =
+            attach_test_peer(&mut node, "direct-exit-full@127.0.0.1", 4).await;
+        let local = DreamPid::external(ErlPid::new(
+            Atom::known("dream@localhost"),
+            111,
+            0,
+            node.node_creation(),
+        ));
+        let remote = DreamPid::external(ErlPid::new(
+            Atom::known("direct-exit-full@127.0.0.1"),
+            112,
+            0,
+            4,
+        ));
+        let alias = dreamvm_term::Ref::external(
+            erly_symbols::Ref::new(Atom::known("direct-exit-full@127.0.0.1"), 4, &[113]).unwrap(),
+        );
+        let monitor_ref = node.identity_domain().mint_ref([114, 0, 0]).unwrap();
+        assert!(node.send_link(&peer, &local, &remote).await.unwrap());
+        assert!(
+            node.send_monitor_p(
+                &local,
+                &dreamvm_process::DistMonitorTarget::Pid(remote.clone()),
+                monitor_ref.clone(),
+            )
+            .await
+            .unwrap()
+        );
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        node.pool
+            .get_mut(&peer)
+            .unwrap()
+            .conn
+            .send_exit2_preencoded(
+                &local,
+                &remote,
+                EtfTerm::Binary(vec![0xE2; 24 * 1024 * 1024]),
+                None,
+            )
+            .await
+            .expect("the first frame may overshoot the bounded plaintext queue");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        node.pool
+            .get_mut(&peer)
+            .unwrap()
+            .conn
+            .send_exit2(&local, &remote, &Term::binary(vec![0xE2; 24 * 1024 * 1024]))
+            .await
+            .expect("the first frame may overshoot the bounded plaintext queue");
+        assert!(node.pool.get(&peer).unwrap().conn.pending_write_bytes() >= 16 * 1024 * 1024);
+
+        let pending = PendingDistExit {
+            target_node: peer.clone(),
+            from: local.clone(),
+            to: DistExitTarget::Alias(alias),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            reason: OffHeapTerm::detach(&Term::atom(Atom::known("alias_exit"))),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            reason: OwnedTerm::portable_atom(Atom::known("alias_exit")),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            trace_token: None,
+            priority: false,
+        };
+        let (inbox, receiver) = DistInbox::new_in_domain(node.identity_domain().clone());
+        crate::driver::flush_dist_exits(&mut node, vec![pending], &inbox).await;
+
+        assert!(!node.pool.contains_key(&peer));
+        let events = receiver.drain();
+        let [
+            DistEvent::NodeDown {
+                node: down,
+                cause: DistInboxNodeDownCause::ConnectionClosed,
+                link_pairs,
+                local_monitors,
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("direct exit transport failure must emit one complete NodeDown: {events:?}");
+        };
+        assert_eq!(down, &peer);
+        assert_eq!(link_pairs, &[(local.clone(), remote.clone())]);
+        assert!(matches!(
+            local_monitors.as_slice(),
+            [(dreamvm_resources::DistMonitorRecipient::Process(watcher), ref_, dreamvm_resources::DistMonitorObject::Pid(object))]
+                if watcher == &local && ref_ == &monitor_ref && object == &remote
+        ));
+    }
+
     fn process_table(at: &Arc<AtomTable>) -> ProcessTable {
         ProcessTable::new(Arc::clone(at))
     }

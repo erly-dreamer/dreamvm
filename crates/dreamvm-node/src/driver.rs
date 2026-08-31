@@ -3205,15 +3205,22 @@ fn deliver_noconnection_link_exit(local: &DreamPid, remote: &DreamPid, scheduler
 /// (OTP `exit/2` is best-effort and always returned `true` to the caller).
 async fn flush_pending_dist_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler.dist_outbox().take_exits();
-    flush_dist_exits(node, pending).await;
+    let inbox = scheduler.dist_inbox_sender();
+    flush_dist_exits(node, pending, &inbox).await;
 }
 
 /// Send best-effort exit signals collected from any scheduler worker.
 ///
 /// `PendingDistExit` owns a detached reason and creates no local relationship,
-/// so delivery has no process-owner completion. A missing or failed connection
-/// is logged and dropped, matching remote `erlang:exit/2`.
-pub(crate) async fn flush_dist_exits(node: &mut DreamNode, pending: Vec<PendingDistExit>) {
+/// so delivery has no process-owner completion. A missing peer or source
+/// preparation failure is logged and dropped, matching remote `erlang:exit/2`.
+/// A physical transport failure retires the uncertain peer and its relationship
+/// state before the best-effort signal is forgotten.
+pub(crate) async fn flush_dist_exits(
+    node: &mut DreamNode,
+    pending: Vec<PendingDistExit>,
+    inbox: &DistInboxSender,
+) {
     use dreamvm_process::DistExitTarget;
 
     if pending.is_empty() {
@@ -3260,14 +3267,24 @@ pub(crate) async fn flush_dist_exits(node: &mut DreamNode, pending: Vec<PendingD
         };
         match result {
             Ok(_) => {}
-            Err(e) => {
+            Err(NodeCoordError::Transport(
+                error @ (dreamvm_distribution::DistError::Connection(_)
+                | dreamvm_distribution::DistError::Tls(_)),
+            )) => {
+                node.fail_uncertain_connection(&target_node, inbox);
                 tracing::debug!(
                     target: "dreamvm_node::dist_exit",
                     target_node = %target_node,
-                    error = %e,
-                    "send_exit2 transport error; remote exit signal not delivered"
+                    %error,
+                    "send_exit2 transport failed; peer retired"
                 );
             }
+            Err(error) => tracing::debug!(
+                target: "dreamvm_node::dist_exit",
+                target_node = %target_node,
+                %error,
+                "send_exit2 source could not be prepared"
+            ),
         }
     }
 }

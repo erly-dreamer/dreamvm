@@ -157,6 +157,31 @@ fn selected_driver_routes_only_owned_exit_carriers() {
     assert!(selected_exits.contains("node.send_exit2_alias_owned_with_token("));
     assert!(!selected_exits.contains("node.send_exit2("));
     assert!(!selected_exits.contains("node.send_exit2_alias("));
+    assert!(exits.contains("DistError::Connection(_)"));
+    assert!(exits.contains("DistError::Tls(_)"));
+    assert!(exits.contains("node.fail_uncertain_connection(&target_node, inbox)"));
+    assert!(exits.contains("Err(error) => tracing::debug!"));
+
+    let runtime = include_str!("../src/runtime.rs");
+    let worker = between(
+        runtime,
+        "async fn flush_worker_ops(",
+        "async fn flush_dynamic_worker_ops(",
+    );
+    let dynamic = between(
+        runtime,
+        "async fn flush_dynamic_worker_ops(",
+        "#[cfg(test)]\nmod tests",
+    );
+    for drive in [worker, dynamic] {
+        let exit = between(
+            drive,
+            "WorkerDistOp::Exits(batch)",
+            "WorkerDistOp::SpawnRequests",
+        );
+        assert!(exit.contains("scheduler.dist_inbox_sender()"));
+        assert!(exit.contains("flush_dist_exits(&mut self.node, batch, &inbox)"));
+    }
 
     let reverse = between(
         driver,
