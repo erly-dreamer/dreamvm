@@ -36315,6 +36315,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // OTP warning event to the registered `logger` process before skipping
         // an undecodable entry. Route the `file:*` convenience intercept
         // through ResidentOps so it does not bypass that side effect.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if func_name == "list_dir" && arity == 1 {
             let ctx = self.proc_ctx.as_mut()?;
             let idx = ctx.process_bif_table.lookup("prim_file", "list_dir", 1)?;

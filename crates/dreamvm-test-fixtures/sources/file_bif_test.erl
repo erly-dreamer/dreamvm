@@ -19,13 +19,20 @@
 %%   erl_prim_loader:read_file  -- erts/preloaded/src/erl_prim_loader.erl:298
 %%   application_controller     -- lib/kernel/src/application_controller.erl:1533
 -module(file_bif_test).
--export([read/1, read_info/1, list/1, cwd/0, loader_read/1]).
+-export([read/1, read_info/1, list/1, wrapper_list/1, server_list/1,
+         cwd/0, loader_read/1]).
 
 read(Path) -> prim_file:read_file(Path).
 
 read_info(Path) -> prim_file:read_file_info(Path).
 
 list(Dir) -> prim_file:list_dir(Dir).
+
+wrapper_list(Dir) -> file:list_dir(Dir).
+
+%% Exercise the same registered-service request that file:list_dir/1 emits
+%% after the selected interpreter stops bypassing file.beam.
+server_list(Dir) -> gen_server:call(file_server_2, {list_dir, Dir}).
 
 cwd() -> prim_file:get_cwd().
 
