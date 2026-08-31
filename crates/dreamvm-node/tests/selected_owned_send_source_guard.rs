@@ -196,6 +196,21 @@ fn selected_fifo_publishes_one_irreversible_hook_per_admission() {
     assert!(terminal.contains("drop(frame)"));
     assert!(terminal.contains("retained.retire()"));
     assert!(terminal.contains("return SelectedDistHeadDrive::Complete"));
+
+    let head = between(
+        driver,
+        "impl SelectedDistSendHead {",
+        "impl SelectedDistSpawnHead {",
+    );
+    let installed = between(
+        head,
+        "Failure::Installed(error) =>",
+        "SelectedDistSendStage::Installed { peer } =>",
+    );
+    assert!(installed.contains("scheduler.dist_inbox_sender()"));
+    assert!(installed.contains("node.fail_uncertain_connection(&peer, &inbox)"));
+    assert!(installed.contains("retained.retire()"));
+    assert!(installed.contains("complete_off_vm_failure(scheduler, \"noconnection\")"));
 }
 
 #[test]

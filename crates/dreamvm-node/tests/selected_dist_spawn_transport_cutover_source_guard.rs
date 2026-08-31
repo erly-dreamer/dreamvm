@@ -70,6 +70,15 @@ fn selected_driver_installs_canonical_request_and_reply_heads() {
     assert!(request_head.contains("node.commit_selected_dist_send"));
     assert!(request_head.contains("PreparedFrameAdmissionFailureKind::QueueBusy"));
     assert!(request_head.contains("SelectedDistSpawnStage::Prepared {"));
+    let installed_request = between(
+        request_head,
+        "Failure::Installed(error) =>",
+        "SelectedDistSpawnStage::Installed { peer } =>",
+    );
+    assert!(installed_request.contains("scheduler.dist_inbox_sender()"));
+    assert!(installed_request.contains("node.fail_uncertain_connection(&peer, &inbox)"));
+    assert!(installed_request.contains("retained.retire()"));
+    assert!(installed_request.contains("self.fail_noconnection(scheduler)"));
 
     let reply_head = between(
         driver,
@@ -80,6 +89,15 @@ fn selected_driver_installs_canonical_request_and_reply_heads() {
     assert!(reply_head.contains("node.commit_selected_dist_spawn_reply"));
     assert!(reply_head.contains("PreparedFrameAdmissionFailureKind::QueueBusy"));
     assert!(reply_head.contains("SelectedDistSpawnReplyStage::Prepared {"));
+    let installed_reply = between(
+        reply_head,
+        "Failure::Installed(error) =>",
+        "SelectedDistSpawnReplyStage::Installed { peer } =>",
+    );
+    assert!(installed_reply.contains("scheduler.dist_inbox_sender()"));
+    assert!(installed_reply.contains("node.fail_uncertain_connection(&peer, &inbox)"));
+    assert!(installed_reply.contains("return SelectedDistSpawnReplyDrive::Complete"));
+    assert!(!installed_reply.contains("publish_selected_spawn_reply_lost"));
 }
 
 #[test]

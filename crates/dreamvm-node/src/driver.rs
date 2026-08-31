@@ -789,10 +789,12 @@ impl SelectedDistSendHead {
                                 return SelectedDistHeadDrive::Complete;
                             }
                             Failure::Installed(error) => {
+                                let inbox = scheduler.dist_inbox_sender();
+                                node.fail_uncertain_connection(&peer, &inbox);
                                 tracing::trace!(
                                     target: "dreamvm_distribution::dist_send",
                                     %error,
-                                    "selected distribution frame installed before transport failure",
+                                    "selected distribution frame installed before transport failure; peer retired",
                                 );
                                 retained.retire();
                                 self.complete_off_vm_failure(scheduler, "noconnection");
@@ -1246,10 +1248,12 @@ impl SelectedDistSpawnHead {
                                 return self.fail_noconnection(scheduler);
                             }
                             Failure::Installed(error) => {
+                                let inbox = scheduler.dist_inbox_sender();
+                                node.fail_uncertain_connection(&peer, &inbox);
                                 tracing::trace!(
                                     target: "dreamvm_distribution::dist_spawn_request",
                                     %error,
-                                    "selected spawn frame installed before transport failure",
+                                    "selected spawn frame installed before transport failure; peer retired",
                                 );
                                 retained.retire();
                                 return self.fail_noconnection(scheduler);
@@ -1439,12 +1443,14 @@ impl SelectedDistSpawnReplyHead {
                                 return SelectedDistSpawnReplyDrive::Complete;
                             }
                             Failure::Installed(error) => {
+                                let inbox = scheduler.dist_inbox_sender();
+                                node.fail_uncertain_connection(&peer, &inbox);
                                 tracing::trace!(
                                     target: "dreamvm_distribution::dist_spawn_reply",
                                     %error,
-                                    "selected spawn reply installed before transport failure",
+                                    "selected spawn reply installed before transport failure; peer retired",
                                 );
-                                SelectedDistSpawnReplyStage::Installed { peer }
+                                return SelectedDistSpawnReplyDrive::Complete;
                             }
                         }
                     }
