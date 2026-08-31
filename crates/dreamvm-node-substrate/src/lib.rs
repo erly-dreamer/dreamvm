@@ -150,7 +150,8 @@ pub use host_op::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use host_op::{
-    SelectedHostSendPreparation, SelectedHostSendSource, SelectedOffVmCallRecipe,
+    SelectedHostSendPreparation, SelectedHostSendSource, SelectedHostedExitAck,
+    SelectedHostedExitBuildOutcome, SelectedHostedExitSource, SelectedOffVmCallRecipe,
     SelectedOffVmCallRecipeSealFailure, SelectedOffVmCallSealFailure,
 };
 pub use native_callback::{
@@ -345,6 +346,27 @@ impl HostEffectLane {
                 sender.send_selected_host_source(dest, source)
             }
             Self::Resident(_) => Err(source),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn send_hosted_exit_source(
+        &self,
+        subject: DreamPid,
+        source: SelectedHostedExitSource,
+        ack: Option<SelectedHostedExitAck>,
+    ) -> Result<(), SelectedHostedExitSource> {
+        match self {
+            Self::Trusted(sender) => sender.send_selected_hosted_exit_source(subject, source, ack),
+            Self::Resident(sender) if sender.pid() == &subject => {
+                sender.send_selected_hosted_exit_source(source, ack)
+            }
+            Self::Resident(_) => {
+                if let Some(ack) = ack {
+                    ack.complete(SelectedHostedExitBuildOutcome::Rejected);
+                }
+                Err(source)
+            }
         }
     }
 }
@@ -770,6 +792,37 @@ impl DreamSubstrateTx {
             .map_err(|(target, source)| SelectedSubstrateReplyFailure::Submit { target, source })
     }
 
+    /// Queue one raw-facade ETF reply through the selected semantic send
+    /// transaction without rebuilding a DREAM term on the host task.
+    #[doc(hidden)]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn reply_etf(&mut self, reply_to: ReplyTo, reply: EtfTerm) -> Result<(), SubstrateError> {
+        let (target, reply_tag) = reply_to.into_unscoped_etf_parts().map_err(|capability| {
+            drop(capability);
+            SubstrateError::TermConversion("raw ETF reply capability was VM-scoped".to_owned())
+        })?;
+        let reply_tag = dreamvm_etf::owned_to_etf(reply_tag)
+            .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
+        let message = EtfTerm::Tuple(vec![reply_tag, reply]);
+        let dest = match target {
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid)
+                if pid.local_parts(&self.identity_domain).is_some() =>
+            {
+                SendDest::LocalPid(pid)
+            }
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => SendDest::RemotePid(pid),
+            dreamvm_messaging::runtime::ReplyTarget::Alias(alias_ref)
+                if alias_ref.local_parts(&self.identity_domain).is_some() =>
+            {
+                SendDest::LocalAliasRef { alias_ref }
+            }
+            dreamvm_messaging::runtime::ReplyTarget::Alias(alias_ref) => {
+                SendDest::AliasRef { alias_ref }
+            }
+        };
+        self.push_selected_send(dest, &message)
+    }
+
     /// Exit a process with an already encoded DREAM reason.
     #[doc(hidden)]
     pub fn exit_term(&mut self, to: Pid, reason: DreamTerm) -> Result<(), SubstrateError> {
@@ -786,6 +839,7 @@ impl DreamSubstrateTx {
 
     /// Mark a callback-requested hosted-service exit before cleanup effects.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn begin_hosted_exit(&mut self, pid: Pid, reason: DreamTerm) -> Result<(), SubstrateError> {
         let pid = self.import_source_erased_pid(pid);
         let reason =
@@ -793,8 +847,9 @@ impl DreamSubstrateTx {
         self.push(HostOp::BeginHostedExit { pid, reason })
     }
 
-    /// ETF-boundary form of [`Self::begin_hosted_exit`].
+    /// ETF-boundary form of the default hosted-exit transaction.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn begin_hosted_exit_etf(
         &mut self,
         pid: Pid,
@@ -804,8 +859,76 @@ impl DreamSubstrateTx {
         self.begin_hosted_exit(pid, reason)
     }
 
+    /// Selected ETF-boundary hosted exit without constructing a DREAM term on
+    /// the callback task.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn begin_hosted_exit_etf(
+        &mut self,
+        pid: Pid,
+        reason: EtfTerm,
+    ) -> Result<(), SubstrateError> {
+        let pid = self.import_source_erased_pid(pid);
+        let source = SelectedHostedExitSource::from_etf(&reason, &self.identity_domain)
+            .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
+        self.tx
+            .send_hosted_exit_source(pid, source, None)
+            .map_err(|source| {
+                drop(source);
+                SubstrateError::ChannelClosed
+            })
+    }
+
+    /// Begin a selected hosted exit with the typed callback's exact owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn begin_hosted_exit_owned(
+        &mut self,
+        pid: Pid,
+        reason: dreamvm_term::OwnedTerm,
+    ) -> Result<(), SubstrateError> {
+        let pid = self.import_source_erased_pid(pid);
+        let source = SelectedHostedExitSource::from_owned(reason);
+        self.tx
+            .send_hosted_exit_source(pid, source, None)
+            .map_err(|source| {
+                drop(source);
+                SubstrateError::ChannelClosed
+            })
+    }
+
+    /// Build and park one typed selected hosted-exit reason, returning the
+    /// exact canonical owner used by the termination callback.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub async fn begin_hosted_exit_typed<T>(
+        &mut self,
+        pid: Pid,
+        reason: T,
+    ) -> Result<dreamvm_term::OwnedTerm, SubstrateError>
+    where
+        T: dreamvm_messaging::runtime::Encode + Send + 'static,
+    {
+        let pid = self.import_source_erased_pid(pid);
+        let source = SelectedHostedExitSource::from_typed(reason);
+        let (ack, reply) = SelectedHostedExitAck::channel();
+        self.tx
+            .send_hosted_exit_source(pid, source, Some(ack))
+            .map_err(|source| {
+                drop(source);
+                SubstrateError::ChannelClosed
+            })?;
+        match reply.await {
+            Ok(SelectedHostedExitBuildOutcome::Ready(reason)) => Ok(reason),
+            Ok(SelectedHostedExitBuildOutcome::Rejected) | Err(_) => {
+                Err(SubstrateError::ChannelClosed)
+            }
+        }
+    }
+
     /// Complete a hosted-service exit after its termination callback returns.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn complete_hosted_exit(
         &mut self,
         pid: Pid,
@@ -822,13 +945,15 @@ impl DreamSubstrateTx {
     ///
     /// The scheduler retains the complete prepared owner-exit transaction, so
     /// this operation is only the ordered rootless completion fence.
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn complete_hosted_exit_owned(&mut self, pid: Pid) -> Result<(), SubstrateError> {
         let pid = self.import_source_erased_pid(pid);
         self.push(HostOp::CompleteHostedExitOwned { pid })
     }
 
-    /// ETF-boundary form of [`Self::complete_hosted_exit`].
+    /// ETF-boundary form of the default hosted-exit completion.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[doc(hidden)]
     pub fn complete_hosted_exit_etf(
         &mut self,
@@ -1371,13 +1496,22 @@ impl NodeSubstrate for DreamSubstrateTx {
                 SubstrateError::InvalidTimerDestination,
             ));
         }
-        let msg = self.to_dream(&msg).map_err(TimerError::Substrate)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let msg = OffHeapTerm::detach(&self.to_dream(&msg).map_err(TimerError::Substrate)?);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let msg = match &msg {
+            EtfTerm::Atom(atom) => dreamvm_term::OwnedTerm::portable_atom(atom.clone()),
+            EtfTerm::Nil => dreamvm_term::OwnedTerm::portable_nil(),
+            EtfTerm::Integer(value) => dreamvm_term::OwnedTerm::portable_small(i64::from(*value))
+                .map_err(|_| TimerError::Unsupported)?,
+            _ => return Err(TimerError::Unsupported),
+        };
         let (ack, reply) = SubstrateTimerAck::channel();
         self.push(HostOp::ArmSubstrateTimer {
             owner: self.import_source_erased_pid(owner),
             dest: self.import_source_erased_pid(dest),
             after_ms,
-            msg: OffHeapTerm::detach(&msg),
+            msg,
             wrapped,
             ack,
         })

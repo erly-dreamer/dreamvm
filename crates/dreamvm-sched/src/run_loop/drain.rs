@@ -4214,6 +4214,15 @@ impl Scheduler {
                         );
                         return;
                     }
+                    dreamvm_node_substrate::ResidentHostOp::BeginHostedExitSource {
+                        source,
+                        ack,
+                    } => {
+                        self.kernel.accept_selected_rust_host_exit_source(
+                            subject, generation, source, ack,
+                        );
+                        return;
+                    }
                     op => op,
                 };
                 if self
@@ -4236,6 +4245,7 @@ impl Scheduler {
             return;
         };
         match op {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Reply { from, to, msg } => {
                 self.apply_host_send(from, SendDest::LocalPid(to), msg.into_term());
             }
@@ -4308,6 +4318,7 @@ impl Scheduler {
                 }
             }
 
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::BeginHostedExit { pid, reason } => {
                 let reason = term_to_exit_reason_sched(reason.into_term());
                 if self.local_pid_key(&pid).is_some() {
@@ -4315,6 +4326,15 @@ impl Scheduler {
                 }
             }
 
+            #[cfg(feature = "term-heap-kernel-migration")]
+            HostOp::BeginHostedExitSource { source, ack, .. } => {
+                if let Some(ack) = ack {
+                    ack.complete(dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected);
+                }
+                drop(source);
+            }
+
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::CompleteHostedExit { pid, reason } => {
                 let Some(pid_key) = self.local_pid_key(&pid) else {
                     return;
@@ -4330,13 +4350,11 @@ impl Scheduler {
                 self.complete_hosted_exit_immediately(&pid, reason);
             }
 
+            #[cfg(feature = "term-heap-kernel-migration")]
             HostOp::CompleteHostedExitOwned { pid } => {
-                #[cfg(feature = "term-heap-kernel-migration")]
                 if self.local_pid_key(&pid).is_some() {
                     self.complete_hosted_exit_owned_immediately(&pid);
                 }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _ = pid;
             }
 
             HostOp::SupervisedHostTaskStopped { pid, role, outcome } => {
@@ -4608,17 +4626,32 @@ impl Scheduler {
                 wrapped,
                 ack,
             } => {
-                let dest = Term::pid(dest);
-                match self.kernel.state_mut().arm_native_timer(
-                    &dest,
-                    after_ms,
-                    msg.into_term(),
-                    wrapped,
-                ) {
-                    Ok(ref_) => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let dest = Term::pid(dest);
+                    match self.kernel.state_mut().arm_native_timer(
+                        &dest,
+                        after_ms,
+                        msg.into_term(),
+                        wrapped,
+                    ) {
+                        Ok(ref_) => {
+                            ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Armed(ref_))
+                        }
+                        Err(_) => {
+                            ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Rejected)
+                        }
+                    }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                match self
+                    .kernel
+                    .arm_selected_substrate_timer(dest, after_ms, msg, wrapped)
+                {
+                    Some(ref_) => {
                         ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Armed(ref_))
                     }
-                    Err(_) => ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Rejected),
+                    None => ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Rejected),
                 }
             }
 

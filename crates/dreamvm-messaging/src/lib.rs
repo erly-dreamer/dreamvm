@@ -120,7 +120,10 @@ mod tests;
 
 pub use delivery::{Delivery, DownObject, classify, classify_scoped};
 #[cfg(feature = "term-heap-kernel-migration")]
-pub use delivery::{SelectedDeliveryProgress, SelectedDeliverySession};
+pub use delivery::{
+    OpenGenServerDelivery, OpenGenServerDeliveryProgress, OpenGenServerDeliverySession,
+    SelectedDeliveryProgress, SelectedDeliverySession, classify_open_gen_server,
+};
 pub use dest::{Dest, DestError, IntoDest};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use env_import::EnvImportHost;
@@ -130,7 +133,10 @@ pub use kernel::{NodeDownReason, NodeInfo, NodeType};
 pub use lifecycle::{ProcessEffectError, ProcessMonitor};
 pub use reply::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};
 #[cfg(feature = "term-heap-kernel-migration")]
-pub use reply::{SelectedNodeReplyPreparation, SelectedNodeReplySource, SelectedReplyFailure};
+pub use reply::{
+    SelectedNodeMessageSource, SelectedNodeReplyPanic, SelectedNodeReplyPreparation,
+    SelectedNodeReplySource, SelectedReplyFailure,
+};
 pub use request::Request;
 
 /// The kernel-subscription vocabulary the `Env` verbs take and `ProcessFlags`

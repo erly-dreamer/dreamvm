@@ -308,6 +308,7 @@ impl RuntimeHostEffects {
         };
         let resident = effects.pid();
         let op = match op {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Reply { from, to, msg } if &from == resident => {
                 ResidentHostOp::Reply { to, msg }
             }
@@ -320,12 +321,15 @@ impl RuntimeHostEffects {
             HostOp::TerminateLocal { pid, reason } if &pid == resident => {
                 ResidentHostOp::TerminateSelf { reason }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::BeginHostedExit { pid, reason } if &pid == resident => {
                 ResidentHostOp::BeginHostedExit { reason }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::CompleteHostedExit { pid, reason } if &pid == resident => {
                 ResidentHostOp::CompleteHostedExit { reason }
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
             HostOp::CompleteHostedExitOwned { pid } if &pid == resident => {
                 ResidentHostOp::CompleteHostedExitOwned
             }

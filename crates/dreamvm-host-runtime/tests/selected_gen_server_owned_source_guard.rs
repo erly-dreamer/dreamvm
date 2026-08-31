@@ -1,0 +1,339 @@
+//! Source contract for the selected generic GenServer ownership boundary.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("dreamvm-host-runtime must remain under <workspace>/crates")
+        .to_path_buf()
+}
+
+fn source(path: &str) -> String {
+    let path = workspace_root().join(path);
+    fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
+}
+
+fn item_body<'a>(source: &'a str, marker: &str) -> &'a str {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing source marker {marker:?}"));
+    let open = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .unwrap_or_else(|| panic!("source marker {marker:?} has no body"));
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[open..].iter().copied().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .unwrap_or_else(|| panic!("source marker {marker:?} is unbalanced"));
+                if depth == 0 {
+                    return &source[start..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("source marker {marker:?} has an unterminated body")
+}
+
+#[test]
+fn selected_mailbox_classifier_retains_exact_sources_in_both_drive_loops() {
+    let messaging = source("crates/dreamvm-messaging/src/selected_delivery.rs");
+    let host = source("crates/dreamvm-host-runtime/src/gen_server_host.rs");
+
+    let delivery = item_body(&messaging, "pub enum OpenGenServerDelivery");
+    for variant in ["Call {", "Cast(", "System {", "Timeout {", "Info("] {
+        assert!(
+            delivery.contains(variant),
+            "selected classifier lost {variant}"
+        );
+    }
+    assert!(delivery.contains("msg: OwnedTerm"));
+    assert!(delivery.contains("from: ReplyTo"));
+    assert!(delivery.contains("reference: Ref"));
+    assert!(delivery.contains("message: OwnedTerm"));
+
+    let session = item_body(&messaging, "impl OpenGenServerDeliverySession");
+    assert!(session.contains("pub fn resume(self, work_budget: usize)"));
+    assert!(session.contains("OwnedDecodeProgress::NeedCapacity"));
+    assert!(session.contains("select_same_backing_roles"));
+    assert!(session.contains("RoleSelectionFailed"));
+    assert!(session.contains("retired_source: Some(source)"));
+    assert!(session.contains("retired_source: None"));
+
+    let process = item_body(&host, "impl RustProcess for SupervisedGenServer");
+    assert!(
+        process.contains(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn handle_message("
+        )
+    );
+    assert!(process.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn handle_message_owned("
+    ));
+    let selected_callback = item_body(process, "fn handle_message_owned(");
+    assert!(selected_callback.contains("self.pending.track(msg)"));
+    for forbidden in ["DreamTerm", "OffHeapTerm", "detach("] {
+        assert!(
+            !selected_callback.contains(forbidden),
+            "selected callback regained raw authority: {forbidden}"
+        );
+    }
+
+    let classify = item_body(&host, "async fn classify_owned_gen_server_message(");
+    assert!(classify.contains("classify_open_gen_server(source).resume(64)"));
+    assert!(classify.contains("OpenGenServerDeliveryProgress::NeedCapacity"));
+    assert!(classify.contains("reserve_cursor_capacity(required).resume(64)"));
+    assert!(classify.contains("retry.retry_role_selection()"));
+    assert!(classify.contains("drop(retired_source)"));
+    assert!(classify.contains("drop(source)"));
+
+    for marker in [
+        "async fn drive<D: HostedDriver>(",
+        "async fn drive_hibernating<D: HostedHibernateDriver>(",
+    ] {
+        let drive = item_body(&host, marker);
+        assert!(drive.contains("classify_owned_gen_server_message(dream_term.into_inner()).await"));
+        assert!(drive.contains("timer.intercept_owned(&mut tx, &pid, delivery)"));
+        assert!(drive.contains("D::serve_one_owned("));
+        assert!(drive.contains("complete_hosted_exit_owned(&mut tx, &pid)"));
+        let terminate = drive
+            .find("D::terminate_from_vm_exit")
+            .expect("selected VM exit runs terminate");
+        let complete = drive[terminate..]
+            .find("complete_hosted_exit_owned")
+            .map(|offset| terminate + offset)
+            .expect("selected VM exit completes its owner fence");
+        let replay = drive[complete..]
+            .find("std::panic::resume_unwind")
+            .map(|offset| complete + offset)
+            .expect("selected VM exit replays a callback panic");
+        assert!(terminate < complete && complete < replay);
+    }
+}
+
+#[test]
+fn selected_timeout_arms_one_owned_payload_and_retires_stale_fires() {
+    let host = source("crates/dreamvm-host-runtime/src/gen_server_host.rs");
+    let substrate = source("crates/dreamvm-node-substrate/src/lib.rs");
+    let host_op = source("crates/dreamvm-node-substrate/src/host_op.rs");
+    let drain = source("crates/dreamvm-sched/src/run_loop/drain.rs");
+
+    let intercept = item_body(&host, "fn intercept_owned(");
+    assert!(intercept.contains("OpenGenServerDelivery::Timeout { reference, message }"));
+    assert!(intercept.contains("Some(pending) if pending == &reference"));
+    assert!(intercept.contains("self.pending = None"));
+    assert!(intercept.contains("Some(OpenGenServerDelivery::Info(message))"));
+    assert!(intercept.contains("_ => None"));
+    assert!(intercept.contains("self.cancel(tx, owner)"));
+
+    let start = item_body(&substrate, "fn start_timer(");
+    assert!(start.contains("OwnedTerm::portable_atom(atom.clone())"));
+    assert!(start.contains("OwnedTerm::portable_nil()"));
+    assert!(start.contains("OwnedTerm::portable_small"));
+    assert!(start.contains("HostOp::ArmSubstrateTimer"));
+
+    let op = item_body(&host_op, "pub enum HostOp");
+    let timer = &op[op
+        .find("ArmSubstrateTimer {")
+        .expect("substrate timer HostOp")..];
+    assert!(
+        timer.contains("#[cfg(feature = \"term-heap-kernel-migration\")]\n        msg: OwnedTerm")
+    );
+
+    let apply = item_body(&drain, "fn apply_host_op(&mut self, op: HostOp)");
+    let timer = &apply[apply
+        .find("HostOp::ArmSubstrateTimer {")
+        .expect("substrate timer drain arm")..];
+    assert!(timer.contains("arm_selected_substrate_timer(dest, after_ms, msg, wrapped)"));
+}
+
+#[test]
+fn selected_closes_raw_timeout_reply_and_hosted_exit_surfaces() {
+    let host = source("crates/dreamvm-host-runtime/src/gen_server_host.rs");
+    let substrate = source("crates/dreamvm-node-substrate/src/lib.rs");
+    let host_op = source("crates/dreamvm-node-substrate/src/host_op.rs");
+    let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
+    let drain = source("crates/dreamvm-sched/src/run_loop/drain.rs");
+
+    for raw_timeout in [
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn intercept(",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nfn decode_timeout_fire(",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\npub(crate) fn is_system_message(",
+    ] {
+        assert!(
+            host.contains(raw_timeout),
+            "selected retained raw timeout helper {raw_timeout:?}"
+        );
+    }
+
+    let host_ops = item_body(&host_op, "pub enum HostOp");
+    for raw_variant in ["Reply {", "BeginHostedExit {", "CompleteHostedExit {"] {
+        assert!(host_ops.contains(&format!(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    {raw_variant}"
+        )));
+    }
+    assert!(host_ops.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    #[doc(hidden)]\n    CompleteHostedExitOwned {"
+    ));
+
+    let resident_ops = item_body(&host_op, "pub enum ResidentHostOp");
+    for raw_variant in ["Reply {", "BeginHostedExit {", "CompleteHostedExit {"] {
+        assert!(resident_ops.contains(&format!(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    {raw_variant}"
+        )));
+    }
+
+    assert!(
+        substrate.contains(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub fn reply_term("
+        )
+    );
+    let selected_reply = item_body(
+        &substrate,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    pub fn reply_etf(",
+    );
+    assert!(selected_reply.contains("self.push_selected_send(dest, &message)"));
+
+    for apply in [
+        item_body(&kernel, "fn apply_host_op(&mut self, op: HostOp)"),
+        item_body(&drain, "fn apply_host_op(&mut self, op: HostOp)"),
+    ] {
+        for raw_arm in [
+            "HostOp::Reply { from, to, msg }",
+            "HostOp::BeginHostedExit { pid, reason }",
+            "HostOp::CompleteHostedExit { pid, reason }",
+        ] {
+            assert!(apply.contains(&format!(
+                "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            {raw_arm}"
+            )));
+        }
+        assert!(apply.contains(
+            "#[cfg(feature = \"term-heap-kernel-migration\")]\n            HostOp::CompleteHostedExitOwned { pid }"
+        ));
+    }
+}
+
+#[test]
+fn selected_typed_bad_call_builds_the_exact_reason_before_terminate() {
+    let typed = source("crates/dreamvm-host-runtime/src/typed_gen_server.rs");
+
+    let foreign = item_body(
+        &typed,
+        "fn handle_foreign_call(\n        &mut self,\n        request: OwnedTerm",
+    );
+    assert!(foreign.contains("TypedCallReply::DefaultBadCall { request }"));
+    for forbidden in ["DreamTerm", "into_raw", "encode_owned"] {
+        assert!(
+            !foreign.contains(forbidden),
+            "selected foreign-call fallback rebuilt the request: {forbidden}"
+        );
+    }
+
+    let serve = item_body(&typed, "async fn serve_typed_owned<T: TypedGenServer>(");
+    assert!(serve.contains("OpenGenServerDelivery::Call { msg, from }"));
+    assert!(serve.contains("T::Calls::dispatch_owned("));
+    assert!(serve.contains("OpenGenServerDelivery::Cast(message)"));
+    assert!(serve.contains("OpenGenServerDelivery::Info(message)"));
+    assert!(serve.contains("OpenGenServerDelivery::System"));
+    assert!(serve.contains("OpenGenServerDelivery::Timeout"));
+
+    let apply = item_body(&typed, "async fn apply_call_dispatch<T: TypedGenServer>(");
+    let bad_call = &apply[apply
+        .find("TypedCallDispatch::DefaultBadCall { state, request }")
+        .expect("selected bad-call dispatch")..];
+    let begin = bad_call
+        .find("begin_hosted_exit_typed(pid.to_erly(), (Atom::known(\"bad_call\"), request))")
+        .expect("scheduler-built bad-call reason");
+    let terminate = bad_call
+        .find("state.terminate(reason, &mut context)")
+        .expect("typed terminate callback");
+    let complete = bad_call
+        .find("tx.complete_hosted_exit_owned(pid.to_erly())")
+        .expect("owned completion fence");
+    let replay = bad_call
+        .find("std::panic::resume_unwind(payload)")
+        .expect("termination panic replay");
+    assert!(begin < terminate && terminate < complete && complete < replay);
+
+    let selected_stop = &apply[apply
+        .find("TypedCallDispatch::Stop")
+        .expect("selected typed stop")..];
+    let terminate = selected_stop
+        .find("state.terminate(reason, &mut context)")
+        .expect("typed stop terminate");
+    let complete = selected_stop
+        .find("tx.complete_hosted_exit_owned(pid.to_erly())")
+        .expect("typed stop completion");
+    let replay = selected_stop
+        .find("std::panic::resume_unwind(payload)")
+        .expect("typed stop panic replay");
+    assert!(terminate < complete && complete < replay);
+}
+
+#[test]
+fn scheduler_acknowledges_only_a_parked_owner_exit_and_fences_completion() {
+    let substrate = source("crates/dreamvm-node-substrate/src/lib.rs");
+    let attachments = source("crates/dreamvm-sched/src/host_attachment.rs");
+    let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
+
+    let begin = item_body(&substrate, "pub async fn begin_hosted_exit_typed<T>(");
+    assert!(begin.contains("SelectedHostedExitSource::from_typed(reason)"));
+    assert!(begin.contains("SelectedHostedExitAck::channel()"));
+    assert!(begin.contains("send_hosted_exit_source(pid, source, Some(ack))"));
+    assert!(begin.contains("SelectedHostedExitBuildOutcome::Ready(reason)"));
+    assert!(begin.contains("SelectedHostedExitBuildOutcome::Rejected"));
+
+    let pending = item_body(&attachments, "pub(crate) struct PendingSelectedHostedExit");
+    assert!(pending.contains("state: Option<PendingSelectedHostedExitState>"));
+    assert!(pending.contains("ack: Option<dreamvm_node_substrate::SelectedHostedExitAck>"));
+    let pending_drop = item_body(&attachments, "impl Drop for PendingSelectedHostedExit");
+    assert!(pending_drop.contains("SelectedHostedExitBuildOutcome::Rejected"));
+    assert!(pending_drop.contains("catch_unwind"));
+
+    let cutoff = item_body(
+        &attachments,
+        "pub(crate) fn selected_operation_pending(&self)",
+    );
+    assert!(cutoff.contains("entry.pending_send.is_some()"));
+    assert!(cutoff.contains("entry.pending_hosted_exit.is_some()"));
+
+    let drive = item_body(&kernel, "pub(crate) fn drive_rust_host_selected_exit(");
+    assert!(drive.contains("PendingSelectedHostedExitState::Source"));
+    assert!(drive.contains("PendingSelectedHostedExitState::Build"));
+    assert!(drive.contains("PendingSelectedHostedExitState::Owned"));
+    assert!(drive.contains("PendingSelectedHostedExitState::Waiting"));
+    assert!(drive.contains("restore_selected_hosted_exit(&pid, directory, key, waiting)"));
+    let restore = drive
+        .find("restore_selected_hosted_exit(&pid, directory, key, waiting)")
+        .expect("restore rootless waiting cutoff");
+    let select = drive
+        .find("select_owned_replacement_host_exit(&pid, reason)")
+        .expect("admit exact owner-exit transaction");
+    let ready = drive
+        .find("SelectedHostedExitBuildOutcome::Ready")
+        .expect("acknowledge callback reason");
+    assert!(restore < select && select < ready);
+
+    let release = item_body(
+        &attachments,
+        "pub(crate) fn complete_selected_hosted_exit_preparation(&mut self, pid: &Pid)",
+    );
+    assert!(release.contains("matches!(state, PendingSelectedHostedExitState::Waiting)"));
+    assert!(release.contains("drop(ack)"));
+
+    let completion = item_body(&substrate, "pub fn complete_hosted_exit_owned(");
+    assert!(completion.contains("HostOp::CompleteHostedExitOwned { pid }"));
+    let apply = item_body(&kernel, "fn apply_host_op(&mut self, op: HostOp)");
+    let completion = &apply[apply
+        .find("HostOp::CompleteHostedExitOwned { pid }")
+        .expect("owned completion HostOp")..];
+    assert!(completion.contains("select_hosted_exit_owned_completion(&pid)"));
+    assert!(completion.contains("finish_prepared_selected_resident_terminal(prepared)"));
+}

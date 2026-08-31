@@ -83,7 +83,8 @@ pub fn stub_server<R>(
     handler: impl FnMut(R) -> R::Reply + Send + 'static,
 ) -> Result<ProcessHandle, StubServerError>
 where
-    R: Request + Decode + 'static,
+    R: Request + Decode + Send + 'static,
+    R::Reply: Send + 'static,
 {
     let atom = name
         .parse::<Atom>()
@@ -124,7 +125,8 @@ where
 
 impl<R, F> TypedGenServer for Stub<R, F>
 where
-    R: Request + Decode + 'static,
+    R: Request + Decode + Send + 'static,
+    R::Reply: Send + 'static,
     F: FnMut(R) -> R::Reply + Send + 'static,
 {
     type Calls = R;

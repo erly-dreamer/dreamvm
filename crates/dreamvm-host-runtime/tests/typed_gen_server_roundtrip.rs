@@ -59,7 +59,9 @@ fn load_get_state_probe(sched: &mut Scheduler) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("native_get_state_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse probe fixture");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower probe");
-    sched.register_module(Arc::new(module));
+    sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate get-state probe through the canonical module owner");
 }
 
 // ===========================================================================

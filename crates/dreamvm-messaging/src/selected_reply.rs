@@ -90,7 +90,7 @@ trait PrepareSelectedNodeReply: Send {
 }
 
 struct TypedSelectedNodeReply<T> {
-    source: Option<(OwnedTerm, T)>,
+    source: Option<T>,
 }
 
 impl<T: Encode + Send + 'static> PrepareSelectedNodeReply for TypedSelectedNodeReply<T> {
@@ -227,6 +227,64 @@ impl SelectedNodeReplySource {
     }
 }
 
+/// One move-only semantic message source for the selected Node HostOp lane.
+///
+/// Unlike [`SelectedNodeReplySource`], this source carries no reply tag. It is
+/// used by installed resident hosts for ordinary typed sends. The scheduler
+/// prepares the destination-local plan after retaining the sender generation
+/// and exact destination preflight, and storage pressure leaves this source
+/// available for retry.
+#[doc(hidden)]
+#[must_use = "a selected node message source must be prepared or retired"]
+pub struct SelectedNodeMessageSource {
+    source: Option<Box<dyn PrepareSelectedNodeReply>>,
+}
+
+impl SelectedNodeMessageSource {
+    /// Erase one Send-safe typed message without constructing a DREAM term.
+    #[doc(hidden)]
+    pub fn new<T: Encode + Send + 'static>(value: T) -> Self {
+        Self {
+            source: Some(Box::new(TypedSelectedNodeReply {
+                source: Some(value),
+            })),
+        }
+    }
+
+    /// Attempt scheduler-local destination-plan construction once.
+    pub fn prepare(&mut self) -> SelectedNodeReplyPreparation {
+        self.source
+            .as_mut()
+            .expect("a selected node message source prepares at most once")
+            .prepare()
+    }
+
+    /// Retire the exact source while returning its first destructor incident.
+    pub fn retire_with_incident(mut self) -> Option<SelectedNodeReplyPanic> {
+        self.source.take().and_then(|source| source.retire())
+    }
+}
+
+impl std::fmt::Debug for SelectedNodeMessageSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedNodeMessageSource")
+            .field("pending", &self.source.is_some())
+            .finish()
+    }
+}
+
+impl Drop for SelectedNodeMessageSource {
+    fn drop(&mut self) {
+        let Some(source) = self.source.take() else {
+            return;
+        };
+        if let Some(incident) = source.retire() {
+            contain_panic_payload(incident);
+        }
+    }
+}
+
 impl std::fmt::Debug for SelectedNodeReplySource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -304,6 +362,39 @@ impl ReplyTo {
             alias,
             scope: None,
         }
+    }
+
+    /// Borrow the exact caller identity retained by this capability.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn caller(&self) -> &Pid {
+        &self.from_pid
+    }
+
+    /// Consume an unscoped capability into its route and exact reply tag.
+    ///
+    /// Raw ETF host facades use this to compile the enclosing reply tuple into
+    /// the same selected host-send transaction as every other host effect.
+    #[doc(hidden)]
+    pub fn into_unscoped_etf_parts(self) -> Result<(ReplyTarget, OwnedTerm), Self> {
+        if self.scope.is_some() {
+            return Err(self);
+        }
+        let target = if self.alias {
+            ReplyTarget::Alias(self.reply_ref)
+        } else {
+            ReplyTarget::Pid(self.from_pid)
+        };
+        Ok((target, self.reply_tag))
+    }
+
+    /// Consume an unscoped capability into its canonical wire components.
+    #[doc(hidden)]
+    pub fn into_unscoped_wire_parts(self) -> Result<(Pid, Ref, OwnedTerm, bool), Self> {
+        if self.scope.is_some() {
+            return Err(self);
+        }
+        Ok((self.from_pid, self.reply_ref, self.reply_tag, self.alias))
     }
 
     /// Bind the capability to its receiving VM.

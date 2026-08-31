@@ -93,6 +93,399 @@ pub enum Delivery<T> {
     Foreign(OwnedTerm),
 }
 
+/// One open OTP gen-server envelope with every arbitrary payload retained as
+/// an exact canonical owner.
+///
+/// Runtime adapters use this before selecting a callback protocol. It keeps
+/// envelope parsing independent from a particular typed message set while
+/// preserving the reply tag and payload as same-backing child owners.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum OpenGenServerDelivery {
+    /// One decoded OTP gen-call request.
+    Call {
+        /// Exact request payload owner.
+        msg: OwnedTerm,
+        /// Exact reply capability from the request envelope.
+        from: ReplyTo,
+    },
+    /// One decoded OTP gen-cast payload.
+    Cast(OwnedTerm),
+    /// One decoded OTP system request.
+    System {
+        /// Exact system request payload owner.
+        request: OwnedTerm,
+        /// Exact reply capability from the system envelope.
+        from: ReplyTo,
+        /// Exact full envelope retained for malformed-system info fallback.
+        source: OwnedTerm,
+    },
+    /// One receive-timeout fire emitted by the substrate timer.
+    Timeout {
+        /// Timer reference carried by the fire.
+        reference: Ref,
+        /// Exact `timeout` atom child retained from the fire envelope.
+        message: OwnedTerm,
+    },
+    /// One ordinary or malformed protocol message.
+    Info(OwnedTerm),
+}
+
+#[derive(Debug)]
+enum OpenGenServerDraftKind {
+    Call {
+        reply: ReplyDraft,
+        payload_role: usize,
+    },
+    Cast {
+        payload_role: usize,
+    },
+    System {
+        reply: ReplyDraft,
+        payload_role: usize,
+        source_role: usize,
+    },
+    Timeout {
+        reference: Ref,
+        message_role: usize,
+    },
+    Info {
+        source_role: usize,
+    },
+}
+
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct OpenGenServerDeliveryDraft {
+    roles: Vec<OwnedTermRolePath>,
+    kind: OpenGenServerDraftKind,
+}
+
+impl OpenGenServerDeliveryDraft {
+    fn info() -> Self {
+        Self {
+            roles: vec![OwnedTermRolePath::root()],
+            kind: OpenGenServerDraftKind::Info { source_role: 0 },
+        }
+    }
+
+    fn finish(self, roles: Vec<OwnedTerm>) -> Option<OpenGenServerDelivery> {
+        if !self.roles.is_empty() && roles.len() != self.roles.len() {
+            return None;
+        }
+        let mut roles = roles.into_iter().map(Some).collect::<Vec<_>>();
+        let take = |roles: &mut [Option<OwnedTerm>], role: usize| {
+            roles.get_mut(role).and_then(Option::take)
+        };
+        match self.kind {
+            OpenGenServerDraftKind::Call {
+                reply,
+                payload_role,
+            } => Some(OpenGenServerDelivery::Call {
+                msg: take(&mut roles, payload_role)?,
+                from: ReplyTo::from_selected_parts(
+                    reply.from_pid,
+                    reply.reply_ref,
+                    take(&mut roles, reply.tag_role)?,
+                    reply.alias,
+                ),
+            }),
+            OpenGenServerDraftKind::Cast { payload_role } => {
+                Some(OpenGenServerDelivery::Cast(take(&mut roles, payload_role)?))
+            }
+            OpenGenServerDraftKind::System {
+                reply,
+                payload_role,
+                source_role,
+            } => Some(OpenGenServerDelivery::System {
+                request: take(&mut roles, payload_role)?,
+                from: ReplyTo::from_selected_parts(
+                    reply.from_pid,
+                    reply.reply_ref,
+                    take(&mut roles, reply.tag_role)?,
+                    reply.alias,
+                ),
+                source: take(&mut roles, source_role)?,
+            }),
+            OpenGenServerDraftKind::Timeout {
+                reference,
+                message_role,
+            } => Some(OpenGenServerDelivery::Timeout {
+                reference,
+                message: take(&mut roles, message_role)?,
+            }),
+            OpenGenServerDraftKind::Info { source_role } => {
+                Some(OpenGenServerDelivery::Info(take(&mut roles, source_role)?))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct OpenGenServerDecodeState(Option<OpenGenServerDeliveryDraft>);
+
+impl Decode for OpenGenServerDeliveryDraft {
+    type State = OpenGenServerDecodeState;
+
+    fn begin_decode(
+        document: &SelectedTermDocument,
+        root: SelectedNodeId,
+    ) -> Result<Self::State, ConvError> {
+        let Some(SelectedNodeKind::Tuple { arity }) = document.kind(root) else {
+            return Ok(OpenGenServerDecodeState(Some(Self::info())));
+        };
+        let tag = document
+            .child_at(root, 0)
+            .and_then(|node| document.atom_name(node));
+        let draft = match (*arity, tag) {
+            (3, Some("$gen_call")) | (3, Some("system")) => {
+                let Some(from) = document.child_at(root, 1) else {
+                    return Ok(OpenGenServerDecodeState(Some(Self::info())));
+                };
+                let Some((reply, tag_path)) = reply_draft(document, from) else {
+                    return Ok(OpenGenServerDecodeState(Some(Self::info())));
+                };
+                let payload_path = OwnedTermRolePath::root()
+                    .tuple_field(2)
+                    .map_err(|_| role_path_error())?;
+                let kind = if tag == Some("system") {
+                    OpenGenServerDraftKind::System {
+                        reply,
+                        payload_role: 1,
+                        source_role: 2,
+                    }
+                } else {
+                    OpenGenServerDraftKind::Call {
+                        reply,
+                        payload_role: 1,
+                    }
+                };
+                Self {
+                    roles: if tag == Some("system") {
+                        vec![tag_path, payload_path, OwnedTermRolePath::root()]
+                    } else {
+                        vec![tag_path, payload_path]
+                    },
+                    kind,
+                }
+            }
+            (2, Some("$gen_cast")) => Self {
+                roles: vec![
+                    OwnedTermRolePath::root()
+                        .tuple_field(1)
+                        .map_err(|_| role_path_error())?,
+                ],
+                kind: OpenGenServerDraftKind::Cast { payload_role: 0 },
+            },
+            (3, Some("timeout"))
+                if document
+                    .child_at(root, 2)
+                    .and_then(|node| document.atom_name(node))
+                    == Some("$gen_timeout") =>
+            {
+                let Some(reference) = document
+                    .child_at(root, 1)
+                    .and_then(|node| reference(document, node))
+                else {
+                    return Ok(OpenGenServerDecodeState(Some(Self::info())));
+                };
+                Self {
+                    roles: vec![
+                        OwnedTermRolePath::root()
+                            .tuple_field(0)
+                            .map_err(|_| role_path_error())?,
+                    ],
+                    kind: OpenGenServerDraftKind::Timeout {
+                        reference,
+                        message_role: 0,
+                    },
+                }
+            }
+            _ => Self::info(),
+        };
+        Ok(OpenGenServerDecodeState(Some(draft)))
+    }
+
+    fn resume_decode(
+        state: &mut Self::State,
+        _document: &SelectedTermDocument,
+        work_budget: usize,
+    ) -> SelectedDecodeProgress<Self> {
+        match state.0.take() {
+            Some(value) if work_budget > 0 => SelectedDecodeProgress::Ready {
+                value,
+                work_charged: 1,
+            },
+            value => {
+                state.0 = value;
+                SelectedDecodeProgress::Pending { work_charged: 0 }
+            }
+        }
+    }
+}
+
+/// Bounded open gen-server classifier retaining one exact mailbox source.
+#[must_use = "open gen-server classification must resume or recover its source"]
+#[doc(hidden)]
+pub struct OpenGenServerDeliverySession {
+    decode: OwnedDecodeSession<OpenGenServerDeliveryDraft>,
+}
+
+/// Progress from one open gen-server envelope classification.
+#[must_use = "pending classification and exact source ownership must be settled"]
+#[doc(hidden)]
+pub enum OpenGenServerDeliveryProgress {
+    /// More semantic source work remains.
+    Pending {
+        /// Exact retained classification session.
+        session: OpenGenServerDeliverySession,
+        /// Work charged by this slice.
+        work_charged: usize,
+    },
+    /// Source-free host capacity must grow before retry.
+    NeedCapacity {
+        /// Exact retained classification session.
+        session: OpenGenServerDeliverySession,
+        /// Required capacity class.
+        request: OwnedDecodeCapacityRequest,
+        /// Work charged before the request.
+        work_charged: usize,
+    },
+    /// Exact child-root selection failed after the one source walk.
+    RoleSelectionFailed {
+        /// Original source and paths.
+        failure: OwnedTermRoleSelectionFailure,
+        /// Source-free delivery draft.
+        draft: OpenGenServerDeliveryDraft,
+        /// Work charged by the completed source walk.
+        work_charged: usize,
+    },
+    /// Classification completed.
+    Ready {
+        /// Decoded open delivery.
+        delivery: OpenGenServerDelivery,
+        /// Unselected source to retire when the delivery needed no child role.
+        retired_source: Option<OwnedTerm>,
+        /// Work charged in the terminal slice.
+        work_charged: usize,
+    },
+    /// Source projection failed before a delivery draft existed.
+    Failed {
+        /// Exact original source.
+        source: OwnedTerm,
+        /// Work charged before failure.
+        work_charged: usize,
+    },
+}
+
+impl OpenGenServerDeliveryProgress {
+    /// Retry exact same-backing role selection after host storage refusal.
+    #[must_use]
+    pub fn retry_role_selection(self) -> Self {
+        let Self::RoleSelectionFailed {
+            failure,
+            draft,
+            work_charged,
+        } = self
+        else {
+            return self;
+        };
+        match failure.source.select_same_backing_roles(failure.paths) {
+            Ok(selection) => Self::Ready {
+                delivery: draft
+                    .finish(selection.into_roles())
+                    .expect("role selection matches open gen-server draft"),
+                retired_source: None,
+                work_charged,
+            },
+            Err(failure) => Self::RoleSelectionFailed {
+                failure,
+                draft,
+                work_charged,
+            },
+        }
+    }
+}
+
+impl OpenGenServerDeliverySession {
+    /// Grow only the opaque owned-term cursor between bounded slices.
+    pub fn reserve_cursor_capacity(self, required: usize) -> Self {
+        let decode = match self.decode.reserve_cursor_capacity(required) {
+            Ok(session) => session,
+            Err(failure) => failure.session,
+        };
+        Self { decode }
+    }
+
+    /// Advance classification under one positive work budget.
+    pub fn resume(self, work_budget: usize) -> OpenGenServerDeliveryProgress {
+        match self.decode.resume(work_budget) {
+            OwnedDecodeProgress::Pending {
+                session,
+                work_charged,
+            } => OpenGenServerDeliveryProgress::Pending {
+                session: Self { decode: session },
+                work_charged,
+            },
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request,
+                work_charged,
+            } => OpenGenServerDeliveryProgress::NeedCapacity {
+                session: Self { decode: session },
+                request,
+                work_charged,
+            },
+            OwnedDecodeProgress::Ready {
+                source,
+                mut value,
+                work_charged,
+            } => {
+                if value.roles.is_empty() {
+                    OpenGenServerDeliveryProgress::Ready {
+                        delivery: value.finish(Vec::new()).expect("zero-role open delivery"),
+                        retired_source: Some(source),
+                        work_charged,
+                    }
+                } else {
+                    let paths = std::mem::take(&mut value.roles).into_boxed_slice();
+                    match source.select_same_backing_roles(paths) {
+                        Ok(selection) => OpenGenServerDeliveryProgress::Ready {
+                            delivery: value
+                                .finish(selection.into_roles())
+                                .expect("role selection matches open gen-server draft"),
+                            retired_source: None,
+                            work_charged,
+                        },
+                        Err(failure) => OpenGenServerDeliveryProgress::RoleSelectionFailed {
+                            failure,
+                            draft: value,
+                            work_charged,
+                        },
+                    }
+                }
+            }
+            OwnedDecodeProgress::Failed {
+                source,
+                work_charged,
+                ..
+            } => OpenGenServerDeliveryProgress::Failed {
+                source,
+                work_charged,
+            },
+        }
+    }
+}
+
+/// Begin classifying one exact canonical gen-server mailbox owner.
+#[doc(hidden)]
+pub fn classify_open_gen_server(msg: OwnedTerm) -> OpenGenServerDeliverySession {
+    OpenGenServerDeliverySession {
+        decode: OwnedDecodeSession::new(msg),
+    }
+}
+
 impl<T> Delivery<T> {
     /// Borrow the canonical owner retained by the foreign arm.
     #[must_use]
@@ -1076,9 +1469,10 @@ mod tests {
     use dreamvm_gc::{ProcessHeap, Rootset};
     use dreamvm_nif::OwnedDecodeRejection;
     use dreamvm_term::{
-        AtomIndex, PreparedTermBuildPlan, SchedulerTermLease, TermBuildRootMap, TermDomainOwner,
-        VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
+        AtomIndex, NodeIdentityReservation, PreparedTermBuildPlan, SchedulerTermLease,
+        TermBuildRootMap, TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
     };
+    use erly_symbols::NodeName;
 
     use super::*;
 
@@ -1162,6 +1556,44 @@ mod tests {
         }
     }
 
+    fn drive_open(mut session: OpenGenServerDeliverySession) -> OpenGenServerDelivery {
+        loop {
+            match session.resume(2) {
+                OpenGenServerDeliveryProgress::Pending {
+                    session: pending, ..
+                } => session = pending,
+                OpenGenServerDeliveryProgress::NeedCapacity {
+                    session: pending,
+                    request: OwnedDecodeCapacityRequest::CursorWork(required),
+                    ..
+                } => session = pending.reserve_cursor_capacity(required),
+                OpenGenServerDeliveryProgress::NeedCapacity {
+                    session: pending, ..
+                } => session = pending,
+                OpenGenServerDeliveryProgress::Ready {
+                    delivery,
+                    retired_source,
+                    ..
+                } => {
+                    drop(retired_source);
+                    return delivery;
+                }
+                progress @ OpenGenServerDeliveryProgress::RoleSelectionFailed { .. } => {
+                    match progress.retry_role_selection() {
+                        OpenGenServerDeliveryProgress::Ready { delivery, .. } => return delivery,
+                        OpenGenServerDeliveryProgress::RoleSelectionFailed { failure, .. } => {
+                            panic!("open role selection rejected: {:?}", failure.rejection)
+                        }
+                        _ => unreachable!("open role retry terminal"),
+                    }
+                }
+                OpenGenServerDeliveryProgress::Failed { .. } => {
+                    panic!("open gen-server classification failed")
+                }
+            }
+        }
+    }
+
     fn decode_owned<T: Decode>(mut session: OwnedDecodeSession<T>) -> T {
         loop {
             match session.resume(2) {
@@ -1211,6 +1643,96 @@ mod tests {
             Delivery::Info((tag, signal))
                 if tag.as_str() == "notify" && signal.as_str() == "sigterm"
         ));
+    }
+
+    #[test]
+    fn open_gen_server_classifier_retains_call_and_timeout_sources() {
+        let domain = VmIdentityDomain::new();
+        let incarnation = domain.begin_distribution_incarnation().unwrap();
+        let mut reservation = NodeIdentityReservation::select(
+            NodeName::parse("gen-server@delivery.test").unwrap(),
+            0,
+        );
+        domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .unwrap();
+        drop(incarnation);
+        let caller = domain.mint_pid(61, 0).unwrap();
+        let reply_ref = domain.mint_ref_words(&[67, 71, 73]).unwrap();
+        let call_plan = PreparedTermBuildPlan::build(0, {
+            let caller = caller.clone();
+            let reply_ref = reply_ref.clone();
+            move |builder, roots| {
+                assert!(roots.is_empty());
+                let gen_call = builder.atom(Atom::known("$gen_call"))?;
+                let caller = builder.pid(caller)?;
+                let reply_ref = builder.reference(reply_ref)?;
+                let from = builder.tuple(&[caller, reply_ref])?;
+                let request_tag = builder.atom(Atom::known("request"))?;
+                let request_value = builder.small(79)?;
+                let request = builder.tuple(&[request_tag, request_value])?;
+                let call = builder.tuple(&[gen_call, from, request])?;
+                builder.select_result(call)
+            }
+        })
+        .unwrap();
+        let (call, call_fixture) = materialize(domain.clone(), call_plan);
+        for path in [
+            OwnedTermRolePath::root().tuple_field(2).unwrap(),
+            OwnedTermRolePath::root()
+                .tuple_field(1)
+                .unwrap()
+                .tuple_field(1)
+                .unwrap(),
+        ] {
+            let _ = call
+                .clone()
+                .select_same_backing_roles(vec![path].into_boxed_slice())
+                .unwrap();
+        }
+        let OpenGenServerDelivery::Call { msg, from } = drive_open(classify_open_gen_server(call))
+        else {
+            panic!("expected an open gen-call")
+        };
+        assert_eq!(from.caller(), &caller);
+        let (from_pid, from_ref, reply_tag, alias) =
+            from.into_unscoped_wire_parts().expect("unscoped reply");
+        assert_eq!(from_pid, caller);
+        assert_eq!(from_ref, reply_ref);
+        assert!(!alias);
+        assert_eq!(
+            decode_owned::<Ref>(OwnedDecodeSession::new(reply_tag)),
+            from_ref
+        );
+        let (tag, value) = decode_owned::<(Atom, i64)>(OwnedDecodeSession::new(msg));
+        assert_eq!((tag.as_str(), value), ("request", 79));
+        drop(call_fixture);
+
+        let timeout_domain = VmIdentityDomain::new();
+        let timer_ref = timeout_domain.mint_ref_words(&[83, 89, 97]).unwrap();
+        let timeout_plan = PreparedTermBuildPlan::build(0, {
+            let timer_ref = timer_ref.clone();
+            move |builder, roots| {
+                assert!(roots.is_empty());
+                let timeout = builder.atom(Atom::known("timeout"))?;
+                let timer_ref = builder.reference(timer_ref)?;
+                let payload = builder.atom(Atom::known("$gen_timeout"))?;
+                let fire = builder.tuple(&[timeout, timer_ref, payload])?;
+                builder.select_result(fire)
+            }
+        })
+        .unwrap();
+        let (timeout, _timeout_fixture) = materialize(timeout_domain, timeout_plan);
+        let OpenGenServerDelivery::Timeout { reference, message } =
+            drive_open(classify_open_gen_server(timeout))
+        else {
+            panic!("expected an open receive timeout")
+        };
+        assert_eq!(reference, timer_ref);
+        assert_eq!(
+            decode_owned::<Atom>(OwnedDecodeSession::new(message)).as_str(),
+            "timeout"
+        );
     }
 
     #[test]

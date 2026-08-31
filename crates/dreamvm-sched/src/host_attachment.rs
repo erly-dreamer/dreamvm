@@ -58,10 +58,7 @@ impl PendingSelectedRustHostSendSource {
     fn retire_with_incident(self) -> Option<HostPanic> {
         match self {
             Self::Reply(source) => source.retire_with_incident(),
-            Self::Host(source) => {
-                drop(source);
-                None
-            }
+            Self::Host(source) => source.retire_with_incident(),
         }
     }
 }
@@ -95,6 +92,78 @@ pub(crate) enum PendingSelectedRustHostSendState {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct PendingSelectedRustHostSend {
     state: Option<PendingSelectedRustHostSendState>,
+}
+
+/// Preparation state for one callback-requested selected hosted exit.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingSelectedHostedExitState {
+    Source(dreamvm_node_substrate::SelectedHostedExitSource),
+    Build {
+        owned: Vec<dreamvm_term::OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        retirement_incident: bool,
+    },
+    Owned(dreamvm_term::OwnedTerm),
+    Waiting,
+}
+
+/// Contained owner for the exact hosted-exit source at the HostOp FIFO head.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingSelectedHostedExit {
+    state: Option<PendingSelectedHostedExitState>,
+    ack: Option<dreamvm_node_substrate::SelectedHostedExitAck>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingSelectedHostedExit {
+    pub(crate) fn source(
+        source: dreamvm_node_substrate::SelectedHostedExitSource,
+        ack: Option<dreamvm_node_substrate::SelectedHostedExitAck>,
+    ) -> Self {
+        Self {
+            state: Some(PendingSelectedHostedExitState::Source(source)),
+            ack,
+        }
+    }
+
+    pub(crate) fn from_parts(
+        state: PendingSelectedHostedExitState,
+        ack: Option<dreamvm_node_substrate::SelectedHostedExitAck>,
+    ) -> Self {
+        Self {
+            state: Some(state),
+            ack,
+        }
+    }
+
+    pub(crate) fn into_parts(
+        mut self,
+    ) -> (
+        PendingSelectedHostedExitState,
+        Option<dreamvm_node_substrate::SelectedHostedExitAck>,
+    ) {
+        (
+            self.state
+                .take()
+                .expect("a pending hosted exit retains one exact state"),
+            self.ack.take(),
+        )
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingSelectedHostedExit {
+    fn drop(&mut self) {
+        if let Some(ack) = self.ack.take() {
+            ack.complete(dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected);
+        }
+        let state = self.state.take();
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state)))
+        {
+            retire_panic_contained(incident);
+        }
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -423,6 +492,8 @@ struct HostAttachmentEntry {
     pending_exit: bool,
     #[cfg(feature = "term-heap-kernel-migration")]
     pending_send: Option<PendingSelectedRustHostSend>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_hosted_exit: Option<PendingSelectedHostedExit>,
 }
 
 /// Exact live Rust-host attachment retained across one resident root scope.
@@ -450,6 +521,7 @@ impl RustHostAttachmentRootAuthority<'_> {
             pending_receive_trace,
             pending_exit: _,
             pending_send,
+            pending_hosted_exit,
         } = self.entry;
         assert!(
             matches!(phase, HostAttachmentPhase::Active(_)),
@@ -457,6 +529,7 @@ impl RustHostAttachmentRootAuthority<'_> {
         );
         let _: &Option<PendingSelectedNativeReceiveSettlement> = pending_receive_trace;
         let _: &Option<PendingSelectedRustHostSend> = pending_send;
+        let _: &Option<PendingSelectedHostedExit> = pending_hosted_exit;
     }
 
     pub(crate) fn reborrow(&self) -> RustHostAttachmentRootAuthority<'_> {
@@ -763,6 +836,8 @@ impl HostAttachmentStore {
             pending_exit: false,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_send: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_hosted_exit: None,
         });
     }
 
@@ -792,6 +867,8 @@ impl HostAttachmentStore {
             pending_exit: false,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_send: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_hosted_exit: None,
         });
         prepared.key
     }
@@ -1050,6 +1127,31 @@ impl HostAttachmentStore {
             .any(|entry| entry.pending_send.is_some())
     }
 
+    /// Whether one move-only Rust-host operation blocks the ordered HostOp
+    /// lane.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_operation_pending(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.pending_send.is_some() || entry.pending_hosted_exit.is_some())
+    }
+
+    /// Identify the selected hosted exit currently blocking later HostOps.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_hosted_exit_identity(
+        &self,
+    ) -> Option<(Pid, DirectoryGeneration, HostAttachmentKey)> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.pending_hosted_exit.is_some())?;
+        Some((
+            entry.pid.clone(),
+            entry.key.directory_generation(),
+            entry.key,
+        ))
+    }
+
     /// Identify the sole Rust-host send blocking the ordered HostOp lane.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn selected_send_identity(
@@ -1087,7 +1189,7 @@ impl HostAttachmentStore {
         directory: DirectoryGeneration,
         pending: PendingSelectedRustHostSend,
     ) -> Result<(), PendingSelectedRustHostSend> {
-        if self.selected_send_pending() {
+        if self.selected_operation_pending() {
             return Err(pending);
         }
         let Some(key) = self.key_for(pid, directory) else {
@@ -1105,6 +1207,127 @@ impl HostAttachmentStore {
         }
         entry.pending_send = Some(pending);
         Ok(())
+    }
+
+    /// Install one callback-requested hosted exit before later HostOps may
+    /// advance.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_selected_hosted_exit(
+        &mut self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+        pending: PendingSelectedHostedExit,
+    ) -> Result<(), PendingSelectedHostedExit> {
+        if self.selected_operation_pending() {
+            return Err(pending);
+        }
+        let Some(key) = self.key_for(pid, directory) else {
+            return Err(pending);
+        };
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| Self::entry_matches(entry, pid, key))
+        else {
+            return Err(pending);
+        };
+        if !matches!(entry.phase, HostAttachmentPhase::Active(_))
+            || entry.pending_hosted_exit.is_some()
+        {
+            return Err(pending);
+        }
+        entry.pending_hosted_exit = Some(pending);
+        Ok(())
+    }
+
+    /// Withdraw the selected hosted-exit head for one bounded preparation
+    /// pass.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn take_selected_hosted_exit(
+        &mut self,
+    ) -> Option<(
+        Pid,
+        DirectoryGeneration,
+        HostAttachmentKey,
+        PendingSelectedHostedExit,
+    )> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.pending_hosted_exit.is_some())?;
+        Some((
+            entry.pid.clone(),
+            entry.key.directory_generation(),
+            entry.key,
+            entry
+                .pending_hosted_exit
+                .take()
+                .expect("a selected hosted exit retains its source"),
+        ))
+    }
+
+    /// Restore one exact hosted-exit pass without accepting a later HostOp.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn restore_selected_hosted_exit(
+        &mut self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+        key: HostAttachmentKey,
+        pending: PendingSelectedHostedExit,
+    ) -> Result<(), PendingSelectedHostedExit> {
+        if self.selected_operation_pending() || !key.matches(&self.identity_domain, pid, directory)
+        {
+            return Err(pending);
+        }
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| Self::entry_matches(entry, pid, key))
+        else {
+            return Err(pending);
+        };
+        if entry.pending_hosted_exit.is_some()
+            || matches!(entry.phase, HostAttachmentPhase::Closing { .. })
+        {
+            return Err(pending);
+        }
+        entry.pending_hosted_exit = Some(pending);
+        Ok(())
+    }
+
+    /// Whether one prepared live host is owned by its callback-requested exit
+    /// producer rather than by a scheduler callback.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn callback_exit_waiting(&self, prepared: &PreparedHostTerminalAttachment) -> bool {
+        self.entries.iter().any(|entry| {
+            Self::entry_matches(entry, &prepared.pid, prepared.key)
+                && matches!(
+                    entry
+                        .pending_hosted_exit
+                        .as_ref()
+                        .map(|pending| pending.state.as_ref()),
+                    Some(Some(PendingSelectedHostedExitState::Waiting))
+                )
+        })
+    }
+
+    /// Release the rootless FIFO cutoff after the complete owner-exit
+    /// transaction is parked for the callback's later completion fence.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn complete_selected_hosted_exit_preparation(&mut self, pid: &Pid) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.pid == *pid) else {
+            return false;
+        };
+        let Some(pending) = entry.pending_hosted_exit.take() else {
+            return false;
+        };
+        let (state, ack) = pending.into_parts();
+        assert!(
+            matches!(state, PendingSelectedHostedExitState::Waiting),
+            "only a prepared hosted exit releases its HostOp cutoff"
+        );
+        drop(ack);
+        true
     }
 
     /// Withdraw the sole ordered Rust-host send for one settlement attempt.
@@ -1141,7 +1364,8 @@ impl HostAttachmentStore {
         key: HostAttachmentKey,
         pending: PendingSelectedRustHostSend,
     ) -> Result<(), PendingSelectedRustHostSend> {
-        if self.selected_send_pending() || !key.matches(&self.identity_domain, pid, directory) {
+        if self.selected_operation_pending() || !key.matches(&self.identity_domain, pid, directory)
+        {
             return Err(pending);
         }
         let Some(entry) = self
@@ -1400,6 +1624,56 @@ impl HostAttachmentStore {
         self.entries[index].phase = HostAttachmentPhase::TerminalPending {
             host,
             reason,
+            callback_panic: None,
+        };
+        Ok(())
+    }
+
+    /// Retain a callback-requested selected terminal without invoking the
+    /// host's exit callback a second time.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn mark_terminal_pending_owned(
+        &mut self,
+        prepared: &PreparedHostTerminalAttachment,
+        reason: dreamvm_process::SelectedRustHostAttachmentReason,
+        mark_exiting: impl FnOnce(),
+    ) -> Result<(), ()> {
+        if prepared.phase != PreparedHostTerminalPhase::Live
+            || !prepared
+                .key
+                .matches(&self.identity_domain, &prepared.pid, prepared.directory)
+        {
+            return Err(());
+        }
+        let Some(index) = self.entries.iter().position(|entry| {
+            Self::entry_matches(entry, &prepared.pid, prepared.key)
+                && matches!(
+                    entry.phase.prepared_terminal_phase(),
+                    Some(PreparedHostTerminalPhase::Live)
+                )
+                && entry.pending_hosted_exit.is_some()
+        }) else {
+            return Err(());
+        };
+        mark_exiting();
+        let phase = std::mem::replace(
+            &mut self.entries[index].phase,
+            HostAttachmentPhase::Closing {
+                reason: None,
+                drop_panic: None,
+            },
+        );
+        let host = match phase {
+            HostAttachmentPhase::Pending { host, .. }
+            | HostAttachmentPhase::ActiveGated { host, .. }
+            | HostAttachmentPhase::Active(host) => host,
+            HostAttachmentPhase::TerminalPending { .. } | HostAttachmentPhase::Closing { .. } => {
+                unreachable!("the callback-owned host phase was revalidated")
+            }
+        };
+        self.entries[index].phase = HostAttachmentPhase::TerminalPending {
+            host,
+            reason: reason.into_owned(),
             callback_panic: None,
         };
         Ok(())

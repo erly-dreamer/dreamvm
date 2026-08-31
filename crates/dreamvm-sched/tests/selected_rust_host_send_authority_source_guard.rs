@@ -221,7 +221,7 @@ fn selected_host_op_ingress_stops_at_the_retained_reply_head() {
     assert!(loop_drain.contains("#[cfg(feature = \"term-heap-kernel-migration\")]"));
 
     let install = item_body(&attachments, "pub(crate) fn install_selected_send(");
-    assert!(install.contains("if self.selected_send_pending()"));
+    assert!(install.contains("if self.selected_operation_pending()"));
     assert!(install.contains("entry.pending_send.is_some()"));
     assert!(install.contains("entry.pending_send = Some(pending)"));
 
@@ -306,7 +306,10 @@ fn resident_host_send_conserves_one_semantic_source_through_every_terminal() {
     assert!(selected_feature.contains("dreamvm-etf/term-heap-kernel-migration"));
 
     let source_type = item_body(&host_ops, "pub struct SelectedHostSendSource");
-    assert!(source_type.contains("recipe: dreamvm_etf::SelectedEtfTermBuildRecipe"));
+    assert!(source_type.contains("source: SelectedHostSendSourceKind"));
+    let source_kind = item_body(&host_ops, "enum SelectedHostSendSourceKind");
+    assert!(source_kind.contains("Etf(dreamvm_etf::SelectedEtfTermBuildRecipe)"));
+    assert!(source_kind.contains("Typed(SelectedNodeMessageSource)"));
     for forbidden in [
         "dreamvm_term::Term",
         "OffHeapTerm",
@@ -318,7 +321,7 @@ fn resident_host_send_conserves_one_semantic_source_through_every_terminal() {
             "semantic source retains forbidden {forbidden} authority"
         );
     }
-    let compile = item_body(&host_ops, "pub fn from_etf(");
+    let compile = item_body(&host_ops, "impl SelectedHostSendSource");
     assert!(compile.contains("SelectedEtfTermBuildRecipe::from_structurally_validated"));
     assert!(compile.contains("SELECTED_HOST_SEND_MAX_TERMS"));
     assert!(compile.contains("SELECTED_HOST_SEND_MAX_SCALAR_BYTES"));
@@ -387,8 +390,10 @@ fn resident_host_send_conserves_one_semantic_source_through_every_terminal() {
     assert!(accept.contains("install_selected_send(&subject, generation, pending)"));
 
     let drive_send = item_body(&kernel, "pub(crate) fn drive_rust_host_selected_send(");
-    assert!(drive_send.contains("PendingSelectedRustHostSendSource::Host(host)"));
-    assert!(drive_send.contains("SelectedHostSendPreparation::Ready(plan)"));
+    assert!(drive_send.contains("PendingSelectedRustHostSendSource::Host(mut host)"));
+    assert!(drive_send.contains("SelectedHostSendPreparation::Ready {"));
+    assert!(drive_send.contains("owned,"));
+    assert!(drive_send.contains("plan,"));
     assert!(drive_send.contains("SelectedHostSendPreparation::Retry"));
     assert!(drive_send.contains("PendingSelectedRustHostSendSource::Host("));
     assert!(drive_send.contains("host,"));
