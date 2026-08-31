@@ -4497,6 +4497,7 @@ async fn run_node(
     // it only sets an `Arc<dyn NativeSpawner>` hook on ProcessState, so
     // it has no dependency on the kernel applications being up and nothing to
     // gain from waiting.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     dreamvm_host_runtime::install_native_spawner(
         &mut scheduler,
         &tokio::runtime::Handle::current(),
@@ -14095,8 +14096,10 @@ mod tests {
     /// fiber bodies, rather than merely receiving the daemon's old pre-move
     /// acknowledgement. The first receive acknowledges init; consuming the
     /// message then lets the body exit normally so BEAM can observe `DOWN`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     struct BootActionFiber;
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     impl dreamvm_host_runtime::NativeFiber for BootActionFiber {
         fn run(
             fiber: &mut dreamvm_host_runtime::Fiber<'_>,
@@ -14108,6 +14111,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     dreamvm_host_runtime::register_native_fiber!(boot_action_fiber, BootActionFiber);
 
     /// Serialises the process-global `std::panic::set_hook` swap so P6 hook tests
@@ -14132,6 +14136,7 @@ mod tests {
         assert!(!minimal.has_elixir());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn synchronous_boot_actions_can_wait_for_a_native_fiber_body() {
         let fixture_dir = dreamvm_test_fixtures::fixture_path("boot_action_native_fiber")

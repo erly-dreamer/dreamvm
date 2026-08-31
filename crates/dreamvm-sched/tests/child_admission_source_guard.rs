@@ -236,6 +236,7 @@ fn deleted_child_authority_bridges_do_not_return() {
 }
 
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn native_spawn_origin_is_minted_only_by_current_resident_ops() {
     let root = workspace_root();
     let mut sources = Vec::new();
@@ -262,6 +263,7 @@ fn native_spawn_origin_is_minted_only_by_current_resident_ops() {
 }
 
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn native_spawner_installation_stays_scheduler_owned() {
     let root = workspace_root();
     let host = read(root.join("crates/dreamvm-host-runtime/src/native_spawn_host.rs"));

@@ -10,7 +10,9 @@
 //! `erlang:resource_info` to differentially match. It is a purely additive
 //! extension (pure-BEAM code never calls `dreamvm:*`).
 
-use dreamvm_bif_traits::{EnvOps, NativeSpawnError};
+use dreamvm_bif_traits::EnvOps;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_bif_traits::NativeSpawnError;
 use dreamvm_error::{Exception, MailboxAwait, NativeOutcome};
 #[cfg(test)]
 use dreamvm_process::ProcessTable;

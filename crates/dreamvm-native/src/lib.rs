@@ -715,7 +715,7 @@ pub mod process {
     pub use crate::fixed_atom::atom;
     pub use dreamvm_host_runtime::AtomTableError;
     pub use dreamvm_host_runtime::HibernateAfter;
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub use dreamvm_host_runtime::register_native_typed_gen_server;
     pub use dreamvm_host_runtime::{
         AsyncCtx, AtomInternError, AutoShutdown, CallError, Child, ChildType, DetachedReplyError,
@@ -773,7 +773,7 @@ pub mod process {
             Call, CallReply, CastReply, Context, ContinueReply, EffectError, GenServer, Hibernate,
             InfoReply, ReplyError, ReplyTo, SysReply, SystemMessage, TermConversionError, Timeout,
         };
-        #[cfg(feature = "beam")]
+        #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
         pub use dreamvm_host_runtime::{
             NativeFiber, register_native_fiber, register_native_gen_server,
         };

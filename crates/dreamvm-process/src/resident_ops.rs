@@ -95,6 +95,7 @@ pub type TraceMatchSpecValidatorCallback<C> = fn(&C) -> Option<TraceMatchSpecVal
 #[doc(hidden)]
 pub type TraceCodeBarrierCallback<C> = fn(&C) -> Option<TraceCodeBarrier>;
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub type NativeSpawnerCallback<C> =
     for<'context> fn(&'context C) -> Option<&'context Arc<dyn dreamvm_bif_traits::NativeSpawner>>;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -446,6 +447,7 @@ pub struct ResidentCallbacks<C> {
     export_lookup: ExportLookupCallback<C>,
     trace_match_spec_validator: TraceMatchSpecValidatorCallback<C>,
     trace_code_barrier: TraceCodeBarrierCallback<C>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     native_spawner: NativeSpawnerCallback<C>,
     #[cfg(feature = "term-heap-kernel-migration")]
     take_native_mailbox_message_owned: Option<TakeNativeMailboxMessageOwned<C>>,
@@ -473,6 +475,7 @@ impl<C> ResidentCallbacks<C> {
         export_lookup: ExportLookupCallback<C>,
         trace_match_spec_validator: TraceMatchSpecValidatorCallback<C>,
         trace_code_barrier: TraceCodeBarrierCallback<C>,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         native_spawner: NativeSpawnerCallback<C>,
         semantics: ResidentSemanticCallbacks<C>,
     ) -> Self {
@@ -487,6 +490,7 @@ impl<C> ResidentCallbacks<C> {
             export_lookup,
             trace_match_spec_validator,
             trace_code_barrier,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             native_spawner,
             #[cfg(feature = "term-heap-kernel-migration")]
             take_native_mailbox_message_owned: None,
@@ -569,6 +573,7 @@ trait ResidentBackend: ResidentSemanticBackend {
 
     fn trace_code_barrier(&self) -> Option<TraceCodeBarrier>;
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn native_spawner(&self) -> Option<&Arc<dyn dreamvm_bif_traits::NativeSpawner>>;
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -684,6 +689,7 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
         (self.callbacks.trace_code_barrier)(self.context)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn native_spawner(&self) -> Option<&Arc<dyn dreamvm_bif_traits::NativeSpawner>> {
         (self.callbacks.native_spawner)(self.context)
     }
@@ -839,6 +845,7 @@ impl ResidentBackend for ProcessTable {
         crate::ProcessState::trace_code_barrier(self)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn native_spawner(&self) -> Option<&Arc<dyn dreamvm_bif_traits::NativeSpawner>> {
         ProcessTable::native_spawner(self)
     }
@@ -1561,6 +1568,7 @@ pub struct CurrentResident<'a> {
 /// Only [`ResidentOps`] constructs this value. The host runtime consumes it
 /// into the scheduler's generation-bound child request and cannot reconstruct
 /// it from visible PID fields.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub struct NativeSpawnAuthority {
     pid: Pid,
@@ -1570,6 +1578,7 @@ pub struct NativeSpawnAuthority {
     directory: Arc<crate::PidDirectory>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl NativeSpawnAuthority {
     /// Consume the authority into its exact retained route and VM directory.
     #[doc(hidden)]
@@ -5646,6 +5655,7 @@ impl<'a> ResidentOps<'a> {
 
     /// Return the native child types installed for this VM.
     #[must_use]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn native_types(&self) -> Vec<String> {
         self.backend
             .native_spawner()
@@ -5658,6 +5668,7 @@ impl<'a> ResidentOps<'a> {
     ///
     /// Returns the exact pre-issuance native-spawn error when the current
     /// generation has closed or the VM has no native child spawner.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn request_native_spawn(
         &self,
         ty: &str,
@@ -7479,6 +7490,7 @@ mod tests {
             ProcessTable::export_lookup,
             ProcessTable::trace_match_spec_validator,
             ProcessTable::trace_code_barrier,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ProcessTable::native_spawner,
             #[cfg(feature = "test-observability")]
             ProcessTable::record_selective_receive_scan,

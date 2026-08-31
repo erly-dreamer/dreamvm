@@ -4087,6 +4087,7 @@ impl Scheduler {
     /// current-resident identity only for this operation. No resident, Store,
     /// or PID-directory authority escapes the call.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn test_request_native_spawn(
         &mut self,
         caller: &DreamPid,
@@ -4676,12 +4677,14 @@ impl Scheduler {
     /// Runtime assembly supplies the concrete host adapter through this
     /// scheduler-owned boundary instead of reaching into resident storage.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn install_native_spawner(&mut self, spawner: Arc<dyn dreamvm_bif_traits::NativeSpawner>) {
         self.kernel.install_native_spawner(spawner);
     }
 
     /// Whether runtime assembly installed the native child-spawn capability.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn has_native_spawner(&self) -> bool {
         self.kernel.state().native_spawner().is_some()
     }
@@ -6295,6 +6298,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn native_spawn_test_operation_rejects_missing_and_retired_callers() {
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());

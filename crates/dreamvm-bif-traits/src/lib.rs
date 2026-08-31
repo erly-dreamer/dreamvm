@@ -71,13 +71,16 @@
 //! implementations are out of scope here by design.
 
 use dreamvm_error::{AppEnvLookupError, Exception};
-use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::{Pid, Ref, Term};
 use erly_symbols::{Atom, NodeName};
 
 mod env;
 mod env_bif;
 mod introspection;
 mod kernel;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod native_spawn;
 pub mod pole;
 /// Rustler scheduler-context compatibility plumbing.
@@ -93,6 +96,7 @@ pub use env::{BifEnv, Env, Priority, RegisterError};
 pub use env_bif::{EnvBifFn, EnvBifRegistration, EnvOps};
 pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use native_spawn::{
     NativeSpawnError, NativeSpawnFuture, NativeSpawnOrigin, NativeSpawnReply, NativeSpawner,
 };
@@ -979,6 +983,7 @@ pub trait BifProcess {
     }
 
     /// Native child types installed for this VM.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn native_types(&mut self, _ctx: &mut Self::Ctx<'_>) -> Vec<String> {
         Vec::new()
     }
@@ -989,6 +994,7 @@ pub trait BifProcess {
     ///
     /// The default reports [`crate::NativeSpawnError::NotSupported`]. A
     /// runtime implementation returns its exact pre-issuance spawn error.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn request_native_spawn(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,

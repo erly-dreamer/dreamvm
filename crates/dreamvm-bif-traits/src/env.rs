@@ -14,7 +14,9 @@
 //! use the active slot arena and do not require a `heap()` method.
 
 use dreamvm_error::{AppEnvLookupError, Exception};
-use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::{Pid, Ref, Term};
 use erly_symbols::{Atom, NodeName};
 
 use crate::BifProcess;
@@ -557,6 +559,7 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     // --- native child spawn (the daemon seam) ----------------------------
 
     /// Native child types installed for this VM.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[inline]
     pub fn native_types(&mut self) -> Vec<String> {
         self.proc.native_types(&mut *self.ctx)
@@ -568,6 +571,7 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     ///
     /// Returns the exact [`crate::NativeSpawnError`] reported before the
     /// cancellation-owning spawn future can be issued.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[inline]
     pub fn request_native_spawn(
         &mut self,

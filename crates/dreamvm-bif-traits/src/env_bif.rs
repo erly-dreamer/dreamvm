@@ -7,14 +7,18 @@
 //! resume.
 
 use dreamvm_error::{AppEnvLookupError, Exception, NativeOutcome};
-use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::{Pid, Ref, Term};
 use erly_symbols::{Atom, NodeName};
 
 use crate::pole::Pole;
 use crate::{
-    BifProcess, Env, LocalPidDomain, MemoryStats, NativeSpawnError, NativeSpawnFuture,
-    NifExternalTermDecoder, Priority, ProcessSummary, RegisterError, Sig,
+    BifProcess, Env, LocalPidDomain, MemoryStats, NifExternalTermDecoder, Priority, ProcessSummary,
+    RegisterError, Sig,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::{NativeSpawnError, NativeSpawnFuture};
 
 /// Non-suspending VM operations available to a native BIF body.
 ///
@@ -183,6 +187,7 @@ pub trait EnvOps: NifExternalTermDecoder {
     // --- native child spawn --------------------------------------------------
 
     /// See [`Env::native_types`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn native_types(&mut self) -> Vec<String>;
     /// See [`Env::request_native_spawn`].
     ///
@@ -190,6 +195,7 @@ pub trait EnvOps: NifExternalTermDecoder {
     ///
     /// Returns the exact [`NativeSpawnError`] reported before the
     /// cancellation-owning spawn future can be issued.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn request_native_spawn(
         &mut self,
         ty: &str,
@@ -361,10 +367,12 @@ impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {
     fn trap_signal(&mut self, sig: Sig) {
         Env::trap_signal(self, sig);
     }
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[inline]
     fn native_types(&mut self) -> Vec<String> {
         Env::native_types(self)
     }
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[inline]
     fn request_native_spawn(
         &mut self,

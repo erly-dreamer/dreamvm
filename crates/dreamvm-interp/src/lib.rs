@@ -24349,10 +24349,12 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         ctx.services.registered_atoms()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn native_types(&mut self, ctx: &mut ProcessBifCtx<'_>) -> Vec<String> {
         ctx.resident_ops.native_types()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn request_native_spawn(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,

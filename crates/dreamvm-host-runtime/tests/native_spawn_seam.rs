@@ -10,7 +10,7 @@
 //! The shipped-binary assembly path is covered separately because the stock
 //! binary intentionally registers no application-native child types.
 
-#![cfg(feature = "beam")]
+#![cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 
 mod common;
 
@@ -130,7 +130,9 @@ fn load_fixture(sched: &mut Scheduler, name: &str) {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
         .expect("fixture parses");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("fixture lowers");
-    sched.register_module(Arc::new(module));
+    sched
+        .activate_portable_module(Arc::new(module))
+        .expect("fixture activates through the joined module owner");
 }
 
 fn whereis(sched: &Scheduler, name: &str) -> Option<DreamPid> {

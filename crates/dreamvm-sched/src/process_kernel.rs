@@ -2192,6 +2192,7 @@ impl ResidentCallbackContext<'_, '_> {
             |context| context.state.export_lookup(),
             |context| context.state.trace_match_spec_validator(),
             |context| context.state.trace_code_barrier(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             |context| context.state.native_spawner(),
             ResidentSemanticCallbacks {
                 is_alive: Self::is_alive,
@@ -21880,6 +21881,7 @@ impl ProcessKernel {
     /// foreign, retired, or otherwise stale caller therefore cannot mint
     /// native-spawn origin authority.
     #[cfg(feature = "beam")]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn test_request_native_spawn(
         &mut self,
         caller: &DreamPid,
@@ -28898,6 +28900,7 @@ impl ProcessKernel {
     /// scheduler boundary. ProcessState retains the capability while callers
     /// cannot recover resident storage authority from this operation.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn install_native_spawner(&mut self, spawner: Arc<dyn dreamvm_bif_traits::NativeSpawner>) {
         self.state_mut().set_native_spawner(spawner);
     }

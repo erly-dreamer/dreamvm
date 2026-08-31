@@ -349,11 +349,15 @@ pub use resident_ops::SelectedInternalSystemTaskAdmission;
 pub use resident_ops::SelectedIntrospectSignalAdmission;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use resident_ops::{AliasReceiveSnapshot, ResidentExitSignalOutcome};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[doc(hidden)]
+pub use resident_ops::{
+    NativeSpawnAuthority, NativeSpawnerCallback as ResidentNativeSpawnerCallback,
+};
 pub use resident_ops::{
     AtomTable as ResidentAtomTableCallback, CurrentResident,
     ExportLookupCallback as ResidentExportLookupCallback,
-    IdentityDomain as ResidentIdentityDomainCallback, NativeResidentSnapshot, NativeSpawnAuthority,
-    NativeSpawnerCallback as ResidentNativeSpawnerCallback, PreparedReceiveTrace,
+    IdentityDomain as ResidentIdentityDomainCallback, NativeResidentSnapshot, PreparedReceiveTrace,
     ResidentCallbackBackend, ResidentCallbacks, ResidentExecutionSnapshot, ResidentExitWatch,
     ResidentOps, ResidentSemanticCallbacks, SeqTraceFlag,
     TraceCodeBarrierCallback as ResidentTraceCodeBarrierCallback,

@@ -937,8 +937,11 @@ impl GenServer for MemSup {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 crate::register_native_gen_server!(dreamvm_os_mon_cpu_sup, CpuSup);
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 crate::register_native_gen_server!(dreamvm_os_mon_memsup, MemSup);
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 crate::register_native_gen_server!(dreamvm_os_mon_disksup, DiskSup);
 
 #[cfg(test)]

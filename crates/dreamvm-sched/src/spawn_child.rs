@@ -986,6 +986,7 @@ impl SpawnChildRequest {
     }
 
     /// Bind a native BIF request to its exact issuing resident and ready link.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[doc(hidden)]
     #[must_use]
     pub fn bind_native_origin(self, authority: dreamvm_process::NativeSpawnAuthority) -> Self {

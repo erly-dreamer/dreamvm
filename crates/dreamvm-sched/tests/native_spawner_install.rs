@@ -1,5 +1,7 @@
 //! Behavioral coverage for scheduler-owned native-spawner installation.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::sync::Arc;
 
 use dreamvm_bif_traits::{NativeSpawnError, NativeSpawnFuture, NativeSpawnOrigin, NativeSpawner};

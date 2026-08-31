@@ -61,9 +61,9 @@ use crate::message_observation::{
     AliasStageOutcome, LocalDeliveryOutcome, MailboxTargetState, MessageCounters, MessageSnapshot,
 };
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_traits::{
-    ExportLookup, LocalPidDomain, NativeSpawner, TraceCodeBarrier, TraceMatchSpecValidator,
-};
+use dreamvm_bif_traits::{ExportLookup, LocalPidDomain, TraceCodeBarrier, TraceMatchSpecValidator};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_bif_traits::NativeSpawner;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_mailbox::SweepAction;
 use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
@@ -3194,6 +3194,7 @@ pub struct ProcessState {
     /// `dreamvm-host-runtime`. `None` until then, and on any node that hosts no
     /// native processes, which is why `dreamvm:spawn_native` can answer `notsup`
     /// instead of hanging.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     native_spawner: Option<Arc<dyn NativeSpawner>>,
 
     /// This scheduler's fixed placement index, installed once at assembly.
@@ -7544,6 +7545,7 @@ impl ProcessState {
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             trace_match_spec_validator: None,
             trace_code_barrier: None,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             native_spawner: None,
             resident_home: None,
             cross_sched: None,
@@ -7892,11 +7894,13 @@ impl ProcessState {
     }
 
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn set_native_spawner(&mut self, spawner: Arc<dyn NativeSpawner>) {
         self.native_spawner = Some(spawner);
     }
 
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn native_spawner(&self) -> Option<&Arc<dyn NativeSpawner>> {
         self.native_spawner.as_ref()
     }
@@ -12449,6 +12453,7 @@ impl ProcessState {
             export_lookup,
             trace_match_spec_validator,
             trace_code_barrier,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             native_spawner,
             resident_home,
             cross_sched,
@@ -12513,6 +12518,7 @@ impl ProcessState {
         let _: &Option<Arc<dyn ExportLookup>> = export_lookup;
         let _: &Option<TraceMatchSpecValidator> = trace_match_spec_validator;
         let _: &Option<TraceCodeBarrier> = trace_code_barrier;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Option<Arc<dyn NativeSpawner>> = native_spawner;
         let _: &Option<usize> = resident_home;
         let _: &Option<CrossSchedOutbox> = cross_sched;
@@ -13008,12 +13014,14 @@ impl ProcessTable {
     /// must push to the scheduler it is running on. It also keeps two VMs in one
     /// test process from spawning into each other.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn set_native_spawner(&mut self, spawner: Arc<dyn NativeSpawner>) {
         self.native_spawner = Some(spawner);
     }
 
     /// The installed native child-spawn seam, if any. `None` on a node that
     /// hosts no native processes.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn native_spawner(&self) -> Option<&Arc<dyn NativeSpawner>> {
         self.native_spawner.as_ref()
     }

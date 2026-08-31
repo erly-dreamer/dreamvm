@@ -214,6 +214,7 @@ term-heap-kernel-migration = [
     "dreamvm-bif-pg/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-jit-cranelift/term-heap-kernel-migration",
+    "dreamvm-native/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",
 ]
 # S7 JIT live-wiring (ADR 0009; default OFF). Pulls in the Cranelift JIT

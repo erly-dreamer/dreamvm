@@ -133,7 +133,7 @@ mod handle;
 mod hibernate;
 #[cfg(feature = "beam")]
 mod io_host;
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 mod native_spawn_host;
 #[cfg(feature = "beam")]
 mod native_validation;
@@ -455,7 +455,7 @@ impl RuntimeHostEffects {
 pub use gen_server_host::{SupervisedGenServer, spawn_gen_server, spawn_hibernating_gen_server};
 pub use hibernate::HibernateAfter;
 // Native child registration reached by `dreamvm:spawn_native/2,3`.
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 pub use native_spawn_host::{
     NativeChildFactory, NativeChildStart, NativeChildStartError, NativeChildType, NativeFiber,
     SchedulerNativeSpawner, install_native_spawner, raw_native_gen_server_init, spawn_native_fiber,

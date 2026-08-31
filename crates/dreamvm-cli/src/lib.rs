@@ -2988,6 +2988,7 @@ mod unit_tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn stock_cli_links_only_platform_native_services() {
         let table = build_bif_table();

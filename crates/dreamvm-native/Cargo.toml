@@ -18,6 +18,11 @@ beam = [
     "dep:dreamvm-node",
     "dreamvm-host-runtime/beam",
 ]
+term-heap-kernel-migration = [
+    "beam",
+    "dreamvm-host-runtime/term-heap-kernel-migration",
+    "dreamvm-node/term-heap-kernel-migration",
+]
 
 [dependencies]
 # The typed conversion codec (TermRef / Decode / DecodeRef / Encode + derives /
