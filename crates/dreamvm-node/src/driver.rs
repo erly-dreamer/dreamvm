@@ -19,9 +19,9 @@ use dreamvm_process::{
     PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest,
     PendingDistUnlink,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_resources::OwnedBatchDrain;
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::{OwnedBatchDrain, SelectedEtfExitEnvelope, SelectedEtfExitReason};
 use dreamvm_sched::{NoprocReply, RunResult, Scheduler};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{DeferredMagicReferenceSave, OwnedTerm};
@@ -3010,6 +3010,7 @@ pub(crate) async fn flush_dist_monitors(
                 }
                 dreamvm_process::DistMonitorTarget::Pid(pid) => DistMonitorObject::Pid(pid),
             };
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             scheduler.apply_dist_events(vec![DistEvent::MonitorPExit {
                 recipient: DistMonitorRecipient::Process(entry.watcher),
                 ref_: entry.ref_,
@@ -3018,6 +3019,13 @@ pub(crate) async fn flush_dist_monitors(
                     "noconnection",
                 ))),
             }]);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            publish_selected_noconnection_monitor_exit(
+                scheduler,
+                entry.watcher,
+                entry.ref_,
+                object,
+            );
         }
     }
 }
@@ -3123,16 +3131,29 @@ pub(crate) async fn flush_dist_links(
 
 /// Queue the local half of a failed remote-link establishment.
 fn deliver_noconnection_link_exit(local: &DreamPid, remote: &DreamPid, scheduler: &mut Scheduler) {
-    let noconnection = dreamvm_term::Term::atom(
-        erly_symbols::Atom::from_utf8(b"noconnection").expect("noconnection is a valid atom"),
-    );
-    scheduler.apply_dist_events(vec![DistEvent::Exit {
-        to: local.clone(),
-        from: remote.clone(),
-        reason: dreamvm_term::OffHeapTerm::detach(&noconnection),
-        link_exit: true,
-        trace_token: None,
-    }]);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        let noconnection = dreamvm_term::Term::atom(
+            erly_symbols::Atom::from_utf8(b"noconnection").expect("noconnection is a valid atom"),
+        );
+        scheduler.apply_dist_events(vec![DistEvent::Exit {
+            to: local.clone(),
+            from: remote.clone(),
+            reason: dreamvm_term::OffHeapTerm::detach(&noconnection),
+            link_exit: true,
+            trace_token: None,
+        }]);
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        scheduler.dist_inbox_sender().push(DistEvent::Exit {
+            to: local.clone(),
+            from: remote.clone(),
+            envelope: SelectedEtfExitEnvelope::new(SelectedEtfExitReason::Noconnection, None),
+            link_exit: true,
+        });
+        scheduler.dist_inbox_notify().notify_one();
+    }
 }
 
 /// Drain `pending_dist_exits` and route each via `DreamNode::send_exit2`
@@ -3640,6 +3661,7 @@ pub(crate) async fn flush_dist_spawn_monitors(
             peer_node = %entry.peer_node,
             "spawn reply monitor arrived after disconnect; delivering noconnection DOWN"
         );
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         scheduler.apply_dist_events(vec![DistEvent::MonitorPExit {
             recipient: DistMonitorRecipient::Process(entry.watcher),
             ref_: entry.ref_,
@@ -3648,7 +3670,30 @@ pub(crate) async fn flush_dist_spawn_monitors(
                 "noconnection",
             ))),
         }]);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        publish_selected_noconnection_monitor_exit(
+            scheduler,
+            entry.watcher,
+            entry.ref_,
+            DistMonitorObject::Pid(entry.child),
+        );
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn publish_selected_noconnection_monitor_exit(
+    scheduler: &Scheduler,
+    watcher: DreamPid,
+    ref_: dreamvm_term::Ref,
+    object: DistMonitorObject,
+) {
+    scheduler.dist_inbox_sender().push(DistEvent::MonitorPExit {
+        recipient: DistMonitorRecipient::Process(watcher),
+        ref_,
+        from: object,
+        reason: SelectedEtfExitReason::Noconnection,
+    });
+    scheduler.dist_inbox_notify().notify_one();
 }
 
 /// Reconcile distributed-spawn links collected from a scheduler worker.
@@ -4004,6 +4049,8 @@ mod tests {
         )
         .expect("construct disconnected node");
         flush_pending_dist_links(&mut node, &mut scheduler).await;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _ = scheduler.run_one();
 
         let signals = scheduler
             .test_with_resident(&linker, |process| {
@@ -4228,6 +4275,8 @@ mod tests {
         .unwrap();
 
         flush_pending_dist_spawn_links(&mut node, &mut scheduler).await;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _ = scheduler.run_one();
 
         let signal = scheduler
             .test_with_resident_mut_preserving_membership(&requester, |process| {
