@@ -2274,6 +2274,7 @@ dependencies = [
  "dreamvm-bif-pg",
  "dreamvm-distribution",
  "dreamvm-error",
+ "dreamvm-fiber",
  "dreamvm-host-runtime",
  "dreamvm-ir",
  "dreamvm-loader",

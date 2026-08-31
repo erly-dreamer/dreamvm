@@ -84,6 +84,10 @@ dreamvm-loader = { path = "../dreamvm-loader" }
 # setup here; callback dispatch and distribution behavior are the subject.
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+# The selected stuck-peer real-socket harness originates its large remote
+# message through the public Fiber::send surface before the node driver claims
+# the scheduler's owned distribution batch.
+dreamvm-fiber = { path = "../dreamvm-fiber", default-features = false }
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 erly-erldist = { workspace = true }

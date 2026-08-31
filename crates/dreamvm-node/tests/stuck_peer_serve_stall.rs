@@ -39,11 +39,33 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_erlang::BifTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_distribution::apply_events_to_table;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, normal_result_term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_nif::Bytes;
 use dreamvm_node::DreamNode;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_node::PendingDistSendBatch;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ProcessTable, SpawnOpts};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::DistEvent as DreamDistEvent;
 use dreamvm_resources::DistInbox;
-use dreamvm_term::{Pid as DreamPid, Term, VmIdentityDomain};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_rust_process::RustProcess;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::fiber::spawn_fiber;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+use dreamvm_term::Pid as DreamPid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{Term, VmIdentityDomain};
 use erly_erldist_tokio::{
     AsyncAdapter, ConnectOptions, DistMessage, HandshakeIdentity, HandshakeRole, connect,
 };
@@ -55,6 +77,41 @@ use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "stuckpeerstallcookie";
 
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedHealthyTarget;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl RustProcess for SelectedHealthyTarget {
+    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn selected_stuck_peer_route_uses_the_owned_prepared_fifo() {
+    let source = include_str!("stuck_peer_serve_stall.rs");
+    let fiber_send = source
+        .rfind(".send(stuck_for_fiber, Bytes::from")
+        .expect("the selected producer is Fiber::send");
+    let owned_batch = source
+        .rfind("PendingDistSendBatch::take_from(&mut scheduler)")
+        .expect("the scheduler batch is claimed by value");
+    let prepared_fifo = source
+        .rfind("node.flush_dist_send_batch(batch).await")
+        .expect("the owned batch enters the node's prepared FIFO");
+    let transport_drive = source
+        .rfind("node.drive_scheduler_boot_once(&mut scheduler)")
+        .expect("the prepared FIFO is driven onto the real connection");
+    let typed_inbound = source
+        .rfind("DreamDistEvent::Send { to, message }")
+        .expect("the healthy peer remains a typed inbound FIFO event");
+
+    assert!(fiber_send < owned_batch);
+    assert!(owned_batch < prepared_fifo);
+    assert!(prepared_fifo < transport_drive);
+    assert!(transport_drive < typed_inbound);
+}
+
 /// A never-reading peer must not wedge the shared serve loop: a healthy peer's
 /// message is routed within the outer timeout even while the stuck peer holds a
 /// saturated, undrained outbound buffer.
@@ -63,11 +120,31 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
     let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let atom_table = Arc::new(AtomTable::default());
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let identity_domain = VmIdentityDomain::new();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let atom_table = scheduler.arc_atom_table();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let identity_domain = scheduler.vm_identity_domain().clone();
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let mut proc_table =
         ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let local_target = proc_table.spawn(SpawnOpts::default());
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let local_target = scheduler
+        .admit_root_rust_host(
+            SelectedHealthyTarget,
+            RootRustHostConfig::new(
+                dreamvm_process::SpawnOpts::default(),
+                "stuck-peer-healthy-target",
+            ),
+        )
+        .expect("selected healthy target must have a resident mailbox");
 
     // DREAM hub: listening + EPMD-registered.
     let mut node = DreamNode::with_epmd_in_domain(
@@ -97,19 +174,22 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
     let stuck_conn = stuck.await.expect("stuck initiator task");
     let mut healthy_conn = healthy.await.expect("healthy initiator task");
 
-    // Saturate DREAM's outbound buffer to the stuck peer. `node.send` enqueues +
-    // NON-BLOCKING try_flushes; a never-reading peer fills the socket and leaves
-    // the bulk queued. 1 MiB frames; stop once residual is comfortably queued or
-    // a send is rejected (the 16 MiB write-buffer cap).
+    // Saturate DREAM's outbound buffer to the stuck peer. The default path uses
+    // repeated raw frames. The selected path originates one large owned binary
+    // through Fiber::send, then moves its exact scheduler batch into the node's
+    // prepared FIFO before the non-blocking transport drive.
     let stuck_pid = DreamPid::external(ErlPid::new(
         "stuck_peer@127.0.0.1".parse().expect("valid node atom"),
         100,
         0,
         0,
     ));
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let big = Term::binary(vec![0x5Au8; 1024 * 1024]);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let big = dreamvm_term::OffHeapTerm::detach(&big);
     let mut queued = 0u64;
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     for _ in 0..40 {
         if node.send(&stuck_pid, &big, None, None).await.is_err() {
             // Write-buffer cap reached: residual is unambiguously present.
@@ -125,6 +205,55 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
             .unwrap_or(0);
         if queued > 2 * 1024 * 1024 {
             break;
+        }
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let stuck_for_fiber = stuck_pid.clone();
+        let fiber = FiberFuture::from_body(
+            FiberBuild {
+                label: "stuck-peer-selected-send".to_owned(),
+                stack_bytes: DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            move |fiber| {
+                fiber
+                    .send(stuck_for_fiber, Bytes::from(vec![0x5A; 8 * 1024 * 1024]))
+                    .expect("the remote pid must admit one selected fiber send");
+                Ok(normal_result_term())
+            },
+        )
+        .expect("selected send fiber stack must allocate");
+        let _sender = spawn_fiber(&mut scheduler, fiber);
+
+        let mut installed = false;
+        for _ in 0..200 {
+            let _ = scheduler.run_one();
+            let batch = PendingDistSendBatch::take_from(&mut scheduler);
+            if !batch.is_empty() {
+                node.flush_dist_send_batch(batch).await;
+                installed = true;
+                break;
+            }
+        }
+        assert!(
+            installed,
+            "Fiber::send must publish one owned distribution batch"
+        );
+
+        for _ in 0..50 {
+            node.drive_scheduler_boot_once(&mut scheduler)
+                .await
+                .expect("selected prepared send drive must not error");
+            queued = node
+                .dist_peer_queue_size(
+                    &erly_symbols::NodeName::parse("stuck_peer@127.0.0.1").unwrap(),
+                )
+                .unwrap_or(0);
+            if queued > 0 {
+                break;
+            }
         }
     }
     assert!(
@@ -170,7 +299,17 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
             .await
             .expect("poll_all must return promptly -- a stuck (never-reading) peer must NOT wedge the shared serve loop")
             .expect("poll_all must not error");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        while let Some(event) = rx.take_front() {
+            if let DreamDistEvent::Send { to, message } = event {
+                assert_eq!(to, local_target);
+                drop(message);
+                delivered = true;
+            }
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if !proc_table
             .get(&local_target)
             .expect("local target alive")
@@ -178,6 +317,8 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
             .message_is_empty()
         {
             delivered = true;
+        }
+        if delivered {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
