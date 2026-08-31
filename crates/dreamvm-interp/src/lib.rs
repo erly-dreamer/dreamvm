@@ -45457,13 +45457,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         dest_arity,
                         DispatchOutcome::Undef,
                     );
-                    return Err(InterpError::Exception(
-                        Exception::undef_with_mfa_no_interner(
-                            Term::atom_indexed(target_module),
-                            Term::atom_indexed(target_function),
-                            self.args_list_for_undef(dest_arity),
-                        ),
-                    ));
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        return Err(self
+                            .process
+                            .request_synthetic_undef_materialization(
+                                target_module.atom().clone(),
+                                target_function.atom().clone(),
+                                dest_arity as usize,
+                                false,
+                            )
+                            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        return Err(InterpError::Exception(
+                            Exception::undef_with_mfa_no_interner(
+                                Term::atom_indexed(target_module),
+                                Term::atom_indexed(target_function),
+                                self.args_list_for_undef(dest_arity),
+                            ),
+                        ));
+                    }
                 }
             }
         } else {
@@ -45543,13 +45558,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dest_arity,
                     DispatchOutcome::Undef,
                 );
-                return Err(InterpError::Exception(
-                    Exception::undef_with_mfa_no_interner(
-                        Term::atom_indexed(target_module),
-                        Term::atom_indexed(target_function),
-                        self.args_list_for_undef(dest_arity),
-                    ),
-                ));
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    return Err(self
+                        .process
+                        .request_synthetic_undef_materialization(
+                            target_module.atom().clone(),
+                            target_function.atom().clone(),
+                            dest_arity as usize,
+                            false,
+                        )
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    return Err(InterpError::Exception(
+                        Exception::undef_with_mfa_no_interner(
+                            Term::atom_indexed(target_module),
+                            Term::atom_indexed(target_function),
+                            self.args_list_for_undef(dest_arity),
+                        ),
+                    ));
+                }
             }
         }
         Ok(DispatchStep::Continue)
@@ -45781,16 +45811,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dest_arity,
                     DispatchOutcome::Undef,
                 );
-                // Tail `call_ext_only` discarded the caller's CP -- omit the
-                // raise-site frame so the undef trace matches OTP.
-                return Err(InterpError::Exception(
-                    Exception::undef_with_mfa_no_interner(
-                        Term::atom_indexed(target_module),
-                        Term::atom_indexed(target_function),
-                        self.args_list_for_undef(dest_arity),
-                    )
-                    .with_omitted_raise_site_frame(),
-                ));
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    if self.try_dispatch_error_handler(
+                        &target_module,
+                        &target_function,
+                        dest_arity,
+                        true,
+                    )? || self.try_dispatch_module_undefined_handler(
+                        &target_module,
+                        &target_function,
+                        dest_arity,
+                        true,
+                    )? {
+                        return Ok(DispatchStep::Continue);
+                    }
+                    return Err(self
+                        .process
+                        .request_synthetic_undef_materialization(
+                            target_module.atom().clone(),
+                            target_function.atom().clone(),
+                            dest_arity as usize,
+                            true,
+                        )
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    // Tail `call_ext_only` discarded the caller's CP -- omit the
+                    // raise-site frame so the undef trace matches OTP.
+                    return Err(InterpError::Exception(
+                        Exception::undef_with_mfa_no_interner(
+                            Term::atom_indexed(target_module),
+                            Term::atom_indexed(target_function),
+                            self.args_list_for_undef(dest_arity),
+                        )
+                        .with_omitted_raise_site_frame(),
+                    ));
+                }
             }
         } else {
             // No self.proc_ctx: recursive dispatch_loop spawned
@@ -45853,16 +45911,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dest_arity,
                     DispatchOutcome::Undef,
                 );
-                // Tail `call_ext_only` discarded the caller's CP -- omit the
-                // raise-site frame so the undef trace matches OTP.
-                return Err(InterpError::Exception(
-                    Exception::undef_with_mfa_no_interner(
-                        Term::atom_indexed(target_module),
-                        Term::atom_indexed(target_function),
-                        self.args_list_for_undef(dest_arity),
-                    )
-                    .with_omitted_raise_site_frame(),
-                ));
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    if self.try_dispatch_error_handler(
+                        &target_module,
+                        &target_function,
+                        dest_arity,
+                        true,
+                    )? || self.try_dispatch_module_undefined_handler(
+                        &target_module,
+                        &target_function,
+                        dest_arity,
+                        true,
+                    )? {
+                        return Ok(DispatchStep::Continue);
+                    }
+                    return Err(self
+                        .process
+                        .request_synthetic_undef_materialization(
+                            target_module.atom().clone(),
+                            target_function.atom().clone(),
+                            dest_arity as usize,
+                            true,
+                        )
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    // Tail `call_ext_only` discarded the caller's CP -- omit the
+                    // raise-site frame so the undef trace matches OTP.
+                    return Err(InterpError::Exception(
+                        Exception::undef_with_mfa_no_interner(
+                            Term::atom_indexed(target_module),
+                            Term::atom_indexed(target_function),
+                            self.args_list_for_undef(dest_arity),
+                        )
+                        .with_omitted_raise_site_frame(),
+                    ));
+                }
             }
         }
         Ok(DispatchStep::Continue)

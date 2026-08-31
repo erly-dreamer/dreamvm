@@ -49,13 +49,17 @@ const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
     \x20   process_flag(error_handler, custom_eh),\n\
     \x20   R1 = (try really_undefined_module_xyz:foo(1,2) catch C1:E1 -> {C1,E1} end),\n\
     \x20   io:format(\"R1=~p~n\", [R1]),\n\
-    \x20   process_flag(error_handler, error_handler),\n\
-    \x20   R2 = (try really_undefined_module_xyz:foo(1,2) catch C2:E2 -> {C2,E2} end),\n\
+    \x20   R2 = (try lists:nonexistent(1,2) catch C2:E2 -> {C2,E2} end),\n\
     \x20   io:format(\"R2=~p~n\", [R2]),\n\
+    \x20   process_flag(error_handler, error_handler),\n\
+    \x20   R3 = (try really_undefined_module_xyz:foo(1,2) catch C3:E3 -> {C3,E3} end),\n\
+    \x20   io:format(\"R3=~p~n\", [R3]),\n\
+    \x20   R4 = (try lists:nonexistent(1,2) catch C4:E4 -> {C4,E4} end),\n\
+    \x20   io:format(\"R4=~p~n\", [R4]),\n\
     \x20   halt(0).\n";
 
 #[test]
-fn dream_custom_error_handler_dispatches_on_missing_module_like_otp() {
+fn dream_custom_error_handler_dispatches_on_missing_targets_like_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -81,24 +85,29 @@ fn dream_custom_error_handler_dispatches_on_missing_module_like_otp() {
     let otp_norm = normalize_escript_module_names(&otp);
     let dream_norm = normalize_escript_module_names(&dream);
 
-    // Oracle sanity: a CUSTOM error_handler intercepts a call to a module
-    // that does not exist anywhere on the code path, and its return value
-    // becomes the call's result -- no `undef` is raised. Resetting to the
-    // default handler then restores the ordinary `undef` raise.
+    // Oracle sanity: a CUSTOM error_handler intercepts both an absent module
+    // and a loaded module's absent export, and its return value becomes the
+    // call's result. Resetting to the default handler restores the ordinary
+    // `undef` raise.
     assert!(
         otp_norm.contains("R1={custom_eh_called,really_undefined_module_xyz,foo,[1,2]}"),
         "OTP oracle drifted: custom error_handler dispatch on a missing module\n\
          OTP output:\n{otp}"
     );
     assert!(
-        otp_norm.contains("R2={error,undef}"),
+        otp_norm.contains("R2={custom_eh_called,lists,nonexistent,[1,2]}"),
+        "OTP oracle drifted: custom error_handler dispatch on a missing export\n\
+         OTP output:\n{otp}"
+    );
+    assert!(
+        otp_norm.contains("R3={error,undef}") && otp_norm.contains("R4={error,undef}"),
         "OTP oracle drifted: default error_handler must still raise undef\n\
          OTP output:\n{otp}"
     );
 
     assert_eq!(
         dream_norm, otp_norm,
-        "DREAM's custom error_handler dispatch on a missing module does not byte-match \
+        "DREAM's custom error_handler dispatch on missing targets does not byte-match \
          OTP (modulo the escript compiler's non-deterministic module-name suffix).\n\
          DREAM output:\n{dream}\n---\nOTP output:\n{otp}"
     );

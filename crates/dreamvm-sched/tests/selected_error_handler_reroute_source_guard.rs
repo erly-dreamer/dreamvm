@@ -91,6 +91,29 @@ fn top_level_argument_count(arguments: &str) -> usize {
     commas + usize::from(!arguments.trim_end().ends_with(','))
 }
 
+fn selected_undef_branches(source: &str) -> Vec<&str> {
+    const SELECTED: &str = "#[cfg(feature = \"term-heap-kernel-migration\")]";
+    const DEFAULT: &str = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
+    const REQUEST: &str = "request_synthetic_undef_materialization(";
+
+    let mut branches = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(relative) = source[search_from..].find(SELECTED) {
+        let start = search_from + relative;
+        let after_selected = start + SELECTED.len();
+        let Some(default_relative) = source[after_selected..].find(DEFAULT) else {
+            break;
+        };
+        let end = after_selected + default_relative;
+        let branch = &source[start..end];
+        if branch.contains(REQUEST) {
+            branches.push(branch);
+        }
+        search_from = end + DEFAULT.len();
+    }
+    branches
+}
+
 #[test]
 fn selected_error_handler_reroutes_snapshot_before_mutation() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
@@ -181,6 +204,12 @@ fn every_live_undefined_call_producer_propagates_the_holder_request() {
     assert!(call_ext.contains("dest_arity,"));
     assert!(call_ext.contains("false,"));
 
+    let call_ext_only = declaration_body(interp, "fn op_call_ext_only_user_module_fallback(");
+    assert!(call_ext_only.contains("try_dispatch_error_handler("));
+    assert!(call_ext_only.contains("try_dispatch_module_undefined_handler("));
+    assert!(call_ext_only.contains("dest_arity,"));
+    assert!(call_ext_only.contains("true,"));
+
     let call_fun = declaration_body(interp, "fn dispatch_call_fun_term(");
     assert!(call_fun.contains("try_dispatch_error_handler("));
     assert!(call_fun.contains("try_dispatch_module_undefined_handler("));
@@ -208,6 +237,80 @@ fn every_live_undefined_call_producer_propagates_the_holder_request() {
     assert!(invoke.contains("PreparedTermBuildPlan::build(root_count"));
     assert!(invoke.contains("list = builder.cons(value, list)"));
     assert!(invoke.contains("ResidentStatelessBifStagedTerminal::ReturnBuild"));
+}
+
+#[test]
+fn selected_present_module_export_misses_use_the_resident_exception_terminal() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let functions = [
+        (
+            declaration_body(
+                interp,
+                "fn op_call_ext_user_module_fallback<const JIT: bool>(",
+            ),
+            "false",
+            false,
+        ),
+        (
+            declaration_body(interp, "fn op_call_ext_only_user_module_fallback("),
+            "true",
+            true,
+        ),
+    ];
+
+    for (function, tail, reroutes) in functions {
+        let selected = selected_undef_branches(function);
+        assert_eq!(
+            selected.len(),
+            2,
+            "both context-bearing and recursive selected misses need one terminal"
+        );
+        for branch in selected {
+            for required in [
+                "request_synthetic_undef_materialization(",
+                "target_module.atom().clone()",
+                "target_function.atom().clone()",
+                "dest_arity as usize",
+                tail,
+                "InterpError::ResidentExceptionMaterializationFailed",
+            ] {
+                assert!(
+                    branch.contains(required),
+                    "selected export miss lost {required}"
+                );
+            }
+            for old_authority in [
+                "Term::",
+                "args_list_for_undef",
+                "Exception::",
+                "InterpError::Exception",
+            ] {
+                assert!(
+                    !branch.contains(old_authority),
+                    "selected export miss retains {old_authority}"
+                );
+            }
+            if reroutes {
+                assert!(branch.contains("try_dispatch_error_handler("));
+                assert!(branch.contains("try_dispatch_module_undefined_handler("));
+            }
+        }
+
+        assert_eq!(
+            function
+                .matches("Exception::undef_with_mfa_no_interner(")
+                .count(),
+            2,
+            "cfg-default context-bearing and recursive misses retain their raw exception"
+        );
+        assert_eq!(
+            function
+                .matches("self.args_list_for_undef(dest_arity)")
+                .count(),
+            2,
+            "cfg-default misses retain exact argument-list frames"
+        );
+    }
 }
 
 #[test]
@@ -288,9 +391,11 @@ fn real_beam_and_pinned_otp_pin_both_error_handler_consumers() {
     let custom = include_str!("../../dreamvm-cli/tests/dream_custom_error_handler_diff.rs");
     for required in [
         "OTP 29.0.5",
-        "dream_custom_error_handler_dispatches_on_missing_module_like_otp",
+        "dream_custom_error_handler_dispatches_on_missing_targets_like_otp",
         "{custom_eh_called,really_undefined_module_xyz,foo,[1,2]}",
-        "R2={error,undef}",
+        "{custom_eh_called,lists,nonexistent,[1,2]}",
+        "R3={error,undef}",
+        "R4={error,undef}",
     ] {
         assert!(
             custom.contains(required),
