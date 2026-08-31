@@ -224,10 +224,7 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
     );
 
     // --- zstd:* ---
-    #[cfg(all(
-        feature = "default-only-providers",
-        not(feature = "term-heap-kernel-migration")
-    ))]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     extend_legacy_bif_entries!(
         table,
         dreamvm_bif_zstd::BIF_REGISTRY.iter().map(|e| {
@@ -313,10 +310,7 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
     );
 
     // --- jiffy:* ---
-    #[cfg(all(
-        feature = "default-only-providers",
-        not(feature = "term-heap-kernel-migration")
-    ))]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     extend_legacy_bif_entries!(
         table,
         dreamvm_bif_jiffy::BIF_REGISTRY.iter().map(|e| {

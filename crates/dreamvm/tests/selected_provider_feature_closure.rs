@@ -31,6 +31,36 @@ fn selected_feature_body(manifest: &str) -> &str {
 }
 
 #[test]
+fn facade_providers_are_unconditional_across_compositions() {
+    let facade = manifest("dreamvm");
+    let selected = selected_feature_body(&facade);
+
+    assert!(
+        !facade.contains("default-only-providers"),
+        "the retired provider selector must not remain in the facade"
+    );
+    assert!(
+        facade.contains("default = [\"unsafe-arena\"]"),
+        "the default facade must not select a provider-only composition"
+    );
+
+    for provider in ["dreamvm-bif-jiffy", "dreamvm-bif-zstd"] {
+        let dependency = facade
+            .lines()
+            .find(|line| line.starts_with(&format!("{provider} = ")))
+            .unwrap_or_else(|| panic!("facade dependency for {provider}"));
+        assert!(
+            !dependency.contains("optional = true"),
+            "{provider} must remain linked in every facade composition"
+        );
+        assert!(
+            !selected.contains(&format!("\"dep:{provider}\"")),
+            "selected composition must forward {provider} without activating it"
+        );
+    }
+}
+
+#[test]
 fn selected_facade_forwards_every_live_provider_boundary() {
     let facade = manifest("dreamvm");
     let selected = selected_feature_body(&facade);

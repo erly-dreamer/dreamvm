@@ -1,9 +1,5 @@
 //! `zstd` NIF registration: the low-level leaf `*_nif` functions are registered
 
-#![cfg(any(
-    feature = "default-only-providers",
-    feature = "term-heap-kernel-migration"
-))]
 //! in the merged BIF dispatch table via `dreamvm-bif-zstd`'s inventory.
 //!
 //! DREAM does not intercept the high-level `zstd:compress`/`decompress` as native

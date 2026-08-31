@@ -11,11 +11,7 @@ description = "Low-level embeddable BEAM-compatible virtual machine for DREAM"
 # `docs/crates/dreamvm-gc.md` for its ownership and verification contracts.
 #
 # The feature-off path stays buildable as the safe snapshot reference collector.
-default = ["unsafe-arena", "default-only-providers"]
-# Providers that still expose only the legacy `Term` callback ABI. They remain
-# part of the default facade and are absent from the selected link graph until
-# a complete selected producer and consumer boundary replaces that ABI.
-default-only-providers = ["dep:dreamvm-bif-jiffy", "dep:dreamvm-bif-zstd"]
+default = ["unsafe-arena"]
 # Forwards to `dreamvm-sched/unsafe-arena` so a flip crate's whole differential
 # runs under the arena collector.
 unsafe-arena = ["dreamvm-sched/unsafe-arena"]
@@ -27,9 +23,7 @@ term-heap-kernel-migration = [
     "dreamvm-bif-erlang/term-heap-kernel-migration",
     "dreamvm-bif-file/term-heap-kernel-migration",
     "dreamvm-bif-inet/term-heap-kernel-migration",
-    "dep:dreamvm-bif-jiffy",
     "dreamvm-bif-jiffy/term-heap-kernel-migration",
-    "dep:dreamvm-bif-zstd",
     "dreamvm-bif-zstd/term-heap-kernel-migration",
     "dreamvm-bif-lists/term-heap-kernel-migration",
     "dreamvm-bif-maps/term-heap-kernel-migration",
@@ -75,11 +69,11 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
-dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd", optional = true }
+dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
-dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy", optional = true }
+dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }

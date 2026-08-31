@@ -1,7 +1,6 @@
 //! `jiffy:encode/1,2` + `decode/1,2` are registered in the merged BIF dispatch
 //! table (via `dreamvm-bif-jiffy`'s `#[bif]` inventory).
 
-#![cfg(feature = "default-only-providers")]
 //!
 //! Guards the arity-2 option-matrix surface: the arity-1 forms shipped earlier,
 //! and the arity-2 forms (`encode/2`, `decode/2`) were added with the jiffy

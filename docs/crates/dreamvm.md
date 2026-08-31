@@ -137,8 +137,10 @@ Zstd are included in that selected provider closure. Jiffy retains JSON roots
 through its process-owned yielding slab. Zstd uses the same lexical yielding
 authority for all OTP leaves, then transfers only owned bytes and typed
 resources to the bounded blocking pool for OTP's four dirty CPU operations.
-The default facade continues to enable both providers through its explicit
-legacy registry composition.
+Both providers are unconditional facade dependencies. The default facade
+registers their legacy callback inventories, while the selected facade admits
+only their lexical inventories. No provider-only composition selector can
+silently omit either shipped surface.
 
 The composition root also owns the production embedded BIF-cost overlay. It is
 currently empty: no measured value has passed scheduler-semantics review. The
