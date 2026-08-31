@@ -14909,6 +14909,41 @@ fn decode_selected_term_string(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn decode_selected_charlist(
+    context: &dreamvm_process::ProcessTermContext<'_>,
+    word: ExecutionWord,
+) -> Result<String, ()> {
+    with_selected_resident_term(context, word, |value| {
+        let mut decoded = String::new();
+        let mut rejected = false;
+        let visit = value
+            .visit_list(usize::MAX, |item| match item {
+                RegionSetListItem::Element(character) => {
+                    let Some(codepoint) = character
+                        .as_small()
+                        .and_then(|value| u32::try_from(value).ok())
+                        .and_then(char::from_u32)
+                    else {
+                        rejected = true;
+                        return false;
+                    };
+                    decoded.push(codepoint);
+                    true
+                }
+                RegionSetListItem::ImproperTail(_) => {
+                    rejected = true;
+                    false
+                }
+            })
+            .map_err(|_| ())?;
+        if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
+            return Err(());
+        }
+        Ok(decoded)
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_resident_pid(value: &RegionSetTermRef<'_>) -> Result<Pid, ()> {
     value.with_pid(Clone::clone).map_err(|_| ())?.ok_or(())
 }
@@ -34941,6 +34976,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // exception must not intercept an invalid call.
             return None;
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        if module_name == "code"
+            && func_name == "where_is_file"
+            && arity == 1
+            && term_to_charlist_string(&self.process.x_regs[0]).is_none()
+        {
+            // `code.erl:where_is_file/1` owns the function-clause frame and
+            // every later error reached by a malformed list. The raw query is
+            // retained only for a charlist it can answer synchronously.
+            return None;
+        }
         #[cfg(feature = "term-heap-kernel-migration")]
         let selected_which_operation =
             if module_name == "code" && func_name == "which" && arity == 1 {
@@ -34956,8 +35002,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let selected_which_operation = None;
         let selected_which = selected_which_operation.is_some();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_where_is_file_operation =
+            if module_name == "code" && func_name == "where_is_file" && arity == 1 {
+                let terms = self.proc_ctx.as_deref()?.term_context?;
+                let filename = decode_selected_charlist(terms, self.process.x_regs[0]).ok()?;
+                Some(CodeServiceOperation::WhereIsFile(filename))
+            } else {
+                None
+            };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let selected_where_is_file_operation = None;
+        let selected_where_is_file = selected_where_is_file_operation.is_some();
         let operation = if selected_which {
             selected_which_operation
+        } else if selected_where_is_file {
+            selected_where_is_file_operation
         } else if module_name == "code" {
             self.normalized_code_service_operation(func_name, arity)
         } else if module_name == "erlang" && func_name == "delete_module" && arity == 1 {
@@ -35034,6 +35094,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // A selected process without a live code-service admission must
             // continue through loaded `code.beam`; it must never recover the
             // synchronous raw-term query below.
+            return None;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if selected_where_is_file {
+            // Keep an unavailable selected query in interpreted code.beam;
+            // the synchronous raw-term query is not a selected fallback.
             return None;
         }
         if module_name != "code" {
@@ -35285,6 +35351,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             ("which", 1) => Some(CodeServiceOperation::Which(module(&args[0])?)),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ("where_is_file", 1) => Some(CodeServiceOperation::WhereIsFile(charlist(&args[0])?)),
             _ => None,
         }

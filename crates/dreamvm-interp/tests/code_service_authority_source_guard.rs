@@ -224,6 +224,117 @@ fn selected_code_which_uses_lexical_admission_and_the_code_service_terminal() {
 }
 
 #[test]
+fn selected_code_where_is_file_uses_a_frozen_charlist_query() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
+    let decoder = declaration_body(&source, "fn decode_selected_charlist(");
+    for required in [
+        "with_selected_resident_term(",
+        ".visit_list(usize::MAX",
+        "RegionSetListItem::Element(character)",
+        ".as_small()",
+        "char::from_u32",
+        "RegionSetListItem::ImproperTail(_)",
+        "RegionSetListVisit::Proper { .. }",
+    ] {
+        assert!(
+            decoder.contains(required),
+            "selected charlist decoder lost lexical law: {required}"
+        );
+    }
+    for forbidden in [".as_atom()", ".as_binary_bytes()", "Term::", ".view()"] {
+        assert!(
+            !decoder.contains(forbidden),
+            "selected charlist decoder accepted a non-list or raw term: {forbidden}"
+        );
+    }
+
+    let funnel = source
+        .split_once("fn try_intercept_code(")
+        .expect("code intercept funnel remains present")
+        .1
+        .split_once("fn normalized_code_service_operation(")
+        .expect("normalization remains adjacent to the funnel")
+        .0;
+    let admission = funnel
+        .split_once("let selected_where_is_file_operation =")
+        .expect("selected where_is_file admission remains present")
+        .1
+        .split_once("let selected_where_is_file =")
+        .expect("selected where_is_file admission remains bounded")
+        .0;
+    for required in [
+        "module_name == \"code\"",
+        "func_name == \"where_is_file\"",
+        "arity == 1",
+        "decode_selected_charlist(terms, self.process.x_regs[0])",
+        ".ok()?",
+        "CodeServiceOperation::WhereIsFile(filename)",
+    ] {
+        assert!(
+            admission.contains(required),
+            "selected code:where_is_file/1 lost admission law: {required}"
+        );
+    }
+
+    let default_invalid_escape = funnel
+        .split_once(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"code\"\n            && func_name == \"where_is_file\"",
+        )
+        .expect("default invalid where_is_file escape remains cfg-bounded")
+        .1
+        .split_once("#[cfg(feature = \"term-heap-kernel-migration\")]\n        let selected_which_operation")
+        .expect("default invalid where_is_file escape remains bounded")
+        .0;
+    assert!(default_invalid_escape.contains("term_to_charlist_string("));
+    assert!(default_invalid_escape.contains("return None;"));
+    assert!(funnel.contains("service.submit(caller, operation)"));
+    assert!(funnel.contains(
+        "if selected_where_is_file {\n            // Keep an unavailable selected query"
+    ));
+
+    let normalized = source
+        .split_once("fn normalized_code_service_operation(")
+        .expect("code operation normalization remains present")
+        .1
+        .split_once("fn try_intercept_file(")
+        .expect("normalization remains bounded before the next intercept")
+        .0;
+    assert!(normalized.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            (\"where_is_file\", 1) =>"
+    ));
+
+    let scheduler = fs::read_to_string(
+        manifest
+            .parent()
+            .expect("workspace crates directory")
+            .join("dreamvm-sched/src/code_service.rs"),
+    )
+    .expect("scheduler code-service source");
+    let prepare = scheduler
+        .split_once("CodeServiceOperation::WhereIsFile(filename) =>")
+        .expect("where_is_file query preparation remains present")
+        .1
+        .split_once("CodeServiceOperation::ReleaseInstallCheck")
+        .expect("where_is_file query preparation remains bounded")
+        .0;
+    for required in [
+        ".where_is_file(&filename)",
+        "charlist(&path.to_string_lossy())",
+        "atom(\"non_existing\")",
+        "PreparedCodeOperation::Reply(code_reply(Ok(result), 1))",
+    ] {
+        assert!(
+            prepare.contains(required),
+            "scheduler lost frozen code:where_is_file/1 result law: {required}"
+        );
+    }
+    let completion = declaration_body(&scheduler, "fn selected_code_completion(");
+    assert!(completion.contains("dreamvm_error::resume::return_build"));
+    assert!(completion.contains("builder.select_result(value)"));
+}
+
+#[test]
 fn selected_raw_delete_uses_lexical_admission_and_the_code_service_terminal() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
