@@ -140,7 +140,7 @@ mod native_validation;
 #[cfg(feature = "beam")]
 mod net_kernel_host;
 mod node;
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 mod os_mon_host;
 mod process_tier;
 pub mod raw_gen_server;
