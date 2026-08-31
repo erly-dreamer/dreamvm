@@ -5365,6 +5365,8 @@ pub enum ResidentBifTarget {
     Stateless(BifRef),
     /// DREAM's resident `init:get_argument/1` compatibility intercept.
     InitGetArgument,
+    /// DREAM's resident `erlang:system_info(sequential_tracer)` result.
+    SystemInfoSequentialTracer,
     /// DREAM's resident `release_handler:install_release/1,2` mismatch result.
     ReleaseInstallMismatch,
     /// DREAM's resident debugger breakpoint compatibility verdict.
@@ -5495,6 +5497,7 @@ struct ResidentStatelessBifCohort {
     owner: ExecutionModuleDispatchBorrow,
     arguments: Box<[ProcessWord]>,
     init_get_argument: Option<InitGetArgumentAnswer>,
+    system_info_sequential_tracer: Option<SystemInfoSequentialTracerAnswer>,
     erl_debugger_breakpoint: Option<ErlDebuggerBreakpointVerdict>,
     result: ProcessWord,
     exception: Option<ResidentException>,
@@ -11924,6 +11927,13 @@ enum InitGetArgumentAnswer {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone)]
+enum SystemInfoSequentialTracerAnswer {
+    False,
+    Tracer(Pid),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
 enum ErlDebuggerBreakpointVerdict {
     ModuleMissing(erly_symbols::Atom),
     LineRejected {
@@ -12040,6 +12050,24 @@ impl InitGetArgumentAnswer {
             builder.select_result(answer)
         })
         .map_err(|_| RegionSetTermBuildRejection::Allocation)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SystemInfoSequentialTracerAnswer {
+    fn prepare_plan(self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let tag = builder.atom(erly_symbols::Atom::known("sequential_tracer"))?;
+            let tracer = match self {
+                Self::False => builder.atom(erly_symbols::Atom::known("false"))?,
+                Self::Tracer(pid) => builder.pid(pid)?,
+            };
+            let answer = builder.tuple(&[tag, tracer])?;
+            builder.select_result(answer)
+        })
     }
 }
 
@@ -18084,6 +18112,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             owner: owner.shared(),
             arguments: arguments.into_boxed_slice(),
             init_get_argument,
+            system_info_sequential_tracer: None,
             erl_debugger_breakpoint: None,
             result: self.nil_word,
             exception: None,
@@ -18267,6 +18296,80 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             Vec::new(),
             Vec::new(),
             Some(answer),
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_system_info_sequential_tracer_replay_ready(
+        &self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> bool {
+        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
+            holder.resume_ip == self.ip
+                && holder.target == ResidentBifTarget::SystemInfoSequentialTracer
+                && holder.site == site
+                && holder.destination == Register::X(0)
+                && holder.fail == Label::NO_FAIL
+                && holder.tail == tail
+                && holder.owner.same_dispatch_owner(owner)
+                && holder.arguments.is_empty()
+                && holder.system_info_sequential_tracer.is_some()
+                && holder.terminal.is_some()
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_system_info_sequential_tracer(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        answer: SystemInfoSequentialTracerAnswer,
+    ) -> Result<(), InterpError> {
+        let result = self.reserve_resident_stateless_bif(
+            ResidentBifTarget::SystemInfoSequentialTracer,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        if matches!(
+            &result,
+            Err(InterpError::StatelessBifDispatchRequested { .. })
+        ) {
+            self.resident_stateless_bif
+                .as_mut()
+                .expect("the sequential tracer request installs its holder")
+                .system_info_sequential_tracer = Some(answer);
+        }
+        result
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn replay_selected_system_info_sequential_tracer(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+    ) -> Result<(), InterpError> {
+        self.reserve_resident_stateless_bif(
+            ResidentBifTarget::SystemInfoSequentialTracer,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
         )
     }
 
@@ -19703,6 +19806,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if matches!(
             holder.target,
             ResidentBifTarget::InitGetArgument
+                | ResidentBifTarget::SystemInfoSequentialTracer
                 | ResidentBifTarget::ReleaseInstallMismatch
                 | ResidentBifTarget::ErlDebuggerBreakpointVerdict
                 | ResidentBifTarget::ErlDebuggerRerouteArgs
@@ -19712,6 +19816,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     Box::new([]),
                     holder
                         .init_get_argument
+                        .clone()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                        .prepare_plan()
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                ),
+                ResidentBifTarget::SystemInfoSequentialTracer => (
+                    Box::new([]),
+                    holder
+                        .system_info_sequential_tracer
                         .clone()
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?
                         .prepare_plan()
@@ -37586,6 +37699,60 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.finish_intercept_value(ignore, is_tail))
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_intercept_selected_system_info_sequential_tracer(
+        &mut self,
+        site: DispatchSite,
+        destination_arity: u32,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        let tail = site.is_tail();
+        let resident_site = if tail {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::CallExt
+        };
+        let owner = self.cur_module.owner().dispatch_borrow();
+        if self
+            .process
+            .selected_system_info_sequential_tracer_replay_ready(resident_site, tail, &owner)
+        {
+            return Some(
+                self.process
+                    .replay_selected_system_info_sequential_tracer(resident_site, tail, owner)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+
+        let answer = {
+            let ctx = self.proc_ctx.as_deref()?;
+            let terms = ctx.term_context?;
+            let key_matches =
+                with_selected_resident_term(terms, *self.process.x_regs.first()?, |value| {
+                    value.atom_name_is("sequential_tracer").map_err(|_| ())
+                })
+                .ok()?;
+            if !key_matches {
+                return None;
+            }
+            let vm = ctx.vm_registries?;
+            match vm
+                .system_seq_tracer
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
+                Some(pid) => SystemInfoSequentialTracerAnswer::Tracer(pid),
+                None => SystemInfoSequentialTracerAnswer::False,
+            }
+        };
+        trace_call_ext_intercept(tail, "erlang", "system_info", destination_arity);
+        Some(
+            self.process
+                .prepare_selected_system_info_sequential_tracer(resident_site, tail, owner, answer)
+                .and_then(|()| self.finish_resident_stateless_bif_replay()),
+        )
+    }
+
     /// Try the runtime `erlang:*` / `erts_internal:*` intercept (v0.5 Phase 2
     /// batch 2+5). Covers boot-path BIFs that need scheduler state the pure
     /// `#[bif]` surface cannot reach. `None` falls through to the pure
@@ -37613,6 +37780,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(feature = "term-heap-kernel-migration")]
         if self.inline_apply_active() && module_name == "erlang" && func_name == "halt" {
             return Some(Err(InterpError::InlineApplyContinuationRequired));
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if module_name == "erlang" && func_name == "system_info" && arity == 1 {
+            if let Some(result) =
+                self.try_intercept_selected_system_info_sequential_tracer(site, dest_arity)
+            {
+                return Some(result);
+            }
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if module_name == "erlang" && func_name == "get_module_info" && matches!(arity, 1 | 2) {

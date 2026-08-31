@@ -1477,6 +1477,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         //
         // OTP source: `erl_bif_info.c::system_info_1` `am_sequential_tracer` ->
         // `erts_get_system_seq_tracer` (`erl_trace.c:476`).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         "sequential_tracer" => {
             let val = match dreamvm_bif_erlang::seq_trace::get_system_seq_tracer() {
                 Some(pid) => Term::pid(pid),
