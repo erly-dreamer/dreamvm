@@ -5044,6 +5044,38 @@ mod tests {
             peer.dist_links.contains(&teardown_local, &teardown_remote),
             "a rejected unlink leaves the relationship for connection teardown"
         );
+
+        let setup_local =
+            DreamPid::external(ErlPid::new("client@127.0.0.1".parse().unwrap(), 78, 0, 1));
+        let setup_remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 79, 0, 2);
+        let setup_target = DistMonitorTarget::Pid(DreamPid::external(setup_remote.clone()));
+        let setup_ref =
+            DreamRef::external(ErlRef::new("client@127.0.0.1".parse().unwrap(), 1, &[80]).unwrap());
+        let monitor_error = peer
+            .send_monitor_p(&setup_local, &setup_target, setup_ref.clone())
+            .await
+            .expect_err("the saturated queue rejects new monitor setup");
+        assert!(matches!(
+            monitor_error,
+            DistError::Connection(erly_erldist_tokio::DistTokioError::WriteBufferFull { .. })
+        ));
+        assert!(
+            !peer.local_monitors.contains(&setup_ref),
+            "a rejected monitor setup never becomes connection state"
+        );
+
+        let link_error = peer
+            .send_link(&setup_local, &DreamPid::external(setup_remote.clone()))
+            .await
+            .expect_err("the saturated queue rejects new link setup");
+        assert!(matches!(
+            link_error,
+            DistError::Connection(erly_erldist_tokio::DistTokioError::WriteBufferFull { .. })
+        ));
+        assert!(
+            !peer.dist_links.contains(&setup_local, &setup_remote),
+            "a rejected link setup never becomes connection state"
+        );
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]

@@ -1051,6 +1051,36 @@ async fn tls_full_output_rejects_noproc_and_teardown_controls_atomically() {
         unlink_error,
         DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. })
     ));
+
+    let setup_local = DreamPid::external(ErlPid::new(
+        "dream_tls_noproc_init@127.0.0.1".parse().unwrap(),
+        38,
+        0,
+        0,
+    ));
+    let setup_remote = ErlPid::new("dream_tls_noproc_acc@127.0.0.1".parse().unwrap(), 39, 0, 0);
+    let setup_target =
+        dreamvm_process::DistMonitorTarget::Pid(DreamPid::external(setup_remote.clone()));
+    let setup_ref = DreamRef::external(
+        ErlRef::new("dream_tls_noproc_init@127.0.0.1".parse().unwrap(), 0, &[40]).unwrap(),
+    );
+    let monitor_error = peer
+        .send_monitor_p(&setup_local, &setup_target, setup_ref)
+        .await
+        .expect_err("the saturated TLS queue rejects new monitor setup");
+    assert!(matches!(
+        monitor_error,
+        DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. })
+    ));
+
+    let link_error = peer
+        .send_link(&setup_local, &DreamPid::external(setup_remote))
+        .await
+        .expect_err("the saturated TLS queue rejects new link setup");
+    assert!(matches!(
+        link_error,
+        DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. })
+    ));
 }
 
 // ---------------------------------------------------------------------------

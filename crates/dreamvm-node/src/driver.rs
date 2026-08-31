@@ -2989,7 +2989,9 @@ async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Sched
 /// The publishing worker has already discarded entries whose watcher died
 /// before publication. If setup fails, the coordinator applies a detached
 /// `MonitorPExit`; the scheduler's ordinary forward-on-miss path routes it to
-/// the watcher's current owner.
+/// the watcher's current owner. A transport error also retires the peer: the
+/// control lane rejected a frame while the pool still advertised that
+/// connection, so later relationships cannot safely reuse it.
 pub(crate) async fn flush_dist_monitors(
     node: &mut DreamNode,
     pending: Vec<PendingDistMonitor>,
@@ -2999,10 +3001,30 @@ pub(crate) async fn flush_dist_monitors(
         return;
     }
     for entry in pending {
+        let peer_node = NodeName::parse(entry.target.node_atom().as_str()).ok();
         let result = node
             .send_monitor_p(&entry.watcher, &entry.target, entry.ref_.clone())
             .await;
-        let delivered = matches!(result, Ok(true));
+        let delivered = match result {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(error) => {
+                if matches!(&error, NodeCoordError::Transport(_)) {
+                    let peer_node = peer_node
+                        .as_ref()
+                        .expect("a transport failure follows successful node-name parsing");
+                    let inbox = scheduler.dist_inbox_sender();
+                    node.fail_uncertain_connection(peer_node, &inbox);
+                }
+                tracing::debug!(
+                    target: "dreamvm_node::dist_monitor",
+                    target_node = %entry.target.node_atom(),
+                    %error,
+                    "send_monitor_p failed; transport failures retire the peer"
+                );
+                false
+            }
+        };
         if !delivered {
             let object = match entry.target {
                 dreamvm_process::DistMonitorTarget::Name { name, .. } => {
@@ -3117,18 +3139,33 @@ async fn flush_pending_dist_links(node: &mut DreamNode, scheduler: &mut Schedule
 ///
 /// A failed setup is applied as a targeted distribution event. The scheduler's
 /// owner check forwards that completion through the destination inbox if the
-/// linker belongs to another worker after publishing the intent.
+/// linker belongs to another worker after publishing the intent. A transport
+/// error first retires the peer whose control lane rejected the link, while a
+/// genuinely missing peer remains the ordinary `Ok(false)` completion.
 pub(crate) async fn flush_dist_links(
     node: &mut DreamNode,
     pending: Vec<PendingDistLink>,
     scheduler: &mut Scheduler,
 ) {
     for entry in pending {
-        let delivered = matches!(
-            node.send_link(&entry.target_node, &entry.local, &entry.remote)
-                .await,
-            Ok(true)
-        );
+        let delivered = match node
+            .send_link(&entry.target_node, &entry.local, &entry.remote)
+            .await
+        {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(error) => {
+                let inbox = scheduler.dist_inbox_sender();
+                node.fail_uncertain_connection(&entry.target_node, &inbox);
+                tracing::debug!(
+                    target: "dreamvm_node::dist_link",
+                    target_node = %entry.target_node,
+                    %error,
+                    "send_link transport error; peer retired"
+                );
+                false
+            }
+        };
         if !delivered {
             deliver_noconnection_link_exit(&entry.local, &entry.remote, scheduler);
         }
