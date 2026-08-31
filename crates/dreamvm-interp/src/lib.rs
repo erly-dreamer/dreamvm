@@ -51315,46 +51315,77 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // exporting `'$handle_undefined_function'/2` answers a
                         // `fun M:F/A` miss on C BEAM and must here as well.
                         //
-                        // Non-tail only: both helpers push a ReturnFrame that
-                        // resumes at `ip + 1`, which is what a plain `call_fun`
-                        // does and what a `call_fun_last` does not -- the tail
-                        // form still owes its caller a Y-slot deallocate, and a
-                        // pushed frame would return into the frame it was
-                        // supposed to replace. The tail case therefore raises
-                        // undef directly, which is how the Apply and ApplyLast
-                        // arms already treat an unresolvable target.
-                        if dealloc.is_none() {
-                            let dispatched_to_handler = self.try_dispatch_error_handler(
+                        // The selected reroute helpers preserve the tail/non-tail
+                        // continuation distinction. Apply the fused deallocation
+                        // only after a tail reroute has successfully entered its
+                        // target, so a yielded argument build can replay this
+                        // instruction against the original frame and registers.
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        let dispatched_to_handler = self.try_dispatch_error_handler(
+                            &closure.module,
+                            &closure.function,
+                            arity,
+                            dealloc.is_some(),
+                        )? || self
+                            .try_dispatch_module_undefined_handler(
+                                &closure.module,
+                                &closure.function,
+                                arity,
+                                dealloc.is_some(),
+                            )?;
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        let dispatched_to_handler = if dealloc.is_none() {
+                            self.try_dispatch_error_handler(
                                 &closure.module,
                                 &closure.function,
                                 arity,
                                 false,
-                            )? || self
-                                .try_dispatch_module_undefined_handler(
-                                    &closure.module,
-                                    &closure.function,
-                                    arity,
-                                    false,
-                                )?;
-                            if dispatched_to_handler {
-                                return Ok(DispatchStep::Continue);
+                            )? || self.try_dispatch_module_undefined_handler(
+                                &closure.module,
+                                &closure.function,
+                                arity,
+                                false,
+                            )?
+                        } else {
+                            false
+                        };
+                        if dispatched_to_handler {
+                            if let Some(d) = dealloc {
+                                self.process.y_top = self.process.y_top.saturating_sub(d as usize);
+                                self.process
+                                    .shrink_stack_words((d as usize).saturating_add(1));
                             }
+                            return Ok(DispatchStep::Continue);
                         }
                         trace_dispatch(label, &mod_name, &fun_name, arity, DispatchOutcome::Undef);
-                        let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
-                            Term::cons(self.process.x_regs[i].clone(), acc)
-                        });
-                        let exc = dreamvm_error::Exception::undef_with_mfa_no_interner(
-                            Term::atom_indexed(closure.module.clone()),
-                            Term::atom_indexed(closure.function.clone()),
-                            args_list,
-                        );
-                        let exc = if dealloc.is_some() {
-                            exc.with_omitted_raise_site_frame()
-                        } else {
-                            exc
-                        };
-                        return Err(InterpError::Exception(exc));
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        return Err(self
+                            .process
+                            .request_synthetic_undef_materialization(
+                                closure.module.atom().clone(),
+                                closure.function.atom().clone(),
+                                arity_usize,
+                                dealloc.is_some(),
+                            )
+                            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        {
+                            let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
+                                Term::cons(self.process.x_regs[i].clone(), acc)
+                            });
+                            let exc = dreamvm_error::Exception::undef_with_mfa_no_interner(
+                                Term::atom_indexed(closure.module.clone()),
+                                Term::atom_indexed(closure.function.clone()),
+                                args_list,
+                            );
+                            let exc = if dealloc.is_some() {
+                                exc.with_omitted_raise_site_frame()
+                            } else {
+                                exc
+                            };
+                            return Err(InterpError::Exception(exc));
+                        }
                     }
                 }
             }

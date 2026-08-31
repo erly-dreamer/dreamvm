@@ -215,6 +215,7 @@ fn every_live_undefined_call_producer_propagates_the_holder_request() {
     assert!(call_fun.contains("try_dispatch_module_undefined_handler("));
     assert!(call_fun.contains("arity,"));
     assert!(call_fun.contains("false,"));
+    assert!(call_fun.contains("dealloc.is_some(),"));
 
     let replay = declaration_body(interp, "fn replay_selected_error_handler_reroute_args(");
     for required in [
@@ -237,6 +238,78 @@ fn every_live_undefined_call_producer_propagates_the_holder_request() {
     assert!(invoke.contains("PreparedTermBuildPlan::build(root_count"));
     assert!(invoke.contains("list = builder.cons(value, list)"));
     assert!(invoke.contains("ResidentStatelessBifStagedTerminal::ReturnBuild"));
+}
+
+#[test]
+fn selected_external_fun_export_misses_use_the_resident_exception_terminal() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let call_fun = declaration_body(interp, "fn dispatch_call_fun_term(");
+    let selected = selected_undef_branches(call_fun);
+    assert_eq!(
+        selected.len(),
+        1,
+        "the external-fun miss has one selected exception terminal"
+    );
+    for required in [
+        "request_synthetic_undef_materialization(",
+        "closure.module.atom().clone()",
+        "closure.function.atom().clone()",
+        "arity_usize",
+        "dealloc.is_some()",
+        "InterpError::ResidentExceptionMaterializationFailed",
+    ] {
+        assert!(
+            selected[0].contains(required),
+            "selected external-fun miss lost {required}"
+        );
+    }
+    for old_authority in [
+        "Term::",
+        "args_list_for_undef",
+        "Exception::",
+        "InterpError::Exception",
+    ] {
+        assert!(
+            !selected[0].contains(old_authority),
+            "selected external-fun miss retains {old_authority}"
+        );
+    }
+
+    let selected_reroute_start = call_fun
+        .find("#[cfg(feature = \"term-heap-kernel-migration\")]\n                        let dispatched_to_handler")
+        .expect("selected external-fun reroute");
+    let selected_reroute_end = call_fun[selected_reroute_start..]
+        .find("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+        .map(|offset| selected_reroute_start + offset)
+        .expect("cfg-default external-fun reroute follows selected reroute");
+    let selected_reroute = &call_fun[selected_reroute_start..selected_reroute_end];
+    for required in [
+        "try_dispatch_error_handler(",
+        "try_dispatch_module_undefined_handler(",
+        "dealloc.is_some()",
+    ] {
+        assert!(
+            selected_reroute.contains(required),
+            "selected external-fun reroute lost {required}"
+        );
+    }
+    assert!(call_fun.contains("if dispatched_to_handler"));
+    assert!(call_fun.contains("if let Some(d) = dealloc"));
+    assert!(call_fun.contains("shrink_stack_words((d as usize).saturating_add(1))"));
+
+    let default = cfg_block(
+        &call_fun[selected_reroute_end..],
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    assert!(default.contains("if dealloc.is_none()"));
+    assert!(default.contains("false"));
+    assert_eq!(
+        call_fun
+            .matches("Exception::undef_with_mfa_no_interner(")
+            .count(),
+        1,
+        "only the cfg-default external-fun miss retains the raw exception"
+    );
 }
 
 #[test]
@@ -416,6 +489,8 @@ fn real_beam_and_pinned_otp_pin_both_error_handler_consumers() {
         "no_module",
         "private",
         "handler",
+        "tail_frame -> {undef,[{lists,'__info__',[[a,b]]},{dream_extfun_probe,frame_probe,1},{dream_extfun_probe,main,0}]}",
+        "nontail_frame-> {undef,[{lists,'__info__',[[a,b]]},{dream_extfun_probe,nontail_probe,2},{dream_extfun_probe,frame_probe,1},{dream_extfun_probe,main,0}]}",
     ] {
         assert!(
             external.contains(required),
