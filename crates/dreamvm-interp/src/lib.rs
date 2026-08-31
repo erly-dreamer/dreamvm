@@ -29930,6 +29930,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// Delegates to the free function `args_list_from_slice` so the same logic
     /// is reachable from non-`&mut self` contexts (e.g. `prepare_apply2_dispatch`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn args_list_for_undef(&self, arity: u32) -> Term {
         let end = (arity as usize).min(self.process.x_regs.len());
         args_list_from_slice(&self.process.x_regs[..end])

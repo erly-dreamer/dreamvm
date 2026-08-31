@@ -48,6 +48,43 @@ fn cfg_block<'source>(source: &'source str, cfg: &str) -> &'source str {
     panic!("cfg block must close: {cfg}")
 }
 
+fn cfg_block_ranges(source: &str, cfg: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(relative) = source[search_from..].find(cfg) {
+        let start = search_from + relative;
+        let after_cfg = start + cfg.len();
+        let Some(body_relative) = source[after_cfg..].find(|value: char| !value.is_whitespace())
+        else {
+            break;
+        };
+        let body_start = after_cfg + body_relative;
+        if source.as_bytes()[body_start] != b'{' {
+            search_from = after_cfg;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut end = None;
+        for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
+            match *byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(body_start + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end.expect("cfg block must close");
+        ranges.push((body_start, end));
+        search_from = end;
+    }
+    ranges
+}
+
 fn call_arguments<'source>(source: &'source str, call: &str) -> Vec<&'source str> {
     let mut calls = Vec::new();
     let mut search_from = 0usize;
@@ -439,6 +476,47 @@ fn selected_apply_export_misses_use_the_resident_exception_terminal() {
         .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
         .expect("raw Apply argument snapshot is cfg-default");
     assert!(raw_args - raw_args_cfg < 100);
+}
+
+#[test]
+fn raw_undef_argument_builder_has_no_selected_callers() {
+    const DEFAULT: &str = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
+    const SELECTED: &str = "#[cfg(feature = \"term-heap-kernel-migration\")]";
+    const CALL: &str = "self.args_list_for_undef(";
+
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    assert!(interp.contains(&format!("{DEFAULT}\n    fn args_list_for_undef(")));
+    let default_ranges = cfg_block_ranges(interp, DEFAULT);
+    let selected_ranges = cfg_block_ranges(interp, SELECTED);
+    let mut calls = 0usize;
+    let mut search_from = 0usize;
+    while let Some(relative) = interp[search_from..].find(CALL) {
+        let call = search_from + relative;
+        let last_semicolon = interp[..call].rfind(';').unwrap_or(0);
+        let default_statement = interp[..call]
+            .rfind(DEFAULT)
+            .is_some_and(|cfg| cfg > last_semicolon);
+        let selected_statement = interp[..call]
+            .rfind(SELECTED)
+            .is_some_and(|cfg| cfg > last_semicolon);
+        assert!(
+            default_ranges
+                .iter()
+                .any(|(start, end)| *start < call && call < *end)
+                || default_statement,
+            "raw undef argument caller at byte {call} is not cfg-default"
+        );
+        assert!(
+            !selected_ranges
+                .iter()
+                .any(|(start, end)| *start < call && call < *end)
+                && !selected_statement,
+            "raw undef argument caller at byte {call} remains selected"
+        );
+        calls += 1;
+        search_from = call + CALL.len();
+    }
+    assert_eq!(calls, 10, "every raw undef argument caller is inventoried");
 }
 
 #[test]
