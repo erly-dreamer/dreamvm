@@ -111,3 +111,151 @@ fn scheduler_context_exposes_only_device_mailbox_semantics() {
     assert!(!kernel.contains("rust_hosts: Vec<Box<dyn"));
     assert!(kernel.contains("file_device_service: Option<Box<dyn FileDeviceServiceDriver>>"));
 }
+
+#[test]
+fn selected_file_server_and_device_callbacks_consume_exact_owned_sources() {
+    let root = workspace_root();
+    let source = read(root.join("crates/dreamvm-host-runtime/src/file_host.rs"));
+    let host = rust_item(
+        &source,
+        "impl dreamvm_rust_process::RustProcess for SupervisedFileHost",
+    );
+    assert!(
+        host.contains(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn handle_message("
+        )
+    );
+    assert!(host.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn handle_message_owned("
+    ));
+    let selected_callback = rust_item(host, "fn handle_message_owned(");
+    assert!(selected_callback.contains("self.pending.track(msg)"));
+    for forbidden in ["OffHeapTerm", "detach(", "DreamTerm", "dream_to_etf"] {
+        assert!(
+            !selected_callback.contains(forbidden),
+            "selected file-server callback retained raw authority: {forbidden}"
+        );
+    }
+
+    assert!(source.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\ntype FileMailboxTerm = OwnedTerm;"
+    ));
+    let conversion = rust_item(&source, "fn file_mailbox_to_etf(");
+    assert!(conversion.contains("owned_to_etf(term)"));
+    assert!(conversion.contains("dream_to_etf(term.as_term())"));
+
+    let driver = rust_item(&source, "pub struct FileDeviceDriver");
+    assert!(driver.contains("pending_selected_message"));
+    let pending = rust_item(&source, "struct PendingSelectedFileDeviceMessage");
+    assert!(pending.contains("message: Option<OwnedTerm>"));
+    assert!(pending.contains("settlement: Option<SelectedFileDeviceReceiveSettlement>"));
+    let lifecycle = rust_item(&source, "fn apply_lifecycle(");
+    assert!(lifecycle.contains("pending_selected_message = None"));
+
+    let implementation = rust_item(&source, "impl FileDeviceServiceDriver for FileDeviceDriver");
+    assert!(implementation.contains("context.take_mailbox_message(&pid)"));
+    assert!(implementation.contains("SelectedFileDeviceReceiveSettlement::new("));
+    assert!(implementation.contains("message.clone()"));
+    assert!(implementation.contains("restore_pending_receive_settlement"));
+    assert!(implementation.contains("commit_pending_receive_settlement"));
+    let retained = implementation
+        .find("pending.settlement.is_some()")
+        .expect("selected trace gate");
+    let callback = implementation[retained..]
+        .find("self.device_msg_tx.send((pid, message))")
+        .map(|offset| retained + offset)
+        .expect("one-time selected device callback");
+    assert!(
+        retained < callback,
+        "receive settlement must precede callback"
+    );
+}
+
+#[test]
+fn selected_file_device_trace_retry_retains_source_and_recipe() {
+    let root = workspace_root();
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let context = rust_item(&kernel, "impl FileDeviceServiceContext<'_, '_>");
+    for required in [
+        "lease_pid(pid)",
+        "with_exact_resident(",
+        "ProcessTermContext::new",
+        "take_native_message_with_residents(residents, pid)",
+        "lease.finish_parked()",
+    ] {
+        assert!(
+            context.contains(required),
+            "selected device take lacks exact-resident step: {required}"
+        );
+    }
+
+    let settle = rust_item(&kernel, "fn settle_selected_file_device_receive(");
+    for required in [
+        "prepare_selected_receive_event(",
+        "prepare_resident_delivery_route(&tracer)",
+        "prepare_seq_trace_receive(recipe)",
+        "recipe: error.into_recipe()",
+        "commit_prepared_resident_signal_delivery(",
+    ] {
+        assert!(
+            settle.contains(required),
+            "selected device settlement lacks retry-safe step: {required}"
+        );
+    }
+
+    let drive = rust_item(&kernel, "/// Drive selected file devices");
+    assert!(drive.contains("take_pending_receive_settlement()"));
+    assert!(drive.contains("settle_selected_file_device_receive(pending)"));
+    assert!(drive.contains("restore_pending_receive_settlement(pending)"));
+    assert!(drive.contains("commit_pending_receive_settlement()"));
+    let closed = drive.find("if service.is_closed()").expect("close terminal");
+    let settlement = drive
+        .find("take_pending_receive_settlement()")
+        .expect("receive settlement");
+    assert!(
+        closed < settlement,
+        "service close must retire retained work before trace settlement"
+    );
+    for forbidden in ["Task", "RootInventory", "run_loop", "HostOp::Send"] {
+        assert!(
+            !settle.contains(forbidden),
+            "file-device trace settlement widened authority: {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn selected_file_replies_and_device_sends_use_common_semantic_authority() {
+    let root = workspace_root();
+    let file = read(root.join("crates/dreamvm-host-runtime/src/file_host.rs"));
+    let substrate = read(root.join("crates/dreamvm-node-substrate/src/lib.rs"));
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+
+    let drive = rust_item(&file, "async fn drive(");
+    assert!(drive.contains("DreamSubstrateTx::with_resident_bootstrap_pid("));
+
+    let observing = rust_item(&file, "impl NodeSubstrate for DeviceObservingTx<'_>");
+    let send = rust_item(observing, "fn send(");
+    assert!(send.contains("self.inner.send(target, message)"));
+    let reply = rust_item(observing, "fn reply_gen_call(");
+    assert!(reply.contains("self.inner.reply_gen_call(envelope, reply)"));
+
+    let substrate_impl = rust_item(&substrate, "impl NodeSubstrate for DreamSubstrateTx");
+    let send = rust_item(substrate_impl, "fn send(");
+    assert!(send.contains("return self.push_selected_send(dest, &message)"));
+    let reply = rust_item(substrate_impl, "fn reply_gen_call(");
+    assert!(reply.contains("return self.push_selected_send(dest, &message)"));
+    let selected = rust_item(&substrate, "fn push_selected_send(");
+    assert!(selected.contains("SelectedHostSendSource::from_etf"));
+    assert!(selected.contains("send_host_source(self.send_from(), dest, source)"));
+
+    let ingress = rust_item(&kernel, "fn apply_host_op(&mut self, op: HostOp)");
+    assert!(ingress.contains("ResidentHostOp::SendSource { dest, source }"));
+    assert!(ingress.contains("accept_selected_rust_host_send_source("));
+    let accept = rust_item(
+        &kernel,
+        "pub(crate) fn accept_selected_rust_host_send_source(",
+    );
+    assert!(accept.contains("PendingSelectedRustHostSend::unprepared_host(target, source)"));
+    assert!(accept.contains("install_selected_send(&subject, generation, pending)"));
+}

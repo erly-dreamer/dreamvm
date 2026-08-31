@@ -33,13 +33,22 @@ use std::sync::mpsc::{
 };
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_etf::dream_to_etf;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::SelectedFileDeviceReceiveSettlement;
 use dreamvm_sched::{
     FileDeviceServiceContext, FileDeviceServiceDriver, RootRustHostConfig, Scheduler,
 };
-use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+use dreamvm_term::Pid as DreamPid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
 use erly_file_host_core::{FileHost, FileHostConfig, FileHostError, FileRoot};
 use erly_node_substrate::{
     GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
@@ -50,6 +59,12 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, unbounded_channel as tokio_unbounded_channel,
 };
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type FileMailboxTerm = OffHeapTerm;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+type FileMailboxTerm = OwnedTerm;
 
 /// The `RustProcess` that supervises the `file_server_2` drive task.
 ///
@@ -64,8 +79,8 @@ use tokio::sync::mpsc::{
 /// launches the drive task.
 pub struct SupervisedFileHost {
     /// The inbound bridge to the drive task: each mailbox message (a
-    /// `'$gen_call'` envelope, as a DREAM term) is forwarded here.
-    inbound_tx: UnboundedSender<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    /// `'$gen_call'` envelope) is retained here until the task consumes it.
+    inbound_tx: UnboundedSender<PendingMessage<FileMailboxTerm>>,
     pending: PendingMessageTracker,
 }
 
@@ -76,7 +91,7 @@ pub struct SupervisedFileHost {
 /// [`SupervisedFileHost`] into runtime ownership, so the drive task can launch
 /// once the supervisor pid is known.
 pub struct FileHostInbound {
-    rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    rx: UnboundedReceiver<PendingMessage<FileMailboxTerm>>,
 }
 
 /// The scheduler-side wiring a [`SupervisedFileHost`] needs to submit resident
@@ -188,7 +203,7 @@ impl SupervisedFileHost {
         // tokio channel the drive task selects on alongside the envelopes.
         let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
         let (device_msg_tx, device_msg_rx) =
-            tokio_unbounded_channel::<(DreamPid, dreamvm_term::OffHeapTerm)>();
+            tokio_unbounded_channel::<(DreamPid, FileMailboxTerm)>();
 
         // The pid exists before the task starts, so the watcher can exit it
         // abnormally on panic. Clone the pid and host-operation sender before both are
@@ -313,10 +328,20 @@ impl dreamvm_rust_process::RustProcess for SupervisedFileHost {
     /// and ETF conversion stay on the Tokio task so the scheduler does minimal
     /// work. A send failure means the drive task has ended, so the message is
     /// dropped. Replies return through the host-operation channel.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
-            .send(self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg)));
+            .send(self.pending.track(OffHeapTerm::detach(&msg)));
+        Vec::new()
+    }
+
+    /// Move one selected server request into the drive task. Channel close and
+    /// host teardown consume every queued owner through the ordinary pending
+    /// message drop path.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+        let _ = self.inbound_tx.send(self.pending.track(msg));
         Vec::new()
     }
 }
@@ -372,23 +397,36 @@ pub struct FileDeviceDriver {
     /// Device births/deaths from the tokio drive task's [`DeviceObservingTx`].
     lifecycle_rx: StdReceiver<DeviceLifecycle>,
     /// The tokio-bound channel device mailbox messages are shipped on.
-    device_msg_tx: UnboundedSender<(DreamPid, dreamvm_term::OffHeapTerm)>,
+    device_msg_tx: UnboundedSender<(DreamPid, FileMailboxTerm)>,
     /// The device pids with a live mailbox slot this driver drains each slot.
     devices: Vec<DreamPid>,
     /// Set once the lifecycle channel disconnects (the drive task ended).
     closed: bool,
+    /// One selected message retained while its receive event settles.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_selected_message: Option<PendingSelectedFileDeviceMessage>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PendingSelectedFileDeviceMessage {
+    pid: DreamPid,
+    message: Option<OwnedTerm>,
+    settlement: Option<SelectedFileDeviceReceiveSettlement>,
+    settled: bool,
 }
 
 impl FileDeviceDriver {
     fn new(
         lifecycle_rx: StdReceiver<DeviceLifecycle>,
-        device_msg_tx: UnboundedSender<(DreamPid, dreamvm_term::OffHeapTerm)>,
+        device_msg_tx: UnboundedSender<(DreamPid, FileMailboxTerm)>,
     ) -> Self {
         Self {
             lifecycle_rx,
             device_msg_tx,
             devices: Vec::new(),
             closed: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_message: None,
         }
     }
 
@@ -425,6 +463,14 @@ impl FileDeviceDriver {
                 }
                 Ok(DeviceLifecycle::Terminated(pid)) => {
                     self.devices.retain(|p| p != &pid);
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    if self
+                        .pending_selected_message
+                        .as_ref()
+                        .is_some_and(|pending| pending.pid == pid)
+                    {
+                        self.pending_selected_message = None;
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -444,6 +490,7 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
         std::any::type_name::<Self>()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32 {
         self.apply_lifecycle(context);
 
@@ -477,6 +524,120 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
         }
         self.devices = still_live;
         messages
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32 {
+        self.apply_lifecycle(context);
+
+        if let Some(pending) = self.pending_selected_message.as_mut() {
+            if pending.settlement.is_some() {
+                return 0;
+            }
+            assert!(
+                pending.settled,
+                "device callback waits for receive settlement"
+            );
+            let message = pending
+                .message
+                .take()
+                .expect("a settled device callback retains its exact owner");
+            let pid = pending.pid.clone();
+            if self.device_msg_tx.send((pid, message)).is_err() {
+                self.closed = true;
+            }
+            self.pending_selected_message = None;
+            return 1;
+        }
+
+        let mut messages = 0u32;
+        let mut still_live = Vec::with_capacity(self.devices.len());
+        let mut devices = std::mem::take(&mut self.devices).into_iter();
+        while let Some(pid) = devices.next() {
+            let resident = match context.mailbox_is_resident(&pid) {
+                Ok(resident) => resident,
+                Err(_) => {
+                    still_live.push(pid);
+                    still_live.extend(devices);
+                    self.devices = still_live;
+                    return messages;
+                }
+            };
+            if !resident {
+                continue;
+            }
+            loop {
+                let taken = match context.take_mailbox_message(&pid) {
+                    Ok(taken) => taken,
+                    Err(_) => {
+                        still_live.push(pid);
+                        still_live.extend(devices);
+                        self.devices = still_live;
+                        return messages;
+                    }
+                };
+                let Some((message, token)) = taken else {
+                    break;
+                };
+                messages = messages.saturating_add(1);
+                if let Some(token) = token {
+                    let settlement = SelectedFileDeviceReceiveSettlement::new(
+                        pid.clone(),
+                        message.clone(),
+                        token,
+                    );
+                    self.pending_selected_message = Some(PendingSelectedFileDeviceMessage {
+                        pid: pid.clone(),
+                        message: Some(message),
+                        settlement: Some(settlement),
+                        settled: false,
+                    });
+                    still_live.push(pid);
+                    still_live.extend(devices);
+                    self.devices = still_live;
+                    return messages;
+                }
+                if self.device_msg_tx.send((pid.clone(), message)).is_err() {
+                    self.closed = true;
+                    self.devices = still_live;
+                    return messages;
+                }
+            }
+            still_live.push(pid);
+        }
+        self.devices = still_live;
+        messages
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn take_pending_receive_settlement(&mut self) -> Option<SelectedFileDeviceReceiveSettlement> {
+        self.pending_selected_message
+            .as_mut()
+            .and_then(|pending| pending.settlement.take())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_pending_receive_settlement(
+        &mut self,
+        settlement: SelectedFileDeviceReceiveSettlement,
+    ) {
+        let pending = self
+            .pending_selected_message
+            .as_mut()
+            .expect("a file-device settlement retry retains its callback source");
+        assert!(pending.settlement.is_none());
+        assert!(!pending.settled);
+        pending.settlement = Some(settlement);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_pending_receive_settlement(&mut self) {
+        let pending = self
+            .pending_selected_message
+            .as_mut()
+            .expect("a committed file-device settlement retains its callback source");
+        assert!(pending.settlement.is_none());
+        pending.settled = true;
     }
 
     fn is_closed(&self) -> bool {
@@ -678,8 +839,8 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     supervisor_pid: DreamPid,
-    mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
-    mut device_msg_rx: UnboundedReceiver<(DreamPid, dreamvm_term::OffHeapTerm)>,
+    mut inbound_rx: UnboundedReceiver<PendingMessage<FileMailboxTerm>>,
+    mut device_msg_rx: UnboundedReceiver<(DreamPid, FileMailboxTerm)>,
     lifecycle_tx: StdSender<DeviceLifecycle>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
@@ -696,10 +857,10 @@ async fn drive(
 
     // with_substrate mints its setup pid and queues its own HostOp::Register for
     // file_server_2 (which loses to the supervisor's earlier one). The seeded
-    // self-pid remains the outbound sender, so every ordinary HostOp::Send /
-    // HostOp::Reply retains the authoritative resident sender identity for the
-    // Store-backed owner to resolve. Serve setup through the observing wrapper
-    // so its spawn_local_named pid is not mistaken for a device.
+    // self-pid remains the outbound sender, so every ordinary send and
+    // gen-call reply retains the authoritative resident sender identity for
+    // the Store-backed owner to resolve. Serve setup through the observing
+    // wrapper so its spawn_local_named pid is not mistaken for a device.
     let mut host = {
         let mut obs = DeviceObservingTx {
             inner: &mut tx,
@@ -728,7 +889,7 @@ async fn drive(
                     &mut tx,
                     &lifecycle_tx,
                     &atom_table,
-                    dream_term.as_term(),
+                    dream_term,
                 );
             }
             device_msg = device_msg_rx.recv() => {
@@ -743,7 +904,7 @@ async fn drive(
                     &lifecycle_tx,
                     &atom_table,
                     &device_pid,
-                    dream_term.as_term(),
+                    dream_term,
                 );
             }
         }
@@ -757,12 +918,12 @@ fn serve_gen_call(
     tx: &mut DreamSubstrateTx,
     lifecycle_tx: &StdSender<DeviceLifecycle>,
     _atom_table: &AtomTable,
-    dream_term: &DreamTerm,
+    dream_term: FileMailboxTerm,
 ) {
     // Convert the DREAM mailbox term to erly's etf::Term, then decode the
     // '$gen_call' envelope. A term that does not convert, or is not a gen_call
     // shape, is dropped (the host's gen_server default clause).
-    let Ok(etf_term) = dream_to_etf(dream_term) else {
+    let Ok(etf_term) = file_mailbox_to_etf(dream_term) else {
         return;
     };
     let Some(envelope) = GenCallEnvelope::try_from_term(&etf_term) else {
@@ -801,13 +962,13 @@ fn serve_device_message(
     lifecycle_tx: &StdSender<DeviceLifecycle>,
     _atom_table: &AtomTable,
     device_pid: &DreamPid,
-    dream_term: &DreamTerm,
+    dream_term: FileMailboxTerm,
 ) {
-    // The message is a raw mailbox term a caller sent to the device pid
-    // (`{io_request, From, ReplyAs, Req}` / `{file_request, ...}`). Convert to
-    // etf and lift to a Message event; a non-convertible term is dropped (the
-    // device's server_loop catch-all).
-    let Ok(etf_term) = dream_to_etf(dream_term) else {
+    // This is the mailbox source a caller sent to the device pid
+    // (`{io_request, From, ReplyAs, Req}` / `{file_request, ...}`). Consume it
+    // into ETF and lift it to a Message event; a non-convertible term is
+    // dropped (the device's server_loop catch-all).
+    let Ok(etf_term) = file_mailbox_to_etf(dream_term) else {
         return;
     };
     let mut obs = DeviceObservingTx {
@@ -828,6 +989,22 @@ fn serve_device_message(
     );
 }
 
+/// Consume one file mailbox owner into the substrate-neutral request tree.
+///
+/// Default builds keep the historical detached owner. Selected builds walk
+/// the immutable semantic graph directly and never reconstruct a raw DREAM
+/// term before the file callback consumes it.
+fn file_mailbox_to_etf(term: FileMailboxTerm) -> Result<erly_etf::Term, dreamvm_etf::EtfError> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        dream_to_etf(term.as_term())
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        owned_to_etf(term)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -846,7 +1023,7 @@ mod tests {
         let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
         let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
         let (device_msg_tx, _device_msg_rx) =
-            tokio_unbounded_channel::<(DreamPid, dreamvm_term::OffHeapTerm)>();
+            tokio_unbounded_channel::<(DreamPid, FileMailboxTerm)>();
         drop(lifecycle_tx);
 
         let driver = FileDeviceDriver::new(lifecycle_rx, device_msg_tx);
@@ -910,7 +1087,7 @@ mod tests {
 
         let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
         let (device_msg_tx, _device_msg_rx) =
-            tokio_unbounded_channel::<(DreamPid, dreamvm_term::OffHeapTerm)>();
+            tokio_unbounded_channel::<(DreamPid, FileMailboxTerm)>();
         let driver = FileDeviceDriver::new(lifecycle_rx, device_msg_tx);
         owner.install_file_device_service(Box::new(driver));
         let (wait_probe_tx, wait_probe_rx) = std_channel::<DreamPid>();

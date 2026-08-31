@@ -5259,7 +5259,62 @@ pub(crate) struct NativePlacementCapacity;
 #[cfg(feature = "beam")]
 #[doc(hidden)]
 pub struct FileDeviceServiceContext<'a, 'scope> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     residents: &'a mut ResidentOps<'scope>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    state: &'a mut ProcessState,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    residents: &'a mut ResidentStore,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    _scope: std::marker::PhantomData<&'scope mut ()>,
+}
+
+/// Why a selected file-device mailbox source remains installed for retry.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum SelectedFileDeviceMailboxTakeFailure {
+    /// The resident Store could not lend the exact device owner this pass.
+    AuthorityUnavailable,
+    /// The message and its optional live trace label could not detach together.
+    Source(dreamvm_process::ResidentNativeMailboxTakeFailure),
+}
+
+/// One selected file-device receive event retained before host dispatch.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[doc(hidden)]
+pub struct SelectedFileDeviceReceiveSettlement {
+    receiver: DreamPid,
+    state: SelectedFileDeviceReceiveSettlementState,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum SelectedFileDeviceReceiveSettlementState {
+    Native {
+        message: OwnedTerm,
+        token: dreamvm_process::OwnedSeqTraceToken,
+    },
+    Recipe {
+        tracer: DreamPid,
+        recipe: dreamvm_process::ResidentSeqTraceReceiveRecipe,
+    },
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl SelectedFileDeviceReceiveSettlement {
+    /// Retain the immutable receive roles without exposing a resident word.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(
+        receiver: DreamPid,
+        message: OwnedTerm,
+        token: dreamvm_process::OwnedSeqTraceToken,
+    ) -> Self {
+        Self {
+            receiver,
+            state: SelectedFileDeviceReceiveSettlementState::Native { message, token },
+        }
+    }
 }
 
 #[cfg(feature = "beam")]
@@ -5278,17 +5333,84 @@ impl FileDeviceServiceContext<'_, '_> {
         pid: &DreamPid,
         reservation: dreamvm_process::FreshPidReservation,
     ) -> bool {
-        self.residents.publish_runtime_mailbox(pid, reservation)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.residents.publish_runtime_mailbox(pid, reservation)
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.residents
+                .publish_runtime_mailbox(self.state, pid, reservation)
+        }
     }
 
     /// Classify whether this scheduler still owns the device mailbox.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn mailbox_is_resident(&self, pid: &DreamPid) -> bool {
         self.residents.resident_pid(pid).is_some()
     }
 
     /// Consume one device message with the native receive trace semantics.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn take_mailbox_message(&mut self, pid: &DreamPid) -> Option<Term> {
         dreamvm_rust_process::take_native_message_with_residents(self.residents, pid)
+    }
+
+    /// Classify one selected file-device mailbox without lending raw authority.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn mailbox_is_resident(
+        &self,
+        pid: &DreamPid,
+    ) -> Result<bool, SelectedFileDeviceMailboxTakeFailure> {
+        self.residents
+            .with_resident(pid, |_| ())
+            .map(|resident| resident.is_some())
+            .map_err(|_| SelectedFileDeviceMailboxTakeFailure::AuthorityUnavailable)
+    }
+
+    /// Detach one selected file-device source under its exact resident scope.
+    ///
+    /// A rejected Store lease or cohort detach leaves the mailbox entry
+    /// installed. A successful take returns the immutable message plus the
+    /// optional receive-trace label that must settle before host dispatch.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn take_mailbox_message(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<
+        Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
+        SelectedFileDeviceMailboxTakeFailure,
+    > {
+        let identity_domain = self.state.identity_domain().clone();
+        let current_key = LocalPidKey::validated(&identity_domain, pid)
+            .ok_or(SelectedFileDeviceMailboxTakeFailure::AuthorityUnavailable)?;
+        let Some(mut lease) = self
+            .residents
+            .lease_pid(pid)
+            .map_err(|_| SelectedFileDeviceMailboxTakeFailure::AuthorityUnavailable)?
+        else {
+            return Ok(None);
+        };
+        let state = &mut *self.state;
+        let result = lease.with_exact_resident(|resident, mut heap_scope| {
+            let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+            let mut context = ResidentCallbackContext {
+                state,
+                residents: ResidentAccess::Current(resident),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            ResidentOps::with_callbacks_with_current_heap(
+                &mut context,
+                &ResidentCallbackContext::CALLBACKS,
+                CurrentResident::new(pid, &current_key),
+                &term_context,
+                |residents| {
+                    dreamvm_rust_process::take_native_message_with_residents(residents, pid)
+                },
+            )
+        });
+        lease.finish_parked();
+        result.map_err(SelectedFileDeviceMailboxTakeFailure::Source)
     }
 }
 
@@ -5306,6 +5428,27 @@ pub trait FileDeviceServiceDriver: Send {
 
     /// Publish pending births and drain live device mailboxes once.
     fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32;
+
+    /// Move pending selected receive settlement to the scheduler owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn take_pending_receive_settlement(&mut self) -> Option<SelectedFileDeviceReceiveSettlement> {
+        None
+    }
+
+    /// Restore exact selected receive work after an admission retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_pending_receive_settlement(
+        &mut self,
+        _settlement: SelectedFileDeviceReceiveSettlement,
+    ) {
+        panic!("a file-device driver must restore the settlement it produced")
+    }
+
+    /// Release retained callback dispatch after receive settlement commits.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_pending_receive_settlement(&mut self) {
+        panic!("a file-device driver must commit the settlement it produced")
+    }
 
     /// Whether the lifecycle source closed and the driver can be dropped.
     fn is_closed(&self) -> bool;
@@ -35201,9 +35344,77 @@ impl ProcessKernel {
         (progressed, Vec::new())
     }
 
+    /// Settle one selected file-device receive event before host dispatch.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn settle_selected_file_device_receive(
+        &mut self,
+        pending: SelectedFileDeviceReceiveSettlement,
+    ) -> Result<(), SelectedFileDeviceReceiveSettlement> {
+        let SelectedFileDeviceReceiveSettlement {
+            receiver,
+            state: pending,
+        } = pending;
+        let prepared = match pending {
+            SelectedFileDeviceReceiveSettlementState::Native { message, token } => {
+                let Some(vm) = self.vm_registries.as_deref() else {
+                    return Err(SelectedFileDeviceReceiveSettlement {
+                        receiver,
+                        state: SelectedFileDeviceReceiveSettlementState::Native { message, token },
+                    });
+                };
+                let Some((tracer, recipe)) =
+                    dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event(
+                        vm, &receiver, message, token,
+                    )
+                else {
+                    return Ok(());
+                };
+                (tracer, recipe)
+            }
+            SelectedFileDeviceReceiveSettlementState::Recipe { tracer, recipe } => (tracer, recipe),
+        };
+        let (tracer, recipe) = prepared;
+        let route = match self.state.prepare_resident_delivery_route(&tracer) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                drop(recipe);
+                return Ok(());
+            }
+            Err(()) => {
+                return Err(SelectedFileDeviceReceiveSettlement {
+                    receiver,
+                    state: SelectedFileDeviceReceiveSettlementState::Recipe { tracer, recipe },
+                });
+            }
+        };
+        let delivery = match route.prepare_seq_trace_receive(recipe) {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                return Err(SelectedFileDeviceReceiveSettlement {
+                    receiver,
+                    state: SelectedFileDeviceReceiveSettlementState::Recipe {
+                        tracer,
+                        recipe: error.into_recipe(),
+                    },
+                });
+            }
+        };
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        if let Err(incident) =
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        Ok(())
+    }
+
     /// Drive the nonresident file-device service under its narrow operation
     /// context and report its mailbox work to `observe`.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn drive_file_device_service_with(
         &mut self,
         mut observe: impl FnMut(&'static str, u32, Duration),
@@ -35234,6 +35445,51 @@ impl ProcessKernel {
             *file_device_service = None;
         }
         messages > 0
+    }
+
+    /// Drive selected file devices, settling receive tracing before callback.
+    ///
+    /// The service is withdrawn from the kernel while one purpose-specific
+    /// transaction runs. A failed trace route returns the exact recipe to the
+    /// driver. A successful route releases callback dispatch for a later pass,
+    /// so ETF conversion can neither precede the trace nor replay removal.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn drive_file_device_service_with(
+        &mut self,
+        mut observe: impl FnMut(&'static str, u32, Duration),
+    ) -> bool {
+        let Some(mut service) = self.file_device_service.take() else {
+            return false;
+        };
+        let started = Instant::now();
+        if self.residents.claim_current_thread().is_err() {
+            self.file_device_service = Some(service);
+            return false;
+        }
+        let messages = service.drive(&mut FileDeviceServiceContext {
+            state: &mut self.state,
+            residents: &mut self.residents,
+            _scope: std::marker::PhantomData,
+        });
+        observe(service.type_name(), messages, started.elapsed());
+        if service.is_closed() {
+            return messages > 0;
+        }
+        let mut progressed = messages > 0;
+        if let Some(pending) = service.take_pending_receive_settlement() {
+            progressed |= match self.settle_selected_file_device_receive(pending) {
+                Ok(()) => {
+                    service.commit_pending_receive_settlement();
+                    true
+                }
+                Err(pending) => {
+                    service.restore_pending_receive_settlement(pending);
+                    false
+                }
+            };
+        }
+        self.file_device_service = Some(service);
+        progressed
     }
 
     fn drive_hosts(&mut self) -> bool {

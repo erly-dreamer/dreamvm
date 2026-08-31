@@ -130,6 +130,11 @@ pub use process_kernel::{FileDeviceServiceContext, FileDeviceServiceDriver};
 pub use process_kernel::{
     NATIVE_SCHEDULER_STACK_SIZE, ProcessKernel, RootRustHostAdmissionError, RootRustHostConfig,
 };
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[doc(hidden)]
+pub use process_kernel::{
+    SelectedFileDeviceMailboxTakeFailure, SelectedFileDeviceReceiveSettlement,
+};
 pub use spawn_child::{
     ActiveChildReceipt, ChildActivationWiring, ChildAdmission, ChildAdmissionError, ChildBuilder,
     ChildConfig, ChildFactoryPanic, ChildPlan, ChildReadyClaim, ChildReadyError, ChildReceipt,
