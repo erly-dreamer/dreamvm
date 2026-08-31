@@ -5416,6 +5416,8 @@ pub enum ResidentBifTarget {
     InitGetArgument,
     /// DREAM's resident `erlang:system_info(sequential_tracer)` result.
     SystemInfoSequentialTracer,
+    /// DREAM's resident synchronous `net_kernel:start/stop` result.
+    NetKernelStartStopResult,
     /// DREAM's resident `release_handler:install_release/1,2` mismatch result.
     ReleaseInstallMismatch,
     /// DREAM's resident debugger breakpoint compatibility verdict.
@@ -5547,6 +5549,7 @@ struct ResidentStatelessBifCohort {
     arguments: Box<[ProcessWord]>,
     init_get_argument: Option<InitGetArgumentAnswer>,
     system_info_sequential_tracer: Option<SystemInfoSequentialTracerAnswer>,
+    net_kernel_result: Option<NetKernelResultAnswer>,
     erl_debugger_breakpoint: Option<ErlDebuggerBreakpointVerdict>,
     result: ProcessWord,
     exception: Option<ResidentException>,
@@ -11766,6 +11769,7 @@ fn apply_dist_listen_implies_hidden(
 /// there; DREAM declines to intercept one rather than truncating it, which
 /// hands the call to real `net_kernel.beam` exactly as any other option DREAM
 /// cannot honour precisely.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn positive_integer_option(value: &Term) -> Option<u64> {
     match value.view() {
         ReprView::Int(i) if i > 0 => u64::try_from(i).ok(),
@@ -11774,6 +11778,7 @@ fn positive_integer_option(value: &Term) -> Option<u64> {
 }
 
 /// Read a `boolean()` option value.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn boolean_option(value: &Term) -> Option<bool> {
     match value.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -11786,6 +11791,7 @@ fn boolean_option(value: &Term) -> Option<bool> {
 }
 
 /// Read a `shortnames | longnames` option value as "is longnames".
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn name_domain_option(value: &Term) -> Option<bool> {
     match value.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -11824,6 +11830,7 @@ fn name_domain_option(value: &Term) -> Option<bool> {
 /// reason: OTP's guard admits any atom and the rejection happens later, in
 /// `start/2`'s option validation, as `{invalid_option, name_domain, ND}`.
 /// Falling through produces that error rather than `function_clause`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_net_kernel_start_list(arg: &Term) -> Option<(String, NetKernelStartOpts)> {
     let elements = bounded_proper_list_elements(arg, MAX_NET_KERNEL_START_LIST)?;
     let (name_term, rest) = elements.split_first()?;
@@ -11868,6 +11875,7 @@ fn parse_net_kernel_start_list(arg: &Term) -> Option<(String, NetKernelStartOpts
 /// know no clause matches. Reading one more than that distinguishes "exactly
 /// three" from "more than three" without walking a list whose length is the
 /// caller's choice.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const MAX_NET_KERNEL_START_LIST: usize = 4;
 
 /// Collect up to `limit` elements of a proper list.
@@ -11875,6 +11883,7 @@ const MAX_NET_KERNEL_START_LIST: usize = 4;
 /// Returns `None` for a non-list, an improper list, or a list longer than
 /// `limit`, so the walk is bounded by this function rather than by the size of
 /// the term the caller passed.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bounded_proper_list_elements(term: &Term, limit: usize) -> Option<Vec<Term>> {
     let mut elements = Vec::new();
     let mut cursor = term.clone();
@@ -11933,6 +11942,7 @@ fn bounded_proper_list_elements(term: &Term, limit: usize) -> Option<Vec<Term>> 
 /// result is normalised the way OTP normalises it: net tick time converted to
 /// milliseconds and rounded up to a multiple of the intensity, and
 /// `dist_listen => false` forced to imply `hidden => true`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_net_kernel_start_map(
     name_arg: &Term,
     opts: &Term,
@@ -11993,6 +12003,186 @@ fn parse_net_kernel_start_map(
             hidden,
         },
     ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedNetKernelListItem {
+    Atom(Atom),
+    Small(i64),
+    Other,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn parse_selected_net_kernel_start_list(
+    context: &dreamvm_process::ProcessTermContext<'_>,
+    arg: ExecutionWord,
+) -> Option<(String, NetKernelStartOpts)> {
+    let items = with_selected_resident_term(context, arg, |list| {
+        let mut items = Vec::new();
+        items.try_reserve_exact(4).map_err(|_| ())?;
+        let visit = list
+            .visit_list(4, |item| match item {
+                RegionSetListItem::Element(value) => {
+                    let item = match value.as_atom() {
+                        Ok(Some(atom)) => SelectedNetKernelListItem::Atom(atom),
+                        Ok(None) => value.as_small().map_or(
+                            SelectedNetKernelListItem::Other,
+                            SelectedNetKernelListItem::Small,
+                        ),
+                        Err(_) => return false,
+                    };
+                    items.push(item);
+                    true
+                }
+                RegionSetListItem::ImproperTail(_) => false,
+            })
+            .map_err(|_| ())?;
+        if !matches!(visit, RegionSetListVisit::Proper { .. }) {
+            return Err(());
+        }
+        Ok(items)
+    })
+    .ok()?;
+
+    let (name, longnames, tick_time_ms) = match items.as_slice() {
+        [SelectedNetKernelListItem::Atom(name)] => (name, true, 15_000_u64),
+        [
+            SelectedNetKernelListItem::Atom(name),
+            SelectedNetKernelListItem::Atom(domain),
+        ] => {
+            let longnames = match domain.as_str() {
+                "shortnames" => false,
+                "longnames" => true,
+                _ => return None,
+            };
+            (name, longnames, 15_000_u64)
+        }
+        [
+            SelectedNetKernelListItem::Atom(name),
+            SelectedNetKernelListItem::Atom(domain),
+            SelectedNetKernelListItem::Small(tick_time),
+        ] if *tick_time > 0 => {
+            let longnames = match domain.as_str() {
+                "shortnames" => false,
+                "longnames" => true,
+                _ => return None,
+            };
+            (name, longnames, u64::try_from(*tick_time).ok()?)
+        }
+        _ => return None,
+    };
+    let net_ticktime_secs = (tick_time_ms.checked_mul(4)? - 1) / 1000 + 1;
+    let intensity = NetKernelStartOpts::DEFAULT_NET_TICKINTENSITY;
+    Some((
+        name.as_str().to_owned(),
+        NetKernelStartOpts {
+            longnames,
+            net_ticktime_ms: round_ticktime_to_intensity(
+                net_ticktime_secs.checked_mul(1000)?,
+                intensity,
+            )?,
+            net_tickintensity: intensity,
+            dist_listen: None,
+            hidden: None,
+        },
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn parse_selected_net_kernel_start_map(
+    context: &dreamvm_process::ProcessTermContext<'_>,
+    name_arg: ExecutionWord,
+    opts_arg: ExecutionWord,
+) -> Option<(String, NetKernelStartOpts)> {
+    let name = with_selected_resident_term(context, name_arg, |value| {
+        value.as_atom().map_err(|_| ())?.ok_or(())
+    })
+    .ok()?;
+    let opts = with_selected_resident_term(context, opts_arg, |map| {
+        let LexicalTermClass::Map { pairs } = map.class().map_err(|_| ())? else {
+            return Err(());
+        };
+        if pairs > 5 {
+            return Err(());
+        }
+
+        let mut recognized = 0usize;
+        let mut longnames = true;
+        let mut net_ticktime_secs = None;
+        let mut net_tickintensity = None;
+        let mut dist_listen = None;
+        let mut hidden = None;
+        for key in [
+            Atom::known("name_domain"),
+            Atom::known("net_ticktime"),
+            Atom::known("net_tickintensity"),
+            Atom::known("dist_listen"),
+            Atom::known("hidden"),
+        ] {
+            let Some((atom, small)) = map.atom_map_scalar(&key, 5).map_err(|_| ())? else {
+                continue;
+            };
+            recognized += 1;
+            match key.as_str() {
+                "name_domain" => {
+                    longnames = match atom.as_ref().map(Atom::as_str) {
+                        Some("shortnames") => false,
+                        Some("longnames") => true,
+                        _ => return Err(()),
+                    };
+                }
+                "net_ticktime" => {
+                    let value = small
+                        .and_then(|value| u64::try_from(value).ok())
+                        .ok_or(())?;
+                    if value == 0 {
+                        return Err(());
+                    }
+                    net_ticktime_secs = Some(value);
+                }
+                "net_tickintensity" => {
+                    let value = small
+                        .and_then(|value| u32::try_from(value).ok())
+                        .ok_or(())?;
+                    if !(4..=1000).contains(&value) {
+                        return Err(());
+                    }
+                    net_tickintensity = Some(value);
+                }
+                "dist_listen" | "hidden" => {
+                    let value = match atom.as_ref().map(Atom::as_str) {
+                        Some("true") => true,
+                        Some("false") => false,
+                        _ => return Err(()),
+                    };
+                    if key.as_str() == "dist_listen" {
+                        dist_listen = Some(value);
+                    } else {
+                        hidden = Some(value);
+                    }
+                }
+                _ => unreachable!("the lexical option key set is exhaustive"),
+            }
+        }
+        if recognized != pairs {
+            return Err(());
+        }
+        let intensity = net_tickintensity.unwrap_or(NetKernelStartOpts::DEFAULT_NET_TICKINTENSITY);
+        let ticktime_ms = net_ticktime_secs
+            .map(|seconds| seconds.checked_mul(1000).ok_or(()))
+            .transpose()?
+            .unwrap_or(NetKernelStartOpts::DEFAULT_NET_TICKTIME_MS);
+        let (dist_listen, hidden) = apply_dist_listen_implies_hidden(dist_listen, hidden);
+        Ok(NetKernelStartOpts {
+            longnames,
+            net_ticktime_ms: round_ticktime_to_intensity(ticktime_ms, intensity).ok_or(())?,
+            net_tickintensity: intensity,
+            dist_listen,
+            hidden,
+        })
+    })
+    .ok()?;
+    Some((name.as_str().to_owned(), opts))
 }
 
 /// OTP layouts each library as `<root>/lib/<app>-<vsn>/ebin/`; walking up
@@ -12057,6 +12247,15 @@ enum InitGetArgumentAnswer {
 enum SystemInfoSequentialTracerAnswer {
     False,
     Tracer(Pid),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+enum NetKernelResultAnswer {
+    Ok,
+    OkPid(Pid),
+    AlreadyStarted(Pid),
+    Error(erly_symbols::Atom),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -12193,6 +12392,45 @@ impl SystemInfoSequentialTracerAnswer {
                 Self::Tracer(pid) => builder.pid(pid)?,
             };
             let answer = builder.tuple(&[tag, tracer])?;
+            builder.select_result(answer)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl NetKernelResultAnswer {
+    fn build<'build>(
+        &self,
+        builder: &mut TermBuilder<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        match self {
+            Self::Ok => builder.atom(erly_symbols::Atom::known("ok")),
+            Self::OkPid(pid) => {
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                let pid = builder.pid(pid.clone())?;
+                builder.tuple(&[ok, pid])
+            }
+            Self::AlreadyStarted(pid) => {
+                let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                let already_started = builder.atom(erly_symbols::Atom::known("already_started"))?;
+                let pid = builder.pid(pid.clone())?;
+                let reason = builder.tuple(&[already_started, pid])?;
+                builder.tuple(&[error, reason])
+            }
+            Self::Error(reason) => {
+                let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                let reason = builder.atom(reason.clone())?;
+                builder.tuple(&[error, reason])
+            }
+        }
+    }
+
+    fn prepare_plan(self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let answer = self.build(builder)?;
             builder.select_result(answer)
         })
     }
@@ -18356,6 +18594,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             arguments: arguments.into_boxed_slice(),
             init_get_argument,
             system_info_sequential_tracer: None,
+            net_kernel_result: None,
             erl_debugger_breakpoint: None,
             result: self.nil_word,
             exception: None,
@@ -18604,6 +18843,80 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), InterpError> {
         self.reserve_resident_stateless_bif(
             ResidentBifTarget::SystemInfoSequentialTracer,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_net_kernel_result_replay_ready(
+        &self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> bool {
+        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
+            holder.resume_ip == self.ip
+                && holder.target == ResidentBifTarget::NetKernelStartStopResult
+                && holder.site == site
+                && holder.destination == Register::X(0)
+                && holder.fail == Label::NO_FAIL
+                && holder.tail == tail
+                && holder.owner.same_dispatch_owner(owner)
+                && holder.arguments.is_empty()
+                && holder.net_kernel_result.is_some()
+                && holder.terminal.is_some()
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_net_kernel_result(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        answer: NetKernelResultAnswer,
+    ) -> Result<(), InterpError> {
+        let result = self.reserve_resident_stateless_bif(
+            ResidentBifTarget::NetKernelStartStopResult,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        if matches!(
+            &result,
+            Err(InterpError::StatelessBifDispatchRequested { .. })
+        ) {
+            self.resident_stateless_bif
+                .as_mut()
+                .expect("the net-kernel result request installs its holder")
+                .net_kernel_result = Some(answer);
+        }
+        result
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn replay_selected_net_kernel_result(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+    ) -> Result<(), InterpError> {
+        self.reserve_resident_stateless_bif(
+            ResidentBifTarget::NetKernelStartStopResult,
             site,
             Register::X(0),
             Label::NO_FAIL,
@@ -20184,6 +20497,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.target,
             ResidentBifTarget::InitGetArgument
                 | ResidentBifTarget::SystemInfoSequentialTracer
+                | ResidentBifTarget::NetKernelStartStopResult
                 | ResidentBifTarget::ReleaseInstallMismatch
                 | ResidentBifTarget::ErlDebuggerBreakpointVerdict
                 | ResidentBifTarget::ErlDebuggerRerouteArgs
@@ -20202,6 +20516,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     Box::new([]),
                     holder
                         .system_info_sequential_tracer
+                        .clone()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                        .prepare_plan()
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                ),
+                ResidentBifTarget::NetKernelStartStopResult => (
+                    Box::new([]),
+                    holder
+                        .net_kernel_result
                         .clone()
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?
                         .prepare_plan()
@@ -37290,6 +37613,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// queued request: a started supervisor pid maps to `{ok, Pid}`, an error
     /// reason to `{error, Reason}`. `net_kernel:start` returns errors as VALUES,
     /// so the future always resolves `Ok(Term)`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_net_kernel_start(
         &mut self,
         func_name: &str,
@@ -37399,6 +37723,127 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.bif_trap_step(trap_future, is_tail))
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_net_kernel_start(
+        &mut self,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        let site = if is_tail {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::CallExt
+        };
+        let owner = self.cur_module.owner().dispatch_borrow();
+        if self
+            .process
+            .selected_net_kernel_result_replay_ready(site, is_tail, &owner)
+        {
+            trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
+            return Some(
+                self.process
+                    .replay_selected_net_kernel_result(site, is_tail, owner)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+
+        let (name, opts) = {
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            if arity == 1 {
+                parse_selected_net_kernel_start_list(terms, self.process.x_regs[0])?
+            } else {
+                parse_selected_net_kernel_start_map(
+                    terms,
+                    self.process.x_regs[0],
+                    self.process.x_regs[1],
+                )?
+            }
+        };
+
+        let nk_atom = erly_symbols::Atom::known("net_kernel");
+        let nk_idx = dreamvm_term::AtomIndex::pack(nk_atom, 0, 0);
+        let already_pid =
+            self.proc_ctx
+                .as_deref_mut()
+                .and_then(|ctx| match ctx.services.whereis_name(&nk_idx) {
+                    Some(dreamvm_process::RegName::Pid(pid)) => ctx.resident_ops.resident_pid(&pid),
+                    _ => None,
+                });
+        if let Some(pid) = already_pid {
+            trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
+            return Some(
+                self.process
+                    .prepare_selected_net_kernel_result(
+                        site,
+                        is_tail,
+                        owner,
+                        NetKernelResultAnswer::AlreadyStarted(pid),
+                    )
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+
+        let queue = dreamvm_bif_erlang::vm_registries::current_vm()
+            .map(|vm| std::sync::Arc::clone(&vm.net_kernel_start_queue));
+        let Some(rx) = queue
+            .as_deref()
+            .and_then(|queue| dreamvm_bif_erlang::request_net_kernel_start(queue, &name, opts))
+        else {
+            trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
+            return Some(
+                self.process
+                    .prepare_selected_net_kernel_result(
+                        site,
+                        is_tail,
+                        owner,
+                        NetKernelResultAnswer::Error(erly_symbols::Atom::known("internal_error")),
+                    )
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        };
+        let identity_domain = self
+            .proc_ctx
+            .as_deref()
+            .expect("net_kernel start is process-context bound")
+            .resident_ops
+            .identity_domain()
+            .clone();
+        let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
+            let mut rx = rx;
+            let answer = std::future::poll_fn(move |_cx| {
+                use tokio::sync::oneshot::error::TryRecvError;
+                match rx.try_recv() {
+                    Ok(Ok(pid)) if pid.local_parts(&identity_domain).is_some() => {
+                        std::task::Poll::Ready(NetKernelResultAnswer::OkPid(pid))
+                    }
+                    Ok(Ok(_)) => std::task::Poll::Ready(NetKernelResultAnswer::Error(
+                        erly_symbols::Atom::known("internal_error"),
+                    )),
+                    Ok(Err(reason)) => {
+                        let reason = erly_symbols::Atom::from_utf8(reason.as_bytes())
+                            .unwrap_or_else(|_| erly_symbols::Atom::known("start_failed"));
+                        std::task::Poll::Ready(NetKernelResultAnswer::Error(reason))
+                    }
+                    Err(TryRecvError::Empty) => std::task::Poll::Pending,
+                    Err(TryRecvError::Closed) => std::task::Poll::Ready(
+                        NetKernelResultAnswer::Error(erly_symbols::Atom::known("nodistribution")),
+                    ),
+                }
+            })
+            .await;
+            dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(
+                move |builder| {
+                    let answer = answer.build(builder)?;
+                    builder.select_result(answer)
+                },
+            ))
+        });
+        trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
+        Some(self.bif_trap_step(trap_future, is_tail))
+    }
+
     /// Stop the current on-demand distribution incarnation.
     ///
     /// OTP permits this only for its dynamically started `net_sup_dynamic`
@@ -37406,6 +37851,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// or already-stopped VM returns `not_found`. The allowed path traps until
     /// the CLI owner has closed ingress, settled peers and worker shards, reset
     /// identity, and released EPMD.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_net_kernel_stop(
         &mut self,
         func_name: &str,
@@ -37453,6 +37899,95 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         });
         trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
         self.bif_trap_step(trap_future, is_tail)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_net_kernel_stop(
+        &mut self,
+        func_name: &str,
+        dest_arity: u32,
+        is_tail: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        let site = if is_tail {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::CallExt
+        };
+        let owner = self.cur_module.owner().dispatch_borrow();
+        if self
+            .process
+            .selected_net_kernel_result_replay_ready(site, is_tail, &owner)
+        {
+            trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
+            return self
+                .process
+                .replay_selected_net_kernel_result(site, is_tail, owner)
+                .and_then(|()| self.finish_resident_stateless_bif_replay());
+        }
+
+        let answer = match dreamvm_bif_erlang::vm_registries::current_vm() {
+            None => Some(NetKernelResultAnswer::Error(erly_symbols::Atom::known(
+                "not_found",
+            ))),
+            Some(vm) if !dreamvm_bif_erlang::lifecycle::dynamic_distribution_stop_allowed(&vm) => {
+                Some(NetKernelResultAnswer::Error(erly_symbols::Atom::known(
+                    if vm.is_alive.load(std::sync::atomic::Ordering::Acquire) {
+                        "not_allowed"
+                    } else {
+                        "not_found"
+                    },
+                )))
+            }
+            Some(vm) => {
+                let Some(receiver) =
+                    dreamvm_bif_erlang::request_net_kernel_stop(&vm.net_kernel_stop_queue)
+                else {
+                    trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
+                    return self
+                        .process
+                        .prepare_selected_net_kernel_result(
+                            site,
+                            is_tail,
+                            owner,
+                            NetKernelResultAnswer::Error(erly_symbols::Atom::known("not_found")),
+                        )
+                        .and_then(|()| self.finish_resident_stateless_bif_replay());
+                };
+                let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
+                    let mut receiver = receiver;
+                    let answer = std::future::poll_fn(move |_cx| match receiver.try_recv() {
+                        Ok(Ok(())) => std::task::Poll::Ready(NetKernelResultAnswer::Ok),
+                        Ok(Err(dreamvm_bif_erlang::NetKernelStopError::NotFound))
+                        | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                            std::task::Poll::Ready(NetKernelResultAnswer::Error(
+                                erly_symbols::Atom::known("not_found"),
+                            ))
+                        }
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                    dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(
+                        move |builder| {
+                            let answer = answer.build(builder)?;
+                            builder.select_result(answer)
+                        },
+                    ))
+                });
+                trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
+                return self.bif_trap_step(trap_future, is_tail);
+            }
+        };
+        trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
+        self.process
+            .prepare_selected_net_kernel_result(
+                site,
+                is_tail,
+                owner,
+                answer.expect("all synchronous stop paths select one answer"),
+            )
+            .and_then(|()| self.finish_resident_stateless_bif_replay())
     }
 
     /// Try the `erl_prim_loader:*` intercept (iter 34). The OTP module sends

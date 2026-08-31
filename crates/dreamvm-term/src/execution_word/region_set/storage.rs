@@ -100,9 +100,9 @@ use super::super::persistent_map_store::{
     PersistentNestedStoreEdge, PersistentSemanticForest, PreparedSemanticObject,
     PreparedSemanticOperation, SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity,
     SemanticEquality, SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar,
-    SemanticValue, SemanticWorkspaceScratchBudget, compare_scalars, lexical_callable_arity,
-    lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument, lexical_is_tagged_tuple,
-    scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
+    SemanticValue, SemanticWorkspaceScratchBudget, compare_scalars, lexical_atom_map_scalar,
+    lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument,
+    lexical_is_tagged_tuple, scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
     semantic_equal_prepared_operation, semantic_hash_prepared_operation,
 };
 #[cfg(test)]
@@ -3427,6 +3427,23 @@ impl RegionSetTermRef<'_> {
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
         super::super::persistent_map_store::lexical_term_class(&source)
+            .map_err(map_live_semantic_rejection)
+    }
+
+    /// Project one exact atom-keyed map value as an atom, a small integer, or
+    /// another scalar family without exposing resident storage.
+    ///
+    /// `pair_limit` is checked before any key is inspected. The nested option
+    /// distinguishes a missing key (`None`) from an existing non-atom,
+    /// non-small value (`Some((None, None))`).
+    pub fn atom_map_scalar(
+        &self,
+        key: &Atom,
+        pair_limit: usize,
+    ) -> Result<Option<(Option<Atom>, Option<i64>)>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_atom_map_scalar(&source, key.as_str(), pair_limit)
             .map_err(map_live_semantic_rejection)
     }
 

@@ -995,6 +995,11 @@ const INVALID_OPTION_PROGRAM: &str = concat!(
     "            catch C:E -> {C,E} end, ",
     "        io:format(\"~s=~p~n\", [L, R]) ",
     "      end, ",
+    "  G = fun(L, A) -> ",
+    "        R = try net_kernel:start(A) of V -> {value,V} ",
+    "            catch C:E -> {C,E} end, ",
+    "        io:format(\"~s=~p~n\", [L, R]) ",
+    "      end, ",
     "  F(\"UNKNOWN_KEY\",      foo, #{bogus_key => 1}), ",
     "  F(\"BAD_NAME_DOMAIN\",  foo, #{name_domain => middlenames}), ",
     "  F(\"TICKTIME_ZERO\",    foo, #{net_ticktime => 0}), ",
@@ -1005,6 +1010,10 @@ const INVALID_OPTION_PROGRAM: &str = concat!(
     "  F(\"HIDDEN_INT\",       foo, #{hidden => 1}), ",
     "  F(\"NONATOM_NAME\",     \"foo\", #{}), ",
     "  F(\"NONMAP_OPTS\",      foo, [longnames]), ",
+    "  G(\"LIST_EMPTY\",        []), ",
+    "  G(\"LIST_IMPROPER\",     [foo|bar]), ",
+    "  G(\"LIST_ZERO_TICK\",    [foo,shortnames,0]), ",
+    "  G(\"LIST_BAD_DOMAIN\",   [foo,middlenames]), ",
     "  halt(0) ",
     "end), ok."
 );
@@ -1021,6 +1030,10 @@ const INVALID_OPTION_LABELS: &[&str] = &[
     "HIDDEN_INT",
     "NONATOM_NAME",
     "NONMAP_OPTS",
+    "LIST_EMPTY",
+    "LIST_IMPROPER",
+    "LIST_ZERO_TICK",
+    "LIST_BAD_DOMAIN",
 ];
 
 /// Collect the `LABEL=...` lines a run printed, in the order the labels expect.
@@ -1084,6 +1097,10 @@ fn net_kernel_start_rejects_every_invalid_option_matching_otp() {
         "OTP 29 must reject an unknown net_kernel:start/2 option; got {:?}",
         otp[0]
     );
+    assert_eq!(otp[10], "{error,function_clause}");
+    assert_eq!(otp[11], "{error,function_clause}");
+    assert_eq!(otp[12], "{error,function_clause}");
+    assert_eq!(otp[13], "{error,{invalid_option,name_domain,middlenames}}");
 
     for ((label, otp_result), dream_result) in INVALID_OPTION_LABELS.iter().zip(&otp).zip(&dream) {
         assert_eq!(

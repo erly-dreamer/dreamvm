@@ -26,6 +26,7 @@ use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use erly_symbols::Atom;
 use num_bigint::{BigInt as NumBigInt, Sign as NumBigIntSign};
 
 use crate::VmIdentityDomain;
@@ -2333,6 +2334,58 @@ where
             }
         },
     })
+}
+
+/// Project one atom-keyed map value into the scalar families needed by a
+/// bounded lexical admission parser.
+///
+/// Map fields are stored as every key followed by every value. The caller
+/// supplies a hard pair limit before this helper inspects a key, so a
+/// purpose-specific admission path cannot turn an arbitrary caller map into
+/// unbounded scheduler work. `Some((Some(atom), None))` is an atom value,
+/// `Some((None, Some(small)))` is a small integer, and
+/// `Some((None, None))` is every other value family. `None` means the source
+/// is not a map, exceeds the bound, or has no exact atom key.
+pub(super) fn lexical_atom_map_scalar<Source>(
+    source: &Source,
+    key: &str,
+    pair_limit: usize,
+) -> Result<Option<(Option<Atom>, Option<i64>)>, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    let SemanticValue::Object(map) = source.root_value()? else {
+        return Ok(None);
+    };
+    let SemanticObjectHeader::Map { pair_count, .. } = source.object_header(map)? else {
+        return Ok(None);
+    };
+    if pair_count > pair_limit {
+        return Ok(None);
+    }
+    for index in 0..pair_count {
+        let matches = matches!(
+            source.object_field_value(map, index)?,
+            SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key
+        );
+        if !matches {
+            continue;
+        }
+        return Ok(Some(
+            match source.object_field_value(map, pair_count + index)? {
+                SemanticValue::Scalar(SemanticScalar::Atom(value)) => (
+                    Some(
+                        Atom::from_utf8(value.as_bytes())
+                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
+                    ),
+                    None,
+                ),
+                SemanticValue::Scalar(SemanticScalar::Small(value)) => (None, Some(value.value())),
+                _ => (None, None),
+            },
+        ));
+    }
+    Ok(None)
 }
 
 pub(super) fn lexical_is_tagged_tuple<Source>(
@@ -23075,6 +23128,99 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn lexical_atom_map_scalar_is_bounded_and_distinguishes_value_families() {
+        enum ScalarValue {
+            Atom(Atom),
+            Small(i64),
+            Other,
+        }
+
+        struct AtomMapSource {
+            rows: Vec<(Atom, ScalarValue)>,
+        }
+
+        impl ExactMapKeySemanticSource for AtomMapSource {
+            type Object = ();
+
+            fn root_value(
+                &self,
+            ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+                Ok(SemanticValue::Object(()))
+            }
+
+            fn object_header(
+                &self,
+                (): Self::Object,
+            ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+                Ok(SemanticObjectHeader::Map {
+                    pair_count: self.rows.len(),
+                    field_count: self.rows.len() * 2,
+                })
+            }
+
+            fn native_record_field_name(
+                &self,
+                (): Self::Object,
+                _index: usize,
+            ) -> Result<&str, PersistentMapRejection> {
+                Err(PersistentMapRejection::InvalidFragmentProjection)
+            }
+
+            fn object_field_value(
+                &self,
+                (): Self::Object,
+                index: usize,
+            ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+                if index < self.rows.len() {
+                    return Ok(SemanticValue::Scalar(SemanticScalar::Atom(
+                        self.rows[index].0.as_str(),
+                    )));
+                }
+                match &self.rows[index - self.rows.len()].1 {
+                    ScalarValue::Atom(value) => {
+                        Ok(SemanticValue::Scalar(SemanticScalar::Atom(value.as_str())))
+                    }
+                    ScalarValue::Small(value) => Ok(SemanticValue::Scalar(SemanticScalar::Small(
+                        CanonicalSmall::new(*value)?,
+                    ))),
+                    ScalarValue::Other => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
+                }
+            }
+        }
+
+        let source = AtomMapSource {
+            rows: vec![
+                (
+                    Atom::known("name_domain"),
+                    ScalarValue::Atom(Atom::known("shortnames")),
+                ),
+                (Atom::known("net_ticktime"), ScalarValue::Small(11)),
+                (Atom::known("hidden"), ScalarValue::Other),
+            ],
+        };
+        assert_eq!(
+            lexical_atom_map_scalar(&source, "name_domain", 3).unwrap(),
+            Some((Some(Atom::known("shortnames")), None))
+        );
+        assert_eq!(
+            lexical_atom_map_scalar(&source, "net_ticktime", 3).unwrap(),
+            Some((None, Some(11)))
+        );
+        assert_eq!(
+            lexical_atom_map_scalar(&source, "hidden", 3).unwrap(),
+            Some((None, None))
+        );
+        assert_eq!(
+            lexical_atom_map_scalar(&source, "missing", 3).unwrap(),
+            None
+        );
+        assert_eq!(
+            lexical_atom_map_scalar(&source, "name_domain", 2).unwrap(),
+            None
+        );
     }
 
     #[test]
