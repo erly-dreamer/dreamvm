@@ -34997,6 +34997,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         if module_name == "code"
+            && func_name == "delete"
+            && arity == 1
+            && !matches!(self.process.x_regs[0].view(), ReprView::Atom(_))
+        {
+            // `code.erl:delete/1` owns the function-clause frame. The raw
+            // compatibility dispatcher retains only valid atom requests.
+            return None;
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        if module_name == "code"
             && func_name == "which"
             && arity == 1
             && !matches!(self.process.x_regs[0].view(), ReprView::Atom(_))
@@ -35074,6 +35084,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let selected_stick_module_operation = None;
         let selected_stick_module = selected_stick_module_operation.is_some();
         #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_delete_operation =
+            if module_name == "code" && func_name == "delete" && arity == 1 {
+                let terms = self.proc_ctx.as_deref()?.term_context?;
+                let module = with_selected_resident_term(
+                    terms,
+                    self.process.x_regs[0],
+                    |value| value.as_atom().map_err(|_| ())?.ok_or(()),
+                )
+                .ok()?;
+                Some(CodeServiceOperation::Delete { module, raw: false })
+            } else {
+                None
+            };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let selected_delete_operation = None;
+        let selected_delete = selected_delete_operation.is_some();
+        #[cfg(feature = "term-heap-kernel-migration")]
         let selected_which_operation =
             if module_name == "code" && func_name == "which" && arity == 1 {
                 let terms = self.proc_ctx.as_deref()?.term_context?;
@@ -35106,6 +35133,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             selected_load_file_operation
         } else if selected_stick_module {
             selected_stick_module_operation
+        } else if selected_delete {
+            selected_delete_operation
         } else if selected_which {
             selected_which_operation
         } else if selected_where_is_file {
@@ -35195,6 +35224,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if selected_stick_module {
+            // Keep an unavailable selected mutation in interpreted code.beam;
+            // the synchronous raw-term operation is not a selected fallback.
+            return None;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if selected_delete {
             // Keep an unavailable selected mutation in interpreted code.beam;
             // the synchronous raw-term operation is not a selected fallback.
             return None;
@@ -35458,6 +35493,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Some(CodeServiceOperation::SetPath(paths))
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ("delete", 1) => Some(CodeServiceOperation::Delete {
                 module: module(&args[0])?,
                 raw: false,

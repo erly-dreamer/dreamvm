@@ -432,6 +432,121 @@ fn selected_code_stick_module_uses_lexical_admission_and_the_code_service_termin
 }
 
 #[test]
+fn selected_code_delete_uses_lexical_admission_and_the_code_service_terminal() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
+    let funnel = source
+        .split_once("fn try_intercept_code(")
+        .expect("code intercept funnel remains present")
+        .1
+        .split_once("fn normalized_code_service_operation(")
+        .expect("normalization remains adjacent to the funnel")
+        .0;
+    let admission = funnel
+        .split_once("let selected_delete_operation =")
+        .expect("selected code:delete admission remains present")
+        .1
+        .split_once("let selected_delete =")
+        .expect("selected code:delete admission remains bounded")
+        .0;
+    for required in [
+        "module_name == \"code\"",
+        "func_name == \"delete\"",
+        "arity == 1",
+        "with_selected_resident_term(",
+        "self.process.x_regs[0]",
+        "value.as_atom()",
+        ".ok()?",
+        "CodeServiceOperation::Delete { module, raw: false }",
+    ] {
+        assert!(
+            admission.contains(required),
+            "selected code:delete/1 admission lost law: {required}"
+        );
+    }
+    for forbidden in [".view()", "Term::", "Exception::", "NativeOutcome"] {
+        assert!(
+            !admission.contains(forbidden),
+            "selected code:delete/1 recovered raw authority: {forbidden}"
+        );
+    }
+    let default_invalid_escape = funnel
+        .split_once(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"code\"\n            && func_name == \"delete\"",
+        )
+        .expect("default invalid code:delete escape remains cfg-bounded")
+        .1
+        .split_once(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"code\"\n            && func_name == \"which\"",
+        )
+        .expect("default invalid code:delete escape remains bounded")
+        .0;
+    assert!(default_invalid_escape.contains("ReprView::Atom(_)"));
+    assert!(default_invalid_escape.contains("return None;"));
+    assert!(funnel.contains("service.submit(caller, operation)"));
+    assert!(
+        funnel
+            .contains("if selected_delete {\n            // Keep an unavailable selected mutation")
+    );
+
+    let normalized = source
+        .split_once("fn normalized_code_service_operation(")
+        .expect("code operation normalization remains present")
+        .1
+        .split_once("fn try_intercept_file(")
+        .expect("normalization remains bounded before the next intercept")
+        .0;
+    assert!(normalized.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            (\"delete\", 1) =>"
+    ));
+
+    let scheduler = fs::read_to_string(
+        manifest
+            .parent()
+            .expect("workspace crates directory")
+            .join("dreamvm-sched/src/code_service.rs"),
+    )
+    .expect("scheduler code-service source");
+    let prepare = scheduler
+        .split_once("CodeServiceOperation::Delete { module, raw } =>")
+        .expect("delete preparation remains present")
+        .1
+        .split_once("CodeServiceOperation::Which")
+        .expect("delete preparation remains bounded")
+        .0;
+    for required in [
+        "PreparedCodeOperation::Delete",
+        "module",
+        "raw",
+        "reductions: 1",
+    ] {
+        assert!(
+            prepare.contains(required),
+            "scheduler lost frozen code:delete/1 preparation law: {required}"
+        );
+    }
+    let apply = declaration_body(&scheduler, "fn apply_delete(");
+    for required in [
+        "server.module_activation_retry(&module)",
+        "PendingActivation::Delete",
+        "server.delete_current(&module)",
+        "DeleteResult::Deleted",
+        "self.env.modules.remove(&module_index)",
+        "DeleteResult::NotLoaded | DeleteResult::OldOccupied | DeleteResult::NifLoadInFlight",
+        "Ok(atom(\"false\"))",
+        "finish_code_operation(code_reply(result, reductions))",
+    ] {
+        assert!(
+            apply.contains(required),
+            "scheduler lost code:delete/1 apply law: {required}"
+        );
+    }
+    let completion = declaration_body(&scheduler, "fn selected_code_completion(");
+    assert!(completion.contains("dreamvm_error::resume::return_build"));
+    assert!(completion.contains("builder.select_result(value)"));
+}
+
+#[test]
 fn selected_code_which_uses_lexical_admission_and_the_code_service_terminal() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
