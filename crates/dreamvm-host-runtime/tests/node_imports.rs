@@ -46,7 +46,9 @@ fn boot() -> SchedulerRuntime {
     let bytes = dreamvm_test_fixtures::fixture_bytes("node_import_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(module));
+    sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate import probe through the canonical module owner");
 
     SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }

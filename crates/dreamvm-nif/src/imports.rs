@@ -25,8 +25,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::__private::Term;
 use crate::{BeamException, ConvError, ExceptionClass, OwnedTerm};
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::{
+    Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
+    SelectedDecodeProgress, SelectedEncodeRecipe, SelectedEncodeSource, SelectedNodeId,
+    SelectedNodeKind, SelectedTermDocument,
+};
 
 /// Why a typed import did not produce its value.
 ///
@@ -63,6 +70,9 @@ pub enum ImportError {
     /// The selected process context belongs to a runtime without a BEAM
     /// engine, so it cannot execute an imported MFA.
     Unavailable,
+    /// A selected argument could not be sealed into a destination-owned
+    /// encoding recipe.
+    EncodingUnavailable,
     /// The reply arrived but did not decode into the requested Rust type.
     Decode(ConvError),
     /// The call could not be dispatched onto the VM.
@@ -101,6 +111,9 @@ impl std::fmt::Display for ImportError {
                  `native-processes` without the default `beam` feature on \
                  `dreamvm-native`",
             ),
+            Self::EncodingUnavailable => {
+                f.write_str("import argument encoding could not be prepared")
+            }
             Self::Decode(e) => write!(f, "import reply decode failed: {e}"),
             Self::Dispatch { source } => write!(f, "import dispatch failed: {source}"),
             Self::VmStopped => f.write_str("VM stopped before import completed"),
@@ -172,22 +185,42 @@ pub fn registered_imports() -> impl Iterator<Item = &'static BeamImportRegistrat
 pub trait BlockingImportHost {
     /// Run the MFA on a crash-isolated helper and block for its result,
     /// bounded by `timeout`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn invoke_import(
         &self,
         reg: &BeamImportRegistration,
         args: &[Term],
         timeout: Duration,
     ) -> Result<Term, ImportError>;
+
+    /// Run one selected isolated import from Send-safe typed sources.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn invoke_import(
+        &self,
+        reg: &BeamImportRegistration,
+        args: Vec<SelectedEncodeSource>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, ImportError>;
 }
 
 /// The asynchronous, isolated-eval seam used by generated `*_async` wrappers.
 #[doc(hidden)]
 pub trait AsyncImportHost {
     /// Run the MFA on a crash-isolated helper, bounded by `timeout`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn invoke_import_async(
         &self,
         reg: &'static BeamImportRegistration,
         args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_;
+
+    /// Run one selected isolated import from Send-safe typed sources.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn invoke_import_async(
+        &self,
+        reg: &'static BeamImportRegistration,
+        args: Vec<SelectedEncodeSource>,
         timeout: Duration,
     ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_;
 }
@@ -197,16 +230,27 @@ pub trait AsyncImportHost {
 #[doc(hidden)]
 pub trait FiberImportHost {
     /// Run the MFA on a crash-isolated helper while parking this fiber.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn invoke_import_fiber(
         &mut self,
         reg: &BeamImportRegistration,
         args: Vec<OwnedTerm>,
         timeout: Duration,
     ) -> Result<OwnedTerm, ImportError>;
+
+    /// Run one selected isolated import from destination-owned recipes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn invoke_import_fiber(
+        &mut self,
+        reg: &BeamImportRegistration,
+        args: Vec<SelectedEncodeRecipe>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, ImportError>;
 }
 
 /// The in-scheduler apply seam used only by `#[import(inline)]` wrappers.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub trait InlineImportHost {
     /// Run the MFA on the calling BEAM process's stack and reductions.
     fn invoke_import_inline(
@@ -218,6 +262,7 @@ pub trait InlineImportHost {
 
 /// Invoke a blocking import and decode its result. Generated-code seam.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn invoke_and_decode<T: crate::Decode, H: BlockingImportHost>(
     host: &H,
     reg: &BeamImportRegistration,
@@ -230,8 +275,22 @@ pub fn invoke_and_decode<T: crate::Decode, H: BlockingImportHost>(
         .map_err(ImportError::Decode)
 }
 
+/// Invoke a selected blocking import and decode its exact owned result.
+#[doc(hidden)]
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn invoke_and_decode<T: Decode, H: BlockingImportHost>(
+    host: &H,
+    reg: &BeamImportRegistration,
+    args: Vec<SelectedEncodeSource>,
+    timeout: Duration,
+) -> Result<T, ImportError> {
+    let outcome = host.invoke_import(reg, args, timeout)?;
+    decode_owned(outcome)
+}
+
 /// Invoke an asynchronous import and decode its result. Generated-code seam.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub async fn invoke_and_decode_async<T: crate::Decode, H: AsyncImportHost>(
     host: &H,
     reg: &'static BeamImportRegistration,
@@ -242,9 +301,23 @@ pub async fn invoke_and_decode_async<T: crate::Decode, H: AsyncImportHost>(
     outcome.decode::<T>().map_err(ImportError::Decode)
 }
 
+/// Invoke a selected asynchronous import and decode its exact owned result.
+#[doc(hidden)]
+#[cfg(feature = "term-heap-kernel-migration")]
+pub async fn invoke_and_decode_async<T: Decode, H: AsyncImportHost>(
+    host: &H,
+    reg: &'static BeamImportRegistration,
+    args: Vec<SelectedEncodeSource>,
+    timeout: Duration,
+) -> Result<T, ImportError> {
+    let outcome = host.invoke_import_async(reg, args, timeout).await?;
+    decode_owned(outcome)
+}
+
 /// Invoke an import from a scheduler fiber and decode its result.
 /// Generated-code seam.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn invoke_and_decode_fiber<T: crate::Decode, H: FiberImportHost>(
     host: &mut H,
     reg: &BeamImportRegistration,
@@ -255,8 +328,22 @@ pub fn invoke_and_decode_fiber<T: crate::Decode, H: FiberImportHost>(
     outcome.decode::<T>().map_err(ImportError::Decode)
 }
 
+/// Invoke a selected fiber import and decode its exact owned result.
+#[doc(hidden)]
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn invoke_and_decode_fiber<T: Decode, H: FiberImportHost>(
+    host: &mut H,
+    reg: &BeamImportRegistration,
+    args: Vec<SelectedEncodeRecipe>,
+    timeout: Duration,
+) -> Result<T, ImportError> {
+    let outcome = host.invoke_import_fiber(reg, args, timeout)?;
+    decode_owned(outcome)
+}
+
 /// Invoke an inline import and decode its result. Generated-code seam.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn invoke_inline_and_decode<T: crate::Decode, H: InlineImportHost>(
     host: &H,
     reg: &BeamImportRegistration,
@@ -268,6 +355,52 @@ pub fn invoke_inline_and_decode<T: crate::Decode, H: InlineImportHost>(
         .map_err(ImportError::Decode)
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, ImportError> {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        match session.resume(256) {
+            OwnedDecodeProgress::Pending {
+                session: pending, ..
+            } => session = pending,
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => {
+                session = pending
+                    .reserve_cursor_capacity(required)
+                    .map_err(|failure| {
+                        drop(failure.session.into_source());
+                        ImportError::EncodingUnavailable
+                    })?;
+            }
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending, ..
+            } => {
+                drop(pending.into_source());
+                return Err(ImportError::EncodingUnavailable);
+            }
+            OwnedDecodeProgress::Ready { source, value, .. } => {
+                drop(source);
+                return Ok(value);
+            }
+            OwnedDecodeProgress::Failed {
+                source,
+                rejection: crate::OwnedDecodeRejection::Typed(error),
+                ..
+            } => {
+                drop(source);
+                return Err(ImportError::Decode(error));
+            }
+            OwnedDecodeProgress::Failed { source, .. } => {
+                drop(source);
+                return Err(ImportError::EncodingUnavailable);
+            }
+        }
+    }
+}
+
 /// Classify a raised isolated import.
 ///
 /// An `error:undef` whose first stack frame names the registered target is a
@@ -275,6 +408,7 @@ pub fn invoke_inline_and_decode<T: crate::Decode, H: InlineImportHost>(
 /// exception. Node and fiber hosts share this classifier so their generated
 /// wrappers cannot disagree.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn raised_import_error(exception: BeamException, reg: &BeamImportRegistration) -> ImportError {
     if undef_names_target(&exception, reg) {
         ImportError::Undef {
@@ -287,6 +421,7 @@ pub fn raised_import_error(exception: BeamException, reg: &BeamImportRegistratio
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn undef_names_target(exception: &BeamException, reg: &BeamImportRegistration) -> bool {
     use dreamvm_term::ReprView;
 
@@ -308,6 +443,7 @@ fn undef_names_target(exception: &BeamException, reg: &BeamImportRegistration) -
         && frame_arity_matches(&entry[2], reg.arity)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn frame_arity_matches(term: &Term, expected: u32) -> bool {
     use dreamvm_term::ReprView;
 
@@ -329,6 +465,190 @@ fn frame_arity_matches(term: &Term, expected: u32) -> bool {
             }
             _ => return false,
         }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedIsUndef(bool);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Decode for SelectedIsUndef {
+    type State = Option<bool>;
+
+    fn begin_decode(
+        document: &SelectedTermDocument,
+        root: SelectedNodeId,
+    ) -> Result<Self::State, ConvError> {
+        Ok(Some(matches!(
+            document.kind(root),
+            Some(SelectedNodeKind::Atom(atom)) if atom.as_str() == "undef"
+        )))
+    }
+
+    fn resume_decode(
+        state: &mut Self::State,
+        _document: &SelectedTermDocument,
+        work_budget: usize,
+    ) -> SelectedDecodeProgress<Self> {
+        if work_budget == 0 {
+            return SelectedDecodeProgress::Pending { work_charged: 0 };
+        }
+        SelectedDecodeProgress::Ready {
+            value: Self(state.take().unwrap_or(false)),
+            work_charged: 1,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedFirstFrame {
+    module: Option<erly_symbols::Atom>,
+    function: Option<erly_symbols::Atom>,
+    arity: Option<u32>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Decode for SelectedFirstFrame {
+    type State = Option<Self>;
+
+    fn begin_decode(
+        document: &SelectedTermDocument,
+        root: SelectedNodeId,
+    ) -> Result<Self::State, ConvError> {
+        let frame = if matches!(document.kind(root), Some(SelectedNodeKind::Cons)) {
+            document.child_at(root, 0)
+        } else {
+            None
+        };
+        let tuple = frame.filter(|frame| {
+            matches!(
+                document.kind(*frame),
+                Some(SelectedNodeKind::Tuple { arity }) if *arity >= 3
+            )
+        });
+        let module = tuple
+            .and_then(|tuple| document.child_at(tuple, 0))
+            .and_then(|node| match document.kind(node) {
+                Some(SelectedNodeKind::Atom(atom)) => Some(atom.clone()),
+                _ => None,
+            });
+        let function = tuple
+            .and_then(|tuple| document.child_at(tuple, 1))
+            .and_then(|node| match document.kind(node) {
+                Some(SelectedNodeKind::Atom(atom)) => Some(atom.clone()),
+                _ => None,
+            });
+        let arity = tuple
+            .and_then(|tuple| document.child_at(tuple, 2))
+            .and_then(|node| selected_frame_arity(document, node));
+        Ok(Some(Self {
+            module,
+            function,
+            arity,
+        }))
+    }
+
+    fn resume_decode(
+        state: &mut Self::State,
+        _document: &SelectedTermDocument,
+        work_budget: usize,
+    ) -> SelectedDecodeProgress<Self> {
+        if work_budget == 0 {
+            return SelectedDecodeProgress::Pending { work_charged: 0 };
+        }
+        SelectedDecodeProgress::Ready {
+            value: state.take().unwrap_or(Self {
+                module: None,
+                function: None,
+                arity: None,
+            }),
+            work_charged: 1,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_frame_arity(document: &SelectedTermDocument, root: SelectedNodeId) -> Option<u32> {
+    if let Some(SelectedNodeKind::Small(value)) = document.kind(root) {
+        return u32::try_from(*value).ok();
+    }
+    let mut count = 0_u32;
+    let mut cursor = root;
+    loop {
+        match document.kind(cursor) {
+            Some(SelectedNodeKind::Nil) => return Some(count),
+            Some(SelectedNodeKind::Cons) => {
+                count = count.checked_add(1)?;
+                cursor = document.child_at(cursor, 1)?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_selected_shape<T: Decode>(source: OwnedTerm) -> (OwnedTerm, Option<T>) {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        match session.resume(256) {
+            OwnedDecodeProgress::Pending {
+                session: pending, ..
+            } => session = pending,
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => match pending.reserve_cursor_capacity(required) {
+                Ok(reserved) => session = reserved,
+                Err(failure) => return (failure.session.into_source(), None),
+            },
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending, ..
+            } => return (pending.into_source(), None),
+            OwnedDecodeProgress::Ready { source, value, .. } => return (source, Some(value)),
+            OwnedDecodeProgress::Failed { source, .. } => return (source, None),
+        }
+    }
+}
+
+/// Classify one selected raised import while preserving both exact owners.
+#[doc(hidden)]
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn raised_import_error(exception: BeamException, reg: &BeamImportRegistration) -> ImportError {
+    let BeamException {
+        class,
+        reason,
+        stacktrace,
+    } = exception;
+    let (reason, is_undef) = decode_selected_shape::<SelectedIsUndef>(reason);
+    let (stacktrace, frame) = decode_selected_shape::<SelectedFirstFrame>(stacktrace);
+    let names_target = class == ExceptionClass::Error
+        && is_undef.is_some_and(|value| value.0)
+        && frame.is_some_and(|frame| {
+            frame
+                .module
+                .as_ref()
+                .is_some_and(|atom| atom.as_str() == reg.module)
+                && frame
+                    .function
+                    .as_ref()
+                    .is_some_and(|atom| atom.as_str() == reg.function)
+                && frame.arity == Some(reg.arity)
+        });
+    if names_target {
+        drop(reason);
+        drop(stacktrace);
+        ImportError::Undef {
+            module: reg.module.to_string(),
+            function: reg.function.to_string(),
+            arity: reg.arity,
+        }
+    } else {
+        ImportError::Raised(BeamException {
+            class,
+            reason,
+            stacktrace,
+        })
     }
 }
 
@@ -614,10 +934,12 @@ mod tests {
         vec![&RULES_POLICY, &RULES_SPEED, &ARITH_ADD]
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn atom(name: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid test atom"))
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn undef_exception(module: &str, function: &str, args_or_arity: Term) -> BeamException {
         let frame = Term::tuple(vec![
             atom(module),
@@ -657,6 +979,7 @@ mod tests {
         assert!(report.deferred.is_empty());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn raised_undef_must_name_the_registered_arity() {
         assert!(matches!(
@@ -669,6 +992,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn raised_undef_accepts_an_argument_list_of_the_registered_arity() {
         let args = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));

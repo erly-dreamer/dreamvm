@@ -30,7 +30,9 @@ fn scheduler() -> Scheduler {
     let bytes = dreamvm_test_fixtures::fixture_bytes("node_eval_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(module));
+    sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate eval probe through the canonical module owner");
 
     sched
 }

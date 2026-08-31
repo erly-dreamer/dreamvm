@@ -139,7 +139,7 @@ use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 use dreamvm_messaging::ReplyTo;
 pub use dreamvm_messaging::{ProcessEffectError, ReplyScope};
 pub use eval::{
-    EvalCancellationGuard, EvalDispatchError, EvalHandle, EvalPending, LiveNodeIdentity,
+    EvalArgs, EvalCancellationGuard, EvalDispatchError, EvalHandle, EvalPending, LiveNodeIdentity,
 };
 pub use host_op::{
     HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, OffVmCallSource,

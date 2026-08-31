@@ -135,7 +135,7 @@ enum PendingResidentMaterializationAttempt {
 enum SelectedFiberEvalAdmission {
     Ready(DreamPid),
     Retry(crate::task::PreparedResidentFiberEval),
-    Unavailable,
+    Unavailable(crate::task::PreparedResidentFiberEval),
     Fatal,
 }
 
@@ -2382,8 +2382,14 @@ impl Scheduler {
         } = request;
         let argument_count = arguments.len();
         let Ok(arity) = u32::try_from(argument_count) else {
-            drop(arguments);
-            return SelectedFiberEvalAdmission::Unavailable;
+            return SelectedFiberEvalAdmission::Unavailable(
+                crate::task::PreparedResidentFiberEval {
+                    module,
+                    function,
+                    deadline_ms,
+                    arguments,
+                },
+            );
         };
         let module_idx = AtomIndex::pack(module.clone(), 0, 0);
         let function_idx = AtomIndex::pack(function.clone(), 0, 0);
@@ -2393,16 +2399,28 @@ impl Scheduler {
             module
         } else {
             let Some(module) = self.acquire_current_dispatch_module(&module_idx) else {
-                drop(arguments);
-                return SelectedFiberEvalAdmission::Unavailable;
+                return SelectedFiberEvalAdmission::Unavailable(
+                    crate::task::PreparedResidentFiberEval {
+                        module,
+                        function,
+                        deadline_ms,
+                        arguments,
+                    },
+                );
             };
             if module
                 .module()
                 .resolve_function(function_idx.atom(), arity)
                 .is_none()
             {
-                drop(arguments);
-                return SelectedFiberEvalAdmission::Unavailable;
+                return SelectedFiberEvalAdmission::Unavailable(
+                    crate::task::PreparedResidentFiberEval {
+                        module,
+                        function,
+                        deadline_ms,
+                        arguments,
+                    },
+                );
             }
             module
         };
@@ -2414,8 +2432,14 @@ impl Scheduler {
             .module()
             .resolve_function(function_idx.atom(), arity)
         else {
-            drop(arguments);
-            return SelectedFiberEvalAdmission::Unavailable;
+            return SelectedFiberEvalAdmission::Unavailable(
+                crate::task::PreparedResidentFiberEval {
+                    module,
+                    function,
+                    deadline_ms,
+                    arguments,
+                },
+            );
         };
 
         let identity_domain = self.kernel.state().identity_domain().clone();

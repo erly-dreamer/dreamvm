@@ -30,8 +30,10 @@ cannot depend on the SDK facade.
 ## Public API
 
 - `Encode` writes a Rust value through the opaque default `TermBuilder` sink.
-  In the selected composition it seals a move-only `SelectedEncodeRecipe`
-  containing canonical owned roles and one destination-neutral build plan.
+  In the selected composition, same-thread code seals a move-only
+  `SelectedEncodeRecipe`, while off-thread imports and eval first retain the
+  exact `Send` Rust value in `SelectedEncodeSource`. The scheduler alone turns
+  that source into a destination-neutral recipe after bounded admission.
 - `Decode` produces an owned Rust value from `TermRef<'_>` in the default
   composition. In the selected composition, `OwnedDecodeSession<T>` advances
   source projection and typed decoding under an explicit work budget.
@@ -112,14 +114,24 @@ source, an opaque bounded visit cursor, and generated decoder state. Every
 pending, capacity, or failure outcome returns the exact session or source, so
 a scheduler can retry without walking or rebuilding the graph again.
 
-Selected encoding produces `SelectedEncodeRecipe { owned_roles, plan }`.
-`owned_roles` names immutable canonical graphs used by the value, while the
-sealed plan describes the enclosing result. The scheduler imports the roles
-and installs the plan under one exact destination term scope, then detaches the
-single result before publication. A preparation rejection returns the Rust
-source and every role already formed. No public selected codec signature
-contains `Term`, `OffHeapTerm`, `TermRef`, `ExecutionWord`, a root identifier,
-or a resident borrow.
+Selected encoding has two purpose-specific owners. Same-thread fiber code
+produces `SelectedEncodeRecipe { owned_roles, plan }` directly. Off-thread
+async and blocking imports instead carry `SelectedEncodeSource`, which owns the
+exact `Encode + Send` Rust value and contains no destination-local plan. After
+the scheduler admits that source to its bounded FIFO, it forms the immutable
+canonical roles and the enclosing plan. Admission rejection returns the exact
+source, and a later preparation rejection retains both the source and every
+role already formed. The scheduler imports those roles and installs the plan
+under one exact destination term scope, then detaches the single result before
+publication. No public selected codec signature contains `Term`,
+`OffHeapTerm`, `TermRef`, `ExecutionWord`, a root identifier, or a resident
+borrow.
+
+Generated `#[beam_module]` wrappers follow the same split. Async and blocking
+wrappers hand `SelectedEncodeSource` values to their installed host, and fiber
+wrappers keep local `SelectedEncodeRecipe` values. Their return and exception
+values arrive as `OwnedTerm` and advance a bounded lexical decoder. The inline
+raw import implementation exists only in the default composition.
 
 The default codec remains source-compatible and retains borrowed `DecodeRef`
 and its scoped builder. This split is deliberate: default native calls may

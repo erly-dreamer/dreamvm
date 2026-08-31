@@ -9,13 +9,16 @@
 use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Duration;
 
 use dreamvm_host_runtime::raw_gen_server::{
     Call, CallReply, CastReply, GenServer, InfoReply, ReplyTo,
 };
-use dreamvm_host_runtime::{CompileError, Node, ServiceSpec, ShutdownOutcome, Vm, VmConfig};
-use dreamvm_nif::{ImportError, OwnedTerm, beam_module};
+use dreamvm_host_runtime::{
+    CompileError, EvalError, Node, ServiceSpec, ShutdownOutcome, Vm, VmConfig,
+};
+use dreamvm_nif::{ExceptionClass, ImportError, OwnedTerm, beam_module};
 use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, Mfa};
@@ -433,6 +436,75 @@ fn compile_and_load_rejects_trailing_tokens_in_both_tiers() {
         matches!(blocking_error, CompileError::Parse { .. }),
         "the blocking path must retain the parser diagnostic: {blocking_error:?}"
     );
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// The public compile/eval terminal agrees with the mise-pinned C-BEAM on the
+/// same source, normal return, and raised exception.
+#[test]
+fn node_eval_and_compile_match_pinned_otp_terminal_shapes() {
+    let Some(otp) = otp_root() else {
+        eprintln!("SKIP: no OTP root");
+        return;
+    };
+    let source = "-module(eval_import_diff).\n\
+                  -export([add/2, boom/0]).\n\
+                  add(A, B) -> A + B.\n\
+                  boom() -> erlang:error(byebye).\n";
+    let oracle_dir = tempfile::tempdir().expect("OTP oracle directory");
+    let oracle_source = oracle_dir.path().join("eval_import_diff.erl");
+    std::fs::write(&oracle_source, source).expect("write OTP oracle source");
+    let script = format!(
+        "File=\"eval_import_diff.erl\", {{ok,M}}=compile:file(File), \
+         {{module,M}}=code:load_abs(filename:rootname(File)), \
+         Value=M:add(7,35), \
+         try M:boom() of _ -> halt(2) \
+         catch Class:Reason -> io:format(\"~p~n\", [{{Value,Class,Reason}}]) end, \
+         halt()."
+    );
+    let otp_output = Command::new(otp.join("bin/erl"))
+        .current_dir(oracle_dir.path())
+        .args(["-noshell", "-eval", &script])
+        .output()
+        .expect("run the mise-pinned OTP eval oracle");
+    assert!(
+        otp_output.status.success(),
+        "OTP eval oracle failed: {}",
+        String::from_utf8_lossy(&otp_output.stderr)
+    );
+    let otp_shape = String::from_utf8(otp_output.stdout).expect("OTP output is UTF-8");
+
+    let _vm = exclusive_vm();
+    let vm = Vm::start_blocking(VmConfig::new().library_dir(otp.join("lib")))
+        .expect("embedded DREAM boots");
+    let module = vm
+        .node()
+        .compile_and_load_blocking(source, Duration::from_secs(10))
+        .expect("DREAM compiles the differential source");
+    assert_eq!(module.as_str(), "eval_import_diff");
+    let value: i64 = vm
+        .node()
+        .eval_blocking(
+            "eval_import_diff",
+            "add",
+            &[7_i64, 35],
+            Duration::from_secs(2),
+        )
+        .expect("DREAM evaluates add/2");
+    let raised: Result<i64, EvalError> = vm.node().eval_blocking(
+        "eval_import_diff",
+        "boom",
+        &[] as &[i64],
+        Duration::from_secs(2),
+    );
+    let EvalError::Raised(exception) = raised.expect_err("boom/0 must raise") else {
+        panic!("boom/0 must preserve its typed exception")
+    };
+    assert_eq!(exception.class, ExceptionClass::Error);
+    let reason: Atom = exception.reason.decode().expect("decode raised atom");
+    let dream_shape = format!("{{{value},error,{}}}\n", reason.as_str());
+    assert_eq!(dream_shape, otp_shape);
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

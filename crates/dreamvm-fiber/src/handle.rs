@@ -45,18 +45,17 @@ use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Request,
     Sig, classify, classify_scoped,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_nif::imports::{
     BeamImportRegistration, FiberImportHost, ImportError, raised_import_error,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_nif::{
+    BeamException, Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
+    OwnedDecodeRejection, OwnedDecodeSession, OwnedTerm, SelectedEncodeRecipe,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_nif::{
     BeamException, Decode, Encode, OwnedTerm, TermRef, encode_owned_to_term, encode_to_term,
-};
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_nif::{
-    Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeRejection,
-    OwnedDecodeSession, OwnedTerm, SelectedEncodeRecipe,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
@@ -1986,6 +1985,41 @@ impl FiberImportHost for Fiber<'_> {
                 EvalError::Unavailable => ImportError::Unavailable,
                 EvalError::Timeout => ImportError::Timeout,
                 EvalError::Raised(exception) => raised_import_error(exception, reg),
+                EvalError::Decode(error) => ImportError::Decode(error),
+            })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl FiberImportHost for Fiber<'_> {
+    fn invoke_import_fiber(
+        &mut self,
+        reg: &BeamImportRegistration,
+        args: Vec<SelectedEncodeRecipe>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, ImportError> {
+        self.eval_raw_owned(reg.module, reg.function, args, timeout)
+            .map_err(|error| match error {
+                error @ (EvalError::InvalidModuleName { .. }
+                | EvalError::InvalidFunctionName { .. }
+                | EvalError::ArityMismatch { .. }) => ImportError::Dispatch {
+                    source: Box::new(error),
+                },
+                EvalError::Unavailable => ImportError::Unavailable,
+                EvalError::Timeout => ImportError::Timeout,
+                EvalError::EncodingUnavailable => ImportError::EncodingUnavailable,
+                EvalError::Raised {
+                    class,
+                    reason,
+                    stacktrace,
+                } => raised_import_error(
+                    BeamException {
+                        class,
+                        reason,
+                        stacktrace,
+                    },
+                    reg,
+                ),
                 EvalError::Decode(error) => ImportError::Decode(error),
             })
     }

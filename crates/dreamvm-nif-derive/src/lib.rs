@@ -2924,7 +2924,11 @@ fn expand_beam_module(
             }
         }
         let fn_vis = &f.vis;
-        let fn_docs = f.attrs.iter().filter(|attr| attr.path().is_ident("doc"));
+        let fn_docs: Vec<_> = f
+            .attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("doc"))
+            .collect();
         let fn_str = inferred_wire_name(fn_name);
         let rust_fn_str = rust_identifier(fn_name);
 
@@ -2958,6 +2962,26 @@ fn expand_beam_module(
                 quote!( dreamvm_nif::__private::encode_owned(#pat) )
             })
             .collect();
+        let selected_arg_sources: Vec<_> = args
+            .iter()
+            .map(|pt| {
+                let pat = &pt.pat;
+                quote! { dreamvm_nif::SelectedEncodeSource::from_owned(#pat) }
+            })
+            .collect();
+        let selected_arg_recipes: Vec<_> = args
+            .iter()
+            .map(|pt| {
+                let pat = &pt.pat;
+                quote! {
+                    dreamvm_nif::SelectedEncodeRecipe::try_from_owned(#pat)
+                        .map_err(|failure| {
+                            drop(failure);
+                            dreamvm_nif::ImportError::EncodingUnavailable
+                        })?
+                }
+            })
+            .collect();
 
         let ok_ty = import_return_type(&f.sig.output)?;
         if let ReturnType::Type(_, ty) = &f.sig.output {
@@ -2975,6 +2999,8 @@ fn expand_beam_module(
 
         let wrapper = if inline {
             quote! {
+                dreamvm_nif::__dreamvm_nif_codec_boundary! {
+                    default {
                 #(#fn_docs)*
                 #fn_vis fn #fn_name<__H: dreamvm_nif::imports::InlineImportHost>(
                     host: &__H,
@@ -2988,6 +3014,9 @@ fn expand_beam_module(
                         &__args,
                     )
                 }
+                    }
+                    selected {}
+                }
             }
         } else {
             let blocking_arg_decls = arg_decls.clone();
@@ -2995,6 +3024,8 @@ fn expand_beam_module(
             let fiber_arg_decls = arg_decls.clone();
             let fiber_arg_encodes = arg_encodes.clone();
             quote! {
+                dreamvm_nif::__dreamvm_nif_codec_boundary! {
+                    default {
                 #(#fn_docs)*
                 #[doc = ""]
                 #[doc = "The timeout bounds VM execution and the reply wait. Dropping the future cancels the isolated helper process."]
@@ -3054,17 +3085,92 @@ fn expand_beam_module(
                         __timeout,
                     )
                 }
+                    }
+                    selected {
+                #(#fn_docs)*
+                #[doc = ""]
+                #[doc = "The timeout bounds VM execution and the reply wait. Dropping the future cancels the isolated helper process."]
+                #fn_vis async fn #fn_name<__H: dreamvm_nif::imports::AsyncImportHost>(
+                    host: &__H,
+                    #(#arg_decls,)*
+                    __timeout: ::core::time::Duration,
+                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
+                    let __args: ::std::vec::Vec<dreamvm_nif::SelectedEncodeSource> =
+                        ::std::vec![ #(#selected_arg_sources),* ];
+                    dreamvm_nif::imports::invoke_and_decode_async(
+                        host,
+                        &#reg_name,
+                        __args,
+                        __timeout,
+                    ).await
+                }
+
+                #[doc = concat!("Call [`", stringify!(#fn_name),
+                    "`] from a blocking OS thread.")]
+                #[doc = ""]
+                #[doc = "The timeout bounds VM execution and the reply wait. Ordinary OS threads and `tokio::task::spawn_blocking` are supported. A direct call from a multi-thread Tokio task hands off its worker; a current-thread runtime or DREAM scheduler/fiber panics. Prefer the async or fiber wrapper in those contexts."]
+                #fn_vis fn #blocking_fn_name<__H: dreamvm_nif::imports::BlockingImportHost>(
+                    host: &__H,
+                    #(#blocking_arg_decls,)*
+                    __timeout: ::core::time::Duration,
+                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
+                    let __args: ::std::vec::Vec<dreamvm_nif::SelectedEncodeSource> =
+                        ::std::vec![ #(#selected_arg_sources),* ];
+                    dreamvm_nif::imports::invoke_and_decode(
+                        host,
+                        &#reg_name,
+                        __args,
+                        __timeout,
+                    )
+                }
+
+                #[doc = concat!("Call [`", stringify!(#fn_name),
+                    "`] from a scheduler fiber on an isolated BEAM process.")]
+                #[doc = ""]
+                #[doc = "The fiber parks until the call returns or its timeout expires. Exiting the fiber cancels the helper process."]
+                #fn_vis fn #fiber_fn_name<__H: dreamvm_nif::imports::FiberImportHost>(
+                    host: &mut __H,
+                    #(#fiber_arg_decls,)*
+                    __timeout: ::core::time::Duration,
+                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
+                    let __args: ::std::vec::Vec<dreamvm_nif::SelectedEncodeRecipe> =
+                        ::std::vec![ #(#selected_arg_recipes),* ];
+                    dreamvm_nif::imports::invoke_and_decode_fiber(
+                        host,
+                        &#reg_name,
+                        __args,
+                        __timeout,
+                    )
+                }
+                    }
+                }
             }
         };
 
-        items.push(quote! {
-            #[allow(non_upper_case_globals)]
-            static #reg_name: dreamvm_nif::imports::BeamImportRegistration = #reg_init;
+        if inline {
+            items.push(quote! {
+                dreamvm_nif::__dreamvm_nif_codec_boundary! {
+                    default {
+                        #[allow(non_upper_case_globals)]
+                        static #reg_name: dreamvm_nif::imports::BeamImportRegistration = #reg_init;
 
-            dreamvm_nif::inventory::submit! { #reg_init }
+                        dreamvm_nif::inventory::submit! { #reg_init }
 
-            #wrapper
-        });
+                        #wrapper
+                    }
+                    selected {}
+                }
+            });
+        } else {
+            items.push(quote! {
+                #[allow(non_upper_case_globals)]
+                static #reg_name: dreamvm_nif::imports::BeamImportRegistration = #reg_init;
+
+                dreamvm_nif::inventory::submit! { #reg_init }
+
+                #wrapper
+            });
+        }
     }
 
     Ok(quote! {

@@ -144,6 +144,29 @@ enum PendingSelectedOffVmCallState {
     Owned(OwnedTerm),
 }
 
+/// One selected off-VM eval retained at the HostOp FIFO cutoff while its
+/// destination-neutral argument recipes become canonical owners.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct PendingSelectedOffVmEval {
+    alias: DreamRef,
+    module: erly_symbols::Atom,
+    function: erly_symbols::Atom,
+    remaining: Vec<dreamvm_nif::SelectedEncodeSource>,
+    current: Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>,
+    arguments: Vec<OwnedTerm>,
+    undef_stacktrace: Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>,
+}
+
+/// One fully built selected eval request ready for private-child admission.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) struct PreparedSelectedOffVmEval {
+    pub(crate) alias: DreamRef,
+    pub(crate) module: erly_symbols::Atom,
+    pub(crate) function: erly_symbols::Atom,
+    pub(crate) arguments: Vec<OwnedTerm>,
+    pub(crate) undef_stacktrace: Option<OwnedTerm>,
+}
+
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn off_vm_monitor_target_to_send_dest(target: &OffVmRemoteChannelTarget) -> SendDest {
     match target {
@@ -21820,6 +21843,8 @@ pub struct ProcessKernel {
     pending_selected_timer_delivery: Option<PendingSelectedTimerDelivery>,
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pending_selected_off_vm_call: Option<PendingSelectedOffVmCall>,
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pending_selected_off_vm_eval: Option<PendingSelectedOffVmEval>,
     query_tx: std::sync::mpsc::Sender<SubstrateQuery>,
     query_rx: std::sync::mpsc::Receiver<SubstrateQuery>,
     #[cfg(feature = "beam")]
@@ -22187,6 +22212,8 @@ impl ProcessKernel {
                 pending_selected_timer_delivery: _,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
                 pending_selected_off_vm_call: _,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                pending_selected_off_vm_eval: _,
             query_tx: _,
             query_rx: _,
             #[cfg(feature = "beam")]
@@ -22630,6 +22657,8 @@ impl ProcessKernel {
                 pending_selected_timer_delivery: _pending_selected_timer_delivery,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
                 pending_selected_off_vm_call: _pending_selected_off_vm_call,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                pending_selected_off_vm_eval: _pending_selected_off_vm_eval,
             query_tx: _query_tx,
             query_rx: _query_rx,
             query_router: _query_router,
@@ -22703,6 +22732,7 @@ impl ProcessKernel {
             pending_quiescence_acks: _,
             pending_selected_timer_delivery: _,
             pending_selected_off_vm_call: _,
+            pending_selected_off_vm_eval: _,
             query_tx: _,
             query_rx: _,
             query_router: _,
@@ -26334,6 +26364,8 @@ impl ProcessKernel {
             pending_selected_timer_delivery: None,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             pending_selected_off_vm_call: None,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            pending_selected_off_vm_eval: None,
             query_tx,
             query_rx,
             #[cfg(feature = "beam")]
@@ -28823,7 +28855,11 @@ impl ProcessKernel {
 
     /// Restore the exact reply route after a prepublication rejection.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-    fn restore_pending_eval(&self, alias: DreamRef, sender: dreamvm_process::CompletionSender) {
+    pub(crate) fn restore_pending_eval(
+        &self,
+        alias: DreamRef,
+        sender: dreamvm_process::CompletionSender,
+    ) {
         let replaced = self
             .eval_pending
             .lock()
@@ -28833,6 +28869,218 @@ impl ProcessKernel {
             replaced.is_none(),
             "one off-VM alias retains exactly one reply route"
         );
+    }
+
+    /// Retain one selected eval at the HostOp FIFO cutoff before any argument
+    /// recipe becomes destination-owned state.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn accept_selected_off_vm_eval(
+        &mut self,
+        alias: DreamRef,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        mut arguments: Vec<dreamvm_nif::SelectedEncodeSource>,
+    ) {
+        if alias.local_parts(self.state().identity_domain()).is_none()
+            || self.pending_selected_off_vm_eval.is_some()
+        {
+            if let Some(sender) = self.take_pending_eval(&alias) {
+                sender.complete_eval(dreamvm_process::SelectedEvalCompletion::SystemLimit);
+            }
+            drop(arguments);
+            return;
+        }
+        let mut built = Vec::new();
+        if built.try_reserve_exact(arguments.len()).is_err() {
+            if let Some(sender) = self.take_pending_eval(&alias) {
+                sender.complete_eval(dreamvm_process::SelectedEvalCompletion::SystemLimit);
+            }
+            drop(arguments);
+            return;
+        }
+        arguments.reverse();
+        self.pending_selected_off_vm_eval = Some(PendingSelectedOffVmEval {
+            alias,
+            module,
+            function,
+            remaining: arguments,
+            current: None,
+            arguments: built,
+            undef_stacktrace: None,
+        });
+    }
+
+    /// Advance one selected eval argument build while retaining exact recipe
+    /// and owner sources on every recoverable terminal.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn drive_selected_off_vm_eval(&mut self) -> Option<PreparedSelectedOffVmEval> {
+        let Some(mut pending) = self.pending_selected_off_vm_eval.take() else {
+            return None;
+        };
+        if !self.has_pending_eval(&pending.alias) {
+            drop(pending);
+            return None;
+        }
+        if let Some((owned, plan)) = pending.undef_stacktrace.take() {
+            match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.state.term_domain_lease(),
+                owned,
+                plan,
+                |atom: &erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+            ) {
+                Ok((stacktrace, retirement_incident)) => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::off_vm_eval",
+                            "selected eval undef retirement contained a panic"
+                        );
+                    }
+                    return Some(PreparedSelectedOffVmEval {
+                        alias: pending.alias,
+                        module: pending.module,
+                        function: pending.function,
+                        arguments: pending.arguments,
+                        undef_stacktrace: Some(stacktrace),
+                    });
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                    pending.undef_stacktrace = Some((owned, plan));
+                    self.pending_selected_off_vm_eval = Some(pending);
+                    return None;
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                    retirement_incident,
+                }) => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::off_vm_eval",
+                            "selected eval undef publication contained a panic"
+                        );
+                    }
+                    if let Some(sender) = self.take_pending_eval(&pending.alias) {
+                        sender.complete_eval(dreamvm_process::SelectedEvalCompletion::SystemLimit);
+                    }
+                    drop(pending);
+                    return None;
+                }
+            }
+        }
+        if pending.current.is_none() {
+            let Some(source) = pending.remaining.pop() else {
+                return Some(PreparedSelectedOffVmEval {
+                    alias: pending.alias,
+                    module: pending.module,
+                    function: pending.function,
+                    arguments: pending.arguments,
+                    undef_stacktrace: None,
+                });
+            };
+            let recipe = match source.seal() {
+                Ok(recipe) => recipe,
+                Err(failure) => {
+                    let (source, formed_roles) = failure.into_parts();
+                    drop((source, formed_roles));
+                    if let Some(sender) = self.take_pending_eval(&pending.alias) {
+                        sender.complete_eval(dreamvm_process::SelectedEvalCompletion::SystemLimit);
+                    }
+                    drop(pending);
+                    return None;
+                }
+            };
+            pending.current = Some(recipe.into_parts());
+        }
+        let (owned, plan) = pending
+            .current
+            .take()
+            .expect("one selected eval argument build is current");
+        match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            self.state.term_domain_lease(),
+            owned,
+            plan,
+            |atom: &erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+        ) {
+            Ok((argument, retirement_incident)) => {
+                if retirement_incident {
+                    tracing::error!(
+                        target: "dreamvm_sched::off_vm_eval",
+                        "selected eval argument retirement contained a panic"
+                    );
+                }
+                pending.arguments.push(argument);
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                pending.current = Some((owned, plan));
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                retirement_incident,
+            }) => {
+                if retirement_incident {
+                    tracing::error!(
+                        target: "dreamvm_sched::off_vm_eval",
+                        "selected eval argument publication contained a panic"
+                    );
+                }
+                if let Some(sender) = self.take_pending_eval(&pending.alias) {
+                    sender.complete_eval(dreamvm_process::SelectedEvalCompletion::SystemLimit);
+                }
+                drop(pending);
+                return None;
+            }
+        }
+        self.pending_selected_off_vm_eval = Some(pending);
+        None
+    }
+
+    /// Restore one fully built eval after private-child admission pressure.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn restore_selected_off_vm_eval(&mut self, request: PreparedSelectedOffVmEval) {
+        assert!(
+            self.pending_selected_off_vm_eval.is_none(),
+            "one selected eval owns the HostOp FIFO cutoff"
+        );
+        assert!(
+            request.undef_stacktrace.is_none(),
+            "an absent-target terminal does not retry child admission"
+        );
+        self.pending_selected_off_vm_eval = Some(PendingSelectedOffVmEval {
+            alias: request.alias,
+            module: request.module,
+            function: request.function,
+            remaining: Vec::new(),
+            current: None,
+            arguments: request.arguments,
+            undef_stacktrace: None,
+        });
+    }
+
+    /// Restore an absent-target stacktrace build with its exact shared roles.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn restore_selected_off_vm_eval_undef(
+        &mut self,
+        request: PreparedSelectedOffVmEval,
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+    ) {
+        assert!(
+            self.pending_selected_off_vm_eval.is_none(),
+            "one selected eval owns the HostOp FIFO cutoff"
+        );
+        assert!(request.undef_stacktrace.is_none());
+        self.pending_selected_off_vm_eval = Some(PendingSelectedOffVmEval {
+            alias: request.alias,
+            module: request.module,
+            function: request.function,
+            remaining: Vec::new(),
+            current: None,
+            arguments: request.arguments,
+            undef_stacktrace: Some((owned, plan)),
+        });
+    }
+
+    /// Whether a selected eval currently owns the HostOp FIFO cutoff.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn selected_off_vm_eval_pending(&self) -> bool {
+        self.pending_selected_off_vm_eval.is_some()
     }
 
     /// Retain one selected call at the HostOp FIFO cutoff.
@@ -29953,6 +30201,7 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             {
                 self.pending_selected_off_vm_call.is_some()
+                    || self.pending_selected_off_vm_eval.is_some()
             }
             #[cfg(not(feature = "beam"))]
             {

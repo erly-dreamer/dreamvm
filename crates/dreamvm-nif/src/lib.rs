@@ -134,7 +134,6 @@ pub use selected::*;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[path = "app_env.rs"]
 pub mod app_env;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[path = "imports.rs"]
 pub mod imports;
 #[cfg(not(feature = "term-heap-kernel-migration"))]

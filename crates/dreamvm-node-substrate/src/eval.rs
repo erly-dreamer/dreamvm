@@ -23,6 +23,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_messaging::ReplyScope;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_nif::SelectedEncodeSource;
 use dreamvm_process::CompletionSender;
 use dreamvm_term::{
     OffHeapTerm, Pid, Ref, Term as DreamTerm, TermTransferError, VmIdentityDomain, VmIdentityError,
@@ -42,6 +44,14 @@ use crate::{HostOp, OffVmCallSource, SendDest};
 /// Shared `Arc` so the handle (any tokio thread / OS thread) and the scheduler
 /// thread both reach it. Empty for every scheduler with no eval consumer.
 pub type EvalPending = Arc<Mutex<HashMap<Ref, CompletionSender>>>;
+
+/// Exact argument source carried by one off-VM eval request.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub type EvalArgs = Vec<OffHeapTerm>;
+
+/// Send-safe typed argument sources carried by one selected off-VM eval.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub type EvalArgs = Vec<SelectedEncodeSource>;
 
 /// The live, VM-local node name observed by off-VM handles.
 ///
@@ -267,7 +277,7 @@ impl EvalHandle {
         reply: CompletionSender,
         module: Atom,
         function: Atom,
-        args: Vec<OffHeapTerm>,
+        args: EvalArgs,
     ) -> Result<(), EvalDispatchError> {
         let args = self.transfer_args(args)?;
         let permit = self.reserve_ingress().await?;
@@ -289,7 +299,7 @@ impl EvalHandle {
         reply: CompletionSender,
         module: Atom,
         function: Atom,
-        args: Vec<OffHeapTerm>,
+        args: EvalArgs,
     ) -> Result<(), EvalDispatchError> {
         let args = self.transfer_args(args)?;
         let op = self.deposit(alias.clone(), reply, module, function, args);
@@ -548,12 +558,18 @@ impl EvalHandle {
         }
     }
 
-    fn transfer_args(&self, args: Vec<OffHeapTerm>) -> Result<Vec<OffHeapTerm>, EvalDispatchError> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn transfer_args(&self, args: EvalArgs) -> Result<EvalArgs, EvalDispatchError> {
         args.into_iter()
             .map(|arg| {
                 transfer_off_heap_term_to_vm(arg, self.vm_identity_domain()).map_err(Into::into)
             })
             .collect()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn transfer_args(&self, args: EvalArgs) -> Result<EvalArgs, EvalDispatchError> {
+        Ok(args)
     }
 
     fn deposit_wait(&self, alias: Ref, reply: CompletionSender, target: Pid) -> HostOp {
@@ -593,7 +609,7 @@ impl EvalHandle {
         reply: CompletionSender,
         module: Atom,
         function: Atom,
-        args: Vec<OffHeapTerm>,
+        args: EvalArgs,
     ) -> HostOp {
         self.pending
             .lock()

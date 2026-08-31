@@ -24,7 +24,7 @@ use dreamvm_term::{OffHeapTerm, Pid, Ref, VmIdentityDomain};
 use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan};
 use erly_symbols::{Atom, NodeName};
 
-use crate::LiveNodeIdentity;
+use crate::{EvalArgs, LiveNodeIdentity};
 
 /// Maximum semantic nodes accepted by one selected native-host send.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1607,8 +1607,9 @@ pub enum HostOp {
         module: Atom,
         /// The function to apply.
         function: Atom,
-        /// The args to apply, already DREAM-converted / detached.
-        args: Vec<OffHeapTerm>,
+        /// Exact argument carriers: detached VM owners by default, or
+        /// Send-safe typed sources in the selected composition.
+        args: EvalArgs,
     },
 
     /// Cancel work keyed by the channel alias `alias`.

@@ -83,11 +83,13 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 Under the selected term-kernel composition, a resumed message is one canonical
 `OwnedTerm`. The fiber advances one bounded messaging decode session and yields
 `Desire::DecodeYield` between work slices without rereading or rebuilding the
-source. Outgoing send, call, timer, eval, and exit desires retain only
-`SelectedEncodeRecipe` values. The scheduler installs those recipes under the
-sender's exact term scope and routes the resulting owner through the common
-trace-aware send transaction. No selected desire or resume field retains a
-`Term`, `OffHeapTerm`, `TermRef`, execution word, or resident borrow.
+source. Outgoing send, call, timer, eval, import, and exit desires retain only
+same-thread `SelectedEncodeRecipe` values. The scheduler installs those recipes
+under the sender's exact term scope and routes the resulting owner through the
+common transaction. Eval and import returns arrive as `OwnedTerm`; raises keep
+their typed class plus owned reason and stacktrace. No selected desire or
+resume field retains a `Term`, `OffHeapTerm`, `TermRef`, execution word, or
+resident borrow.
 
 The selected `pg_monitor` path first receives a scheduler acknowledgement that
 the resident PG mask is armed. It then sends the OTP subscription through the
@@ -197,7 +199,10 @@ mismatch before parking the fiber.
 A generated `_fiber` import uses that same runner while preserving the
 import's declared argument and return types. Missing targets, raised
 exceptions, timeouts, and reply decode failures use the same `ImportError`
-contract as the generated async and blocking wrappers.
+contract as the generated async and blocking wrappers. Its argument recipes
+remain local to the fiber, and its result decoder advances directly over the
+owned completion. The async and blocking wrappers use the distinct off-thread
+source carrier instead.
 
 When send tracing is enabled for the fiber pid, `send` emits the ordinary
 sender-side `erlang:trace/3` event before delivery. Pid, process-alias, and

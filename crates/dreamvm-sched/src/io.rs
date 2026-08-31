@@ -520,7 +520,10 @@ pub(crate) enum PendingHostApply {
     Mfa {
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         args: Vec<OffHeapTerm>,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        args: Vec<dreamvm_term::OwnedTerm>,
         route: ApplyResultRoute,
     },
     Fun {

@@ -203,10 +203,11 @@ not depend on wider resident or process-state reads.
 
 External eval and direct-call requests use a bounded Tokio channel. Awaiting
 methods apply backpressure; `try_*` methods report `EvalDispatchError::Full`.
-Async and blocking off-VM sends both accept `OffHeapTerm` at this seam. The
-handle runs the one destination-aware iterative transfer before queueing the
-existing `HostOp::OffVmSend`; a retained native term therefore does not become
-a raw term and get detached a second time on the blocking path.
+In the selected composition, `HostOp::Eval` carries one
+`SelectedEncodeSource` per argument. Each source is `Send` and owns its exact
+Rust value; the scheduler creates a destination recipe only after the FIFO
+admits the request. Default eval retains detached `OffHeapTerm` arguments.
+Off-VM message sends remain a separate `HostOp::OffVmSend` boundary.
 An awaiting dispatch takes its capacity wait before it deposits anything, so a
 caller that gives up mid-wait (a timeout, a cancelled task) leaves no
 completion sender in the eval registry. The reservation it acquires completes
@@ -218,9 +219,11 @@ its cancellation key. For a local direct call, that same registration monitors
 the resolved server before the request is delivered. Reply, server exit, and
 cancellation all consume it through the VM-wide alias registry, preventing
 double completion and making `noproc` or the server's exact exit reason
-available to the off-VM caller. Eval replies instead distinguish a returned
-value from a raised class, reason, and stacktrace, so a value shaped like
-`{'EXIT', Reason}` remains an ordinary return.
+available to the off-VM caller. Selected eval completes that route with a
+typed return owner, raised class plus reason and stacktrace owners, or a
+resource-limit result. Default eval retains its tagged detached-term result.
+A value shaped like `{'EXIT', Reason}` therefore remains an ordinary return in
+both compositions.
 
 Cancellation uses the trusted `HostOp` lane rather than the bounded request
 lane. `EvalCancellationGuard` can therefore queue alias cleanup from `Drop`
@@ -228,6 +231,14 @@ without blocking or losing cleanup merely because request ingress is full.
 The scheduler unregisters the alias and its local call monitor and, for eval,
 terminates the transient runner. A late reply to a spent alias is dropped by
 normal alias semantics.
+
+Selected admission is source-conserving. The completion sender and all
+argument sources move into the pending holder atomically; if alias reservation
+or holder admission rejects them, the scheduler restores the exact owners and
+stops that drain pass. Autoload parks the already-built owned arguments beside
+the same alias, and retry resumes that one request. Predrain cancellation,
+autoload cancellation, runner exit, and shutdown each retire the remaining
+source or owned result exactly once.
 
 `NativeCallbackHandle` deposits a one-shot sender in a shared token registry,
 then queues an MFA or fun apply. The scheduler runs the callback as a real BEAM

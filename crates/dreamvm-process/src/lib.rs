@@ -169,7 +169,9 @@ mod table;
 pub use alias_registry::{AliasRegistry, AliasTarget, CompletionSender, SharedAliasRegistry};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub use alias_registry::{SelectedChannelAliasReservation, reserve_selected_channel_alias};
+pub use alias_registry::{
+    SelectedChannelAliasReservation, SelectedEvalCompletion, reserve_selected_channel_alias,
+};
 pub use dist_spawn_cleanup_limit::{
     DistributedSpawnCleanupLimit, DistributedSpawnCleanupLimitError,
 };

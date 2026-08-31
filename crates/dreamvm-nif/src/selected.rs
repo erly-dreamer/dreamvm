@@ -12,8 +12,11 @@ use dreamvm_term::{
 };
 use erly_symbols::Atom;
 
+pub use crate::imports::ImportError;
 pub use dreamvm_error::Class as ExceptionClass;
 pub use dreamvm_term::{CanonicalMapBuildBudget, OwnedTerm, Pid, Port, Ref, ResourceRef};
+#[doc(hidden)]
+pub use inventory;
 
 #[cfg(feature = "derive")]
 pub use dreamvm_nif_derive::{Decode, Encode, Inspect};
@@ -26,6 +29,25 @@ pub use dreamvm_resources::{
 
 /// An arbitrary-precision integer for values outside Rust's primitive ranges.
 pub use num_bigint::BigInt;
+
+/// A BEAM exception owned independently of the process that raised it.
+#[derive(Debug, Clone)]
+pub struct BeamException {
+    /// Whether the runner raised an `error`, `exit`, or `throw`.
+    pub class: ExceptionClass,
+    /// Exact canonical exception reason.
+    pub reason: OwnedTerm,
+    /// Exact canonical stacktrace supplied by the runner.
+    pub stacktrace: OwnedTerm,
+}
+
+impl std::fmt::Display for BeamException {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}:{:?}", self.class.as_str(), self.reason)
+    }
+}
+
+impl std::error::Error for BeamException {}
 
 /// Runtime helpers used by selected derive expansions.
 #[doc(hidden)]
@@ -221,6 +243,95 @@ impl<T: Encode + ?Sized> Encode for &T {
 pub struct SelectedEncodeRecipe {
     owned_roles: Vec<OwnedTerm>,
     plan: PreparedTermBuildPlan,
+}
+
+/// One Send-safe typed source for a selected off-thread encoding.
+///
+/// [`PreparedTermBuildPlan`] is deliberately scheduler-thread-bound. Public
+/// async and blocking import wrappers therefore move their Rust values through
+/// this purpose-specific carrier and seal the ordinary
+/// [`SelectedEncodeRecipe`] only after the destination scheduler admits the
+/// request. The source remains exact through any encoding rejection.
+#[must_use = "a selected encoding source must enter the scheduler or be retired"]
+pub struct SelectedEncodeSource {
+    source: Box<dyn SelectedEncodeSourceValue>,
+}
+
+trait SelectedEncodeSourceValue: Send {
+    fn seal(self: Box<Self>) -> Result<SelectedEncodeRecipe, SelectedEncodeSourceFailure>;
+}
+
+struct TypedSelectedEncodeSource<T>(T);
+
+impl<T> SelectedEncodeSourceValue for TypedSelectedEncodeSource<T>
+where
+    T: Encode + Send + 'static,
+{
+    fn seal(self: Box<Self>) -> Result<SelectedEncodeRecipe, SelectedEncodeSourceFailure> {
+        let source = self.0;
+        match SelectedEncodeRecipe::try_from_borrowed(&source) {
+            Ok(recipe) => {
+                drop(source);
+                Ok(recipe)
+            }
+            Err(failure) => Err(SelectedEncodeSourceFailure {
+                source: Box::new(source),
+                failure,
+            }),
+        }
+    }
+}
+
+impl std::fmt::Debug for SelectedEncodeSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedEncodeSource")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SelectedEncodeSource {
+    /// Retain one typed Rust value for encoding by its destination scheduler.
+    pub fn from_owned<T>(source: T) -> Self
+    where
+        T: Encode + Send + 'static,
+    {
+        Self {
+            source: Box::new(TypedSelectedEncodeSource(source)),
+        }
+    }
+
+    /// Seal this source into the scheduler-local semantic build recipe.
+    #[doc(hidden)]
+    pub fn seal(self) -> Result<SelectedEncodeRecipe, SelectedEncodeSourceFailure> {
+        self.source.seal()
+    }
+}
+
+/// A rejected off-thread encoding retaining the exact typed Rust source and
+/// every canonical role formed before rejection.
+#[must_use = "the typed source and formed roles must be retired"]
+pub struct SelectedEncodeSourceFailure {
+    source: Box<dyn std::any::Any + Send>,
+    failure: SelectedEncodeBorrowFailure,
+}
+
+impl std::fmt::Debug for SelectedEncodeSourceFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedEncodeSourceFailure")
+            .field("source_type", &self.source.as_ref().type_id())
+            .finish()
+    }
+}
+
+impl SelectedEncodeSourceFailure {
+    /// Recover the exact typed source and every role formed by the rejected
+    /// scheduler-local seal.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (Box<dyn std::any::Any + Send>, SelectedEncodeBorrowFailure) {
+        (self.source, self.failure)
+    }
 }
 
 impl std::fmt::Debug for SelectedEncodeRecipe {
@@ -2214,6 +2325,8 @@ pub enum OwnedDecodeProgress<T: Decode> {
 #[cfg(test)]
 mod tests {
     use core::convert::Infallible;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use dreamvm_gc::{ProcessHeap, Rootset};
     use dreamvm_term::{
@@ -2262,6 +2375,45 @@ mod tests {
         ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
             unreachable!("impossible exact role storage rejects before plan construction")
         }
+    }
+
+    struct RejectedSource(Arc<AtomicUsize>);
+
+    impl Encode for RejectedSource {
+        fn selected_owned_role_count(&self) -> usize {
+            usize::MAX
+        }
+
+        fn encode_selected<'build>(
+            &self,
+            _context: &mut SelectedEncodeContext<'build, '_>,
+        ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+            unreachable!("impossible role storage rejects before encoding")
+        }
+    }
+
+    impl Drop for RejectedSource {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn off_thread_source_is_send_and_returns_exact_rejected_value() {
+        fn assert_send<T: Send>() {}
+        assert_send::<SelectedEncodeSource>();
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let failure = SelectedEncodeSource::from_owned(RejectedSource(Arc::clone(&drops)))
+            .seal()
+            .expect_err("impossible role storage rejects the typed source");
+        let (source, formed_roles) = failure.into_parts();
+        assert!(source.is::<RejectedSource>());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(formed_roles);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(source);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[cfg(feature = "derive")]

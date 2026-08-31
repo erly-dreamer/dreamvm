@@ -64,8 +64,8 @@ use dreamvm_nif::{ExceptionClass, encode_to_term};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_nif::{
     OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeRejection, OwnedDecodeSession,
-    SelectedDecodeProgress, SelectedEncodeContext, SelectedNodeId, SelectedNodeKind,
-    SelectedTermDocument,
+    SelectedDecodeProgress, SelectedEncodeContext, SelectedEncodeSource, SelectedNodeId,
+    SelectedNodeKind, SelectedTermDocument,
 };
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryHandle, SendDest};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -74,6 +74,8 @@ use dreamvm_node_substrate::{
 };
 use dreamvm_process::CompletionSender;
 pub use dreamvm_process::RegName as RegisteredNameOwner;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::SelectedEvalCompletion;
 use dreamvm_sched::{
     ActiveChildReceipt as ChildReceipt, ChildFactoryPanic, ChildPlan, ChildReadyClaim,
     ChildReceipt as PendingChildReceipt, ChildRequestSendError, ChildSpawnError,
@@ -81,6 +83,8 @@ use dreamvm_sched::{
 };
 #[cfg(feature = "beam")]
 use dreamvm_sched::{ResidentChildSpawner, ResidentRuntime};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTermRolePath;
 use dreamvm_term::{
     AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term, TermTransferError,
     next_ref_counter, ref_counter_words,
@@ -232,6 +236,9 @@ pub enum EvalError {
     /// The caller-supplied deadline elapsed while waiting for ingress or a
     /// reply. The runner has been cancelled (killed) if it started.
     Timeout,
+    /// Selected argument/result construction exhausted its bounded workspace.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    EncodingUnavailable,
     /// The MFA raised. Class, reason, and stacktrace are preserved as detached
     /// BEAM values.
     Raised(BeamException),
@@ -261,6 +268,8 @@ impl std::fmt::Display for EvalError {
             ),
             Self::VmStopped => f.write_str("VM stopped before eval completed"),
             Self::Timeout => write!(f, "eval timed out (runner cancelled)"),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::EncodingUnavailable => f.write_str("eval encoding workspace unavailable"),
             Self::Raised(exception) => write!(f, "eval raised {exception}"),
             Self::Decode(error) => write!(f, "eval reply decode failed: {error}"),
             Self::InvalidReply(reply) => write!(
@@ -1883,7 +1892,7 @@ impl Node {
     ///
     /// Dropping the returned future unregisters its reply alias and cancels the
     /// transient runner.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub async fn eval<T: Decode, A: Encode>(
         &self,
         module: &str,
@@ -1895,6 +1904,25 @@ impl Node {
             .eval_outcome(module, function, encode_args(args), timeout)
             .await?;
         T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)
+    }
+
+    /// Selected owned-source counterpart to [`Self::eval`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn eval<T, A>(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<T, EvalError>
+    where
+        T: Decode,
+        A: Encode + Clone + Send + 'static,
+    {
+        let outcome = self
+            .eval_outcome(module, function, encode_args(args), timeout)
+            .await?;
+        decode_eval_owned(outcome)
     }
 
     /// Run a pre-built [`Mfa`] and decode the result as `T`.
@@ -1917,7 +1945,7 @@ impl Node {
     /// Has the same cancellation contract as [`Self::eval`]: dropping the
     /// returned future unregisters its reply alias and cancels the transient
     /// runner, including while the request is waiting for ingress capacity.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub async fn eval_mfa<T: Decode, A: Encode>(
         &self,
         target: &Mfa,
@@ -1934,6 +1962,30 @@ impl Node {
             )
             .await?;
         T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)
+    }
+
+    /// Selected owned-source counterpart to [`Self::eval_mfa`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn eval_mfa<T, A>(
+        &self,
+        target: &Mfa,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<T, EvalError>
+    where
+        T: Decode,
+        A: Encode + Clone + Send + 'static,
+    {
+        validate_mfa_arity(target, args.len())?;
+        let outcome = self
+            .eval_outcome_atoms(
+                target.module.clone(),
+                target.function.clone(),
+                encode_args(args),
+                timeout,
+            )
+            .await?;
+        decode_eval_owned(outcome)
     }
 
     /// Evaluate an MFA with heterogeneous owned term arguments, awaiting the
@@ -1957,7 +2009,7 @@ impl Node {
     /// Dropping the returned future unregisters its reply alias and cancels the
     /// transient runner, including while the request is waiting for ingress
     /// capacity.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub async fn eval_terms(
         &self,
         module: &str,
@@ -1972,6 +2024,22 @@ impl Node {
         self.eval_outcome(module, function, args, timeout)
             .await
             .map(|term| OwnedTerm::from_raw(&term))
+    }
+
+    /// Selected exact-owner counterpart to [`Self::eval_terms`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn eval_terms(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        let args = args
+            .into_iter()
+            .map(SelectedEncodeSource::from_owned)
+            .collect();
+        self.eval_outcome(module, function, args, timeout).await
     }
 
     /// Run a pre-built [`Mfa`] with heterogeneous owned term arguments.
@@ -1994,7 +2062,7 @@ impl Node {
     /// Has the same cancellation contract as [`Self::eval`]: dropping the
     /// returned future unregisters its reply alias and cancels the transient
     /// runner, including while the request is waiting for ingress capacity.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub async fn eval_terms_mfa(
         &self,
         target: &Mfa,
@@ -2016,12 +2084,34 @@ impl Node {
         .map(|term| OwnedTerm::from_raw(&term))
     }
 
+    /// Selected exact-owner counterpart to [`Self::eval_terms_mfa`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn eval_terms_mfa(
+        &self,
+        target: &Mfa,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        validate_mfa_arity(target, args.len())?;
+        let args = args
+            .into_iter()
+            .map(SelectedEncodeSource::from_owned)
+            .collect();
+        self.eval_outcome_atoms(
+            target.module.clone(),
+            target.function.clone(),
+            args,
+            timeout,
+        )
+        .await
+    }
+
     /// The eval flow returning the raw success value (not decoded): mint alias,
     /// request and await under one deadline, then decode the tagged eval wire.
     /// Backs both [`Self::eval`] (which then decodes) and the
     /// `{global,_}`/`{via,_,_}` resolver (which inspects the outcome for a pid).
     /// Args are pre-built terms.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     async fn eval_outcome(
         &self,
         module: &str,
@@ -2034,8 +2124,21 @@ impl Node {
             .await
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    async fn eval_outcome(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<SelectedEncodeSource>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        let (module, function) = eval_mfa_atoms(module, function)?;
+        self.eval_outcome_atoms(module, function, args, timeout)
+            .await
+    }
+
     /// Eval after the callable identity has crossed the validation boundary.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     async fn eval_outcome_atoms(
         &self,
         module: Atom,
@@ -2083,6 +2186,52 @@ impl Node {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    async fn eval_outcome_atoms(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<SelectedEncodeSource>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        let deadline = AsyncDeadline::new(timeout);
+        let alias = self.eval.mint_alias().map_err(|_| EvalError::VmStopped)?;
+        let mut cancellation = self.eval.cancel_on_drop(alias.clone());
+        let (sender, rx) = completion_channel();
+        match deadline
+            .run(
+                self.eval
+                    .request(alias.clone(), sender, module, function, args),
+            )
+            .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(_stopped)) => {
+                cancellation.disarm();
+                return Err(EvalError::VmStopped);
+            }
+            None => {
+                cancellation.cancel();
+                return Err(EvalError::Timeout);
+            }
+        }
+
+        match deadline.run(rx).await {
+            Some(Ok(completion)) => {
+                cancellation.disarm();
+                selected_eval_outcome(completion)
+            }
+            Some(Err(_closed)) => {
+                cancellation.cancel();
+                Err(EvalError::VmStopped)
+            }
+            None => {
+                cancellation.cancel();
+                Err(EvalError::Timeout)
+            }
+        }
+    }
+
     /// The thread-tier twin of [`Self::eval`]: queue the eval and block the
     /// calling thread until the reply arrives, the VM closes the channel, or
     /// `timeout` elapses. One deadline covers argument encoding, non-blocking
@@ -2097,7 +2246,7 @@ impl Node {
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
     /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub fn eval_blocking<T: Decode, A: Encode>(
         &self,
         module: &str,
@@ -2112,6 +2261,26 @@ impl Node {
         })
     }
 
+    /// Selected owned-source counterpart to [`Self::eval_blocking`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn eval_blocking<T, A>(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<T, EvalError>
+    where
+        T: Decode,
+        A: Encode + Clone + Send + 'static,
+    {
+        crate::blocking::run(|| {
+            let deadline = BlockingDeadline::new(timeout);
+            self.eval_blocking_owned_terms(module, function, encode_args(args), deadline)
+                .and_then(decode_eval_owned)
+        })
+    }
+
     /// Run a pre-built [`Mfa`] synchronously and decode its result.
     ///
     /// This is the blocking counterpart to [`Self::eval_mfa`]. It has the same
@@ -2120,7 +2289,7 @@ impl Node {
     /// # Errors
     ///
     /// Returns the same [`EvalError`] variants as [`Self::eval_mfa`].
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub fn eval_mfa_blocking<T: Decode, A: Encode>(
         &self,
         target: &Mfa,
@@ -2137,6 +2306,31 @@ impl Node {
                 deadline,
             )
             .and_then(|term| T::decode(TermRef::new(&term)).map_err(EvalError::Decode))
+        })
+    }
+
+    /// Selected owned-source counterpart to [`Self::eval_mfa_blocking`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn eval_mfa_blocking<T, A>(
+        &self,
+        target: &Mfa,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<T, EvalError>
+    where
+        T: Decode,
+        A: Encode + Clone + Send + 'static,
+    {
+        crate::blocking::run(|| {
+            validate_mfa_arity(target, args.len())?;
+            let deadline = BlockingDeadline::new(timeout);
+            self.eval_blocking_owned_atoms(
+                target.module.clone(),
+                target.function.clone(),
+                encode_args(args),
+                deadline,
+            )
+            .and_then(decode_eval_owned)
         })
     }
 
@@ -2157,7 +2351,7 @@ impl Node {
     /// Preserves the same [`EvalError`] variants as [`Self::eval_terms`]: the
     /// success value is returned as a detached [`OwnedTerm`], so
     /// [`EvalError::Decode`] is not produced.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub fn eval_terms_blocking(
         &self,
         module: &str,
@@ -2176,6 +2370,25 @@ impl Node {
         })
     }
 
+    /// Selected exact-owner counterpart to [`Self::eval_terms_blocking`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn eval_terms_blocking(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        crate::blocking::run(|| {
+            let deadline = BlockingDeadline::new(timeout);
+            let args = args
+                .into_iter()
+                .map(SelectedEncodeSource::from_owned)
+                .collect();
+            self.eval_blocking_owned_terms(module, function, args, deadline)
+        })
+    }
+
     /// Run a pre-built [`Mfa`] synchronously with heterogeneous terms.
     ///
     /// This is the blocking counterpart to [`Self::eval_terms_mfa`] and follows
@@ -2184,7 +2397,7 @@ impl Node {
     /// # Errors
     ///
     /// Returns the same [`EvalError`] variants as [`Self::eval_terms_mfa`].
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub fn eval_terms_mfa_blocking(
         &self,
         target: &Mfa,
@@ -2208,9 +2421,33 @@ impl Node {
         })
     }
 
+    /// Selected exact-owner counterpart to [`Self::eval_terms_mfa_blocking`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn eval_terms_mfa_blocking(
+        &self,
+        target: &Mfa,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        crate::blocking::run(|| {
+            validate_mfa_arity(target, args.len())?;
+            let deadline = BlockingDeadline::new(timeout);
+            let args = args
+                .into_iter()
+                .map(SelectedEncodeSource::from_owned)
+                .collect();
+            self.eval_blocking_owned_atoms(
+                target.module.clone(),
+                target.function.clone(),
+                args,
+                deadline,
+            )
+        })
+    }
+
     /// Raw-term implementation for [`Self::compile_and_load_blocking`] and
     /// [`Self::eval_terms_blocking`].
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     fn eval_blocking_raw_terms(
         &self,
         module: &str,
@@ -2224,7 +2461,7 @@ impl Node {
     /// Execute a blocking eval after the arguments have crossed the ownership
     /// boundary. The public owned-term path can hand its storage over directly;
     /// raw internal callers detach before reaching this seam.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     fn eval_blocking_detached_terms(
         &self,
         module: &str,
@@ -2236,8 +2473,20 @@ impl Node {
         self.eval_blocking_detached_atoms(module, function, args, deadline)
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn eval_blocking_owned_terms(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<SelectedEncodeSource>,
+        deadline: BlockingDeadline,
+    ) -> Result<OwnedTerm, EvalError> {
+        let (module, function) = eval_mfa_atoms(module, function)?;
+        self.eval_blocking_owned_atoms(module, function, args, deadline)
+    }
+
     /// Blocking eval after the callable identity has crossed validation.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     fn eval_blocking_detached_atoms(
         &self,
         module: Atom,
@@ -2276,8 +2525,47 @@ impl Node {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn eval_blocking_owned_atoms(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<SelectedEncodeSource>,
+        deadline: BlockingDeadline,
+    ) -> Result<OwnedTerm, EvalError> {
+        let alias = self.eval.mint_alias().map_err(|_| EvalError::VmStopped)?;
+        let mut cancellation = self.eval.cancel_on_drop(alias.clone());
+        let (sender, rx) = blocking_completion_channel();
+        match deadline.run(self.eval.request(alias, sender, module, function, args)) {
+            Some(Ok(())) => {}
+            Some(Err(_stopped)) => {
+                cancellation.disarm();
+                return Err(EvalError::VmStopped);
+            }
+            None => {
+                cancellation.cancel();
+                return Err(EvalError::Timeout);
+            }
+        }
+
+        match deadline.recv(&rx) {
+            Ok(completion) => {
+                cancellation.disarm();
+                selected_eval_outcome(completion)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                cancellation.cancel();
+                Err(EvalError::Timeout)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                cancellation.cancel();
+                Err(EvalError::VmStopped)
+            }
+        }
+    }
+
     /// Run one compiler stage within the remaining compile timeout.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     async fn compile_eval(
         &self,
         stage: CompileStage,
@@ -2305,6 +2593,39 @@ impl Node {
                     stage: stage.label(),
                     source,
                 }),
+            Err(_elapsed) => Err(CompileError::Eval {
+                stage: stage.label(),
+                source: EvalError::Timeout,
+            }),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    async fn compile_eval(
+        &self,
+        stage: CompileStage,
+        args: Vec<SelectedEncodeSource>,
+        started: tokio::time::Instant,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, CompileError> {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(CompileError::Eval {
+                stage: stage.label(),
+                source: EvalError::Timeout,
+            });
+        }
+        let (module, function) = stage.mfa();
+        match tokio::time::timeout(
+            remaining,
+            self.eval_outcome(module, function, args, remaining),
+        )
+        .await
+        {
+            Ok(result) => result.map_err(|source| CompileError::Eval {
+                stage: stage.label(),
+                source,
+            }),
             Err(_elapsed) => Err(CompileError::Eval {
                 stage: stage.label(),
                 source: EvalError::Timeout,
@@ -2341,7 +2662,7 @@ impl Node {
     /// rolled back. In particular, cancellation can race with the final load:
     /// if `erlang:load_module/2` has already installed the module, dropping its
     /// reply does not unload it.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub async fn compile_and_load(
         &self,
         src: &str,
@@ -2393,6 +2714,80 @@ impl Node {
         Ok(name)
     }
 
+    /// Selected exact-owner counterpart to [`Self::compile_and_load`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn compile_and_load(
+        &self,
+        src: &str,
+        timeout: Duration,
+    ) -> Result<Atom, CompileError> {
+        let started = tokio::time::Instant::now();
+        let chars = src.chars().map(|ch| ch as i64).collect::<Vec<_>>();
+        let scanned = self
+            .compile_eval(
+                CompileStage::Scan,
+                vec![SelectedEncodeSource::from_owned(chars)],
+                started,
+                timeout,
+            )
+            .await?;
+        let tokens = selected_compile_tagged_value(scanned, "ok", 1, CompileReplyKind::Scan)?;
+        let form_tokens = selected_compile_form_tokens(tokens)?;
+
+        let mut forms = Vec::new();
+        forms
+            .try_reserve_exact(form_tokens.len())
+            .map_err(|_| CompileError::Eval {
+                stage: CompileStage::Parse.label(),
+                source: EvalError::EncodingUnavailable,
+            })?;
+        for tokens in form_tokens {
+            let parsed = self
+                .compile_eval(
+                    CompileStage::Parse,
+                    vec![SelectedEncodeSource::from_owned(tokens)],
+                    started,
+                    timeout,
+                )
+                .await?;
+            forms.push(selected_compile_tagged_value(
+                parsed,
+                "ok",
+                1,
+                CompileReplyKind::Parse,
+            )?);
+        }
+
+        let compiled = self
+            .compile_eval(
+                CompileStage::Compile,
+                vec![
+                    SelectedEncodeSource::from_owned(forms),
+                    SelectedEncodeSource::from_owned(vec![
+                        Atom::known("binary"),
+                        Atom::known("return_errors"),
+                    ]),
+                ],
+                started,
+                timeout,
+            )
+            .await?;
+        let (module, beam, name) = selected_compile_result(compiled)?;
+        let loaded = self
+            .compile_eval(
+                CompileStage::Load,
+                vec![
+                    SelectedEncodeSource::from_owned(module),
+                    SelectedEncodeSource::from_owned(beam),
+                ],
+                started,
+                timeout,
+            )
+            .await?;
+        selected_validate_loaded_module(loaded, &name)?;
+        Ok(name)
+    }
+
     /// Blocking counterpart to [`Self::compile_and_load`] for an ordinary OS
     /// thread. One `timeout` covers the complete compiler pipeline. Timing out
     /// cancels the active runner but cannot roll back a stage that already
@@ -2408,7 +2803,7 @@ impl Node {
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
     /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub fn compile_and_load_blocking(
         &self,
         src: &str,
@@ -2441,6 +2836,73 @@ impl Node {
             let (module, beam, name) = compile_result(&compiled)?;
             let loaded = eval(CompileStage::Load, vec![module, beam])?;
             validate_loaded_module(&loaded, &name)?;
+            Ok(name)
+        })
+    }
+
+    /// Selected exact-owner counterpart to [`Self::compile_and_load_blocking`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn compile_and_load_blocking(
+        &self,
+        src: &str,
+        timeout: Duration,
+    ) -> Result<Atom, CompileError> {
+        crate::blocking::run(|| {
+            let deadline = BlockingDeadline::new(timeout);
+            let eval = |stage: CompileStage, args: Vec<SelectedEncodeSource>| {
+                let (module, function) = stage.mfa();
+                self.eval_blocking_owned_terms(module, function, args, deadline)
+                    .map_err(|source| CompileError::Eval {
+                        stage: stage.label(),
+                        source,
+                    })
+            };
+
+            let chars = src.chars().map(|ch| ch as i64).collect::<Vec<_>>();
+            let scanned = eval(
+                CompileStage::Scan,
+                vec![SelectedEncodeSource::from_owned(chars)],
+            )?;
+            let tokens = selected_compile_tagged_value(scanned, "ok", 1, CompileReplyKind::Scan)?;
+            let form_tokens = selected_compile_form_tokens(tokens)?;
+            let mut forms = Vec::new();
+            forms
+                .try_reserve_exact(form_tokens.len())
+                .map_err(|_| CompileError::Eval {
+                    stage: CompileStage::Parse.label(),
+                    source: EvalError::EncodingUnavailable,
+                })?;
+            for tokens in form_tokens {
+                let parsed = eval(
+                    CompileStage::Parse,
+                    vec![SelectedEncodeSource::from_owned(tokens)],
+                )?;
+                forms.push(selected_compile_tagged_value(
+                    parsed,
+                    "ok",
+                    1,
+                    CompileReplyKind::Parse,
+                )?);
+            }
+            let compiled = eval(
+                CompileStage::Compile,
+                vec![
+                    SelectedEncodeSource::from_owned(forms),
+                    SelectedEncodeSource::from_owned(vec![
+                        Atom::known("binary"),
+                        Atom::known("return_errors"),
+                    ]),
+                ],
+            )?;
+            let (module, beam, name) = selected_compile_result(compiled)?;
+            let loaded = eval(
+                CompileStage::Load,
+                vec![
+                    SelectedEncodeSource::from_owned(module),
+                    SelectedEncodeSource::from_owned(beam),
+                ],
+            )?;
+            selected_validate_loaded_module(loaded, &name)?;
             Ok(name)
         })
     }
@@ -4896,7 +5358,7 @@ fn is_atom(t: &Term, name: &str) -> bool {
 /// the walk: callers here are reading OTP-produced lists, so a malformed tail
 /// means the reply was not the shape we asked for, and the caller's own
 /// `{Tag, ..}` check is what reports that.
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn cons_iter(list: &Term) -> Vec<Term> {
     let mut out = Vec::new();
     let mut cur = list.clone();
@@ -4938,7 +5400,7 @@ impl CompileStage {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn compile_list(items: Vec<Term>) -> Term {
     items
         .into_iter()
@@ -4946,13 +5408,13 @@ fn compile_list(items: Vec<Term>) -> Term {
         .fold(Term::nil(), |tail, head| Term::cons(head, tail))
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn compile_source_chars(source: &str) -> Term {
     // erl_scan:string/1 accepts an Erlang string: a list of codepoints.
     compile_list(source.chars().map(|ch| Term::int(ch as i64)).collect())
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn compile_tagged_value(reply: &Term, tag: &str, index: usize) -> Option<Term> {
     reply
         .as_tuple()
@@ -4960,7 +5422,7 @@ fn compile_tagged_value(reply: &Term, tag: &str, index: usize) -> Option<Term> {
         .and_then(|elements| elements.get(index).cloned())
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn compile_protocol_error(stage: &'static str, reply: &Term) -> CompileError {
     CompileError::Protocol {
         stage,
@@ -4968,7 +5430,7 @@ fn compile_protocol_error(stage: &'static str, reply: &Term) -> CompileError {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn compile_scan_result(reply: &Term) -> Result<Term, CompileError> {
     if let Some(tokens) = compile_tagged_value(reply, "ok", 1) {
         return Ok(tokens);
@@ -4981,7 +5443,7 @@ fn compile_scan_result(reply: &Term) -> Result<Term, CompileError> {
     Err(compile_protocol_error("erl_scan:string/1", reply))
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn compile_parse_result(reply: &Term) -> Result<Term, CompileError> {
     if let Some(form) = compile_tagged_value(reply, "ok", 1) {
         return Ok(form);
@@ -4994,7 +5456,7 @@ fn compile_parse_result(reply: &Term) -> Result<Term, CompileError> {
     Err(compile_protocol_error("erl_parse:parse_form/1", reply))
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn compile_form_tokens(tokens: &Term) -> Vec<Term> {
     let mut forms = Vec::new();
     let mut current = Vec::new();
@@ -5018,7 +5480,7 @@ fn compile_form_tokens(tokens: &Term) -> Vec<Term> {
     forms
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn compile_forms_args(forms: Vec<Term>) -> Vec<Term> {
     let options = compile_list(vec![
         Term::atom(Atom::known("binary")),
@@ -5027,7 +5489,7 @@ fn compile_forms_args(forms: Vec<Term>) -> Vec<Term> {
     vec![compile_list(forms), options]
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn compile_result(reply: &Term) -> Result<(Term, Term, Atom), CompileError> {
     if let (Some(module), Some(beam)) = (
         compile_tagged_value(reply, "ok", 1),
@@ -5053,7 +5515,7 @@ fn compile_result(reply: &Term) -> Result<(Term, Term, Atom), CompileError> {
     Err(compile_protocol_error("compile:forms/2", reply))
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn validate_loaded_module(reply: &Term, expected: &Atom) -> Result<(), CompileError> {
     if let Some(module) = compile_tagged_value(reply, "module", 1) {
         if matches!(module.view(), ReprView::Atom(atom) if atom.atom() == expected) {
@@ -5069,9 +5531,315 @@ fn validate_loaded_module(reply: &Term, expected: &Atom) -> Result<(), CompileEr
     Err(compile_protocol_error("erlang:load_module/2", reply))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug)]
+enum SelectedCompileRoot {
+    Tagged { tag: Atom, arity: usize },
+    UntaggedTuple,
+    Cons,
+    Nil,
+    Other,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedCompileRootState {
+    root: SelectedNodeId,
+    terminal: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Decode for SelectedCompileRoot {
+    type State = SelectedCompileRootState;
+
+    fn begin_decode(
+        _document: &SelectedTermDocument,
+        root: SelectedNodeId,
+    ) -> Result<Self::State, ConvError> {
+        Ok(SelectedCompileRootState {
+            root,
+            terminal: false,
+        })
+    }
+
+    fn resume_decode(
+        state: &mut Self::State,
+        document: &SelectedTermDocument,
+        work_budget: usize,
+    ) -> SelectedDecodeProgress<Self> {
+        if work_budget == 0 || state.terminal {
+            return SelectedDecodeProgress::Pending { work_charged: 0 };
+        }
+        state.terminal = true;
+        let value = match document.kind(state.root) {
+            Some(SelectedNodeKind::Tuple { arity }) => {
+                let tag =
+                    document
+                        .child_at(state.root, 0)
+                        .and_then(|child| match document.kind(child) {
+                            Some(SelectedNodeKind::Atom(tag)) => Some(tag.clone()),
+                            _ => None,
+                        });
+                match tag {
+                    Some(tag) => SelectedCompileRoot::Tagged { tag, arity: *arity },
+                    None => SelectedCompileRoot::UntaggedTuple,
+                }
+            }
+            Some(SelectedNodeKind::Cons) => SelectedCompileRoot::Cons,
+            Some(SelectedNodeKind::Nil) => SelectedCompileRoot::Nil,
+            _ => SelectedCompileRoot::Other,
+        };
+        SelectedDecodeProgress::Ready {
+            value,
+            work_charged: 1,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_decode_with_source<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm, T), OwnedTerm> {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        match session.resume(256) {
+            OwnedDecodeProgress::Pending {
+                session: pending, ..
+            } => session = pending,
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => {
+                session = match pending.reserve_cursor_capacity(required) {
+                    Ok(session) => session,
+                    Err(failure) => return Err(failure.session.into_source()),
+                };
+            }
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending, ..
+            } => return Err(pending.into_source()),
+            OwnedDecodeProgress::Ready { source, value, .. } => return Ok((source, value)),
+            OwnedDecodeProgress::Failed { source, .. } => return Err(source),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum CompileReplyKind {
+    Scan,
+    Parse,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_compile_protocol_error(stage: &'static str, reply: OwnedTerm) -> CompileError {
+    CompileError::Protocol { stage, reply }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tuple_roles(
+    source: OwnedTerm,
+    fields: &[usize],
+    stage: &'static str,
+) -> Result<Vec<OwnedTerm>, CompileError> {
+    let mut paths = Vec::new();
+    if paths
+        .try_reserve_exact(fields.len().saturating_add(1))
+        .is_err()
+    {
+        return Err(selected_compile_protocol_error(stage, source));
+    }
+    paths.push(OwnedTermRolePath::root());
+    for field in fields {
+        let path = match OwnedTermRolePath::root().tuple_field(*field) {
+            Ok(path) => path,
+            Err(_) => return Err(selected_compile_protocol_error(stage, source)),
+        };
+        paths.push(path);
+    }
+    source
+        .select_same_backing_roles(paths.into_boxed_slice())
+        .map(|selection| selection.into_roles())
+        .map_err(|failure| selected_compile_protocol_error(stage, failure.source))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_compile_tagged_value(
+    source: OwnedTerm,
+    expected: &str,
+    field: usize,
+    kind: CompileReplyKind,
+) -> Result<OwnedTerm, CompileError> {
+    let stage = match kind {
+        CompileReplyKind::Scan => "erl_scan:string/1",
+        CompileReplyKind::Parse => "erl_parse:parse_form/1",
+    };
+    let (source, root) = selected_decode_with_source::<SelectedCompileRoot>(source)
+        .map_err(|source| selected_compile_protocol_error(stage, source))?;
+    match root {
+        SelectedCompileRoot::Tagged { tag, arity } if tag.as_str() == expected && field < arity => {
+            let mut roles = selected_tuple_roles(source, &[field], stage)?.into_iter();
+            let root = roles.next().expect("root role is selected first");
+            let value = roles.next().expect("requested tuple field is selected");
+            drop(root);
+            Ok(value)
+        }
+        SelectedCompileRoot::Tagged { tag, .. } if tag.as_str() == "error" => match kind {
+            CompileReplyKind::Scan => Err(CompileError::Scan { reply: source }),
+            CompileReplyKind::Parse => Err(CompileError::Parse { reply: source }),
+        },
+        _ => Err(selected_compile_protocol_error(stage, source)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_split_cons(source: OwnedTerm) -> Result<Option<(OwnedTerm, OwnedTerm)>, CompileError> {
+    let stage = "erl_scan:string/1";
+    let (source, root) = selected_decode_with_source::<SelectedCompileRoot>(source)
+        .map_err(|source| selected_compile_protocol_error(stage, source))?;
+    match root {
+        SelectedCompileRoot::Nil => {
+            drop(source);
+            Ok(None)
+        }
+        SelectedCompileRoot::Cons => {
+            let head = match OwnedTermRolePath::root().cons_head() {
+                Ok(path) => path,
+                Err(_) => return Err(selected_compile_protocol_error(stage, source)),
+            };
+            let tail = match OwnedTermRolePath::root().cons_tail() {
+                Ok(path) => path,
+                Err(_) => return Err(selected_compile_protocol_error(stage, source)),
+            };
+            source
+                .select_same_backing_roles(vec![head, tail].into_boxed_slice())
+                .map(|selection| {
+                    let mut roles = selection.into_roles().into_iter();
+                    let head = roles.next().expect("cons head role");
+                    let tail = roles.next().expect("cons tail role");
+                    Some((head, tail))
+                })
+                .map_err(|failure| selected_compile_protocol_error(stage, failure.source))
+        }
+        _ => Err(selected_compile_protocol_error(stage, source)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_token_is_dot(source: OwnedTerm) -> (OwnedTerm, bool) {
+    match selected_decode_with_source::<SelectedCompileRoot>(source) {
+        Ok((source, SelectedCompileRoot::Tagged { tag, .. })) => {
+            let is_dot = tag.as_str() == "dot";
+            (source, is_dot)
+        }
+        Ok((source, _)) | Err(source) => (source, false),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_compile_form_tokens(tokens: OwnedTerm) -> Result<Vec<Vec<OwnedTerm>>, CompileError> {
+    let mut forms = Vec::new();
+    let mut current = Vec::new();
+    let mut tail = tokens;
+    loop {
+        let Some((head, next)) = selected_split_cons(tail)? else {
+            break;
+        };
+        tail = next;
+        let (head, is_dot) = selected_token_is_dot(head);
+        if current.try_reserve(1).is_err() {
+            drop(head);
+            drop(tail);
+            return Err(CompileError::Eval {
+                stage: CompileStage::Parse.label(),
+                source: EvalError::EncodingUnavailable,
+            });
+        }
+        current.push(head);
+        if is_dot {
+            if forms.try_reserve(1).is_err() {
+                drop(current);
+                drop(tail);
+                return Err(CompileError::Eval {
+                    stage: CompileStage::Parse.label(),
+                    source: EvalError::EncodingUnavailable,
+                });
+            }
+            forms.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        forms.push(current);
+    }
+    Ok(forms)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_compile_result(
+    source: OwnedTerm,
+) -> Result<(OwnedTerm, OwnedTerm, Atom), CompileError> {
+    let stage = "compile:forms/2";
+    let (source, root) = selected_decode_with_source::<SelectedCompileRoot>(source)
+        .map_err(|source| selected_compile_protocol_error(stage, source))?;
+    match root {
+        SelectedCompileRoot::Tagged { tag, arity } if tag.as_str() == "ok" && arity >= 3 => {
+            let mut roles = selected_tuple_roles(source, &[1, 2], stage)?.into_iter();
+            let root = roles.next().expect("compile root role");
+            let module = roles.next().expect("compiled module role");
+            let beam = roles.next().expect("compiled BEAM role");
+            let (module, name) = match selected_decode_with_source::<Atom>(module) {
+                Ok(result) => result,
+                Err(module) => {
+                    drop(module);
+                    drop(beam);
+                    return Err(selected_compile_protocol_error(stage, root));
+                }
+            };
+            drop(root);
+            Ok((module, beam, name))
+        }
+        SelectedCompileRoot::Tagged { tag, arity } if tag.as_str() == "error" && arity >= 3 => {
+            let mut roles = selected_tuple_roles(source, &[1, 2], stage)?.into_iter();
+            let root = roles.next().expect("compile error root role");
+            let errors = roles.next().expect("compile errors role");
+            let warnings = roles.next().expect("compile warnings role");
+            drop(root);
+            Err(CompileError::Compiler { errors, warnings })
+        }
+        _ => Err(selected_compile_protocol_error(stage, source)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_validate_loaded_module(source: OwnedTerm, expected: &Atom) -> Result<(), CompileError> {
+    let stage = "erlang:load_module/2";
+    let (source, root) = selected_decode_with_source::<SelectedCompileRoot>(source)
+        .map_err(|source| selected_compile_protocol_error(stage, source))?;
+    match root {
+        SelectedCompileRoot::Tagged { tag, arity } if tag.as_str() == "module" && arity >= 2 => {
+            let mut roles = selected_tuple_roles(source, &[1], stage)?.into_iter();
+            let root = roles.next().expect("load root role");
+            let module = roles.next().expect("loaded module role");
+            match selected_decode_with_source::<Atom>(module) {
+                Ok((module, actual)) if &actual == expected => {
+                    drop(module);
+                    drop(root);
+                    Ok(())
+                }
+                Ok((module, _)) | Err(module) => {
+                    drop(module);
+                    Err(selected_compile_protocol_error(stage, root))
+                }
+            }
+        }
+        SelectedCompileRoot::Tagged { tag, .. } if tag.as_str() == "error" => {
+            Err(CompileError::Load { reply: source })
+        }
+        _ => Err(selected_compile_protocol_error(stage, source)),
+    }
+}
+
 /// Blocking typed imports use the same isolated runner as
 /// [`Node::eval_blocking`].
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 impl BlockingImportHost for Node {
     fn invoke_import(
         &self,
@@ -5090,9 +5858,25 @@ impl BlockingImportHost for Node {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+impl BlockingImportHost for Node {
+    fn invoke_import(
+        &self,
+        reg: &BeamImportRegistration,
+        args: Vec<SelectedEncodeSource>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, ImportError> {
+        crate::blocking::run(|| {
+            let deadline = BlockingDeadline::new(timeout);
+            self.eval_blocking_owned_terms(reg.module, reg.function, args, deadline)
+                .map_err(|error| eval_error_to_import(error, reg))
+        })
+    }
+}
+
 /// Asynchronous typed imports use the same timeout and cancellation contract
 /// as [`Node::eval`].
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 impl AsyncImportHost for Node {
     fn invoke_import_async(
         &self,
@@ -5116,6 +5900,22 @@ impl AsyncImportHost for Node {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+impl AsyncImportHost for Node {
+    fn invoke_import_async(
+        &self,
+        reg: &'static BeamImportRegistration,
+        args: Vec<SelectedEncodeSource>,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_ {
+        async move {
+            self.eval_outcome(reg.module, reg.function, args, timeout)
+                .await
+                .map_err(|error| eval_error_to_import(error, reg))
+        }
+    }
+}
+
 /// Map a `Node` eval failure onto the import boundary. An `error:undef` whose
 /// first stack frame names the registered target is the stale-import case;
 /// deeper undef exceptions remain the callee's own failure.
@@ -5123,6 +5923,8 @@ impl AsyncImportHost for Node {
 fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportError {
     match e {
         EvalError::Timeout => ImportError::Timeout,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        EvalError::EncodingUnavailable => ImportError::EncodingUnavailable,
         EvalError::Raised(exception) => raised_import_error(exception, reg),
         error @ (EvalError::InvalidModuleName { .. }
         | EvalError::InvalidFunctionName { .. }
@@ -5139,16 +5941,27 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
 /// terms are heap-independent and safe to hand to the scheduler thread under the
 /// arena flip (the boundary-detach discipline; a no-op-shaped clone under the
 /// default build).
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn encode_args<A: Encode>(args: &[A]) -> Vec<OffHeapTerm> {
     args.iter()
         .map(|a| OffHeapTerm::detach(&encode_to_term(a)))
         .collect()
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn encode_args<A>(args: &[A]) -> Vec<SelectedEncodeSource>
+where
+    A: Encode + Clone + Send + 'static,
+{
+    args.iter()
+        .cloned()
+        .map(SelectedEncodeSource::from_owned)
+        .collect()
+}
+
 /// Decode the internal eval wire: `{Ref, {return, Value}}` or
 /// `{Ref, {raise, Class, Reason, Stacktrace}}`.
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn completion_channel() -> (
     CompletionSender,
     tokio::sync::oneshot::Receiver<OffHeapTerm>,
@@ -5160,11 +5973,35 @@ fn completion_channel() -> (
     (sender, rx)
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "term-heap-kernel-migration")]
+fn completion_channel() -> (
+    CompletionSender,
+    tokio::sync::oneshot::Receiver<SelectedEvalCompletion>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sender = CompletionSender::new_eval(move |completion| {
+        let _ = tx.send(completion);
+    });
+    (sender, rx)
+}
+
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn blocking_completion_channel() -> (CompletionSender, std::sync::mpsc::Receiver<OffHeapTerm>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let sender = CompletionSender::new(move |term| {
         let _ = tx.send(term);
+    });
+    (sender, rx)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn blocking_completion_channel() -> (
+    CompletionSender,
+    std::sync::mpsc::Receiver<SelectedEvalCompletion>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sender = CompletionSender::new_eval(move |completion| {
+        let _ = tx.send(completion);
     });
     (sender, rx)
 }
@@ -5206,7 +6043,7 @@ fn blocking_monitored_completion_channel() -> (
     (sender, rx)
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
     let ReprView::Tuple(outer) = reply.view() else {
         return Err(invalid_eval_reply(reply));
@@ -5239,9 +6076,72 @@ fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn invalid_eval_reply(reply: &Term) -> EvalError {
     EvalError::InvalidReply(OwnedTerm::from_raw(reply))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_eval_outcome(completion: SelectedEvalCompletion) -> Result<OwnedTerm, EvalError> {
+    match completion {
+        SelectedEvalCompletion::Return(value) => Ok(value),
+        SelectedEvalCompletion::Raise {
+            class,
+            reason,
+            stacktrace,
+        } => Err(EvalError::Raised(BeamException {
+            class,
+            reason,
+            stacktrace,
+        })),
+        SelectedEvalCompletion::SystemLimit => Err(EvalError::EncodingUnavailable),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_eval_owned<T: Decode>(source: OwnedTerm) -> Result<T, EvalError> {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        match session.resume(256) {
+            OwnedDecodeProgress::Pending {
+                session: pending, ..
+            } => session = pending,
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => {
+                session = pending
+                    .reserve_cursor_capacity(required)
+                    .map_err(|failure| {
+                        drop(failure.session.into_source());
+                        EvalError::EncodingUnavailable
+                    })?;
+            }
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending, ..
+            } => {
+                drop(pending.into_source());
+                return Err(EvalError::EncodingUnavailable);
+            }
+            OwnedDecodeProgress::Ready { source, value, .. } => {
+                drop(source);
+                return Ok(value);
+            }
+            OwnedDecodeProgress::Failed {
+                source,
+                rejection: OwnedDecodeRejection::Typed(error),
+                ..
+            } => {
+                drop(source);
+                return Err(EvalError::Decode(error));
+            }
+            OwnedDecodeProgress::Failed { source, .. } => {
+                drop(source);
+                return Err(EvalError::EncodingUnavailable);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

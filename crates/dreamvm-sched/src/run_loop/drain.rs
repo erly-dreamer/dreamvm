@@ -65,6 +65,42 @@ enum SelectedNodeUpPlanPreparation {
     Fatal,
 }
 
+/// Canonical `undef` stacktrace for one selected off-VM eval target.
+///
+/// The argument owners stay in the eval request. Encoding borrows them into
+/// shared roles so a recoverable build can retain its own exact source while
+/// admission retry still restores the original request unchanged.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedOffVmEvalUndefStack<'a> {
+    module: &'a Atom,
+    function: &'a Atom,
+    arguments: &'a [OwnedTerm],
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_nif::Encode for SelectedOffVmEvalUndefStack<'_> {
+    fn selected_owned_role_count(&self) -> usize {
+        self.arguments.len()
+    }
+
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let mut args = context.nil()?;
+        for argument in self.arguments.iter().rev() {
+            let argument = context.owned_role(argument.clone())?;
+            args = context.cons(argument, args)?;
+        }
+        let module = context.atom(self.module.clone())?;
+        let function = context.atom(self.function.clone())?;
+        let info = context.nil()?;
+        let frame = context.tuple(&[module, function, args, info])?;
+        let nil = context.nil()?;
+        context.cons(frame, nil)
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 fn settle_selected_nodedown_monitor_exit(
     outcome: crate::process_kernel::SelectedInboundMonitorExitPublication,
@@ -3482,6 +3518,12 @@ impl Scheduler {
             let mut external_taken = 0usize;
             loop {
                 let mut progressed = false;
+                if self.kernel.selected_off_vm_eval_pending() {
+                    if let Some(request) = self.kernel.drive_selected_off_vm_eval() {
+                        self.admit_selected_off_vm_eval(request);
+                    }
+                    progressed = true;
+                }
                 if self.kernel.drive_selected_off_vm_call() {
                     progressed = true;
                 }
@@ -4688,14 +4730,20 @@ impl Scheduler {
                 module,
                 function,
                 args,
-            } => self.apply_host_eval(
-                alias,
-                module,
-                function,
-                args.into_iter()
-                    .map(dreamvm_term::OffHeapTerm::into_term)
-                    .collect(),
-            ),
+            } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.kernel
+                    .accept_selected_off_vm_eval(alias, module, function, args);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                self.apply_host_eval(
+                    alias,
+                    module,
+                    function,
+                    args.into_iter()
+                        .map(dreamvm_term::OffHeapTerm::into_term)
+                        .collect(),
+                );
+            }
 
             // Cancel a timed-out eval: unregister the alias and kill the runner.
             // See `apply_host_cancel_channel_alias`.
@@ -4910,6 +4958,211 @@ impl Scheduler {
                 alias: alias.clone(),
             },
         );
+    }
+
+    /// Admit one fully built selected off-VM eval without losing either the
+    /// reply sender or any canonical argument owner on capacity rejection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn admit_selected_off_vm_eval(
+        &mut self,
+        request: crate::process_kernel::PreparedSelectedOffVmEval,
+    ) {
+        if request.undef_stacktrace.is_some() {
+            let crate::process_kernel::PreparedSelectedOffVmEval {
+                alias,
+                module: _,
+                function: _,
+                arguments,
+                undef_stacktrace,
+            } = request;
+            let stacktrace =
+                undef_stacktrace.expect("an absent-target eval carries one completed stacktrace");
+            drop(arguments);
+            if let Some(sender) = self.kernel.take_pending_eval(&alias) {
+                sender.complete_eval(dreamvm_process::SelectedEvalCompletion::Raise {
+                    class: ExceptionClass::Error,
+                    reason: OwnedTerm::portable_atom(Atom::known("undef")),
+                    stacktrace,
+                });
+            }
+            return;
+        }
+
+        if !self.is_local_ref(&request.alias)
+            || self.io.apply_result_routes.try_reserve(1).is_err()
+            || self.io.eval_runners.try_reserve(1).is_err()
+            || self.io.module_load_intents.try_reserve(1).is_err()
+        {
+            self.kernel.restore_selected_off_vm_eval(request);
+            return;
+        }
+        let Some(sender) = self.kernel.take_pending_eval(&request.alias) else {
+            drop(request);
+            return;
+        };
+        if let Err(sender) = self
+            .kernel
+            .state_mut()
+            .try_insert_channel_alias(request.alias.clone(), sender)
+        {
+            self.kernel
+                .restore_pending_eval(request.alias.clone(), sender);
+            self.kernel.restore_selected_off_vm_eval(request);
+            return;
+        }
+        self.continue_selected_off_vm_eval(request, true);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn continue_selected_off_vm_eval(
+        &mut self,
+        mut request: crate::process_kernel::PreparedSelectedOffVmEval,
+        allow_autoload: bool,
+    ) {
+        debug_assert!(request.undef_stacktrace.is_none());
+        let arity = match u32::try_from(request.arguments.len()) {
+            Ok(arity) => arity,
+            Err(_) => {
+                self.complete_selected_eval_alias(
+                    request.alias,
+                    dreamvm_process::SelectedEvalCompletion::SystemLimit,
+                );
+                drop(request.arguments);
+                return;
+            }
+        };
+        let module_idx = AtomIndex::pack(request.module.clone(), 0, 0);
+        let function_idx = AtomIndex::pack(request.function.clone(), 0, 0);
+        let native_entry = self
+            .env
+            .native_entry(module_idx.atom(), function_idx.atom(), arity);
+
+        if allow_autoload
+            && native_entry.is_none()
+            && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
+            && !self.env.modules.contains(&module_idx)
+        {
+            let operation = crate::io::PendingHostApply::Mfa {
+                module: request.module,
+                function: request.function,
+                args: request.arguments,
+                route: crate::io::ApplyResultRoute::EvalAlias {
+                    alias: request.alias,
+                },
+            };
+            let Some(operation) = self.park_host_apply_for_autoload(&module_idx, operation) else {
+                return;
+            };
+            let crate::io::PendingHostApply::Mfa {
+                module,
+                function,
+                args,
+                route: crate::io::ApplyResultRoute::EvalAlias { alias },
+            } = operation
+            else {
+                unreachable!("a selected eval autoload retains its typed MFA operation")
+            };
+            request = crate::process_kernel::PreparedSelectedOffVmEval {
+                alias,
+                module,
+                function,
+                arguments: args,
+                undef_stacktrace: None,
+            };
+        }
+
+        let eval = crate::task::PreparedResidentFiberEval {
+            module: request.module.clone(),
+            function: request.function.clone(),
+            deadline_ms: u64::MAX,
+            arguments: request.arguments,
+        };
+        match self.spawn_selected_fiber_eval_runner(eval) {
+            super::SelectedFiberEvalAdmission::Ready(runner) => {
+                let route = crate::io::ApplyResultRoute::EvalAlias {
+                    alias: request.alias,
+                };
+                let key = self
+                    .apply_result_route_key(&runner)
+                    .expect("a selected off-VM eval runner belongs to this VM");
+                self.register_apply_runner_for_route(&route, &runner);
+                self.io.apply_result_routes.insert(key, route);
+            }
+            super::SelectedFiberEvalAdmission::Retry(eval) => {
+                let request = crate::process_kernel::PreparedSelectedOffVmEval {
+                    alias: request.alias,
+                    module: eval.module,
+                    function: eval.function,
+                    arguments: eval.arguments,
+                    undef_stacktrace: None,
+                };
+                self.restore_selected_off_vm_eval_after_admission(request);
+            }
+            super::SelectedFiberEvalAdmission::Unavailable(eval) => {
+                let request = crate::process_kernel::PreparedSelectedOffVmEval {
+                    alias: request.alias,
+                    module: eval.module,
+                    function: eval.function,
+                    arguments: eval.arguments,
+                    undef_stacktrace: None,
+                };
+                self.stage_selected_off_vm_eval_undef(request);
+            }
+            super::SelectedFiberEvalAdmission::Fatal => {
+                self.complete_selected_eval_alias(
+                    request.alias,
+                    dreamvm_process::SelectedEvalCompletion::SystemLimit,
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_selected_off_vm_eval_after_admission(
+        &mut self,
+        request: crate::process_kernel::PreparedSelectedOffVmEval,
+    ) {
+        let Some(sender) = self.kernel.state_mut().take_channel_alias(&request.alias) else {
+            drop(request);
+            return;
+        };
+        self.kernel
+            .restore_pending_eval(request.alias.clone(), sender);
+        self.kernel.restore_selected_off_vm_eval(request);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn stage_selected_off_vm_eval_undef(
+        &mut self,
+        request: crate::process_kernel::PreparedSelectedOffVmEval,
+    ) {
+        let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(
+            &SelectedOffVmEvalUndefStack {
+                module: &request.module,
+                function: &request.function,
+                arguments: &request.arguments,
+            },
+        ) {
+            Ok(recipe) => recipe,
+            Err(failure) => {
+                drop(failure);
+                self.complete_selected_eval_alias(
+                    request.alias,
+                    dreamvm_process::SelectedEvalCompletion::SystemLimit,
+                );
+                drop(request.arguments);
+                return;
+            }
+        };
+        let Some(sender) = self.kernel.state_mut().take_channel_alias(&request.alias) else {
+            drop((request, recipe));
+            return;
+        };
+        let alias = request.alias.clone();
+        let (owned, plan) = recipe.into_parts();
+        self.kernel.restore_pending_eval(alias, sender);
+        self.kernel
+            .restore_selected_off_vm_eval_undef(request, owned, plan);
     }
 
     /// Dispatch a [`HostOp::CancelChannelAlias`].
@@ -5174,30 +5427,40 @@ impl Scheduler {
             && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
             && !self.env.modules.contains(&module_idx)
         {
-            let operation = crate::io::PendingHostApply::Mfa {
-                module: module_idx.atom().clone(),
-                function: function_idx.atom().clone(),
-                args: args.iter().map(OffHeapTerm::detach).collect(),
-                route,
-            };
-            let Some(operation) = self.park_host_apply_for_autoload(&module_idx, operation) else {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                drop(args);
+                self.fail_selected_apply_result_route(route);
                 return None;
-            };
-            let crate::io::PendingHostApply::Mfa {
-                module,
-                function,
-                args,
-                route,
-            } = operation
-            else {
-                unreachable!("ready MFA apply retains its typed operation")
-            };
-            return self.spawn_apply_trampoline_ready(
-                module,
-                function,
-                args.into_iter().map(OffHeapTerm::into_term).collect(),
-                route,
-            );
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let operation = crate::io::PendingHostApply::Mfa {
+                    module: module_idx.atom().clone(),
+                    function: function_idx.atom().clone(),
+                    args: args.iter().map(OffHeapTerm::detach).collect(),
+                    route,
+                };
+                let Some(operation) = self.park_host_apply_for_autoload(&module_idx, operation)
+                else {
+                    return None;
+                };
+                let crate::io::PendingHostApply::Mfa {
+                    module,
+                    function,
+                    args,
+                    route,
+                } = operation
+                else {
+                    unreachable!("ready MFA apply retains its typed operation")
+                };
+                return self.spawn_apply_trampoline_ready(
+                    module,
+                    function,
+                    args.into_iter().map(OffHeapTerm::into_term).collect(),
+                    route,
+                );
+            }
         }
 
         self.spawn_apply_trampoline_ready(
@@ -5335,6 +5598,7 @@ impl Scheduler {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(super) fn resume_host_apply_after_autoload(
         &mut self,
         operation: crate::io::PendingHostApply,
@@ -5360,6 +5624,39 @@ impl Scheduler {
                     args.into_iter().map(OffHeapTerm::into_term).collect(),
                     route,
                 );
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn resume_host_apply_after_autoload(
+        &mut self,
+        operation: crate::io::PendingHostApply,
+        _completion: crate::autoload::AutoloadCompletion,
+    ) {
+        match operation {
+            crate::io::PendingHostApply::Mfa {
+                module,
+                function,
+                args,
+                route: crate::io::ApplyResultRoute::EvalAlias { alias },
+            } => self.continue_selected_off_vm_eval(
+                crate::process_kernel::PreparedSelectedOffVmEval {
+                    alias,
+                    module,
+                    function,
+                    arguments: args,
+                    undef_stacktrace: None,
+                },
+                false,
+            ),
+            crate::io::PendingHostApply::Mfa { args, route, .. } => {
+                drop(args);
+                self.fail_selected_apply_result_route(route);
+            }
+            crate::io::PendingHostApply::Fun { fun, args, route } => {
+                drop((fun, args));
+                self.fail_selected_apply_result_route(route);
             }
         }
     }
@@ -5520,6 +5817,12 @@ impl Scheduler {
             return;
         };
         match route {
+            crate::io::ApplyResultRoute::EvalAlias { alias } => {
+                self.complete_selected_eval_alias(
+                    alias,
+                    dreamvm_process::SelectedEvalCompletion::Return(result),
+                );
+            }
             crate::io::ApplyResultRoute::FiberEval { fiber } => {
                 self.deliver_selected_fiber_eval_return(fiber, result);
             }
@@ -5679,7 +5982,8 @@ impl Scheduler {
             super::SelectedFiberEvalAdmission::Retry(request) => {
                 self.restore_selected_fiber_eval_request(fiber, request);
             }
-            super::SelectedFiberEvalAdmission::Unavailable => {
+            super::SelectedFiberEvalAdmission::Unavailable(request) => {
+                drop(request);
                 self.fail_selected_fiber_eval(fiber);
             }
             super::SelectedFiberEvalAdmission::Fatal => {
@@ -5879,10 +6183,26 @@ impl Scheduler {
 
     #[cfg(feature = "term-heap-kernel-migration")]
     fn fail_selected_eval_alias(&mut self, alias: DreamRef) {
+        self.complete_selected_eval_alias(
+            alias,
+            dreamvm_process::SelectedEvalCompletion::SystemLimit,
+        );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn complete_selected_eval_alias(
+        &mut self,
+        alias: DreamRef,
+        completion: dreamvm_process::SelectedEvalCompletion,
+    ) {
         if let Some(alias_key) = self.local_ref_registry_key(&alias) {
             self.io.eval_runners.remove(&alias_key);
         }
-        drop(self.kernel.state_mut().take_channel_alias(&alias));
+        if let Some(sender) = self.kernel.state_mut().take_channel_alias(&alias) {
+            sender.complete_eval(completion);
+        } else {
+            drop(completion);
+        }
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -6120,6 +6440,17 @@ impl Scheduler {
             return false;
         };
         match route {
+            crate::io::ApplyResultRoute::EvalAlias { alias } => {
+                drop(caught_reason);
+                self.complete_selected_eval_alias(
+                    alias,
+                    dreamvm_process::SelectedEvalCompletion::Raise {
+                        class,
+                        reason,
+                        stacktrace,
+                    },
+                );
+            }
             crate::io::ApplyResultRoute::FiberEval { fiber } => {
                 drop(caught_reason);
                 self.deliver_selected_fiber_eval_raise(fiber, class, reason, stacktrace);
@@ -14368,7 +14699,27 @@ fn ram_reply_payload(reply: &dreamvm_port::RamReply, binary_mode: bool) -> Term 
 
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod selected_apply_route_fail_close_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    struct DropEncode(Arc<AtomicUsize>);
+
+    impl dreamvm_nif::Encode for DropEncode {
+        fn encode_selected<'build>(
+            &self,
+            context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        ) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+            context.signed(17)
+        }
+    }
+
+    impl Drop for DropEncode {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     fn scheduler() -> Scheduler {
         Scheduler::new(
@@ -14607,44 +14958,163 @@ mod selected_apply_route_fail_close_tests {
     }
 
     #[test]
-    fn selected_eval_alias_drops_channel_and_runner_registration_once() {
+    fn selected_eval_alias_publishes_each_typed_terminal_once() {
+        for terminal in ["return", "raise", "system_limit"] {
+            let mut scheduler = scheduler();
+            let transient = scheduler.test_admit_resident(SpawnOpts::default());
+            let alias = scheduler
+                .vm_identity_domain()
+                .mint_ref([42, 0, 0])
+                .expect("the selected VM mints one eval alias");
+            let alias_key = scheduler
+                .local_ref_registry_key(&alias)
+                .expect("the eval alias belongs to the selected VM");
+            let (completion_tx, completion_rx) = std::sync::mpsc::channel();
+            assert!(scheduler.kernel.state_mut().insert_channel_alias(
+                alias.clone(),
+                dreamvm_process::CompletionSender::new_eval(move |completion| {
+                    let _ = completion_tx.send(completion);
+                }),
+            ));
+            assert!(
+                scheduler
+                    .io
+                    .eval_runners
+                    .insert(alias_key.clone(), transient.clone())
+                    .is_none()
+            );
+            register_route(
+                &mut scheduler,
+                &transient,
+                crate::io::ApplyResultRoute::EvalAlias {
+                    alias: alias.clone(),
+                },
+            );
+
+            match terminal {
+                "return" => {
+                    scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil())
+                }
+                "raise" => assert!(scheduler.route_transient_apply_exception(
+                    &transient,
+                    ExceptionClass::Error,
+                    OwnedTerm::portable_atom(Atom::known("badarg")),
+                    OwnedTerm::portable_nil(),
+                    OwnedTerm::portable_nil(),
+                )),
+                "system_limit" => {
+                    let key = scheduler
+                        .apply_result_route_key(&transient)
+                        .expect("the transient remains local");
+                    let route = scheduler
+                        .io
+                        .apply_result_routes
+                        .remove(&key)
+                        .expect("the terminal route is live");
+                    scheduler.fail_selected_apply_result_route(route);
+                }
+                _ => unreachable!(),
+            }
+
+            let completion = completion_rx
+                .try_recv()
+                .expect("one typed completion is published");
+            assert!(matches!(
+                (terminal, completion),
+                ("return", dreamvm_process::SelectedEvalCompletion::Return(_))
+                    | (
+                        "raise",
+                        dreamvm_process::SelectedEvalCompletion::Raise {
+                            class: ExceptionClass::Error,
+                            ..
+                        }
+                    )
+                    | (
+                        "system_limit",
+                        dreamvm_process::SelectedEvalCompletion::SystemLimit
+                    )
+            ));
+            assert!(!scheduler.io.eval_runners.contains_key(&alias_key));
+            assert!(
+                scheduler
+                    .kernel
+                    .state_mut()
+                    .take_channel_alias(&alias)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn selected_eval_predrain_cancel_retires_the_exact_unsealed_source() {
         let mut scheduler = scheduler();
-        let transient = scheduler.test_admit_resident(SpawnOpts::default());
         let alias = scheduler
             .vm_identity_domain()
-            .mint_ref([42, 0, 0])
+            .mint_ref([43, 0, 0])
             .expect("the selected VM mints one eval alias");
-        let alias_key = scheduler
-            .local_ref_registry_key(&alias)
-            .expect("the eval alias belongs to the selected VM");
-        let (closed_sender, closed_receiver) = std::sync::mpsc::channel::<()>();
+        let (completion_tx, _completion_rx) = std::sync::mpsc::channel();
+        scheduler.kernel.restore_pending_eval(
+            alias.clone(),
+            dreamvm_process::CompletionSender::new_eval(move |completion| {
+                let _ = completion_tx.send(completion);
+            }),
+        );
+        let drops = Arc::new(AtomicUsize::new(0));
+        scheduler.kernel.accept_selected_off_vm_eval(
+            alias.clone(),
+            Atom::known("erlang"),
+            Atom::known("identity"),
+            vec![dreamvm_nif::SelectedEncodeSource::from_owned(DropEncode(
+                Arc::clone(&drops),
+            ))],
+        );
+        scheduler.kernel.cancel_pending_eval(&alias);
+
+        assert!(scheduler.kernel.drive_selected_off_vm_eval().is_none());
+        assert!(!scheduler.kernel.selected_off_vm_eval_pending());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn selected_eval_admission_rejection_restores_sender_and_built_arguments() {
+        let mut scheduler = scheduler();
+        let alias = scheduler
+            .vm_identity_domain()
+            .mint_ref([44, 0, 0])
+            .expect("the selected VM mints one eval alias");
+        let (completion_tx, _completion_rx) = std::sync::mpsc::channel();
         assert!(scheduler.kernel.state_mut().insert_channel_alias(
             alias.clone(),
-            dreamvm_process::CompletionSender::new(move |_| {
-                let _ = closed_sender.send(());
+            dreamvm_process::CompletionSender::new_eval(move |completion| {
+                let _ = completion_tx.send(completion);
             }),
         ));
+        scheduler.restore_selected_off_vm_eval_after_admission(
+            crate::process_kernel::PreparedSelectedOffVmEval {
+                alias: alias.clone(),
+                module: Atom::known("erlang"),
+                function: Atom::known("identity"),
+                arguments: vec![OwnedTerm::portable_small(17).expect("portable argument")],
+                undef_stacktrace: None,
+            },
+        );
+
         assert!(
             scheduler
-                .io
-                .eval_runners
-                .insert(alias_key.clone(), transient.clone())
+                .kernel
+                .state_mut()
+                .take_channel_alias(&alias)
                 .is_none()
         );
-        register_route(
-            &mut scheduler,
-            &transient,
-            crate::io::ApplyResultRoute::EvalAlias { alias },
-        );
-
-        scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
-        scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
-
-        assert!(!scheduler.io.eval_runners.contains_key(&alias_key));
-        assert_eq!(
-            closed_receiver.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected)
-        );
+        assert_eq!(scheduler.kernel.off_vm_eval_pending_count(), 1);
+        assert!(scheduler.kernel.selected_off_vm_eval_pending());
+        let restored = scheduler
+            .kernel
+            .drive_selected_off_vm_eval()
+            .expect("the restored built request returns without re-encoding");
+        assert_eq!(restored.alias, alias);
+        assert_eq!(restored.arguments.len(), 1);
+        assert!(restored.undef_stacktrace.is_none());
     }
 }
 

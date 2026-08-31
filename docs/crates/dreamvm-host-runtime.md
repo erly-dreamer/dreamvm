@@ -114,10 +114,14 @@ connection-owned monitor. With `beam` enabled, `Node::eval` and
 `Node::eval_terms` add a different final leg: the BEAM scheduler creates a
 transient process and runs the requested MFA through the interpreter. The
 owned-term form accepts heterogeneous arguments and leaves the reply detached
-instead of decoding it. Global and `via` destination resolution also uses BEAM
-eval; those destinations are absent from the native-only API. Dynamic module
-and function strings are validated as BEAM atoms before dispatch. Invalid
-names return a typed `EvalError` with the canonical atom error as its source.
+instead of decoding it. In the selected composition, typed arguments cross the
+off-thread boundary as exact `Send` Rust sources, and owned arguments remain
+canonical owners. Return, raise, and resource-limit completions arrive through
+the typed eval channel without parsing an intermediate reply tuple. Global and
+`via` destination resolution also uses BEAM eval; those destinations are
+absent from the native-only API. Dynamic module and function strings are
+validated as BEAM atoms before dispatch. Invalid names return a typed
+`EvalError` with the canonical atom error as its source.
 Callers that already hold the canonical `erly_symbols::Mfa` use the matching
 `*_mfa` methods. Those methods reuse the target atoms and reject an argument
 count that does not match its arity before dispatch.
@@ -905,6 +909,13 @@ compilation applies one deadline to its complete pipeline. A cancelled final
 load can still have installed the module before its reply was dropped. Sends
 complete once the scheduler accepts the message; they do not wait for the
 receiver to consume it.
+
+In the selected composition, source compilation uses the same typed eval
+terminal for `erl_scan`, `erl_parse`, `compile`, and `code:load_binary`. Each
+stage projects its tagged tuple, token list, forms, module atom, and binary as
+same-backing `OwnedTerm` roles. No stage converts the result through an owning
+raw term or ETF bridge. Cancellation consumes the active alias and runner; a
+completed final load follows the ordinary module-install race described above.
 
 `ProcessHandle::wait` has no built-in timeout. `wait_timeout` gives async callers
 one deadline across monitor registration and the exit wait; dropping either

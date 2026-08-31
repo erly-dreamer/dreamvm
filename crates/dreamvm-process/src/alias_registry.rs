@@ -27,6 +27,32 @@ use dreamvm_term::{Pid, Ref, VmIdentityDomain};
 /// `Arc::clone`; all clones observe one another's writes under the lock.
 pub type SharedAliasRegistry = Arc<RwLock<AliasRegistry>>;
 
+/// One selected off-VM eval terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub enum SelectedEvalCompletion {
+    /// The applied MFA returned one canonical owned value.
+    Return(OwnedTerm),
+    /// The applied MFA raised with its exact class, reason, and stacktrace.
+    Raise {
+        /// Whether the runner raised `error`, `exit`, or `throw`.
+        class: dreamvm_error::Class,
+        /// Exact canonical exception reason.
+        reason: OwnedTerm,
+        /// Exact canonical stacktrace.
+        stacktrace: OwnedTerm,
+    },
+    /// The scheduler could not retain enough bounded construction capacity to
+    /// publish the result.
+    SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedCompletionRoute {
+    Message(Box<dyn FnOnce(Result<OwnedTerm, OwnedTerm>) + Send + Sync>),
+    Eval(Box<dyn FnOnce(SelectedEvalCompletion) + Send + Sync>),
+}
+
 /// Create a fresh, empty shared alias registry.
 ///
 /// `ProcessTable::new` / `with_arc_pid_gen` each call this for a standalone
@@ -59,7 +85,7 @@ pub struct CompletionSender {
     send:
         Box<dyn FnOnce(Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>) + Send + Sync>,
     #[cfg(feature = "term-heap-kernel-migration")]
-    send: Box<dyn FnOnce(Result<OwnedTerm, OwnedTerm>) + Send + Sync>,
+    send: SelectedCompletionRoute,
     /// Local call-monitor bookkeeping. Keeping the target beside its one-shot
     /// route avoids a second alias-keyed map in [`AliasRegistry`].
     monitor_target: Option<Pid>,
@@ -79,7 +105,7 @@ impl CompletionSender {
             dyn FnOnce(Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>) + Send + Sync,
         > = send;
         #[cfg(feature = "term-heap-kernel-migration")]
-        let _: *const Box<dyn FnOnce(Result<OwnedTerm, OwnedTerm>) + Send + Sync> = send;
+        let _: &SelectedCompletionRoute = send;
         let _: &Option<Pid> = monitor_target;
     }
 
@@ -102,11 +128,20 @@ impl CompletionSender {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn new_owned(send: impl FnOnce(OwnedTerm) + Send + Sync + 'static) -> Self {
         Self {
-            send: Box::new(move |result| {
+            send: SelectedCompletionRoute::Message(Box::new(move |result| {
                 if let Ok(reply) = result {
                     send(reply);
                 }
-            }),
+            })),
+            monitor_target: None,
+        }
+    }
+
+    /// Wrap one selected purpose-specific eval completion route.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn new_eval(send: impl FnOnce(SelectedEvalCompletion) + Send + Sync + 'static) -> Self {
+        Self {
+            send: SelectedCompletionRoute::Eval(Box::new(send)),
             monitor_target: None,
         }
     }
@@ -137,7 +172,7 @@ impl CompletionSender {
         send: impl FnOnce(Result<OwnedTerm, OwnedTerm>) + Send + Sync + 'static,
     ) -> Self {
         Self {
-            send: Box::new(send),
+            send: SelectedCompletionRoute::Message(Box::new(send)),
             monitor_target: None,
         }
     }
@@ -153,7 +188,30 @@ impl CompletionSender {
     /// Hand one selected owned reply to the destination route.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send_owned(self, term: OwnedTerm) {
-        (self.send)(Ok(term))
+        match self.send {
+            SelectedCompletionRoute::Message(send) => send(Ok(term)),
+            SelectedCompletionRoute::Eval(send) => {
+                send(SelectedEvalCompletion::Return(term));
+            }
+        }
+    }
+
+    /// Publish one selected typed eval terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn complete_eval(self, completion: SelectedEvalCompletion) {
+        match self.send {
+            SelectedCompletionRoute::Eval(send) => send(completion),
+            SelectedCompletionRoute::Message(send) => match completion {
+                SelectedEvalCompletion::Return(value) => send(Ok(value)),
+                SelectedEvalCompletion::Raise {
+                    reason, stacktrace, ..
+                } => {
+                    drop(stacktrace);
+                    send(Err(reason));
+                }
+                SelectedEvalCompletion::SystemLimit => drop(send),
+            },
+        }
     }
 
     /// Complete a monitored off-VM call with the server's BEAM exit reason.
@@ -165,7 +223,13 @@ impl CompletionSender {
     /// Complete a selected monitored route with one exact owned reason.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn server_down_owned(self, reason: OwnedTerm) {
-        (self.send)(Err(reason))
+        match self.send {
+            SelectedCompletionRoute::Message(send) => send(Err(reason)),
+            SelectedCompletionRoute::Eval(send) => {
+                drop(reason);
+                drop(send);
+            }
+        }
     }
 }
 
