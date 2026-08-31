@@ -3048,36 +3048,42 @@ fn flush_pending_dist_name_monitor_binds(node: &mut DreamNode, scheduler: &mut S
 /// `Ok(false)` from `send_demonitor_p` is silently absorbed since
 /// there is no peer to inform.
 ///
-/// Transport errors are traced rather than silently dropped. A swallowed
-/// transport error leaves local `monitors_out` cleared but the wire frame
-/// unsent and remote `monitors_in` dirty. Tracing makes that asymmetry
-/// observable; retry policy remains a separate concern.
+/// A transport error leaves local `monitors_out` cleared but the wire frame
+/// unsent and remote `monitors_in` dirty. The connection is therefore
+/// retired through the ordinary nodedown path instead of remaining visible
+/// with asymmetric relationship state.
 async fn flush_pending_dist_demonitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler.dist_outbox().take_demonitors();
-    flush_dist_demonitors(node, pending).await;
+    let inbox = scheduler.dist_inbox_sender();
+    flush_dist_demonitors(node, pending, &inbox).await;
 }
 
 /// Send monitor teardown collected from any scheduler worker.
 pub(crate) async fn flush_dist_demonitors(
     node: &mut DreamNode,
     pending: Vec<PendingDistDemonitor>,
+    inbox: &DistInboxSender,
 ) {
     if pending.is_empty() {
         return;
     }
     for entry in pending {
         let target_node = entry.target.node_atom();
+        let peer_node = NodeName::parse(target_node.as_str()).ok();
         match node
             .send_demonitor_p_target(&entry.watcher, &entry.target, &entry.ref_)
             .await
         {
             Ok(_) => {}
             Err(e) => {
+                if let Some(peer_node) = peer_node.as_ref() {
+                    node.fail_uncertain_connection(peer_node, inbox);
+                }
                 tracing::debug!(
                     target: "dreamvm_node::dist_demonitor",
                     target_node = %target_node,
                     error = %e,
-                    "send_demonitor_p transport error; remote monitors_in may be dirty"
+                    "send_demonitor_p transport error; peer retired"
                 );
             }
         }
@@ -3331,11 +3337,16 @@ pub(crate) async fn flush_dist_link_exits(node: &mut DreamNode, pending: Vec<Pen
 /// is torn down by the eventual nodedown `noconnection` path.
 async fn flush_pending_dist_unlinks(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler.dist_outbox().take_unlinks();
-    flush_dist_unlinks(node, pending).await;
+    let inbox = scheduler.dist_inbox_sender();
+    flush_dist_unlinks(node, pending, &inbox).await;
 }
 
 /// Send unlink handshakes collected from any scheduler worker.
-pub(crate) async fn flush_dist_unlinks(node: &mut DreamNode, pending: Vec<PendingDistUnlink>) {
+pub(crate) async fn flush_dist_unlinks(
+    node: &mut DreamNode,
+    pending: Vec<PendingDistUnlink>,
+    inbox: &DistInboxSender,
+) {
     if pending.is_empty() {
         return;
     }
@@ -3346,11 +3357,12 @@ pub(crate) async fn flush_dist_unlinks(node: &mut DreamNode, pending: Vec<Pendin
         {
             Ok(_) => {}
             Err(e) => {
+                node.fail_uncertain_connection(&entry.target_node, inbox);
                 tracing::debug!(
                     target: "dreamvm_node::dist_unlink",
                     target_node = %entry.target_node,
                     error = %e,
-                    "send_unlink transport error; remote link half may be dirty"
+                    "send_unlink transport error; peer retired"
                 );
             }
         }

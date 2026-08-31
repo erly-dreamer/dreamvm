@@ -647,7 +647,8 @@ impl DistributionRuntime {
                     return drained;
                 }
                 WorkerDistOp::Demonitors(batch) => {
-                    crate::driver::flush_dist_demonitors(&mut self.node, batch).await;
+                    let inbox = scheduler.dist_inbox_sender();
+                    crate::driver::flush_dist_demonitors(&mut self.node, batch, &inbox).await;
                 }
                 WorkerDistOp::Exits(batch) => {
                     crate::driver::flush_dist_exits(&mut self.node, batch).await;
@@ -679,7 +680,8 @@ impl DistributionRuntime {
                         .await;
                 }
                 WorkerDistOp::Unlinks(batch) => {
-                    crate::driver::flush_dist_unlinks(&mut self.node, batch).await;
+                    let inbox = scheduler.dist_inbox_sender();
+                    crate::driver::flush_dist_unlinks(&mut self.node, batch, &inbox).await;
                 }
                 WorkerDistOp::NoprocReplies(batch) => {
                     let inbox = scheduler.dist_inbox_sender();
@@ -732,7 +734,8 @@ impl DistributionRuntime {
                     return drained;
                 }
                 WorkerDistOp::Demonitors(batch) => {
-                    crate::driver::flush_dist_demonitors(&mut self.node, batch).await;
+                    let inbox = scheduler.dist_inbox_sender();
+                    crate::driver::flush_dist_demonitors(&mut self.node, batch, &inbox).await;
                 }
                 WorkerDistOp::Exits(batch) => {
                     crate::driver::flush_dist_exits(&mut self.node, batch).await;
@@ -764,7 +767,8 @@ impl DistributionRuntime {
                         .await;
                 }
                 WorkerDistOp::Unlinks(batch) => {
-                    crate::driver::flush_dist_unlinks(&mut self.node, batch).await;
+                    let inbox = scheduler.dist_inbox_sender();
+                    crate::driver::flush_dist_unlinks(&mut self.node, batch, &inbox).await;
                 }
                 WorkerDistOp::NoprocReplies(batch) => {
                     let inbox = scheduler.dist_inbox_sender();

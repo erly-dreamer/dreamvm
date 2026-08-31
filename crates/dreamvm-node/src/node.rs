@@ -6403,24 +6403,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uncertain_control_reply_failure_retires_peer_and_enqueues_nodedown() {
+    async fn uncertain_control_failure_retires_relationships_and_enqueues_nodedown() {
         use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
 
         let at = atom_table();
         let mut node = dream_node(&at);
         let (peer, remote) = attach_test_peer(&mut node, "uncertain-control@127.0.0.1", 113).await;
+        let local = node.identity_domain().mint_pid(41, 0).unwrap();
+        let watched = dreamvm_term::Pid::external(ErlPid::new(
+            "uncertain-control@127.0.0.1".parse().unwrap(),
+            42,
+            0,
+            113,
+        ));
+        let monitor_ref = node.identity_domain().mint_ref([43, 0, 0]).unwrap();
+        assert!(
+            node.send_link(&peer, &local, &watched).await.unwrap(),
+            "the relationship link reaches the exact pooled peer"
+        );
+        assert!(
+            node.send_monitor_p(
+                &local,
+                &dreamvm_process::DistMonitorTarget::Pid(watched.clone()),
+                monitor_ref.clone(),
+            )
+            .await
+            .unwrap(),
+            "the relationship monitor reaches the exact pooled peer"
+        );
         let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
 
         node.fail_uncertain_connection(&peer, &tx);
 
         assert_eq!(node.connection_count(), 0);
-        assert!(matches!(
-            rx.drain().as_slice(),
-            [DistEvent::NodeDown {
+        let events = rx.drain();
+        let [
+            DistEvent::NodeDown {
                 node: down,
                 cause: DistInboxNodeDownCause::ConnectionClosed,
+                link_pairs,
+                local_monitors,
                 ..
-            }] if down == &peer
+            },
+        ] = events.as_slice()
+        else {
+            panic!("uncertain connection must emit one complete NodeDown event: {events:?}");
+        };
+        assert_eq!(down, &peer);
+        assert_eq!(link_pairs, &[(local.clone(), watched.clone())]);
+        assert!(matches!(
+            local_monitors.as_slice(),
+            [(dreamvm_resources::DistMonitorRecipient::Process(watcher), ref_, dreamvm_resources::DistMonitorObject::Pid(object))]
+                if watcher == &local && ref_ == &monitor_ref && object == &watched
         ));
         drop(remote);
     }

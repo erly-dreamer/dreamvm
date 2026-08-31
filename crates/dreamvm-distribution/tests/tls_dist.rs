@@ -926,7 +926,7 @@ async fn tls_busy_dist_port_parks_then_resumes() {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tls_full_output_rejects_after_retiring_queued_noproc_relationships() {
+async fn tls_full_output_rejects_noproc_and_teardown_controls_atomically() {
     let (_daemon, epmd_addr) = start_epmd();
     let certs = TlsCertFiles::generate("noproc-full-output");
     let tls = DistTlsConfig::mutual_auth(&certs.cert_pem, &certs.key_pem, &certs.ca_pem);
@@ -974,6 +974,27 @@ async fn tls_full_output_rejects_after_retiring_queued_noproc_relationships() {
     ));
     let remote = ErlPid::new("dream_tls_noproc_acc@127.0.0.1".parse().unwrap(), 32, 0, 0);
     let remote_identity = DreamPid::external(remote.clone());
+    let teardown_local = DreamPid::external(ErlPid::new(
+        "dream_tls_noproc_init@127.0.0.1".parse().unwrap(),
+        34,
+        0,
+        0,
+    ));
+    let teardown_remote = ErlPid::new("dream_tls_noproc_acc@127.0.0.1".parse().unwrap(), 35, 0, 0);
+    let teardown_target =
+        dreamvm_process::DistMonitorTarget::Pid(DreamPid::external(teardown_remote.clone()));
+    let teardown_ref = DreamRef::external(
+        ErlRef::new("dream_tls_noproc_init@127.0.0.1".parse().unwrap(), 0, &[36]).unwrap(),
+    );
+    peer.send_monitor_p(&teardown_local, &teardown_target, teardown_ref.clone())
+        .await
+        .expect("the initial TLS monitor enters the live relationship table");
+    peer.send_link(
+        &teardown_local,
+        &DreamPid::external(teardown_remote.clone()),
+    )
+    .await
+    .expect("the initial TLS link enters the live relationship table");
     peer.send_exit2_preencoded(
         &local,
         &remote_identity,
@@ -1012,6 +1033,24 @@ async fn tls_full_output_rejects_after_retiring_queued_noproc_relationships() {
         DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. })
     ));
     assert!(peer.dist_monitors.is_empty());
+
+    let demonitor_error = peer
+        .send_demonitor_p_target(&teardown_local, &teardown_target, &teardown_ref)
+        .await
+        .expect_err("the saturated TLS queue rejects the demonitor frame");
+    assert!(matches!(
+        demonitor_error,
+        DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. })
+    ));
+
+    let unlink_error = peer
+        .send_unlink(37, &teardown_local, &DreamPid::external(teardown_remote))
+        .await
+        .expect_err("the saturated TLS queue rejects the unlink frame");
+    assert!(matches!(
+        unlink_error,
+        DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. })
+    ));
 }
 
 // ---------------------------------------------------------------------------
