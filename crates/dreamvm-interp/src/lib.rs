@@ -5322,6 +5322,8 @@ pub enum ResidentBifTarget {
     ReleaseInstallMismatch,
     /// DREAM's resident debugger breakpoint compatibility verdict.
     ErlDebuggerBreakpointVerdict,
+    /// Argument-list build for an interpreted-module debugger reroute.
+    ErlDebuggerRerouteArgs,
 }
 
 /// Failure to preserve one selected stateless-BIF transaction.
@@ -18180,6 +18182,81 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_erl_debugger_reroute_args_replay_ready(
+        &self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: &ExecutionModuleDispatchBorrow,
+        arity: usize,
+    ) -> bool {
+        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
+            holder.resume_ip == self.ip
+                && holder.target == ResidentBifTarget::ErlDebuggerRerouteArgs
+                && holder.site == site
+                && holder.destination == Register::X(2)
+                && holder.fail == Label::NO_FAIL
+                && holder.tail == tail
+                && holder.owner.same_dispatch_owner(owner)
+                && holder.arguments.len() == arity
+                && holder.terminal.is_some()
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn reserve_selected_erl_debugger_reroute_args(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        arity: usize,
+    ) -> Result<(), InterpError> {
+        if arity > self.x_regs.len() {
+            return Err(ResidentStatelessBifFailure::ForeignOperand.into());
+        }
+        let mut arguments = Vec::new();
+        arguments
+            .try_reserve_exact(arity)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        if arguments.capacity() != arity {
+            return Err(ResidentStatelessBifFailure::HolderAllocation.into());
+        }
+        arguments.extend_from_slice(&self.x_regs[..arity]);
+        self.reserve_resident_stateless_bif(
+            ResidentBifTarget::ErlDebuggerRerouteArgs,
+            site,
+            Register::X(2),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            arguments,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_selected_erl_debugger_reroute_args(
+        &mut self,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let mut holder = self
+            .resident_stateless_bif
+            .take()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.target != ResidentBifTarget::ErlDebuggerRerouteArgs
+            || holder.destination != Register::X(2)
+            || !matches!(
+                holder.terminal.take(),
+                Some(ResidentStatelessBifTerminal::Return)
+            )
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        self.write_process_word(holder.destination, holder.result)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[allow(clippy::too_many_arguments)]
     fn prepare_direct_process_bif_call(
         &mut self,
@@ -19340,16 +19417,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentBifTarget::InitGetArgument
                 | ResidentBifTarget::ReleaseInstallMismatch
                 | ResidentBifTarget::ErlDebuggerBreakpointVerdict
+                | ResidentBifTarget::ErlDebuggerRerouteArgs
         ) {
-            let plan = match holder.target {
-                ResidentBifTarget::InitGetArgument => holder
-                    .init_get_argument
-                    .clone()
-                    .ok_or(ResidentStatelessBifFailure::Dispatch)?
-                    .prepare_plan()
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+            let (arguments, plan): (Box<[usize]>, PreparedTermBuildPlan) = match holder.target {
+                ResidentBifTarget::InitGetArgument => (
+                    Box::new([]),
+                    holder
+                        .init_get_argument
+                        .clone()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                        .prepare_plan()
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                ),
                 ResidentBifTarget::ReleaseInstallMismatch => {
-                    PreparedTermBuildPlan::build(0, |builder, roots| {
+                    let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
                         if !roots.is_empty() {
                             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                         }
@@ -19361,21 +19442,50 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         let result = builder.tuple(&[error, reason])?;
                         builder.select_result(result)
                     })
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    (Box::new([]), plan)
                 }
-                ResidentBifTarget::ErlDebuggerBreakpointVerdict => holder
-                    .erl_debugger_breakpoint
-                    .clone()
-                    .ok_or(ResidentStatelessBifFailure::Dispatch)?
-                    .prepare_plan()
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                ResidentBifTarget::ErlDebuggerBreakpointVerdict => (
+                    Box::new([]),
+                    holder
+                        .erl_debugger_breakpoint
+                        .clone()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                        .prepare_plan()
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                ),
+                ResidentBifTarget::ErlDebuggerRerouteArgs => {
+                    let root_count = holder.arguments.len();
+                    let plan = PreparedTermBuildPlan::build(root_count, |builder, roots| {
+                        let mut list = builder.nil()?;
+                        for ordinal in (0..roots.len()).rev() {
+                            let value = builder.existing(
+                                roots
+                                    .get(ordinal)
+                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                            )?;
+                            list = builder.cons(value, list)?;
+                        }
+                        builder.select_result(list)
+                    })
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    let mut arguments = Vec::new();
+                    arguments
+                        .try_reserve_exact(root_count)
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                    if arguments.capacity() != root_count {
+                        return Err(ResidentStatelessBifFailure::HolderAllocation);
+                    }
+                    arguments.extend(0..root_count);
+                    (arguments.into_boxed_slice(), plan)
+                }
                 ResidentBifTarget::Stateless(_) => {
                     unreachable!("only resident compatibility targets enter this branch")
                 }
             };
             return Ok(ResidentStatelessBifInvocation::Synchronous {
                 terminal: ResidentStatelessBifStagedTerminal::ReturnBuild {
-                    arguments: Box::new([]),
+                    arguments,
                     pins: Box::new([]),
                     plan,
                 },
@@ -41987,6 +42097,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module_name: &str,
         _func_name: &str,
         dest_arity: u32,
+        _site: DispatchSite,
     ) -> Option<MfaDispatchOutcome> {
         // Only the module-keyed registry matters here; building the Atom is
         // paid only when a debug session is active (the caller's gate).
@@ -42004,32 +42115,118 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let handler_mod = mt.get(&eh_idx).cloned()?;
         let entry_ip = find_function_entry_ip(&handler_mod, &bp_idx, 3)?;
 
-        // Snapshot the original target MFA + args before clobbering x_regs.
-        let target_module =
-            erly_symbols::Atom::from_utf8(module_name.as_bytes()).expect("checked above");
-        let target_function =
-            erly_symbols::Atom::from_utf8(_func_name.as_bytes()).expect("valid atom");
-        let args_list = self.args_list_for_undef(dest_arity);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (target_module, target_function) = (
+            ctx.atom_table
+                .intern(module_name)
+                .expect("a resolved MFA module atom remains interned"),
+            ctx.atom_table
+                .intern(_func_name)
+                .expect("a resolved MFA function atom remains interned"),
+        );
 
-        // Reroute exactly like the `error_handler:undefined_function/3` trap:
-        // push a cross-module return frame, switch `cur_module` to
-        // `error_handler`, and lay out
-        // breakpoint(Module, Func, Args) = X0..X2.
-        let caller = self
-            .cur_module
-            .replace(ExecutionModuleOwner::activated(handler_mod));
-        self.process.call_stack.push(ReturnFrame {
-            return_ip: self.process.ip + 1,
-            return_module: Some(caller),
-            caller_y_top: self.process.y_top,
-            caller_stack_words: self.process.stack_words,
-            return_trace: None,
-        });
-        self.process.ip = entry_ip;
-        self.process.x_regs[0] = Term::atom(target_module);
-        self.process.x_regs[1] = Term::atom(target_function);
-        self.process.x_regs[2] = args_list;
-        Some(MfaDispatchOutcome::Handled(Ok(DispatchStep::Continue)))
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let is_tail = _site.is_tail();
+            let holder_site = if is_tail {
+                ResidentStatelessBifSite::CallExtOnly
+            } else {
+                ResidentStatelessBifSite::CallExt
+            };
+            let owner = self.cur_module.owner().dispatch_borrow();
+            let replay_ready = self
+                .process
+                .selected_erl_debugger_reroute_args_replay_ready(
+                    holder_site,
+                    is_tail,
+                    &owner,
+                    dest_arity as usize,
+                );
+            if let Err(error) = self.process.reserve_selected_erl_debugger_reroute_args(
+                holder_site,
+                is_tail,
+                owner,
+                dest_arity as usize,
+            ) {
+                return Some(MfaDispatchOutcome::Handled(Err(error)));
+            }
+            if !replay_ready {
+                return Some(MfaDispatchOutcome::Handled(Err(
+                    ResidentStatelessBifFailure::StaleRequest.into(),
+                )));
+            }
+            let terms = match self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context) {
+                Some(terms) => terms,
+                None => {
+                    return Some(MfaDispatchOutcome::Handled(Err(
+                        ResidentStatelessBifFailure::TerminalInstall.into(),
+                    )));
+                }
+            };
+            let target_module = match terms.atom_word(&target_module) {
+                Ok(module) => module,
+                Err(_) => {
+                    return Some(MfaDispatchOutcome::Handled(Err(
+                        ResidentStatelessBifFailure::TerminalInstall.into(),
+                    )));
+                }
+            };
+            let target_function = match terms.atom_word(&target_function) {
+                Ok(function) => function,
+                Err(_) => {
+                    return Some(MfaDispatchOutcome::Handled(Err(
+                        ResidentStatelessBifFailure::TerminalInstall.into(),
+                    )));
+                }
+            };
+            if let Err(failure) = self.process.finish_selected_erl_debugger_reroute_args() {
+                return Some(MfaDispatchOutcome::Handled(Err(failure.into())));
+            }
+
+            let caller = self
+                .cur_module
+                .replace(ExecutionModuleOwner::activated(handler_mod));
+            self.process.call_stack.push(ReturnFrame {
+                return_ip: self.process.ip + 1,
+                return_module: Some(caller),
+                caller_y_top: self.process.y_top,
+                caller_stack_words: self.process.stack_words,
+                return_trace: None,
+            });
+            self.process.ip = entry_ip;
+            self.process.x_regs[0] = target_module;
+            self.process.x_regs[1] = target_function;
+            return Some(MfaDispatchOutcome::Handled(Ok(DispatchStep::Continue)));
+        }
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let target_module =
+                erly_symbols::Atom::from_utf8(module_name.as_bytes()).expect("checked above");
+            let target_function =
+                erly_symbols::Atom::from_utf8(_func_name.as_bytes()).expect("valid atom");
+            let args_list = self.args_list_for_undef(dest_arity);
+
+            // Reroute exactly like the `error_handler:undefined_function/3`
+            // trap: push a cross-module return frame, switch `cur_module` to
+            // `error_handler`, and lay out breakpoint(Module, Func, Args) in
+            // X0 through X2.
+            let caller = self
+                .cur_module
+                .replace(ExecutionModuleOwner::activated(handler_mod));
+            self.process.call_stack.push(ReturnFrame {
+                return_ip: self.process.ip + 1,
+                return_module: Some(caller),
+                caller_y_top: self.process.y_top,
+                caller_stack_words: self.process.stack_words,
+                return_trace: None,
+            });
+            self.process.ip = entry_ip;
+            self.process.x_regs[0] = Term::atom(target_module);
+            self.process.x_regs[1] = Term::atom(target_function);
+            self.process.x_regs[2] = args_list;
+            Some(MfaDispatchOutcome::Handled(Ok(DispatchStep::Continue)))
+        }
     }
 
     /// `erts_debug:breakpoint(MFASpec, Flag)` -- populate / clear the debugger
@@ -42681,7 +42878,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // is active (the overwhelmingly common case). See OTP
         // `lib/kernel/src/erts_debug.erl:50` + `error_handler.erl:133`.
         if dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
-            && let Some(res) = self.try_reroute_breakpoint(module_name, func_name, arity)
+            && let Some(res) = self.try_reroute_breakpoint(module_name, func_name, arity, site)
         {
             return res;
         }

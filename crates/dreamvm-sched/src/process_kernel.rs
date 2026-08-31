@@ -16967,7 +16967,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             dreamvm_interp::ResidentBifTarget::Stateless(bif) => bif,
                             dreamvm_interp::ResidentBifTarget::InitGetArgument
                             | dreamvm_interp::ResidentBifTarget::ReleaseInstallMismatch
-                            | dreamvm_interp::ResidentBifTarget::ErlDebuggerBreakpointVerdict => {
+                            | dreamvm_interp::ResidentBifTarget::ErlDebuggerBreakpointVerdict
+                            | dreamvm_interp::ResidentBifTarget::ErlDebuggerRerouteArgs => {
                                 return Err(ResidentStatelessBifFailure::Dispatch);
                             }
                         };

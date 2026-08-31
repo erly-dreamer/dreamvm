@@ -172,7 +172,10 @@ fn selected_breakpoint_enumeration_snapshots_into_the_live_map_terminal() {
     let publish = selected
         .find("prepare_selected_erl_debugger_breakpoint_verdict")
         .expect("the selected producer must publish the snapshot request");
-    assert!(snapshot < publish, "the complete snapshot must precede yielding");
+    assert!(
+        snapshot < publish,
+        "the complete snapshot must precede yielding"
+    );
 
     let verdict = declaration_body(interp, "impl ErlDebuggerBreakpointVerdict");
     assert!(verdict.contains("ErlDebuggerBreakpointEnumeration::Module(functions)"));
@@ -236,10 +239,7 @@ fn selected_erts_debug_breakpoint_commits_one_lexical_count_verdict() {
         );
     }
 
-    let prepare = declaration_body(
-        interp,
-        "fn prepare_selected_erts_debug_breakpoint_verdict(",
-    );
+    let prepare = declaration_body(interp, "fn prepare_selected_erts_debug_breakpoint_verdict(");
     assert!(prepare.contains("ResidentBifTarget::ErlDebuggerBreakpointVerdict"));
     assert!(prepare.contains("Register::X(0)"));
     assert!(prepare.contains("Label::NO_FAIL"));
@@ -259,7 +259,10 @@ fn selected_erts_debug_breakpoint_commits_one_lexical_count_verdict() {
     let publish = replay
         .find(".write_process_word(holder.destination, holder.result)")
         .expect("replay must publish the built count");
-    assert!(commit < publish, "registry commit must precede X0 publication");
+    assert!(
+        commit < publish,
+        "registry commit must precede X0 publication"
+    );
 
     let default = cfg_block(
         intercept,
@@ -271,7 +274,87 @@ fn selected_erts_debug_breakpoint_commits_one_lexical_count_verdict() {
 }
 
 #[test]
+fn selected_interpreted_module_reroute_builds_args_through_the_live_terminal() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let reroute = declaration_body(interp, "fn try_reroute_breakpoint(");
+    let target_words = reroute
+        .find("let (target_module, target_function)")
+        .expect("the selected reroute must resolve both lexical atom identities");
+    let selected = cfg_block(
+        &reroute[target_words..],
+        "#[cfg(feature = \"term-heap-kernel-migration\")]",
+    );
+    for required in [
+        "selected_erl_debugger_reroute_args_replay_ready",
+        "reserve_selected_erl_debugger_reroute_args",
+        "finish_selected_erl_debugger_reroute_args",
+        "terms.atom_word(&target_module)",
+        "terms.atom_word(&target_function)",
+        "self.process.x_regs[0] = target_module",
+        "self.process.x_regs[1] = target_function",
+    ] {
+        assert!(
+            selected.contains(required),
+            "selected debugger reroute lost {required}"
+        );
+    }
+    for old_authority in ["args_list_for_undef", "Term::", ".view()", "Vec<Term>"] {
+        assert!(
+            !selected.contains(old_authority),
+            "selected debugger reroute retains old authority: {old_authority}"
+        );
+    }
+    let atom_words = selected
+        .find("terms.atom_word(&target_module)")
+        .expect("the atom words must be prepared before publication");
+    let publish_args = selected
+        .find("finish_selected_erl_debugger_reroute_args")
+        .expect("the complete argument list must publish once");
+    let enter_handler = selected
+        .find(".replace(ExecutionModuleOwner::activated(handler_mod))")
+        .expect("the handler generation must switch after result publication");
+    assert!(atom_words < publish_args);
+    assert!(publish_args < enter_handler);
+
+    let reserve = declaration_body(interp, "fn reserve_selected_erl_debugger_reroute_args(");
+    assert!(reserve.contains("arguments.extend_from_slice(&self.x_regs[..arity])"));
+    assert!(reserve.contains("ResidentBifTarget::ErlDebuggerRerouteArgs"));
+    assert!(reserve.contains("Register::X(2)"));
+
+    let invoke = declaration_body(interp, "pub fn invoke_resident_stateless_bif(");
+    assert!(invoke.contains("ResidentBifTarget::ErlDebuggerRerouteArgs"));
+    assert!(invoke.contains("PreparedTermBuildPlan::build(root_count"));
+    assert!(invoke.contains("list = builder.cons(value, list)"));
+    assert!(invoke.contains("arguments.extend(0..root_count)"));
+    assert!(invoke.contains("ResidentStatelessBifStagedTerminal::ReturnBuild"));
+
+    let finish = declaration_body(interp, "fn finish_selected_erl_debugger_reroute_args(");
+    assert!(finish.contains("Some(ResidentStatelessBifTerminal::Return)"));
+    assert!(finish.contains("self.write_process_word(holder.destination, holder.result)"));
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let terminal = declaration_body(kernel, "fn install_running_resident_stateless_bif(");
+    assert!(terminal.contains("build_running_resident_stateless_term"));
+    assert!(terminal.contains("finish_resident_stateless_bif_return_build"));
+    assert!(terminal.contains("ResidentBifTarget::ErlDebuggerRerouteArgs"));
+
+    let default = cfg_block(
+        reroute,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    assert!(default.contains("self.args_list_for_undef(dest_arity)"));
+    assert!(default.contains("Term::atom(target_module)"));
+    assert!(default.contains("self.process.x_regs[2] = args_list"));
+}
+
+#[test]
 fn real_beam_and_pinned_otp_pin_every_breakpoint_outcome() {
+    let interpret = include_str!("../../dreamvm/tests/int_interpret_probe.rs");
+    assert!(interpret.contains("int_i_interprets_module_and_call_evaluates_via_dbg_ieval"));
+    assert!(interpret.contains("{module, int_subject} = int:i(int_subject)"));
+    assert!(interpret.contains("21 = int_subject:f(10)"));
+    assert!(interpret.contains("error_handler:breakpoint/3 -> dbg_ieval"));
+
     let breakpoints = include_str!("../../dreamvm-interp/tests/erl_debugger_breakpoints.rs");
     assert!(breakpoints.contains("OTP 29.0.5"));
     assert!(breakpoints.contains("{arm_body,ok}"));
