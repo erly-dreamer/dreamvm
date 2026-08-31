@@ -20,7 +20,7 @@
 %%   application_controller     -- lib/kernel/src/application_controller.erl:1533
 -module(file_bif_test).
 -export([read/1, read_info/1, list/1, wrapper_list/1, server_list/1,
-         cwd/0, loader_read/1]).
+         wrapper_consult/1, server_consult/1, cwd/0, loader_read/1]).
 
 read(Path) -> prim_file:read_file(Path).
 
@@ -33,6 +33,35 @@ wrapper_list(Dir) -> file:list_dir(Dir).
 %% Exercise the same registered-service request that file:list_dir/1 emits
 %% after the selected interpreter stops bypassing file.beam.
 server_list(Dir) -> gen_server:call(file_server_2, {list_dir, Dir}).
+
+wrapper_consult(Path) -> file:consult(Path).
+
+%% Drive the exact open -> io:read/get_until -> close transaction used by
+%% file:consult/1. This stays separate from wrapper_consult/1 so the real-BEAM
+%% evidence can exercise the FileHost terminal while the default interpreter
+%% intentionally retains its direct compatibility intercept.
+server_consult(Path) ->
+    case file:open(Path, [read]) of
+        {ok, Fd} ->
+            _ = epp:set_encoding(Fd),
+            Result = server_consult_stream(Fd, 1, []),
+            _ = file:close(Fd),
+            Result;
+        Error ->
+            Error
+    end.
+
+server_consult_stream(Fd, Line, Acc) ->
+    case io:read(Fd, '', Line) of
+        {ok, Term, EndLine} ->
+            server_consult_stream(Fd, EndLine, [Term | Acc]);
+        {error, Error} ->
+            {error, Error};
+        {error, Error, _Line} ->
+            {error, Error};
+        {eof, _Line} ->
+            {ok, lists:reverse(Acc)}
+    end.
 
 cwd() -> prim_file:get_cwd().
 

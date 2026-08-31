@@ -12878,12 +12878,14 @@ fn is_prim_file_descriptor_term(t: &Term) -> bool {
 }
 
 /// `file.erl`: `consult/1` and `consult_stream/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum EmbeddedConsultBytes {
     NotOwned,
     Missing,
     File(Vec<u8>),
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn dispatch_file_consult<P: SchedulingPolicy>(
     filename_arg: &Term,
     bif_table: &dreamvm_bif_erlang::BifTable,
@@ -12935,6 +12937,7 @@ fn dispatch_file_consult<P: SchedulingPolicy>(
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn shape_file_consult_result(read_result: Term, atom_table: &AtomTable) -> Term {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
@@ -36269,6 +36272,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         //
         // OTP source: lib/kernel/src/file.erl:2272-2283.
         // -------------------------------------------------------------------
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if func_name == "consult" && arity == 1 {
             // proc_ctx carries the atom_table; if None (no scheduler context),
             // fall through to the generic dispatch which will raise noproc --
@@ -56776,6 +56780,7 @@ mod tests {
         assert_eq!(detached.as_binary(), Some(shared));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn file_consult_parses_borrowed_embedded_bytes() {
         let atom_table = make_atom_table();
@@ -56811,6 +56816,7 @@ mod tests {
         assert!(matches!(fields[1].view(), ReprView::Int(42)));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn file_consult_carries_host_read_trap_through_parsing() {
         let runtime = tokio::runtime::Runtime::new().expect("test Tokio runtime");
