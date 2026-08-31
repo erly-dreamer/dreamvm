@@ -137,3 +137,17 @@ fn selected_facade_dev_tests_keep_the_node_graph_on_one_boundary() {
         );
     }
 }
+
+#[test]
+fn selected_cli_keeps_its_direct_node_graph_on_one_boundary() {
+    let cli = manifest("dreamvm-cli");
+    let selected = selected_feature_body(&cli);
+    assert!(
+        cli.contains("dreamvm-node = { path = \"../dreamvm-node\" }"),
+        "the CLI must retain its direct node composition edge"
+    );
+    assert!(
+        selected.contains("\"dreamvm-node/term-heap-kernel-migration\""),
+        "selected CLI must select the node and distribution boundary directly"
+    );
+}
