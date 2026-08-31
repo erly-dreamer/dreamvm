@@ -4718,10 +4718,12 @@ impl DreamNode {
     /// # Errors
     ///
     /// A per-peer physical failure (`DistError::Connection` or `DistError::Tls`)
-    /// is absorbed into node-down fan-out, not returned as `Err`. See
-    /// "Node-down handling" above. Returns [`NodeCoordError::Transport`] for
-    /// any other transport error while gathering or routing a peer's events,
-    /// while gathering or routing a peer's events.
+    /// is absorbed into node-down fan-out, not returned as `Err`. A control
+    /// identity that is malformed, non-local in a local role, local in an
+    /// external role, or bound to another peer is likewise a connection-fatal
+    /// bad frame. See "Node-down handling" above. Returns
+    /// [`NodeCoordError::Transport`] for any other error while gathering or
+    /// routing a peer's events.
     pub async fn poll_all(&mut self, inbox: &DistInboxSender) -> Result<usize, NodeCoordError> {
         self.poll_all_with_read_window(inbox, POLL_READ_WINDOW)
             .await
@@ -4828,10 +4830,28 @@ impl DreamNode {
             };
 
             if let Some(peer) = self.pool.get_mut(&node) {
-                let outcome = peer
+                let outcome = match peer
                     .conn
                     .route_events_to_inbox(events, inbox, &atom_table)
-                    .await?;
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(
+                        error @ (DistError::IdentityClassification(_)
+                        | DistError::NonLocalControlIdentity { .. }
+                        | DistError::UnexpectedLocalControlIdentity { .. }
+                        | DistError::PeerSourceMismatch { .. }),
+                    ) => {
+                        tracing::warn!(
+                            peer = %node,
+                            %error,
+                            "dist: peer supplied an invalid control identity; closing connection"
+                        );
+                        closed.push((node, NodeDownCause::BadFrame));
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 total += outcome.routed;
                 if let Some(cause) = outcome.closed {
                     closed.push((node, cause));
@@ -6724,6 +6744,95 @@ mod tests {
                 if watcher == &local && ref_ == &monitor_ref && object == &watched
         ));
         drop(remote);
+    }
+
+    #[tokio::test]
+    async fn invalid_control_identity_retires_only_the_carrying_peer() {
+        use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
+        use erly_erldist::{AsyncAdapter, DistMessage};
+
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let (bad_peer, mut bad_remote) =
+            attach_test_peer(&mut node, "bad-control@127.0.0.1", 114).await;
+        let (healthy_peer, mut healthy_remote) =
+            attach_test_peer(&mut node, "healthy-control@127.0.0.1", 115).await;
+        let local = node.identity_domain().mint_pid(51, 0).unwrap();
+        let bad_target = dreamvm_term::Pid::external(ErlPid::new(
+            "bad-control@127.0.0.1".parse().unwrap(),
+            52,
+            0,
+            114,
+        ));
+        let monitor_ref = node.identity_domain().mint_ref([53, 0, 0]).unwrap();
+        assert!(
+            node.send_link(&bad_peer, &local, &bad_target)
+                .await
+                .unwrap()
+        );
+        assert!(
+            node.send_monitor_p(
+                &local,
+                &dreamvm_process::DistMonitorTarget::Pid(bad_target.clone()),
+                monitor_ref.clone(),
+            )
+            .await
+            .unwrap()
+        );
+
+        bad_remote
+            .send(DistMessage::Link {
+                from: ErlPid::new("spoofed@127.0.0.1".parse().unwrap(), 54, 0, 7),
+                to: local.to_erly(),
+            })
+            .await
+            .unwrap();
+        healthy_remote
+            .send(DistMessage::Send {
+                to: local.to_erly(),
+                message: erly_etf::Term::SmallInteger(55),
+                trace_token: None,
+            })
+            .await
+            .unwrap();
+
+        let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
+        assert_eq!(
+            node.poll_all_with_read_window(&tx, Duration::from_millis(250))
+                .await
+                .unwrap(),
+            1,
+            "the healthy peer's message remains routed in the bad peer's poll cycle"
+        );
+        assert!(!node.is_connected(&bad_peer));
+        assert!(node.is_connected(&healthy_peer));
+
+        let events = rx.drain();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, DistEvent::Send { .. }))
+        );
+        let nodedown = events
+            .iter()
+            .find_map(|event| match event {
+                DistEvent::NodeDown {
+                    node,
+                    cause,
+                    link_pairs,
+                    local_monitors,
+                    ..
+                } if node == &bad_peer => Some((cause, link_pairs, local_monitors)),
+                _ => None,
+            })
+            .expect("the invalid carrying peer must publish one NodeDown");
+        assert_eq!(nodedown.0, &DistInboxNodeDownCause::BadFrame);
+        assert_eq!(nodedown.1, &vec![(local.clone(), bad_target.clone())]);
+        assert!(matches!(
+            nodedown.2.as_slice(),
+            [(dreamvm_resources::DistMonitorRecipient::Process(watcher), ref_, dreamvm_resources::DistMonitorObject::Pid(object))]
+                if watcher == &local && ref_ == &monitor_ref && object == &bad_target
+        ));
     }
 
     /// `disconnect_and_fanout` on a peer that is not in the pool is a no-op:
