@@ -3657,47 +3657,6 @@ impl DistClient {
             let _ = peer.close().await;
         }
     }
-
-    /// Drive the reverse distribution signals when a local process exits.
-    ///
-    /// When a local process that a remote peer linked to or monitored dies,
-    /// OTP sends that peer a `DOP_EXIT` (for each link) and a
-    /// `DOP_MONITOR_P_EXIT` (for each monitor), then drops the connection-level
-    /// entries.  The per-connection link/monitor tables (`DistLinkTable` /
-    /// `DistMonitorTable`) hold exactly the remote peers that must be told; this
-    /// method walks every peer connection, flushes the resulting messages, and
-    /// removes the matching entries.
-    ///
-    /// `reason` is the exit reason already converted to ETF by the caller (the
-    /// node coordinator, which owns the `ExitReason` -> `Term` -> ETF path), and
-    /// `trace_token` is the dying process's active sequential-trace token in the
-    /// same already-converted form. The token rides the link-death frames only
-    /// (`DOP_EXIT_TT` / `DOP_PAYLOAD_EXIT_TT`); monitor death is tokenless in
-    /// OTP and stays tokenless here.
-    /// A standalone caller that also drives a [`ProcessTable`] must first drain
-    /// [`dreamvm_process::ProcessState::take_pending_dist_relationship_noprocs`]
-    /// through
-    /// [`PeerConnection::send_queued_link_noproc`] and
-    /// [`PeerConnection::send_queued_monitor_noproc`]. `DreamNode` performs
-    /// that ordering automatically.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err` on the first peer whose reverse-exit flush fails; later
-    /// peers are not visited in that case. The caller should treat the failed
-    /// peer as closed.
-    pub async fn notify_local_exit(
-        &mut self,
-        local_pid: &DreamPid,
-        reason: &EtfTerm,
-        trace_token: Option<&EtfTerm>,
-    ) -> Result<(), DistError> {
-        for peer in self.connections.values_mut() {
-            peer.notify_local_exit(local_pid, reason, trace_token)
-                .await?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

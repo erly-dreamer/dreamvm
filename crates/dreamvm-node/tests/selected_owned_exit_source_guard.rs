@@ -44,6 +44,13 @@ fn selected_node_excludes_every_raw_term_exit_authority() {
     ] {
         assert!(connection.contains(replacement));
     }
+
+    let client = between(
+        connection,
+        "pub struct DistClient {",
+        "#[cfg(test)]\nmod tests",
+    );
+    assert!(!client.contains("pub async fn notify_local_exit("));
 }
 
 #[test]
