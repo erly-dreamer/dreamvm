@@ -40,28 +40,44 @@ use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::PendingDistSendBatch;
 use dreamvm_node::{DreamNode, PeerDirection};
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_node_substrate::{HostOp, SendDest};
+use dreamvm_node_substrate::DreamSubstrateTx;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ProcessTable, SpawnOpts};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::DistEvent as DreamDistEvent;
 use dreamvm_resources::DistInbox;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_sched::{RunResult, Scheduler};
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_rust_process::RustProcess;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::{RootRustHostConfig, RunResult, Scheduler};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::VmIdentityDomain;
+use dreamvm_term::{Pid as DreamPid, Term};
 use erly_erldist_tokio::{
     AcceptOptions, AsyncAdapter, ConnectOptions, DFlag, DFlags, DistMessage, HandshakeIdentity,
     HandshakeRole, bind, connect,
 };
 use erly_etf::Term as EtfTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_node_substrate::{NodeSubstrate, SendTarget};
 use erly_symbols::NodeName;
 
 use common::{EpmdGuard, initiator_dflags};
 use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "c3poolcookie";
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedSendOrigin;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl RustProcess for SelectedSendOrigin {
+    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
+        Vec::new()
+    }
+}
 
 /// An initiator identity that advertises `DFLAG_PUBLISHED` (the normal/visible
 /// node default), so the negotiated flags include `Published` and the peer
@@ -106,7 +122,22 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     let local_target = proc_table.spawn(SpawnOpts::default());
     #[cfg(feature = "term-heap-kernel-migration")]
-    let local_target = scheduler.test_admit_resident(dreamvm_process::SpawnOpts::default());
+    let local_target = scheduler
+        .admit_root_rust_host(
+            SelectedSendOrigin,
+            RootRustHostConfig::new(
+                dreamvm_process::SpawnOpts::default(),
+                "multi-peer-send-origin",
+            ),
+        )
+        .expect("selected outbound origin must be a resident Rust host");
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut selected_send = DreamSubstrateTx::with_self_pid(
+        scheduler.host_op_sender(),
+        scheduler.arc_pid_gen(),
+        scheduler.arc_atom_table(),
+        local_target.clone(),
+    );
 
     // --- DREAM hub: visible, listening, EPMD-registered. ---
     // Literal IPv4 host so initiator `@host` resolution matches the 127.0.0.1
@@ -294,14 +325,12 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
         .expect("DREAM must send to the outbound peer");
     #[cfg(feature = "term-heap-kernel-migration")]
     {
-        scheduler
-            .host_op_sender()
-            .send(HostOp::Send {
-                from: local_target.clone(),
-                dest: SendDest::RemotePid(out_target.clone()),
-                msg: dreamvm_term::OffHeapTerm::detach(&Term::int(42)),
-            })
-            .expect("scheduler must retain the selected host send");
+        selected_send
+            .send(
+                SendTarget::RemotePid(out_target.to_erly()),
+                EtfTerm::Integer(42),
+            )
+            .expect("resident substrate must retain the selected host send source");
 
         let mut installed = false;
         for _ in 0..50 {
@@ -318,7 +347,7 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
         }
         assert!(
             installed,
-            "selected HostOp must reach the owned distribution outbox"
+            "selected resident host source must reach the owned distribution outbox"
         );
     }
 

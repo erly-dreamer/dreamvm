@@ -23,6 +23,83 @@ use erly_symbols::{Atom, NodeName};
 
 use crate::LiveNodeIdentity;
 
+/// Maximum semantic nodes accepted by one selected native-host send.
+#[cfg(feature = "term-heap-kernel-migration")]
+const SELECTED_HOST_SEND_MAX_TERMS: usize = 65_536;
+
+/// Maximum scalar bytes accepted by one selected native-host send.
+#[cfg(feature = "term-heap-kernel-migration")]
+const SELECTED_HOST_SEND_MAX_SCALAR_BYTES: usize = 32 * 1024 * 1024;
+
+/// Send-safe semantic source for one resident native-host message.
+///
+/// The source owns canonical identities and scalar bytes only. It crosses the
+/// HostOp channel without a term word, heap owner, or lexical plan. The
+/// scheduler prepares that plan after the exact sender generation and
+/// destination authority have both been retained.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected host send source must be prepared or retired"]
+pub struct SelectedHostSendSource {
+    recipe: dreamvm_etf::SelectedEtfTermBuildRecipe,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedHostSendSource {
+    /// Compile one structurally validated ETF value into a bounded semantic
+    /// source before it becomes visible to the scheduler.
+    #[doc(hidden)]
+    pub fn from_etf(
+        source: &erly_etf::Term,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<Self, dreamvm_etf::SelectedEtfTermBuildRecipeFailure> {
+        dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
+            source,
+            identity_domain,
+            dreamvm_etf::SelectedEtfTermBuildLimits::new(
+                SELECTED_HOST_SEND_MAX_TERMS,
+                SELECTED_HOST_SEND_MAX_SCALAR_BYTES,
+            ),
+        )
+        .map(|recipe| Self { recipe })
+    }
+
+    /// Prepare one scheduler-local lexical plan without consuming the source
+    /// on recoverable allocation pressure.
+    #[doc(hidden)]
+    pub fn prepare(&self) -> SelectedHostSendPreparation {
+        match self.recipe.prepare_plan() {
+            Ok(plan) => SelectedHostSendPreparation::Ready(plan),
+            Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                SelectedHostSendPreparation::Retry
+            }
+            Err(_) => SelectedHostSendPreparation::Fatal,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for SelectedHostSendSource {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SelectedHostSendSource")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Scheduler-local preparation result for one selected host send.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected host send preparation must be settled"]
+pub enum SelectedHostSendPreparation {
+    /// The complete destination-local build plan is ready.
+    Ready(PreparedTermBuildPlan),
+    /// Recoverable planning allocation pressure retained the exact source.
+    Retry,
+    /// A structural invariant rejected the already validated recipe.
+    Fatal,
+}
+
 /// A Send-safe semantic request which can seal its lexical plan on the
 /// scheduler thread.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -280,6 +357,38 @@ impl HostOpSender {
             notify.notify_one();
         }
         Ok(())
+    }
+
+    /// Queue one move-only semantic send for the subject's exact current
+    /// resident generation, returning the source unchanged on rejection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_selected_host_source(
+        &self,
+        subject: Pid,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) -> Result<(), SelectedHostSendSource> {
+        let Some(directory) = self.pid_directory_handle() else {
+            return Err(source);
+        };
+        let Some(generation) = directory.directory_generation(&subject) else {
+            return Err(source);
+        };
+        let wrapped = HostOp::Resident {
+            subject,
+            generation,
+            op: ResidentHostOp::SendSource { dest, source },
+        };
+        self.send_recover(wrapped).map_err(|rejected| {
+            let HostOp::Resident {
+                op: ResidentHostOp::SendSource { source, .. },
+                ..
+            } = rejected
+            else {
+                unreachable!("the selected host send lane returns its exact source")
+            };
+            source
+        })
     }
 }
 
@@ -1352,6 +1461,14 @@ pub enum ResidentHostOp {
         /// Move-only Send semantic source prepared only on the scheduler.
         source: SelectedNodeReplySource,
     },
+    /// Send one bounded semantic ETF source from this exact resident.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SendSource {
+        /// Resolved local, remote, registered, or alias destination.
+        dest: SendDest,
+        /// Move-only source whose lexical plan is prepared on the scheduler.
+        source: SelectedHostSendSource,
+    },
     /// Reply from the resident to one caller.
     Reply {
         /// Caller PID.
@@ -1545,6 +1662,10 @@ impl ResidentHostOp {
                 retire_selected_node_reply_source(source);
                 panic!("a selected reply source must enter its RustHost send terminal")
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::SendSource { .. } => {
+                panic!("a selected host send source must enter its RustHost send terminal")
+            }
             Self::Reply { to, msg } => HostOp::Reply { from: pid, to, msg },
             Self::Send { dest, msg } => HostOp::Send {
                 from: pid,
@@ -1670,6 +1791,8 @@ impl ResidentHostOp {
         match self {
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::ReplySource { source, .. } => retire_selected_node_reply_source(source),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::SendSource { .. } => {}
             Self::Monitor { ack: Some(ack), .. }
             | Self::Demonitor { ack: Some(ack), .. }
             | Self::Link { ack: Some(ack), .. }
@@ -1827,6 +1950,23 @@ impl ResidentHostEffects {
             };
             op
         })
+    }
+
+    /// Queue one selected semantic send, returning its exact source on stale
+    /// generation or closed scheduler ingress.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_selected_host_source(
+        &self,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) -> Result<(), SelectedHostSendSource> {
+        self.send_recover(ResidentHostOp::SendSource { dest, source })
+            .map_err(|rejected| {
+                let ResidentHostOp::SendSource { source, .. } = rejected else {
+                    unreachable!("the selected resident send lane returns its exact source")
+                };
+                source
+            })
     }
 
     pub(crate) fn send_substrate_op(&self, op: HostOp) -> Result<(), HostOpSendError> {

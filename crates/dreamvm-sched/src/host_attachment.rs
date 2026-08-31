@@ -46,16 +46,36 @@ pub(crate) enum SelectedHostServiceOutcome {
     Settle(Result<(), PendingSelectedNativeReceiveSettlement>),
 }
 
-/// One exact Rust-host reply retained behind the ordered HostOp cutoff.
+/// One exact Rust-host send source retained behind the ordered HostOp cutoff.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingSelectedRustHostSendSource {
+    Reply(dreamvm_messaging::SelectedNodeReplySource),
+    Host(dreamvm_node_substrate::SelectedHostSendSource),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingSelectedRustHostSendSource {
+    fn retire_with_incident(self) -> Option<HostPanic> {
+        match self {
+            Self::Reply(source) => source.retire_with_incident(),
+            Self::Host(source) => {
+                drop(source);
+                None
+            }
+        }
+    }
+}
+
+/// One exact Rust-host send retained behind the ordered HostOp cutoff.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PendingSelectedRustHostSendState {
     Unprepared {
-        target: dreamvm_messaging::runtime::ReplyTarget,
-        source: dreamvm_messaging::SelectedNodeReplySource,
+        target: crate::task::PendingResidentSendTarget,
+        source: PendingSelectedRustHostSendSource,
     },
     Preflight {
         preflight: crate::task::PendingResidentSendPreflight,
-        source: dreamvm_messaging::SelectedNodeReplySource,
+        source: PendingSelectedRustHostSendSource,
     },
     Build {
         preflight: crate::task::PendingResidentSendPreflight,
@@ -71,7 +91,7 @@ pub(crate) enum PendingSelectedRustHostSendState {
     Prepared(crate::task::PendingResidentSend),
 }
 
-/// Contained owner for a pending Rust-host reply transaction.
+/// Contained owner for a pending Rust-host send transaction.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct PendingSelectedRustHostSend {
     state: Option<PendingSelectedRustHostSendState>,
@@ -79,12 +99,27 @@ pub(crate) struct PendingSelectedRustHostSend {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PendingSelectedRustHostSend {
-    pub(crate) fn unprepared(
+    pub(crate) fn unprepared_reply(
         target: dreamvm_messaging::runtime::ReplyTarget,
         source: dreamvm_messaging::SelectedNodeReplySource,
     ) -> Self {
         Self {
-            state: Some(PendingSelectedRustHostSendState::Unprepared { target, source }),
+            state: Some(PendingSelectedRustHostSendState::Unprepared {
+                target: target.into(),
+                source: PendingSelectedRustHostSendSource::Reply(source),
+            }),
+        }
+    }
+
+    pub(crate) fn unprepared_host(
+        target: crate::task::PendingResidentSendTarget,
+        source: dreamvm_node_substrate::SelectedHostSendSource,
+    ) -> Self {
+        Self {
+            state: Some(PendingSelectedRustHostSendState::Unprepared {
+                target,
+                source: PendingSelectedRustHostSendSource::Host(source),
+            }),
         }
     }
 
@@ -1015,7 +1050,7 @@ impl HostAttachmentStore {
             .any(|entry| entry.pending_send.is_some())
     }
 
-    /// Identify the sole Rust-host reply blocking the ordered HostOp lane.
+    /// Identify the sole Rust-host send blocking the ordered HostOp lane.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn selected_send_identity(
         &self,
@@ -2241,7 +2276,7 @@ mod selected_tests {
             .install_selected_send(
                 &pid,
                 directory,
-                PendingSelectedRustHostSend::unprepared(target, source),
+                PendingSelectedRustHostSend::unprepared_reply(target, source),
             )
             .expect("the exact active attachment accepts one send head");
 
@@ -2285,6 +2320,54 @@ mod selected_tests {
         if let Some(incident) = pending.retire_with_incident() {
             retire_panic_contained(incident);
         }
+    }
+
+    #[test]
+    fn pending_host_send_retry_restores_the_same_semantic_source_head() {
+        let Fixture {
+            mut store,
+            pid,
+            key,
+            directory,
+            callbacks,
+            ..
+        } = fixture();
+        let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+            &erly_etf::Term::Integer(41),
+            &store.identity_domain,
+        )
+        .expect("the bounded integer compiles into one semantic source");
+        store
+            .install_selected_send(
+                &pid,
+                directory,
+                PendingSelectedRustHostSend::unprepared_host(
+                    crate::task::PendingResidentSendTarget::Pid(pid.clone()),
+                    source,
+                ),
+            )
+            .expect("the active host accepts one semantic send head");
+
+        let (taken_pid, taken_directory, taken_key, pending) = store
+            .take_selected_send()
+            .expect("one attempt withdraws the semantic source");
+        assert_eq!(taken_pid, pid);
+        assert_eq!(taken_directory, directory);
+        assert_eq!(taken_key, key);
+        assert!(!store.selected_send_pending());
+        store
+            .restore_selected_send(&taken_pid, taken_directory, taken_key, pending)
+            .expect("recoverable pressure restores the exact semantic head");
+        assert_eq!(
+            store.selected_send_identity(),
+            Some((pid.clone(), directory, key))
+        );
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+
+        let (_, _, _, pending) = store
+            .take_selected_send()
+            .expect("test teardown withdraws the retained source");
+        assert!(pending.retire_with_incident().is_none());
     }
 
     #[test]

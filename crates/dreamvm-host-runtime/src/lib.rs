@@ -431,6 +431,22 @@ impl RuntimeHostEffects {
         };
         effects.send(op)
     }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn send_selected_host_source(
+        &self,
+        subject: dreamvm_term::Pid,
+        dest: dreamvm_node_substrate::SendDest,
+        source: dreamvm_node_substrate::SelectedHostSendSource,
+    ) -> Result<(), dreamvm_node_substrate::SelectedHostSendSource> {
+        match self {
+            Self::Trusted(sender) => sender.send_selected_host_source(subject, dest, source),
+            Self::Resident(effects) if effects.pid() == &subject => {
+                effects.send_selected_host_source(dest, source)
+            }
+            Self::Resident(_) => Err(source),
+        }
+    }
 }
 // Scheduler-level service assembly. Application code starts services through
 // Node; the free functions remain public only for macro expansion and focused

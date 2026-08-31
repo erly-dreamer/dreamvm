@@ -150,7 +150,8 @@ pub use host_op::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use host_op::{
-    SelectedOffVmCallRecipe, SelectedOffVmCallRecipeSealFailure, SelectedOffVmCallSealFailure,
+    SelectedHostSendPreparation, SelectedHostSendSource, SelectedOffVmCallRecipe,
+    SelectedOffVmCallRecipeSealFailure, SelectedOffVmCallSealFailure,
 };
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle,
@@ -329,6 +330,22 @@ impl HostEffectLane {
                 };
                 (target, source)
             })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn send_host_source(
+        &self,
+        subject: DreamPid,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) -> Result<(), SelectedHostSendSource> {
+        match self {
+            Self::Trusted(sender) => sender.send_selected_host_source(subject, dest, source),
+            Self::Resident(sender) if sender.pid() == &subject => {
+                sender.send_selected_host_source(dest, source)
+            }
+            Self::Resident(_) => Err(source),
+        }
     }
 }
 
@@ -676,6 +693,20 @@ impl DreamSubstrateTx {
         self.tx.send(op).map_err(|_| SubstrateError::ChannelClosed)
     }
 
+    /// Compile and queue one selected semantic send without constructing a
+    /// DREAM term away from the sender's resident scope.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn push_selected_send(&self, dest: SendDest, message: &EtfTerm) -> Result<(), SubstrateError> {
+        let source = SelectedHostSendSource::from_etf(message, &self.identity_domain)
+            .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
+        self.tx
+            .send_host_source(self.send_from(), dest, source)
+            .map_err(|source| {
+                drop(source);
+                SubstrateError::ChannelClosed
+            })
+    }
+
     /// Reply to a parsed gen_call capability with an already encoded DREAM
     /// term, preserving its complete reply tag and alias route.
     #[doc(hidden)]
@@ -857,6 +888,7 @@ impl DreamSubstrateTx {
     /// gets a direct mailbox enqueue, a remote caller gets the same term routed
     /// back over dist. The tag is preserved verbatim because OTP callers
     /// pattern-match the complete term, including `multi_call`'s outer monitor.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn build_gen_reply(
         &self,
         tag: &GenCallTag,
@@ -987,7 +1019,6 @@ impl NodeSubstrate for DreamSubstrateTx {
     }
 
     fn send(&mut self, target: SendTarget, message: EtfTerm) -> Result<(), Self::Error> {
-        let msg = self.to_dream(&message)?;
         let dest = match target {
             SendTarget::LocalPid(pid) => SendDest::LocalPid(self.import_source_erased_pid(pid)),
             SendTarget::LocalName(name) => SendDest::LocalName(name),
@@ -1005,14 +1036,22 @@ impl NodeSubstrate for DreamSubstrateTx {
                 }
             }
         };
-        // Carry the host's own pid as the distribution `From`
-        // (the drain uses it for the remote send arms; local delivery ignores
-        // it -- a `!` message carries no sender in the recipient's mailbox).
-        self.push(HostOp::Send {
-            from: self.send_from(),
-            dest,
-            msg: OffHeapTerm::detach(&msg),
-        })
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            return self.push_selected_send(dest, &message);
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let msg = self.to_dream(&message)?;
+            // Carry the host's own pid as the distribution `From`
+            // (the drain uses it for the remote send arms; local delivery
+            // ignores it, because `!` carries no sender in the mailbox).
+            self.push(HostOp::Send {
+                from: self.send_from(),
+                dest,
+                msg: OffHeapTerm::detach(&msg),
+            })
+        }
     }
 
     fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error> {
@@ -1171,63 +1210,95 @@ impl NodeSubstrate for DreamSubstrateTx {
         envelope: &GenCallEnvelope,
         reply: EtfTerm,
     ) -> Result<(), Self::Error> {
-        let reply = self.to_dream(&reply)?;
-        let reply = self.build_gen_reply(&envelope.tag, reply)?;
-        let msg = transfer_off_heap_term_to_vm(OffHeapTerm::detach(&reply), &self.identity_domain)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let tag = match &envelope.tag {
+                GenCallTag::Mref(reference) => EtfTerm::Reference(reference.clone()),
+                GenCallTag::Alias { reply_tag, .. } => reply_tag.clone(),
+            };
+            let message = EtfTerm::Tuple(vec![tag, reply]);
+            let dest = match &envelope.tag {
+                GenCallTag::Alias { alias_ref, .. } => {
+                    let alias_ref = self.import_source_erased_ref(alias_ref.clone());
+                    if alias_ref.local_parts(&self.identity_domain).is_some() {
+                        SendDest::LocalAliasRef { alias_ref }
+                    } else {
+                        SendDest::AliasRef { alias_ref }
+                    }
+                }
+                GenCallTag::Mref(_) if self.is_local_pid(&envelope.from_pid) => {
+                    SendDest::LocalPid(self.import_source_erased_pid(envelope.from_pid.clone()))
+                }
+                GenCallTag::Mref(_) => {
+                    SendDest::RemotePid(DreamPid::external(envelope.from_pid.clone()))
+                }
+            };
+            return self.push_selected_send(dest, &message);
+        }
 
-        // Route the reply the way OTP `gen:reply/2` does
-        // (`lib/stdlib/src/gen.erl`), keyed on the tag shape, not on caller
-        // locality:
-        //
-        //   reply({_To, [alias | Alias]}, R) -> Alias ! {Tag, R};   % alias tag
-        //   reply({To,   Tag},           R) -> To ! {Tag, R}.       % bare Mref
-        //
-        // The alias arm sends to the alias ref regardless of whether the caller
-        // is local or remote. A local alias reply must not shortcut to the caller
-        // pid's mailbox: `[alias | Ref]` is the timeout-cancellable route, and
-        // the alias registry's resolution (a live pid alias -> its owner; a
-        // channel alias -> the off-VM caller's channel; an unregistered alias ->
-        // silent drop) preserves OTP's deactivate-on-timeout behavior. A local
-        // shortcut would deliver a late reply as mailbox garbage where OTP
-        // drops it, and would bypass the channel-alias route used by off-VM
-        // `Node::call`. The bare-Mref arm keeps its pid
-        // delivery: a plain monitor-ref reply is a `To ! {Tag, R}` to the caller.
-        match &envelope.tag {
-            GenCallTag::Alias { alias_ref, .. } => {
-                let alias_ref = self.import_source_erased_ref(alias_ref.clone());
-                let dest = if alias_ref.local_parts(&self.identity_domain).is_some() {
-                    // Local alias -> the local alias registry (pid / channel /
-                    // drop), via `deliver_send_prio`.
-                    SendDest::LocalAliasRef { alias_ref }
-                } else {
-                    // Remote alias -> DOP_ALIAS_SEND to the Mref alias on the
-                    // caller's node. `alias_ref.node()` names the peer the daemon
-                    // dials.
-                    SendDest::AliasRef { alias_ref }
-                };
-                self.push(HostOp::Send {
-                    from: self.send_from(),
-                    dest,
-                    msg,
-                })
-            }
-            GenCallTag::Mref(_) => {
-                // Bare-Mref reply -> `To ! {Mref, Reply}`: a direct mailbox
-                // enqueue for a local caller (the in-scheduler `gen_server:call`
-                // shape), a DOP_SEND to the caller pid for a remote one.
-                if self.is_local_pid(&envelope.from_pid) {
-                    let to = self.import_source_erased_pid(envelope.from_pid.clone());
-                    self.push(HostOp::Reply {
-                        from: self.send_from(),
-                        to,
-                        msg,
-                    })
-                } else {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let reply = self.to_dream(&reply)?;
+            let reply = self.build_gen_reply(&envelope.tag, reply)?;
+            let msg =
+                transfer_off_heap_term_to_vm(OffHeapTerm::detach(&reply), &self.identity_domain)?;
+
+            // Route the reply the way OTP `gen:reply/2` does
+            // (`lib/stdlib/src/gen.erl`), keyed on the tag shape, not on caller
+            // locality:
+            //
+            //   reply({_To, [alias | Alias]}, R) -> Alias ! {Tag, R};   % alias tag
+            //   reply({To,   Tag},           R) -> To ! {Tag, R}.       % bare Mref
+            //
+            // The alias arm sends to the alias ref regardless of whether the caller
+            // is local or remote. A local alias reply must not shortcut to the caller
+            // pid's mailbox: `[alias | Ref]` is the timeout-cancellable route, and
+            // the alias registry's resolution (a live pid alias -> its owner; a
+            // channel alias -> the off-VM caller's channel; an unregistered alias ->
+            // silent drop) preserves OTP's deactivate-on-timeout behavior. A local
+            // shortcut would deliver a late reply as mailbox garbage where OTP
+            // drops it, and would bypass the channel-alias route used by off-VM
+            // `Node::call`. The bare-Mref arm keeps its pid
+            // delivery: a plain monitor-ref reply is a `To ! {Tag, R}` to the caller.
+            match &envelope.tag {
+                GenCallTag::Alias { alias_ref, .. } => {
+                    let alias_ref = self.import_source_erased_ref(alias_ref.clone());
+                    let dest = if alias_ref.local_parts(&self.identity_domain).is_some() {
+                        // Local alias -> the local alias registry (pid / channel /
+                        // drop), via `deliver_send_prio`.
+                        SendDest::LocalAliasRef { alias_ref }
+                    } else {
+                        // Remote alias -> DOP_ALIAS_SEND to the Mref alias on the
+                        // caller's node. `alias_ref.node()` names the peer the daemon
+                        // dials.
+                        SendDest::AliasRef { alias_ref }
+                    };
                     self.push(HostOp::Send {
                         from: self.send_from(),
-                        dest: SendDest::RemotePid(DreamPid::external(envelope.from_pid.clone())),
+                        dest,
                         msg,
                     })
+                }
+                GenCallTag::Mref(_) => {
+                    // Bare-Mref reply -> `To ! {Mref, Reply}`: a direct mailbox
+                    // enqueue for a local caller (the in-scheduler `gen_server:call`
+                    // shape), a DOP_SEND to the caller pid for a remote one.
+                    if self.is_local_pid(&envelope.from_pid) {
+                        let to = self.import_source_erased_pid(envelope.from_pid.clone());
+                        self.push(HostOp::Reply {
+                            from: self.send_from(),
+                            to,
+                            msg,
+                        })
+                    } else {
+                        self.push(HostOp::Send {
+                            from: self.send_from(),
+                            dest: SendDest::RemotePid(DreamPid::external(
+                                envelope.from_pid.clone(),
+                            )),
+                            msg,
+                        })
+                    }
                 }
             }
         }

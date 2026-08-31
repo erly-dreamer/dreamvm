@@ -168,22 +168,37 @@ impl<'a> Context<'a> {
         B: FnOnce(Option<T>) -> EtfTerm + Send + 'static,
     {
         let host_op_tx = self.host_op_tx.clone();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let atom_table = Arc::clone(self.atom_table);
         let service_pid = self.service_pid.clone();
         self.spawn_blocking_owned(service, op, move |result| {
             let message = build(result);
-            let message = dreamvm_etf::etf_to_dream_in_domain(
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if let Ok(source) = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
                 &message,
-                &atom_table,
                 host_op_tx.identity_domain(),
-                None,
-            )
-            .expect("internal blocking completion is ETF-compatible");
-            let _ = host_op_tx.send(HostOp::Send {
-                from: service_pid.clone(),
-                dest: SendDest::LocalPid(service_pid),
-                msg: OffHeapTerm::detach(&message),
-            });
+            ) {
+                let _ = host_op_tx.send_selected_host_source(
+                    service_pid.clone(),
+                    SendDest::LocalPid(service_pid),
+                    source,
+                );
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let message = dreamvm_etf::etf_to_dream_in_domain(
+                    &message,
+                    &atom_table,
+                    host_op_tx.identity_domain(),
+                    None,
+                )
+                .expect("internal blocking completion is ETF-compatible");
+                let _ = host_op_tx.send(HostOp::Send {
+                    from: service_pid.clone(),
+                    dest: SendDest::LocalPid(service_pid),
+                    msg: OffHeapTerm::detach(&message),
+                });
+            }
         })
     }
 
@@ -248,18 +263,25 @@ impl<'a> Context<'a> {
             &self.host_op_tx.live_node(),
         )
         .ok_or_else(|| EffectError::InvalidDestination(destination.clone()))?;
-        let message = dreamvm_etf::etf_to_dream_in_domain(
-            &message,
-            self.atom_table,
-            self.host_op_tx.identity_domain(),
-            None,
-        )
-        .map_err(|error| EffectError::TermConversion(error.into()))?;
-        self.queue(HostOp::Send {
-            from: self.service_pid.clone(),
-            dest,
-            msg: OffHeapTerm::detach(&message),
-        })
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            return self.queue_selected_send(dest, &message);
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let message = dreamvm_etf::etf_to_dream_in_domain(
+                &message,
+                self.atom_table,
+                self.host_op_tx.identity_domain(),
+                None,
+            )
+            .map_err(|error| EffectError::TermConversion(error.into()))?;
+            self.queue(HostOp::Send {
+                from: self.service_pid.clone(),
+                dest,
+                msg: OffHeapTerm::detach(&message),
+            })
+        }
     }
 
     /// Queue an ETF message back to this service.
@@ -272,18 +294,41 @@ impl<'a> Context<'a> {
     /// represented by DREAM, or [`EffectError::VmStopped`] after the VM
     /// closes its effect lane.
     pub fn send_self(&mut self, message: EtfTerm) -> Result<(), EffectError> {
-        let message = dreamvm_etf::etf_to_dream_in_domain(
-            &message,
-            self.atom_table,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            return self
+                .queue_selected_send(SendDest::LocalPid(self.service_pid.clone()), &message);
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let message = dreamvm_etf::etf_to_dream_in_domain(
+                &message,
+                self.atom_table,
+                self.host_op_tx.identity_domain(),
+                None,
+            )
+            .map_err(|error| EffectError::TermConversion(error.into()))?;
+            self.queue(HostOp::Send {
+                from: self.service_pid.clone(),
+                dest: SendDest::LocalPid(self.service_pid.clone()),
+                msg: OffHeapTerm::detach(&message),
+            })
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn queue_selected_send(&self, dest: SendDest, message: &EtfTerm) -> Result<(), EffectError> {
+        let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+            message,
             self.host_op_tx.identity_domain(),
-            None,
         )
         .map_err(|error| EffectError::TermConversion(error.into()))?;
-        self.queue(HostOp::Send {
-            from: self.service_pid.clone(),
-            dest: SendDest::LocalPid(self.service_pid.clone()),
-            msg: OffHeapTerm::detach(&message),
-        })
+        self.host_op_tx
+            .send_selected_host_source(self.service_pid.clone(), dest, source)
+            .map_err(|source| {
+                drop(source);
+                EffectError::VmStopped
+            })
     }
 
     /// Queue a one-shot timer that sends `{timeout, Ref, Message}`.
@@ -726,23 +771,45 @@ pub enum ReplyError {
 
 /// An ETF value could not be admitted by the VM that owns the reply.
 #[derive(Debug)]
-pub struct TermConversionError(dreamvm_etf::EtfError);
+pub struct TermConversionError(TermConversionErrorKind);
+
+#[derive(Debug)]
+enum TermConversionErrorKind {
+    Etf(dreamvm_etf::EtfError),
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Selected(dreamvm_etf::SelectedEtfTermBuildRecipeFailure),
+}
 
 impl std::fmt::Display for TermConversionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        match &self.0 {
+            TermConversionErrorKind::Etf(error) => error.fmt(f),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            TermConversionErrorKind::Selected(error) => error.fmt(f),
+        }
     }
 }
 
 impl std::error::Error for TermConversionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        match &self.0 {
+            TermConversionErrorKind::Etf(error) => Some(error),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            TermConversionErrorKind::Selected(error) => Some(error),
+        }
     }
 }
 
 impl From<dreamvm_etf::EtfError> for TermConversionError {
     fn from(error: dreamvm_etf::EtfError) -> Self {
-        Self(error)
+        Self(TermConversionErrorKind::Etf(error))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<dreamvm_etf::SelectedEtfTermBuildRecipeFailure> for TermConversionError {
+    fn from(error: dreamvm_etf::SelectedEtfTermBuildRecipeFailure) -> Self {
+        Self(TermConversionErrorKind::Selected(error))
     }
 }
 

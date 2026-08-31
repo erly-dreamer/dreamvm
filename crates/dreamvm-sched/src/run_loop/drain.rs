@@ -4202,6 +4202,12 @@ impl Scheduler {
             } => {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::SendSource { dest, source } => {
+                        self.kernel.accept_selected_rust_host_send_source(
+                            subject, generation, dest, source,
+                        );
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::ReplySource { target, source } => {
                         self.kernel.accept_selected_rust_host_reply_source(
                             subject, generation, target, source,

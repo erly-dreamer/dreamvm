@@ -1,4 +1,4 @@
-//! Source guard for the selected Rust-host reply ownership boundary.
+//! Source guard for the selected Rust-host send ownership boundary.
 //!
 //! These checks stay standalone while the selected scheduler composition is
 //! deliberately stricter than the default graph. They pin the exact keyed
@@ -201,7 +201,7 @@ fn selected_host_op_ingress_stops_at_the_retained_reply_head() {
         &kernel,
         "pub(crate) fn accept_selected_rust_host_reply_source(",
     );
-    assert!(accept.contains("PendingSelectedRustHostSend::unprepared"));
+    assert!(accept.contains("PendingSelectedRustHostSend::unprepared_reply"));
     assert!(accept.contains("directory_generation(&subject)"));
     assert!(accept.contains("install_selected_send(&subject, generation, pending)"));
     assert!(accept.contains("pending.retire_with_incident()"));
@@ -236,10 +236,7 @@ fn selected_host_op_ingress_stops_at_the_retained_reply_head() {
     assert!(drive.contains("if entry.pending_send.is_some()"));
     assert!(drive.contains("continue;"));
 
-    let send_drive = item_body(
-        &kernel,
-        "pub(crate) fn drive_rust_host_selected_send(",
-    );
+    let send_drive = item_body(&kernel, "pub(crate) fn drive_rust_host_selected_send(");
     assert!(send_drive.contains("self.host_attachments.take_selected_send()"));
     assert!(send_drive.contains("pid != *expected_pid"));
     assert!(send_drive.contains("directory != expected_directory"));
@@ -262,9 +259,10 @@ fn selected_host_op_ingress_stops_at_the_retained_reply_head() {
         .find("host_attachments.drive_selected_with(")
         .expect("the host pass later admits native callbacks");
     assert!(identity < settlement && settlement < callbacks);
-    assert!(host_pass.contains(
-        "RustHostSelectedSendDrive::Installed | RustHostSelectedSendDrive::Retry"
-    ));
+    assert!(
+        host_pass
+            .contains("RustHostSelectedSendDrive::Installed | RustHostSelectedSendDrive::Retry")
+    );
     let fatal = host_pass
         .find("rust_host_selected_send_fatal_exit")
         .expect("fatal send settlement becomes a bounded host exit");
@@ -284,4 +282,127 @@ fn selected_host_op_ingress_stops_at_the_retained_reply_head() {
     assert!(runtime.contains("kernel.host_op_rx.try_recv()"));
     assert!(runtime.contains("kernel.exit_process(&pid, ExitReason::Kill)"));
     assert!(runtime.contains("assert_eq!(retired_messages.load(Ordering::SeqCst), 1)"));
+}
+
+#[test]
+fn resident_host_send_conserves_one_semantic_source_through_every_terminal() {
+    let manifest = source("../dreamvm-node-substrate/Cargo.toml");
+    let host_ops = source("../dreamvm-node-substrate/src/host_op.rs");
+    let substrate = source("../dreamvm-node-substrate/src/lib.rs");
+    let runtime = source("../dreamvm-host-runtime/src/raw_gen_server.rs");
+    let attachments = source("src/host_attachment.rs");
+    let kernel = source("src/process_kernel.rs");
+    let drain = source("src/run_loop/drain.rs");
+    let multi_peer = source("../dreamvm-node/tests/multi_peer_pool.rs");
+    let wire_identity = source("../dreamvm-node/tests/local_pid_wire_identity.rs");
+
+    let selected_feature = manifest
+        .split("term-heap-kernel-migration = [")
+        .nth(1)
+        .expect("selected node-substrate feature")
+        .split(']')
+        .next()
+        .expect("selected feature closes");
+    assert!(selected_feature.contains("dreamvm-etf/term-heap-kernel-migration"));
+
+    let source_type = item_body(&host_ops, "pub struct SelectedHostSendSource");
+    assert!(source_type.contains("recipe: dreamvm_etf::SelectedEtfTermBuildRecipe"));
+    for forbidden in [
+        "dreamvm_term::Term",
+        "OffHeapTerm",
+        "OwnedTerm",
+        "PreparedTermBuildPlan",
+    ] {
+        assert!(
+            !source_type.contains(forbidden),
+            "semantic source retains forbidden {forbidden} authority"
+        );
+    }
+    let compile = item_body(&host_ops, "pub fn from_etf(");
+    assert!(compile.contains("SelectedEtfTermBuildRecipe::from_structurally_validated"));
+    assert!(compile.contains("SELECTED_HOST_SEND_MAX_TERMS"));
+    assert!(compile.contains("SELECTED_HOST_SEND_MAX_SCALAR_BYTES"));
+
+    let sender = item_body(&host_ops, "pub fn send_selected_host_source(");
+    let generation = sender
+        .find("directory.directory_generation(&subject)")
+        .expect("sender snapshots the resident generation");
+    let publication = sender
+        .find("ResidentHostOp::SendSource { dest, source }")
+        .expect("sender publishes the semantic source");
+    assert!(generation < publication);
+    assert!(sender.contains("map_err(|rejected|"));
+    assert!(sender.contains("ResidentHostOp::SendSource { source, .. }"));
+
+    let substrate_impl = item_body(&substrate, "impl NodeSubstrate for DreamSubstrateTx");
+    assert!(substrate_impl.contains("return self.push_selected_send(dest, &message)"));
+    let selected_push = item_body(&substrate, "fn push_selected_send(");
+    assert!(selected_push.contains("SelectedHostSendSource::from_etf"));
+    assert!(selected_push.contains(".send_host_source(self.send_from(), dest, source)"));
+    assert!(selected_push.contains("drop(source)"));
+
+    let raw_callback = item_body(&runtime, "fn queue_selected_send(");
+    assert!(raw_callback.contains("SelectedHostSendSource::from_etf"));
+    assert!(
+        raw_callback.contains("send_selected_host_source(self.service_pid.clone(), dest, source)")
+    );
+    assert!(raw_callback.contains("drop(source)"));
+
+    let source_owner = item_body(&attachments, "enum PendingSelectedRustHostSendSource");
+    assert!(source_owner.contains("Reply(dreamvm_messaging::SelectedNodeReplySource)"));
+    assert!(source_owner.contains("Host(dreamvm_node_substrate::SelectedHostSendSource)"));
+    let pending = item_body(&attachments, "enum PendingSelectedRustHostSendState");
+    assert!(pending.contains("target: crate::task::PendingResidentSendTarget"));
+    assert!(pending.contains("source: PendingSelectedRustHostSendSource"));
+    let host_head = item_body(&attachments, "pub(crate) fn unprepared_host(");
+    assert!(host_head.contains("PendingSelectedRustHostSendSource::Host(source)"));
+    let retry_law = item_body(
+        &attachments,
+        "fn pending_host_send_retry_restores_the_same_semantic_source_head()",
+    );
+    assert!(retry_law.contains("SelectedHostSendSource::from_etf"));
+    assert!(retry_law.contains("take_selected_send()"));
+    assert!(retry_law.contains("restore_selected_send"));
+    assert!(retry_law.contains("assert_eq!(callbacks.load(Ordering::SeqCst), 0)"));
+    assert!(retry_law.contains("pending.retire_with_incident().is_none()"));
+
+    let accept = item_body(
+        &kernel,
+        "pub(crate) fn accept_selected_rust_host_send_source(",
+    );
+    assert!(accept.contains("directory_generation(&subject)"));
+    assert!(accept.contains("!self.contains_resident(&subject)"));
+    for terminal in [
+        "PendingResidentSendTarget::Pid(pid)",
+        "PendingResidentSendTarget::Registered { name, target }",
+        "PendingResidentSendTarget::RemoteRegistered",
+        "PendingResidentSendTarget::Alias(alias_ref)",
+    ] {
+        assert!(
+            accept.contains(terminal),
+            "missing destination terminal {terminal}"
+        );
+    }
+    assert!(accept.contains("PendingSelectedRustHostSend::unprepared_host(target, source)"));
+    assert!(accept.contains("install_selected_send(&subject, generation, pending)"));
+
+    let drive_send = item_body(&kernel, "pub(crate) fn drive_rust_host_selected_send(");
+    assert!(drive_send.contains("PendingSelectedRustHostSendSource::Host(host)"));
+    assert!(drive_send.contains("SelectedHostSendPreparation::Ready(plan)"));
+    assert!(drive_send.contains("SelectedHostSendPreparation::Retry"));
+    assert!(drive_send.contains("PendingSelectedRustHostSendSource::Host("));
+    assert!(drive_send.contains("host,"));
+    assert!(drive_send.contains("PendingSelectedRustHostSendState::Prepared(pending)"));
+    assert!(drive_send.contains("RustHostResidentSendSettlement::Retry(pending)"));
+
+    let host_ingress = item_body(&drain, "fn apply_host_op(&mut self, op: HostOp)");
+    assert!(host_ingress.contains("ResidentHostOp::SendSource { dest, source }"));
+    assert!(host_ingress.contains("accept_selected_rust_host_send_source"));
+
+    for harness in [multi_peer, wire_identity] {
+        assert!(harness.contains("admit_root_rust_host("));
+        assert!(harness.contains("DreamSubstrateTx::with_self_pid("));
+        assert!(harness.contains("resident substrate"));
+        assert!(!harness.contains("HostOp::Send"));
+    }
 }
