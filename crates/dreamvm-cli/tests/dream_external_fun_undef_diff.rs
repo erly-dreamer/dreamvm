@@ -70,12 +70,38 @@ probe(MStr, FStr) ->
         C:E -> {C, case E of {R, _} -> R; _ -> E end}
     end.
 
+tail_probe(MStr, FStr) ->
+    M = list_to_atom(MStr),
+    F = list_to_atom(FStr),
+    G = fun M:F/1,
+    G([a, b]).
+
+nontail_probe(MStr, FStr) ->
+    M = list_to_atom(MStr),
+    F = list_to_atom(FStr),
+    G = fun M:F/1,
+    Value = G([a, b]),
+    {kept, Value}.
+
+frame_probe(Fun) ->
+    try Fun() of
+        Value -> {ok, Value}
+    catch
+        error:undef:Stack ->
+            {undef, [{M, F, A} || {M, F, A, _} <- Stack,
+                                  lists:member(M, [dream_extfun_probe, lists])]}
+    end.
+
 main() ->
     io:format("present    -> ~p~n", [probe("lists", "reverse")]),
     io:format("no_function-> ~p~n", [probe("lists", "__info__")]),
     io:format("no_module  -> ~p~n", [probe("dream_no_such_module_xyz", "foo")]),
     io:format("private    -> ~p~n", [probe("lists", "-map/2-lists^map/1-0-")]),
     io:format("handler    -> ~p~n", [probe("dream_extfun_handler", "nope")]),
+    io:format("tail_frame -> ~0p~n",
+              [frame_probe(fun() -> tail_probe("lists", "__info__") end)]),
+    io:format("nontail_frame-> ~0p~n",
+              [frame_probe(fun() -> nontail_probe("lists", "__info__") end)]),
     io:format("done~n"),
     halt(0).
 "#;
@@ -195,6 +221,8 @@ fn dream_external_fun_misses_match_otp() {
         "no_module  -> {error,undef}",
         "private    -> {error,undef}",
         "handler    -> {ok,{handled,nope,[[a,b]]}}",
+        "tail_frame -> {undef,[{lists,'__info__',[[a,b]]},{dream_extfun_probe,frame_probe,1},{dream_extfun_probe,main,0}]}",
+        "nontail_frame-> {undef,[{lists,'__info__',[[a,b]]},{dream_extfun_probe,nontail_probe,2},{dream_extfun_probe,frame_probe,1},{dream_extfun_probe,main,0}]}",
     ] {
         assert!(
             oracle_verdicts.contains(expected),

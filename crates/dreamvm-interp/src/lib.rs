@@ -51344,13 +51344,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
                             Term::cons(self.process.x_regs[i].clone(), acc)
                         });
-                        return Err(InterpError::Exception(
-                            dreamvm_error::Exception::undef_with_mfa_no_interner(
-                                Term::atom_indexed(closure.module.clone()),
-                                Term::atom_indexed(closure.function.clone()),
-                                args_list,
-                            ),
-                        ));
+                        let exc = dreamvm_error::Exception::undef_with_mfa_no_interner(
+                            Term::atom_indexed(closure.module.clone()),
+                            Term::atom_indexed(closure.function.clone()),
+                            args_list,
+                        );
+                        let exc = if dealloc.is_some() {
+                            exc.with_omitted_raise_site_frame()
+                        } else {
+                            exc
+                        };
+                        return Err(InterpError::Exception(exc));
                     }
                 }
             }
