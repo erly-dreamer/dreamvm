@@ -463,6 +463,19 @@ impl ResidentExceptionInstallMetadata {
         }
     }
 
+    /// Prepare OTP `error:undef` for a tail call to one missing synthetic MFA.
+    ///
+    /// The supplied term roles are identical to
+    /// [`Self::undef_with_synthetic_frame`]. The only difference is that the
+    /// live raise-site frame is omitted because the tail caller has already
+    /// discarded its continuation.
+    #[must_use]
+    pub fn undef_with_synthetic_frame_omitting_raise_site() -> Self {
+        let mut metadata = Self::undef_with_synthetic_frame();
+        metadata.omit_raise_site_frame = true;
+        metadata
+    }
+
     /// Prepare metadata for one freshly built generic exception reason.
     ///
     /// This is the destination-resident equivalent of [`Exception::error`],
@@ -2088,6 +2101,7 @@ mod tests {
     fn resident_undef_schema_keeps_the_missing_mfa_without_error_info() {
         let metadata = ResidentExceptionInstallMetadata::undef_with_synthetic_frame();
         assert_eq!(metadata.term_count(), 4);
+        assert!(!metadata.omit_raise_site_frame);
         assert_eq!(
             metadata.roles().collect::<Vec<_>>(),
             [
@@ -2101,6 +2115,11 @@ mod tests {
         let resident = metadata.finish_installed([nil; RESIDENT_EXCEPTION_TERM_CAPACITY], nil);
         assert_eq!(resident.flags().reason_code_index(), 9);
         assert_eq!(resident.term_root_count(), 4);
+
+        let tail =
+            ResidentExceptionInstallMetadata::undef_with_synthetic_frame_omitting_raise_site();
+        assert_eq!(tail.term_count(), 4);
+        assert!(tail.omit_raise_site_frame);
     }
 
     #[test]

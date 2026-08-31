@@ -20535,6 +20535,46 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_synthetic_undef_materialization(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arity: usize,
+        omit_raise_site: bool,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        if arity > self.x_regs.len() {
+            return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+        }
+        let plan = PreparedTermBuildPlan::build(arity, move |builder, roots| {
+            let mut args = builder.nil()?;
+            for ordinal in (0..arity).rev() {
+                let value = builder.existing(
+                    roots
+                        .get(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                args = builder.cons(value, args)?;
+            }
+            let reason = builder.atom(Atom::known("undef"))?;
+            let module = builder.atom(module.clone())?;
+            let function = builder.atom(function.clone())?;
+            let roles = builder.tuple(&[reason, module, function, args])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
+        let metadata = if omit_raise_site {
+            ResidentExceptionInstallMetadata::undef_with_synthetic_frame_omitting_raise_site()
+        } else {
+            ResidentExceptionInstallMetadata::undef_with_synthetic_frame()
+        };
+        self.request_resident_exception_materialization(
+            ResidentExceptionRootSelection::x_prefix(arity),
+            plan,
+            metadata,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn request_tagged_operand_error_materialization(
         &mut self,
         operand: &Operand,
@@ -29428,6 +29468,40 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_ref()
             .is_some_and(|ctx| ctx.code_server.is_some());
         let Some(target) = target else {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                if can_autoload && !self.process.autoload_already_failed(&module) {
+                    trace_dispatch(
+                        if is_tail { "CallExtOnly" } else { "CallExt" },
+                        module.atom().as_str(),
+                        function.atom().as_str(),
+                        arity,
+                        DispatchOutcome::Autoload,
+                    );
+                    self.save_dispatch_module();
+                    return Err(InterpError::ModuleNotLoaded {
+                        module,
+                        resume_ip: self.process.ip,
+                    });
+                }
+                trace_dispatch(
+                    if is_tail { "CallExtOnly" } else { "CallExt" },
+                    module.atom().as_str(),
+                    function.atom().as_str(),
+                    arity,
+                    DispatchOutcome::Undef,
+                );
+                return Err(self
+                    .process
+                    .request_synthetic_undef_materialization(
+                        module.atom().clone(),
+                        function.atom().clone(),
+                        arity as usize,
+                        is_tail,
+                    )
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             return self.signal_autoload(
                 if is_tail { "CallExtOnly" } else { "CallExt" },
                 module,
@@ -29441,11 +29515,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let target_owner = ExecutionModuleOwner::activated(target);
         let target_borrow = target_owner.dispatch_borrow();
         let Some(entry_ip) = target_borrow.resolve_exported_function(function.atom(), arity) else {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            return Err(self
+                .process
+                .request_synthetic_undef_materialization(
+                    module.atom().clone(),
+                    function.atom().clone(),
+                    arity as usize,
+                    is_tail,
+                )
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let exception = Exception::undef_with_mfa_no_interner(
                 Term::atom_indexed(module),
                 Term::atom_indexed(function),
                 self.args_list_for_undef(arity),
             );
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             return Err(InterpError::Exception(if is_tail {
                 exception.with_omitted_raise_site_frame()
             } else {
