@@ -124,6 +124,102 @@ fn valid_code_mutations_submit_and_dynamic_misses_escape() {
 }
 
 #[test]
+fn selected_code_ensure_loaded_uses_lexical_admission_and_the_code_service_terminal() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
+    let funnel = source
+        .split_once("fn try_intercept_code(")
+        .expect("code intercept funnel remains present")
+        .1
+        .split_once("fn normalized_code_service_operation(")
+        .expect("normalization remains adjacent to the funnel")
+        .0;
+    let admission = funnel
+        .split_once("let selected_ensure_loaded_operation =")
+        .expect("selected ensure_loaded admission remains present")
+        .1
+        .split_once("let selected_ensure_loaded =")
+        .expect("selected ensure_loaded admission remains bounded")
+        .0;
+    for required in [
+        "module_name == \"code\"",
+        "func_name == \"ensure_loaded\"",
+        "arity == 1",
+        "with_selected_resident_term(",
+        "self.process.x_regs[0]",
+        "value.as_atom()",
+        ".ok()?",
+        "CodeServiceOperation::EnsureLoaded(module)",
+    ] {
+        assert!(
+            admission.contains(required),
+            "selected code:ensure_loaded/1 lost admission law: {required}"
+        );
+    }
+    let default_invalid_escape = funnel
+        .split_once(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"code\"\n            && func_name == \"ensure_loaded\"",
+        )
+        .expect("default invalid ensure_loaded escape remains cfg-bounded")
+        .1
+        .split_once(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"code\"\n            && func_name == \"which\"",
+        )
+        .expect("default invalid ensure_loaded escape remains bounded")
+        .0;
+    assert!(default_invalid_escape.contains("ReprView::Atom(_)"));
+    assert!(default_invalid_escape.contains("return None;"));
+    assert!(funnel.contains("service.submit(caller, operation)"));
+    assert!(
+        funnel.contains(
+            "if selected_ensure_loaded {\n            // Keep an unavailable selected load"
+        )
+    );
+
+    let normalized = source
+        .split_once("fn normalized_code_service_operation(")
+        .expect("code operation normalization remains present")
+        .1
+        .split_once("fn try_intercept_file(")
+        .expect("normalization remains bounded before the next intercept")
+        .0;
+    assert!(normalized.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            (\"ensure_loaded\", 1) =>"
+    ));
+
+    let scheduler = fs::read_to_string(
+        manifest
+            .parent()
+            .expect("workspace crates directory")
+            .join("dreamvm-sched/src/code_service.rs"),
+    )
+    .expect("scheduler code-service source");
+    let prepare = scheduler
+        .split_once("CodeServiceOperation::EnsureLoaded(module) =>")
+        .expect("ensure_loaded preparation remains present")
+        .1
+        .split_once("CodeServiceOperation::LoadFile(module) =>")
+        .expect("ensure_loaded preparation remains bounded")
+        .0;
+    for required in [
+        ".is_loaded(&module)",
+        "module_success(module)",
+        "resolved_candidate(module.clone()",
+        "code_error(reason)",
+        "PreparedCodeOperation::Single",
+        "PreparedCodeOperation::Reply",
+    ] {
+        assert!(
+            prepare.contains(required),
+            "scheduler lost frozen code:ensure_loaded/1 transaction law: {required}"
+        );
+    }
+    let completion = declaration_body(&scheduler, "fn selected_code_completion(");
+    assert!(completion.contains("dreamvm_error::resume::return_build"));
+    assert!(completion.contains("builder.select_result(value)"));
+}
+
+#[test]
 fn selected_code_which_uses_lexical_admission_and_the_code_service_terminal() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
