@@ -1,4 +1,4 @@
-//! Source laws for selected `erlang:call_on_load_function/1` admission.
+//! Source laws for selected on-load execution and publication admission.
 
 fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
     let start = source
@@ -98,6 +98,66 @@ fn default_on_load_intercept_keeps_the_raw_term_compatibility_path() {
 }
 
 #[test]
+fn selected_finish_after_on_load_reuses_the_code_service_terminal() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let selected = declaration_body(
+        interp,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n        if module_name == \"erlang\" && func_name == \"finish_after_on_load\"",
+    );
+
+    for required in [
+        "with_selected_resident_term",
+        "decode_selected_boolean",
+        "CodeServiceOperation::FinishAfterOnLoad(module)",
+        "self.bif_trap_step(",
+        "mark_pending_on_load_failed(&module)",
+        "request_bif_badarg_materialization(",
+        ".atom_word(&true_atom)",
+    ] {
+        assert!(
+            selected.contains(required),
+            "selected finish-after-on-load lost required authority: {required}"
+        );
+    }
+    for old_authority in [
+        ".view()",
+        "Term::",
+        "maybe_wrap_apply_top_frame",
+        "InterpError::Exception",
+        "Vec<Term>",
+    ] {
+        assert!(
+            !selected.contains(old_authority),
+            "selected finish-after-on-load retains old authority: {old_authority}"
+        );
+    }
+
+    let decode_module = selected
+        .find("with_selected_resident_term")
+        .expect("selected module projection");
+    let decode_keep = selected
+        .find("decode_selected_boolean")
+        .expect("selected keep projection");
+    let submit = selected
+        .find("CodeServiceOperation::FinishAfterOnLoad(module)")
+        .expect("code-service publication terminal");
+    assert!(decode_module < decode_keep && decode_keep < submit);
+}
+
+#[test]
+fn default_finish_after_on_load_keeps_the_raw_term_compatibility_path() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let default = declaration_body(
+        interp,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"erlang\" && func_name == \"finish_after_on_load\"",
+    );
+    assert!(default.contains("module_argument.view()"));
+    assert!(default.contains("keep_argument.view()"));
+    assert!(default.contains("CodeServiceOperation::FinishAfterOnLoad(module)"));
+    assert!(default.contains("InterpError::Exception"));
+}
+
+#[test]
 fn real_beam_and_pinned_otp_cover_the_complete_on_load_sequence() {
     let source = include_str!("../../dreamvm-test-fixtures/sources/on_load_ok.erl");
     assert!(source.contains("-on_load(init/0)."));
@@ -118,4 +178,7 @@ fn real_beam_and_pinned_otp_cover_the_complete_on_load_sequence() {
     assert!(oracle.contains("OtpInstallation::discover()"));
     assert!(oracle.contains("badarg_shape(42)"));
     assert!(oracle.contains("badarg_shape(on_load_missing)"));
+    assert!(oracle.contains("finish_badarg_shape(42, true)"));
+    assert!(oracle.contains("finish_badarg_shape(on_load_missing, true)"));
+    assert!(oracle.contains("finish_badarg_shape(on_load_ok, invalid_keep)"));
 }

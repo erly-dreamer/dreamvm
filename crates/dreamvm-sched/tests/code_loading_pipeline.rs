@@ -884,6 +884,68 @@ fn raw_finish_loading_runs_public_on_load_continuation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Rejecting a completed on-load candidate returns `true` but keeps that
+/// generation unpublished for the purger's subsequent `prepare_on_load` step.
+#[test]
+fn finish_after_on_load_false_keeps_the_candidate_unpublished() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("finish-after-on-load-false");
+
+    compile(
+        &erlc,
+        &dir,
+        "finish_after_rejected",
+        "-module(finish_after_rejected).\n\
+         -on_load(init/0).\n\
+         -export([value/0]).\n\
+         init() -> ok.\n\
+         value() -> unpublished.\n",
+    );
+    let target_bytes =
+        std::fs::read(dir.join("finish_after_rejected.beam")).expect("read rejected target .beam");
+    let byte_list = target_bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    compile(
+        &erlc,
+        &dir,
+        "finish_after_rejected_caller",
+        &format!(
+            "-module(finish_after_rejected_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Handle = erlang:prepare_loading(finish_after_rejected, <<{byte_list}>>),\n\
+             {{on_load, [finish_after_rejected]}} = erlang:finish_loading([Handle]),\n\
+             ok = erlang:call_on_load_function(finish_after_rejected),\n\
+             Result = erlang:finish_after_on_load(finish_after_rejected, false),\n\
+             {{Result, erlang:module_loaded(finish_after_rejected)}}.\n"
+        ),
+    );
+
+    let value = drive_caller(&dir, "finish_after_rejected_caller");
+    match value.view() {
+        ReprView::Tuple(values) if values.len() == 2 => {
+            assert!(matches!(
+                values[0].view(),
+                ReprView::Atom(atom) if atom.atom().as_str() == "true"
+            ));
+            assert!(matches!(
+                values[1].view(),
+                ReprView::Atom(atom) if atom.atom().as_str() == "false"
+            ));
+        }
+        _ => panic!("expected {{true,false}}, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `finish_loading/1` with an invalid handle (non-sentinel tuple) causes the
 /// BIF to raise badarg, which propagates as an exception to the calling process.
 #[test]

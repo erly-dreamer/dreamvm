@@ -37024,6 +37024,88 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.ip = entry_ip;
             return Some(Ok(DispatchStep::Continue));
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if module_name == "erlang" && func_name == "finish_after_on_load" && arity == 2 {
+            let ctx = self.proc_ctx.as_deref()?;
+            let terms = ctx.term_context?;
+            let module = match with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                value.as_atom().map_err(|_| ())?.ok_or(())
+            }) {
+                Ok(module) => module,
+                Err(()) => {
+                    return Some(Err(self
+                        .process
+                        .request_bif_badarg_materialization("erlang", "finish_after_on_load", 2)
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+            };
+            let keep = match decode_selected_boolean(terms, self.process.x_regs[1]) {
+                Ok(keep) => keep,
+                Err(()) => {
+                    return Some(Err(self
+                        .process
+                        .request_bif_badarg_materialization("erlang", "finish_after_on_load", 2)
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+            };
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            if keep {
+                let submission = self.proc_ctx.as_ref().and_then(|ctx| {
+                    let caller = ctx.resident_ops.current_pid()?.clone();
+                    Some((ctx.code_service.as_ref()?.clone(), caller))
+                });
+                let Some((service, caller)) = submission else {
+                    return Some(Err(self
+                        .process
+                        .request_bif_badarg_materialization("erlang", "finish_after_on_load", 2)
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                };
+                return Some(self.bif_trap_step(
+                    service.submit(caller, CodeServiceOperation::FinishAfterOnLoad(module)),
+                    is_tail,
+                ));
+            }
+
+            let marked = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.code_server.as_deref())
+                .is_some_and(|server| {
+                    server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .mark_pending_on_load_failed(&module)
+                        .is_ok()
+                });
+            if !marked {
+                return Some(Err(self
+                    .process
+                    .request_bif_badarg_materialization("erlang", "finish_after_on_load", 2)
+                    .unwrap_or_else(
+                        InterpError::ResidentExceptionMaterializationFailed,
+                    )));
+            }
+            let true_atom = ctx
+                .atom_table
+                .existing("true")
+                .expect("the VM atom table retains the true atom");
+            self.process.x_regs[0] = terms
+                .atom_word(&true_atom)
+                .expect("the exact process term context retains admitted atoms");
+            return Some(if is_tail {
+                self.tail_return_step()
+            } else {
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            });
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if module_name == "erlang" && func_name == "finish_after_on_load" && arity == 2 {
             let module_argument = self.process.x_regs[0].clone();
             let keep_argument = self.process.x_regs[1].clone();

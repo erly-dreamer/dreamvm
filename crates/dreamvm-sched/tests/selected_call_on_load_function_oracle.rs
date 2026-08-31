@@ -39,11 +39,15 @@ fn run_pinned_otp() -> Option<String> {
 run(Binary) ->
     BadType = badarg_shape(42),
     BadMissing = badarg_shape(on_load_missing),
+    FinishBadType = finish_badarg_shape(42, true),
+    FinishBadMissing = finish_badarg_shape(on_load_missing, true),
+    FinishBadKeep = finish_badarg_shape(on_load_ok, invalid_keep),
     Prepared = erlang:prepare_loading(on_load_ok, Binary),
     FinishLoading = erlang:finish_loading([Prepared]),
     Success = erlang:call_on_load_function(on_load_ok),
     FinishAfter = erlang:finish_after_on_load(on_load_ok, true),
-    {BadType, BadMissing, FinishLoading, Success, FinishAfter,
+    {BadType, BadMissing, FinishBadType, FinishBadMissing, FinishBadKeep,
+     FinishLoading, Success, FinishAfter,
      on_load_ok:answer(),
      persistent_term:get(on_load_ok_key, missing)}.
 
@@ -54,6 +58,17 @@ badarg_shape(Argument) ->
         error:badarg:Stack ->
             case Stack of
                 [{erlang, call_on_load_function, [Argument], _} | _] -> badarg;
+                _ -> {bad_stack, Stack}
+            end
+    end.
+
+finish_badarg_shape(Module, Keep) ->
+    try erlang:finish_after_on_load(Module, Keep) of
+        Value -> {unexpected, Value}
+    catch
+        error:badarg:Stack ->
+            case Stack of
+                [{erlang, finish_after_on_load, [Module, Keep], _} | _] -> badarg;
                 _ -> {bad_stack, Stack}
             end
     end.
@@ -102,6 +117,6 @@ fn call_on_load_invalid_and_success_shapes_match_pinned_otp() {
     };
     assert_eq!(
         output,
-        "{badarg,badarg,{on_load,[on_load_ok]},ok,true,42,on_load_ran}\n",
+        "{badarg,badarg,badarg,badarg,badarg,{on_load,[on_load_ok]},ok,true,42,on_load_ran}\n",
     );
 }
