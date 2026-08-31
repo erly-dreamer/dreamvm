@@ -606,10 +606,7 @@ fn map_pair_node<VisitorError>(
 enum SelectedOwnedTermRole {
     Root,
     Inline(PortableImmediate),
-    Fragment {
-        owner: SharedFragmentRoot,
-        resolved: ResolvedFragmentRoot,
-    },
+    Fragment(SharedFragmentRoot),
 }
 
 fn role_projection_rejection<VisitorError>(
@@ -733,15 +730,23 @@ fn select_owned_term_role(
                         .ok_or(OwnedTermRoleSelectionRejection::InvalidPath)?
                 }
             };
-            node_from_word::<()>(&owner, backing, word).map_err(role_projection_rejection)?
+            match node_from_word::<()>(&owner, backing, word)
+                .map_err(role_projection_rejection)?
+            {
+                PortableNode::Fragment { owner, resolved } => PortableNode::Fragment {
+                    owner: owner
+                        .select_internal_root(resolved)
+                        .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?,
+                    resolved,
+                },
+                node => node,
+            }
         };
     }
 
     match current {
         PortableNode::Inline(value) => Ok(SelectedOwnedTermRole::Inline(value)),
-        PortableNode::Fragment { owner, resolved } => {
-            Ok(SelectedOwnedTermRole::Fragment { owner, resolved })
-        }
+        PortableNode::Fragment { owner, .. } => Ok(SelectedOwnedTermRole::Fragment(owner)),
         PortableNode::Store(_) => Err(OwnedTermRoleSelectionRejection::CrossBacking),
     }
 }
@@ -1716,12 +1721,8 @@ impl OwnedTerm {
                 SelectedOwnedTermRole::Inline(value) => OwnedTerm {
                     storage: OwnedTermStorage::Inline(value),
                 },
-                SelectedOwnedTermRole::Fragment { owner, resolved } => OwnedTerm {
-                    storage: OwnedTermStorage::FragmentRoot(
-                        owner
-                            .select_internal_root(resolved)
-                            .expect("a selected role was resolved from this exact backing"),
-                    ),
+                SelectedOwnedTermRole::Fragment(owner) => OwnedTerm {
+                    storage: OwnedTermStorage::FragmentRoot(owner),
                 },
             };
             roles.push(owned);

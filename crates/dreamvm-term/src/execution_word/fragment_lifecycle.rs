@@ -10054,6 +10054,86 @@ mod tests {
     }
 
     #[test]
+    fn owned_term_role_selection_advances_the_owner_through_nested_tuple_fields() {
+        use crate::OwnedTermRolePath;
+
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let outer_offset = WordOffset::new(0).unwrap();
+        let inner_offset = WordOffset::new(3).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Tuple, 2).unwrap(),
+            proof.fragment_small(11).unwrap(),
+            proof.fragment_local(
+                super::super::FragmentReferenceKind::Boxed,
+                segment_id,
+                inner_offset,
+            ),
+            proof.fragment_header(ObjectKind::Tuple, 2).unwrap(),
+            proof.fragment_small(22).unwrap(),
+            proof.fragment_small(33).unwrap(),
+        ];
+        let starts = vec![
+            proof.fragment_object_start(outer_offset, FragmentObjectShape::Tuple),
+            proof.fragment_object_start(inner_offset, FragmentObjectShape::Tuple),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(6).unwrap(),
+            words,
+            starts,
+        );
+        let root = proof.fragment_root_location(
+            FragmentRootShape::Boxed,
+            segment_id,
+            outer_offset,
+        );
+        let proof = proof
+            .fragment_storage_seal_candidate(vec![segment], vec![root])
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0;
+
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+        let sealed = fragment_domain
+            .begin_local(proof, fragment_domain.empty_local_manifest().unwrap())
+            .unwrap()
+            .seal()
+            .unwrap();
+        let mut roots = sealed.into_owned_roots().unwrap().into_terms();
+        let source = roots.next().unwrap();
+        assert!(roots.next().is_none());
+
+        let selection = source
+            .select_same_backing_roles(
+                vec![
+                    OwnedTermRolePath::root(),
+                    OwnedTermRolePath::root()
+                        .tuple_field(1)
+                        .unwrap()
+                        .tuple_field(1)
+                        .unwrap(),
+                ]
+                .into_boxed_slice(),
+            )
+            .unwrap();
+        let mut roles = selection.into_roles().into_iter();
+        let returned_source = roles.next().unwrap();
+        let nested_value = roles.next().unwrap();
+        assert!(roles.next().is_none());
+        let OwnedTermStorage::Inline(value) = &nested_value.storage else {
+            panic!("the nested tuple field must retain its portable immediate")
+        };
+        assert_eq!(value.as_small(), Some(33));
+
+        drop(returned_source);
+        drop(nested_value);
+        assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+    }
+
+    #[test]
     fn owned_term_cohort_rejects_split_owners_and_retires_all_faults() {
         use core::convert::Infallible;
 
