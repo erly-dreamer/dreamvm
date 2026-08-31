@@ -5988,6 +5988,53 @@ impl<'build> TermBuilder<'build> {
         })
     }
 
+    /// Stage one canonical flat map from destination-ordered resident roots.
+    ///
+    /// The caller must have compared the key roots under this destination's
+    /// exact BEAM term order, removed duplicates with the last source value
+    /// winning, and retained the complete root cohort through installation.
+    /// This narrow constructor performs no owner-free key comparison; it only
+    /// seals the already verified order into the enclosing atomic build.
+    ///
+    /// # Errors
+    ///
+    /// Returns a capacity or allocation rejection before publication, or an
+    /// invalid-built-term rejection when a pair does not belong to this build.
+    pub fn canonical_map_from_destination_ordered_roots(
+        &mut self,
+        pairs: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let child_count = pairs
+            .len()
+            .checked_mul(2)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let mut children = Vec::new();
+        children
+            .try_reserve_exact(child_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_capacity(&children, child_count) {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        for (key, value) in pairs.iter().copied() {
+            children.push(self.validate_value(key)?);
+            children.push(self.validate_value(value)?);
+        }
+        let children = finish_exact_box(children, child_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.values
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::FlatMap {
+            pair_count: pairs.len(),
+            children,
+        });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
     /// Stage one canonical flat map with strictly ordered canonical atom keys.
     ///
     /// This bounded constructor admits the atom-keyed map family needed by
@@ -43565,6 +43612,51 @@ mod tests {
             Err(rejection) => rejection,
         };
         assert_eq!(semantic_work_limit, RegionSetTermBuildRejection::Capacity);
+    }
+
+    #[test]
+    fn destination_ordered_root_map_seals_exact_order_and_conserves_builder_on_allocation_fault() {
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let first_key = builder.small(1)?;
+            let first_value = builder.atom(Atom::known("a"))?;
+            let second_key = builder.float(1.0)?;
+            let second_value = builder.atom(Atom::known("b"))?;
+            let map = builder.canonical_map_from_destination_ordered_roots(&[
+                (first_key, first_value),
+                (second_key, second_value),
+            ])?;
+            builder.select_result(map)
+        })
+        .unwrap();
+        let TermBuildValue::Node(map_node) = plan.values[plan.root] else {
+            panic!("the selected result must be the destination-ordered map")
+        };
+        let TermBuildNode::FlatMap {
+            pair_count,
+            children,
+        } = &plan.nodes[map_node]
+        else {
+            panic!("the selected result must use the flat-map descriptor")
+        };
+        assert_eq!(*pair_count, 2);
+        assert!(matches!(plan.values[children[0]], TermBuildValue::Small(1)));
+        assert!(matches!(
+            plan.values[children[1]],
+            TermBuildValue::Atom(ref atom) if atom.as_str() == "a"
+        ));
+
+        arm_exact_box_overcapacity_fault();
+        let rejection = match PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let key = builder.small(1)?;
+            let value = builder.nil()?;
+            let _ = builder.canonical_map_from_destination_ordered_roots(&[(key, value)])?;
+            Ok(())
+        }) {
+            Ok(_) => panic!("injected exact-box allocation rejection must escape"),
+            Err(rejection) => rejection,
+        };
+        assert_eq!(rejection, RegionSetTermBuildRejection::Allocation);
     }
 
     #[test]

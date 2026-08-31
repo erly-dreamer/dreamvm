@@ -7939,6 +7939,12 @@ pub struct PreparedYieldingMapSnapshotStep {
 impl PreparedYieldingMapSnapshotStep {
     #[doc(hidden)]
     #[must_use]
+    pub const fn snapshot(&self) -> dreamvm_error::YieldingMapSnapshotId {
+        self.snapshot
+    }
+
+    #[doc(hidden)]
+    #[must_use]
     pub const fn map_root(&self) -> dreamvm_error::YieldingRootId {
         self.map
     }
@@ -8307,9 +8313,19 @@ impl ResidentYieldingRootSlab {
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod selected_resident_yielding_root_tests {
     use core::num::NonZeroU64;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
-    use super::{ResidentYieldingRootSlab, ResidentYieldingRootSlot};
-    use dreamvm_error::{YieldingResumeFailure, YieldingRootId};
+    use super::{
+        ResidentYieldingBif, ResidentYieldingMapSnapshotSlab, ResidentYieldingRootSlab,
+        ResidentYieldingRootSlot,
+    };
+    use dreamvm_error::{
+        YieldingBifContinuation, YieldingBifStep, YieldingResumeContext, YieldingResumeFailure,
+        YieldingRootId,
+    };
 
     fn root(wrapper: u64, slot: usize, generation: u64) -> YieldingRootId {
         YieldingRootId::from_resident_parts(
@@ -8358,12 +8374,57 @@ mod selected_resident_yielding_root_tests {
         assert_eq!(slab.word(retained), Err(YieldingResumeFailure::InvalidRoot));
         assert_eq!(slab.word(reused).unwrap(), value);
     }
+
+    struct DropProbe(Arc<AtomicBool>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl YieldingBifContinuation for DropProbe {
+        fn resume(
+            &mut self,
+            _context: &mut YieldingResumeContext<'_>,
+        ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+            Ok(YieldingBifStep::Yielded { reductions: 1 })
+        }
+    }
+
+    #[test]
+    fn process_exit_between_slices_drops_host_state_with_the_exact_root_wrapper() {
+        let proof = dreamvm_term::execution_word_proof();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut wrapper = ResidentYieldingBif {
+            continuation: Some(Box::new(DropProbe(Arc::clone(&dropped)))),
+            roots: ResidentYieldingRootSlab {
+                wrapper_generation: NonZeroU64::new(9).unwrap(),
+                slots: vec![ResidentYieldingRootSlot {
+                    generation: NonZeroU64::MIN,
+                    value: Some(proof.small(23).unwrap()),
+                }],
+                occupied: 1,
+            },
+            map_snapshots: ResidentYieldingMapSnapshotSlab {
+                wrapper_generation: NonZeroU64::new(9).unwrap(),
+                slots: Vec::new(),
+            },
+            _thread_bound: core::marker::PhantomData,
+        };
+        let mut visited = 0;
+        wrapper.visit_roots_mut(|_| visited += 1);
+        assert_eq!(visited, 1);
+
+        drop(wrapper);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 struct ResidentYieldingMapSnapshotSlot {
     generation: core::num::NonZeroU64,
-    map: dreamvm_error::YieldingRootId,
+    map: Option<dreamvm_error::YieldingRootId>,
     direction: dreamvm_error::YieldingMapSnapshotDirection,
     role: dreamvm_error::YieldingMapSnapshotRole,
     checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
@@ -8413,7 +8474,7 @@ impl ResidentYieldingMapSnapshotSlab {
             roots.validate(map)?;
             slots.push(ResidentYieldingMapSnapshotSlot {
                 generation: initial_generation,
-                map,
+                map: Some(map),
                 direction: seed.direction(),
                 role: seed.role(),
                 checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial(),
@@ -8448,10 +8509,126 @@ impl ResidentYieldingMapSnapshotSlab {
         let Some(slot) = self.slots.get(index) else {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         };
-        if slot.generation != slot_generation {
+        if slot.generation != slot_generation || slot.map.is_none() {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
         Ok(index)
+    }
+
+    fn open(
+        &mut self,
+        map: dreamvm_error::YieldingRootId,
+        direction: dreamvm_error::YieldingMapSnapshotDirection,
+        role: dreamvm_error::YieldingMapSnapshotRole,
+    ) -> Result<dreamvm_error::YieldingMapSnapshotId, dreamvm_error::YieldingResumeFailure> {
+        if self.slots.iter().any(|slot| slot.map == Some(map)) {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        if let Some((index, generation)) =
+            self.slots.iter().enumerate().find_map(|(index, slot)| {
+                slot.map
+                    .is_none()
+                    .then(|| slot.generation.get().checked_add(1))
+                    .flatten()
+                    .and_then(core::num::NonZeroU64::new)
+                    .map(|generation| (index, generation))
+            })
+        {
+            self.slots[index] = ResidentYieldingMapSnapshotSlot {
+                generation,
+                map: Some(map),
+                direction,
+                role,
+                checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial(),
+            };
+            return Ok(dreamvm_error::YieldingMapSnapshotId::from_resident_parts(
+                self.wrapper_generation,
+                index,
+                generation,
+            ));
+        }
+        self.slots
+            .try_reserve(1)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        let index = self.slots.len();
+        let generation = core::num::NonZeroU64::MIN;
+        self.slots.push(ResidentYieldingMapSnapshotSlot {
+            generation,
+            map: Some(map),
+            direction,
+            role,
+            checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial(),
+        });
+        Ok(dreamvm_error::YieldingMapSnapshotId::from_resident_parts(
+            self.wrapper_generation,
+            index,
+            generation,
+        ))
+    }
+
+    fn retire(
+        &mut self,
+        snapshot: dreamvm_error::YieldingMapSnapshotId,
+    ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
+        let index = self.validate(snapshot)?;
+        self.slots[index]
+            .map
+            .take()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_resident_yielding_snapshot_tests {
+    use core::num::NonZeroU64;
+
+    use super::ResidentYieldingMapSnapshotSlab;
+    use dreamvm_error::{
+        YieldingMapSnapshotDirection, YieldingMapSnapshotRole, YieldingResumeFailure,
+        YieldingRootId,
+    };
+
+    fn root(slot: usize) -> YieldingRootId {
+        YieldingRootId::from_resident_parts(NonZeroU64::new(7).unwrap(), slot, NonZeroU64::MIN)
+    }
+
+    #[test]
+    fn dynamic_snapshot_retirement_rejects_stale_ids_and_reuses_nonwrapping_generation() {
+        let mut slab = ResidentYieldingMapSnapshotSlab {
+            wrapper_generation: NonZeroU64::new(7).unwrap(),
+            slots: Vec::new(),
+        };
+        let first = slab
+            .open(
+                root(0),
+                YieldingMapSnapshotDirection::Reverse,
+                YieldingMapSnapshotRole::Association,
+            )
+            .unwrap();
+        assert_eq!(
+            slab.open(
+                root(0),
+                YieldingMapSnapshotDirection::Forward,
+                YieldingMapSnapshotRole::Key,
+            ),
+            Err(YieldingResumeFailure::InvalidRoot)
+        );
+        assert_eq!(slab.retire(first), Ok(root(0)));
+        assert_eq!(slab.retire(first), Err(YieldingResumeFailure::InvalidRoot));
+
+        let second = slab
+            .open(
+                root(1),
+                YieldingMapSnapshotDirection::Forward,
+                YieldingMapSnapshotRole::Value,
+            )
+            .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            slab.validate(first),
+            Err(YieldingResumeFailure::InvalidRoot)
+        );
+        assert_eq!(slab.retire(second), Ok(root(1)));
     }
 }
 
@@ -22510,6 +22687,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Project one retained integer or float into host-owned scalar state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_number(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<dreamvm_term::RegionSetNumber>, dreamvm_error::YieldingResumeFailure> {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| term.as_number())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
     /// Project one retained yielding root as a canonical atom identity.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -22603,6 +22800,57 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             })
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Compare two retained roots under BEAM's exact total term order.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_roots_total_cmp(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        left: dreamvm_error::YieldingRootId,
+        right: dreamvm_error::YieldingRootId,
+    ) -> Result<core::cmp::Ordering, dreamvm_error::YieldingResumeFailure> {
+        let roots = &self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots;
+        let left = roots.word(left)?;
+        let right = roots.word(right)?;
+        scope
+            .with_term_ref_pair(left, right, |left, right| left.total_cmp(&right))
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Transfer one retained map root into a dynamically opened snapshot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn open_resident_yielding_map_snapshot(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        map: dreamvm_error::YieldingRootId,
+        direction: dreamvm_error::YieldingMapSnapshotDirection,
+        role: dreamvm_error::YieldingMapSnapshotRole,
+    ) -> Result<Option<dreamvm_error::YieldingMapSnapshotId>, dreamvm_error::YieldingResumeFailure>
+    {
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let word = wrapper.roots.word(map)?;
+        let is_map = scope
+            .with_term_ref(word, |term| {
+                term.class()
+                    .map(|class| matches!(class, dreamvm_term::LexicalTermClass::Map { .. }))
+            })
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?;
+        if !is_map {
+            return Ok(None);
+        }
+        wrapper.map_snapshots.open(map, direction, role).map(Some)
     }
 
     /// Hash one retained yielding root under exact BEAM semantics.
@@ -22733,13 +22981,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let snapshot_index = wrapper.map_snapshots.validate(snapshot)?;
         wrapper.roots.validate(accumulator)?;
         let slot = &wrapper.map_snapshots.slots[snapshot_index];
-        wrapper.roots.validate(slot.map)?;
-        if slot.map == accumulator {
+        let map = slot
+            .map
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        wrapper.roots.validate(map)?;
+        if map == accumulator {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
         Ok(PreparedYieldingMapSnapshotStep {
             snapshot,
-            map: slot.map,
+            map,
             accumulator,
             checkpoint: slot.checkpoint,
             direction: slot.direction,
@@ -22770,7 +23021,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .validate(prepared.accumulator)
             .expect("a prepared map snapshot retains its exact accumulator");
         let snapshot_slot = &mut wrapper.map_snapshots.slots[snapshot_index];
-        assert_eq!(snapshot_slot.map, prepared.map);
+        assert_eq!(snapshot_slot.map, Some(prepared.map));
         assert_eq!(snapshot_slot.direction, prepared.direction);
         assert_eq!(snapshot_slot.role, prepared.role);
         assert_eq!(snapshot_slot.checkpoint, prepared.checkpoint);
@@ -22784,6 +23035,50 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_checkpoint,
             published: false,
             _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    /// Retire one exhausted map snapshot and its transferred map root.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retire_resident_yielding_map_snapshot(
+        &mut self,
+        snapshot: dreamvm_error::YieldingMapSnapshotId,
+    ) {
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .expect("an exhausted snapshot retains its yielding wrapper");
+        let map = wrapper
+            .map_snapshots
+            .retire(snapshot)
+            .expect("an exhausted snapshot retains its exact slot");
+        wrapper
+            .roots
+            .release(map)
+            .expect("an exhausted snapshot owns one live map root");
+    }
+
+    /// Consume a validated canonical-map pair cohort after target publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn consume_resident_yielding_canonical_map_roots(
+        &mut self,
+        pairs: &[(dreamvm_error::YieldingRootId, dreamvm_error::YieldingRootId)],
+    ) {
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .expect("a published canonical map retains its yielding wrapper");
+        for (key, value) in pairs.iter().copied() {
+            wrapper
+                .roots
+                .release(key)
+                .expect("a validated canonical-map key remains occupied until commit");
+            wrapper
+                .roots
+                .release(value)
+                .expect("a validated canonical-map value remains occupied until commit");
         }
     }
 

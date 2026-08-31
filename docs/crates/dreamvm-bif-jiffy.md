@@ -100,17 +100,26 @@ scheduler turns, so it reports a late fault without re-reading the prefix.
 
 ## Implementation
 
-The encoder uses an explicit task stack and writes directly into its output
-buffer. The stack owns the terms needed after a scheduler yield and exposes
-them as collector roots. It does not create an intermediate JSON value tree.
-Small and HAMT maps share the same observable object behavior; HAMT entries are
-sorted before encoding to keep deterministic key order.
+The default encoder uses an explicit task stack and writes directly into its
+output buffer. The stack owns the terms needed after a scheduler yield and
+exposes them as collector roots. It does not create an intermediate JSON value
+tree. Small and HAMT maps share the same observable object behavior; HAMT
+entries are sorted before encoding to keep deterministic key order.
 
-The decoder builds DREAM terms directly with an explicit byte parser. Arrays,
-default EJSON objects, deduplication, strings, trailers, and nested iolist
-flattening all keep resumable state. The continuation roots its input, custom
-null term, container members, and partially assembled output through the VM's
-yielding-BIF contract.
+The default decoder builds DREAM terms directly with an explicit byte parser.
+Arrays, default EJSON objects, deduplication, strings, trailers, and nested
+iolist flattening all keep resumable state. The continuation roots its input,
+custom null term, container members, and partially assembled output through
+the VM's yielding-BIF contract.
+
+Under the selected resident-term boundary, all four MFAs use lexical
+continuations that retain only opaque process-root and map-snapshot IDs plus
+host JSON state. Scalar projection, map traversal, canonical last-write-wins
+map construction, return publication, and late structured exceptions execute
+through the scheduler's exact destination. Allocation or destination failure
+keeps the current continuation task and its source roots retryable. Process
+exit drops the continuation, snapshots, and process-owned root slab together;
+no raw term or detached heap owner crosses a slice boundary.
 
 `return_maps` preserves every object member until the object closes, then calls
 the term layer's canonical sorted-map constructor so duplicate keys retain
@@ -129,15 +138,19 @@ The one known value-level formatting difference is finite floats: DREAM uses
 numbers therefore have different JSON spellings, such as exponent notation
 versus a full decimal form.
 
-`BIF_REGISTRY` contains four entries and is consumed by the interpreter's
-unified BIF table. These exports are runtime integration seams, not part of the
-application-facing Rust SDK.
+The default provider exposes four `BIF_REGISTRY` entries. The selected provider
+registers the same MFAs through the canonical `#[bif]` inventory and excludes
+the raw-term registry. These exports are runtime integration seams, not part of
+the application-facing Rust SDK.
 
 ## Verification
 
 - Unit tests cover the mapping, options, structured errors, iodata, Unicode,
   duplicate keys, trailers, scheduling boundaries, and both map
   representations.
+- Selected tests cover opaque-root admission, retryable destination rejection,
+  stale snapshot rejection, allocation conservation, and process exit between
+  slices.
 - Real-BEAM scheduler tests prove that a sibling process runs during large
   encode and decode calls with `{bytes_per_red, 1}`. Tail-call, catch, and
   spawned-target cases cover the continuation's control-flow edges.

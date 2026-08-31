@@ -366,6 +366,25 @@ pub struct ResidentExceptionInstallMetadata {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentExceptionInstallMetadata {
+    /// Prepare one generic value-only OTP `error:Reason` terminal.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed value-only layout conflicts with itself,
+    /// which is an internal constructor invariant.
+    #[must_use]
+    pub fn yielding_error() -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::new()
+                .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_LOG),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
+                .expect("a value-only generic error layout cannot conflict"),
+        }
+    }
+
     /// Prepare one value-only OTP `error:badarg` yielding terminal.
     ///
     /// # Panics

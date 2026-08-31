@@ -1943,6 +1943,15 @@ pub trait YieldingResumeDestination {
     fn small_integer(&mut self, root: YieldingRootId)
     -> Result<Option<i64>, YieldingResumeFailure>;
 
+    /// Project one retained integer or float into host-owned scalar state.
+    fn number(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::RegionSetNumber>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Project one retained root as a canonical atom identity.
     fn atom_identity(
         &mut self,
@@ -1975,6 +1984,28 @@ pub trait YieldingResumeDestination {
         accumulator: YieldingRootId,
     ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure>;
 
+    /// Transfer one retained map root into a dynamically opened snapshot.
+    fn open_map_snapshot(
+        &mut self,
+        map: YieldingRootId,
+        direction: YieldingMapSnapshotDirection,
+        role: YieldingMapSnapshotRole,
+    ) -> Result<Option<YieldingMapSnapshotId>, YieldingResumeFailure> {
+        let _ = (map, direction, role);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Build one canonical map from retained key-value roots and replace the
+    /// target. Success consumes every pair root; rejection preserves them.
+    fn install_canonical_map(
+        &mut self,
+        target: YieldingRootId,
+        pairs: &[(YieldingRootId, YieldingRootId)],
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (target, pairs);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Atomically install one prepared graph using the supplied local root
     /// cohort as the plan's opaque ExistingRoot namespace.
     fn install_term_plan(
@@ -1989,6 +2020,16 @@ pub trait YieldingResumeDestination {
 
     /// Atomically install the canonical `badarg` resident exception.
     fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure>;
+
+    /// Atomically install one generic `error:Reason` resident exception.
+    fn install_error_plan(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        local_roots: &[YieldingRootId],
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (plan, local_roots);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
 
     /// Atomically install `length/1`'s late improper-list `badarg`.
     ///
@@ -2318,6 +2359,20 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.small_integer(root)
     }
 
+    /// Project one retained integer or float into host-owned scalar state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root projection.
+    pub fn number(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::RegionSetNumber>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.number(root)
+    }
+
     /// Project one retained root as a canonical atom identity.
     ///
     /// # Errors
@@ -2361,6 +2416,43 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.destination
             .install_map_snapshot_step(snapshot, accumulator)
+    }
+
+    /// Transfer one retained map root into a dynamically opened snapshot.
+    ///
+    /// `Ok(None)` means the root is not a map. On `Ok(Some(_))`, the snapshot
+    /// owns the root until its terminal advance or resident retirement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// root is stale, or the destination cannot reserve snapshot state.
+    pub fn open_map_snapshot(
+        &mut self,
+        map: YieldingRootId,
+        direction: YieldingMapSnapshotDirection,
+        role: YieldingMapSnapshotRole,
+    ) -> Result<Option<YieldingMapSnapshotId>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.open_map_snapshot(map, direction, role)
+    }
+
+    /// Replace one retained target with a canonical map.
+    ///
+    /// Success consumes every pair root. Rejection leaves the target and the
+    /// complete ordered pair cohort unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination cannot complete the canonical map transaction.
+    pub fn replace_root_with_canonical_map(
+        &mut self,
+        target: YieldingRootId,
+        pairs: &[(YieldingRootId, YieldingRootId)],
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.install_canonical_map(target, pairs)
     }
 
     /// Prepare and install one graph into a retained root slot.
@@ -2480,6 +2572,29 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
         self.destination.install_badarg()?;
+        self.terminal = YieldingResumeTerminal::Raised;
+        Ok(())
+    }
+
+    /// Atomically raise one generic `error:Reason` built from retained roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// reason plan cannot be built, or exception publication is rejected.
+    pub fn raise_error(
+        &mut self,
+        local_roots: &[YieldingRootId],
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(local_roots.len(), build)
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        self.destination.install_error_plan(plan, local_roots)?;
         self.terminal = YieldingResumeTerminal::Raised;
         Ok(())
     }
@@ -4495,6 +4610,235 @@ mod selected_yielding_resume_tests {
         );
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Failed);
         assert_eq!(rejecting.length_badarg, None);
+    }
+
+    struct SemanticDestination {
+        root: YieldingRootId,
+        reject_map: bool,
+        map_calls: usize,
+        error_calls: usize,
+        reject_error: bool,
+    }
+
+    impl YieldingResumeDestination for SemanticDestination {
+        fn pop_list_root(
+            &mut self,
+            _source: YieldingRootId,
+        ) -> Result<YieldingListCell, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn tuple_arity(
+            &mut self,
+            _tuple: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn retain_tuple_element(
+            &mut self,
+            _tuple: YieldingRootId,
+            _index: usize,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn retain_root(
+            &mut self,
+            source: YieldingRootId,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            (source == self.root)
+                .then_some(source)
+                .ok_or(YieldingResumeFailure::InvalidRoot)
+        }
+
+        fn release_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+            (root == self.root)
+                .then_some(())
+                .ok_or(YieldingResumeFailure::InvalidRoot)
+        }
+
+        fn roots_equal(
+            &mut self,
+            left: YieldingRootId,
+            right: YieldingRootId,
+            _relation: YieldingEquality,
+        ) -> Result<bool, YieldingResumeFailure> {
+            Ok(left == self.root && right == self.root)
+        }
+
+        fn root_hash(&mut self, root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
+            (root == self.root)
+                .then_some(1)
+                .ok_or(YieldingResumeFailure::InvalidRoot)
+        }
+
+        fn binary_len(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            Ok(None)
+        }
+
+        fn copy_binary_window(
+            &mut self,
+            _root: YieldingRootId,
+            _start: usize,
+            _destination: &mut [u8],
+        ) -> Result<bool, YieldingResumeFailure> {
+            Ok(false)
+        }
+
+        fn small_integer(
+            &mut self,
+            root: YieldingRootId,
+        ) -> Result<Option<i64>, YieldingResumeFailure> {
+            (root == self.root)
+                .then_some(Some(17))
+                .ok_or(YieldingResumeFailure::InvalidRoot)
+        }
+
+        fn number(
+            &mut self,
+            root: YieldingRootId,
+        ) -> Result<Option<dreamvm_term::RegionSetNumber>, YieldingResumeFailure> {
+            (root == self.root)
+                .then_some(Some(dreamvm_term::RegionSetNumber::Small(17)))
+                .ok_or(YieldingResumeFailure::InvalidRoot)
+        }
+
+        fn install_map_snapshot_step(
+            &mut self,
+            _snapshot: YieldingMapSnapshotId,
+            _accumulator: YieldingRootId,
+        ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn open_map_snapshot(
+            &mut self,
+            map: YieldingRootId,
+            _direction: YieldingMapSnapshotDirection,
+            _role: YieldingMapSnapshotRole,
+        ) -> Result<Option<YieldingMapSnapshotId>, YieldingResumeFailure> {
+            if map != self.root {
+                return Err(YieldingResumeFailure::InvalidRoot);
+            }
+            Ok(Some(YieldingMapSnapshotId::from_resident_parts(
+                NonZeroU64::new(1).unwrap(),
+                0,
+                NonZeroU64::new(1).unwrap(),
+            )))
+        }
+
+        fn install_canonical_map(
+            &mut self,
+            target: YieldingRootId,
+            pairs: &[(YieldingRootId, YieldingRootId)],
+        ) -> Result<(), YieldingResumeFailure> {
+            assert_eq!(target, self.root);
+            assert_eq!(pairs, &[(self.root, self.root)]);
+            self.map_calls += 1;
+            if self.reject_map {
+                Err(YieldingResumeFailure::Allocation)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn install_term_plan(
+            &mut self,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+            _local_roots: &[YieldingRootId],
+            _target: YieldingBuildTarget,
+        ) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_return_root(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_error_plan(
+            &mut self,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+            local_roots: &[YieldingRootId],
+        ) -> Result<(), YieldingResumeFailure> {
+            assert_eq!(local_roots, &[self.root]);
+            self.error_calls += 1;
+            if self.reject_error {
+                Err(YieldingResumeFailure::Build)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn install_length_badarg(
+            &mut self,
+            _original: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn semantic_projection_and_canonical_map_rejection_remain_retryable() {
+        let root = root(1, 0, 1);
+        let mut destination = SemanticDestination {
+            root,
+            reject_map: true,
+            map_calls: 0,
+            error_calls: 0,
+            reject_error: false,
+        };
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_eq!(
+            context.number(root).unwrap(),
+            Some(dreamvm_term::RegionSetNumber::Small(17))
+        );
+        assert_eq!(
+            context.replace_root_with_canonical_map(root, &[(root, root)]),
+            Err(YieldingResumeFailure::Allocation)
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(destination.map_calls, 1);
+
+        destination.reject_map = false;
+        let mut context = YieldingResumeContext::new(&mut destination);
+        context
+            .replace_root_with_canonical_map(root, &[(root, root)])
+            .unwrap();
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(destination.map_calls, 2);
+    }
+
+    #[test]
+    fn generic_late_error_rejection_marks_the_context_failed_without_double_install() {
+        let root = root(1, 0, 1);
+        let mut destination = SemanticDestination {
+            root,
+            reject_map: false,
+            map_calls: 0,
+            error_calls: 0,
+            reject_error: true,
+        };
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_eq!(
+            context.raise_error(&[root], |builder, roots| {
+                let reason = builder.existing(roots.get(0).unwrap())?;
+                builder.select_result(reason)
+            }),
+            Err(YieldingResumeFailure::Build)
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Failed);
+        assert_eq!(destination.error_calls, 1);
     }
 }
 

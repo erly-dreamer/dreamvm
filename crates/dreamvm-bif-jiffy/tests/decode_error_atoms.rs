@@ -15,6 +15,8 @@
 //! byte-identical reason term. It is a regression fence against the pre-fix
 //! behaviour, which returned `{Pos, invalid_json}` for every parse fault.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_bif_jiffy::bif_decode_inner;
 use dreamvm_term::{ReprOwned, Term};
 

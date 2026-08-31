@@ -25,16 +25,25 @@ fn selected_facade_retains_the_exact_lexical_stateless_inventory() {
                 .entry_view(BifRef::new(index as u32))
                 .expect("every inventory index has an inspection row");
             assert_eq!(entry.capability, None);
-            assert_eq!(entry.native_impl, "dreamvm-persistent-term");
-            assert_eq!(
-                entry.origin,
-                "dreamvm_persistent_term::dispatch::selected_runtime_intercept_required",
-            );
-            assert_eq!(
-                entry.cost_metadata.authoring_surface,
-                NativeAuthoringSurface::LegacyManual,
-                "the explicit runtime-intercept sentinel remains a lexical inventory exception, not a facade extension",
-            );
+            if entry.module == "jiffy" {
+                assert_eq!(entry.native_impl, "dreamvm-bif-jiffy");
+                assert_eq!(
+                    entry.cost_metadata.authoring_surface,
+                    NativeAuthoringSurface::DreamBif,
+                    "selected Jiffy entries must come from the canonical lexical macro",
+                );
+            } else {
+                assert_eq!(entry.native_impl, "dreamvm-persistent-term");
+                assert_eq!(
+                    entry.origin,
+                    "dreamvm_persistent_term::dispatch::selected_runtime_intercept_required",
+                );
+                assert_eq!(
+                    entry.cost_metadata.authoring_surface,
+                    NativeAuthoringSurface::LegacyManual,
+                    "the explicit runtime-intercept sentinel remains a lexical inventory exception, not a facade extension",
+                );
+            }
             (entry.module, entry.function, entry.arity)
         })
         .collect();
@@ -42,6 +51,10 @@ fn selected_facade_retains_the_exact_lexical_stateless_inventory() {
     assert_eq!(
         actual,
         [
+            ("jiffy", "decode", 1),
+            ("jiffy", "decode", 2),
+            ("jiffy", "encode", 1),
+            ("jiffy", "encode", 2),
             ("persistent_term", "erase", 1),
             ("persistent_term", "get", 0),
             ("persistent_term", "get", 1),
@@ -61,7 +74,6 @@ fn selected_facade_omits_deliberate_legacy_only_anchors() {
     for (module, function, arity) in [
         ("zstd", "init_compress_nif", 0),
         ("asn1rt_nif", "decode_ber_tlv", 1),
-        ("jiffy", "encode", 1),
         ("dreamvm_fiber", "boot_trap", 1),
     ] {
         assert_eq!(

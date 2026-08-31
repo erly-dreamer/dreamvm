@@ -21296,6 +21296,15 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .resident_yielding_small_integer(self.heap_scope, root)
     }
 
+    fn number(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<dreamvm_term::RegionSetNumber>, dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .resident_yielding_number(self.heap_scope, root)
+    }
+
     fn atom_identity(
         &mut self,
         root: dreamvm_error::YieldingRootId,
@@ -21421,6 +21430,9 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         match step {
             dreamvm_gc::ProcessRegionPersistentMapSnapshotStep::End => {
                 drop(retained_zero_roots);
+                self.task
+                    .interp
+                    .retire_resident_yielding_map_snapshot(prepared.snapshot());
                 Ok(dreamvm_error::YieldingMapSnapshotStep::End)
             }
             dreamvm_gc::ProcessRegionPersistentMapSnapshotStep::Advanced {
@@ -21428,15 +21440,163 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 next_checkpoint,
                 has_more,
             } => {
+                let snapshot = prepared.snapshot();
                 let (built, _objects, _words, _retirement_incident) = commit.into_parts();
                 self.task
                     .interp
                     .resident_yielding_map_snapshot_result_partition(prepared, next_checkpoint)
                     .publish(built);
                 drop(retained_zero_roots);
+                if !has_more {
+                    self.task
+                        .interp
+                        .retire_resident_yielding_map_snapshot(snapshot);
+                }
                 Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more })
             }
         }
+    }
+
+    fn open_map_snapshot(
+        &mut self,
+        map: dreamvm_error::YieldingRootId,
+        direction: dreamvm_error::YieldingMapSnapshotDirection,
+        role: dreamvm_error::YieldingMapSnapshotRole,
+    ) -> Result<Option<dreamvm_error::YieldingMapSnapshotId>, dreamvm_error::YieldingResumeFailure>
+    {
+        self.task
+            .interp
+            .open_resident_yielding_map_snapshot(self.heap_scope, map, direction, role)
+    }
+
+    fn install_canonical_map(
+        &mut self,
+        target: dreamvm_error::YieldingRootId,
+        pairs: &[(dreamvm_error::YieldingRootId, dreamvm_error::YieldingRootId)],
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let target_partition = self.task.interp.prepare_resident_yielding_build_target(
+            dreamvm_error::YieldingBuildTarget::Retained(target),
+        )?;
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(pairs.len().saturating_mul(2))
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        let mut seen = std::collections::HashSet::new();
+        seen.try_reserve(pairs.len().saturating_mul(2))
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        for (key, value) in pairs.iter().copied() {
+            if key == target || value == target || !seen.insert(key) || !seen.insert(value) {
+                return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+            }
+            roots.push(key);
+            roots.push(value);
+        }
+        self.task
+            .interp
+            .resident_yielding_root_category_ordinals(&roots)?;
+
+        let mut indices = Vec::new();
+        let mut scratch = Vec::new();
+        indices
+            .try_reserve_exact(pairs.len())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        scratch
+            .try_reserve_exact(pairs.len())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        indices.extend(0..pairs.len());
+        scratch.resize(pairs.len(), 0);
+        let mut width = 1usize;
+        while width < indices.len() {
+            let stride = width
+                .checked_mul(2)
+                .ok_or(dreamvm_error::YieldingResumeFailure::Allocation)?;
+            let mut start = 0usize;
+            while start < indices.len() {
+                let middle = start.saturating_add(width).min(indices.len());
+                let end = start.saturating_add(stride).min(indices.len());
+                let (mut left, mut right, mut output) = (start, middle, start);
+                while left < middle && right < end {
+                    let order = self.task.interp.resident_yielding_roots_total_cmp(
+                        self.heap_scope,
+                        pairs[indices[left]].0,
+                        pairs[indices[right]].0,
+                    )?;
+                    scratch[output] = if order != core::cmp::Ordering::Greater {
+                        let selected = indices[left];
+                        left += 1;
+                        selected
+                    } else {
+                        let selected = indices[right];
+                        right += 1;
+                        selected
+                    };
+                    output += 1;
+                }
+                while left < middle {
+                    scratch[output] = indices[left];
+                    left += 1;
+                    output += 1;
+                }
+                while right < end {
+                    scratch[output] = indices[right];
+                    right += 1;
+                    output += 1;
+                }
+                start = end;
+            }
+            indices.copy_from_slice(&scratch);
+            width = stride;
+        }
+        let mut read = 0usize;
+        let mut write = 0usize;
+        while read < indices.len() {
+            let mut last = read;
+            while last + 1 < indices.len()
+                && self.task.interp.resident_yielding_roots_total_cmp(
+                    self.heap_scope,
+                    pairs[indices[last]].0,
+                    pairs[indices[last + 1]].0,
+                )? == core::cmp::Ordering::Equal
+            {
+                last += 1;
+            }
+            indices[write] = indices[last];
+            write += 1;
+            read = last + 1;
+        }
+        indices.truncate(write);
+
+        let plan = PreparedTermBuildPlan::build(roots.len(), move |builder, local| {
+            let mut ordered = Vec::new();
+            ordered
+                .try_reserve_exact(indices.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for pair in indices {
+                let key = builder.existing(
+                    local
+                        .get(pair * 2)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let value = builder.existing(
+                    local
+                        .get(pair * 2 + 1)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                ordered.push((key, value));
+            }
+            let map = builder.canonical_map_from_destination_ordered_roots(&ordered)?;
+            builder.select_result(map)
+        })
+        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        let built = self.build_plan(plan, &roots)?;
+        self.task
+            .interp
+            .resident_yielding_build_result_partition(target_partition)
+            .publish(built);
+        self.task
+            .interp
+            .consume_resident_yielding_canonical_map_roots(pairs);
+        Ok(())
     }
 
     fn install_term_plan(
@@ -21489,6 +21649,18 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             plan,
             &[],
             dreamvm_error::ResidentExceptionInstallMetadata::yielding_badarg(),
+        )
+    }
+
+    fn install_error_plan(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+        local_roots: &[dreamvm_error::YieldingRootId],
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        self.install_exception_plan(
+            plan,
+            local_roots,
+            dreamvm_error::ResidentExceptionInstallMetadata::yielding_error(),
         )
     }
 

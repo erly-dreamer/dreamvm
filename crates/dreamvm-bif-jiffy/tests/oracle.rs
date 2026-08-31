@@ -30,6 +30,8 @@
 //! - `"integer_arg:N"` decodes to `Term::Int(N)` passed as the BIF argument
 //!   (used in decode entries where the input is NOT a JSON binary, to test
 //!   the badarg path for non-binary arguments).
+
+#![cfg(not(feature = "term-heap-kernel-migration"))]
 //!
 //! For encode entries the arg is the Erlang term to encode.
 //! For decode entries the arg is the JSON binary bytes to decode (as a string

@@ -40,6 +40,7 @@ fn selected_facade_forwards_every_live_provider_boundary() {
         "dreamvm-bif-erlang",
         "dreamvm-bif-file",
         "dreamvm-bif-inet",
+        "dreamvm-bif-jiffy",
         "dreamvm-bif-lists",
         "dreamvm-bif-maps",
         "dreamvm-bif-os-mon",
@@ -71,7 +72,7 @@ fn selected_facade_forwards_every_live_provider_boundary() {
 fn providers_without_a_selected_boundary_are_not_silently_forwarded() {
     let facade = manifest("dreamvm");
     let selected = selected_feature_body(&facade);
-    for deferred in ["dreamvm-bif-jiffy", "dreamvm-bif-zstd"] {
+    for deferred in ["dreamvm-bif-zstd"] {
         assert!(
             !manifest(deferred).contains("term-heap-kernel-migration = ["),
             "{deferred} now has a selected boundary and must join the closure"
