@@ -2727,9 +2727,23 @@ mod tests {
     }
 
     fn dummy_socket_term() -> Term {
-        // An atom stands in for the resource handle in unit tests; the registry
-        // does not interpret the term, it only carries it through.
-        Term::atom(erly_symbols::Atom::from_utf8(b"socket_handle").expect("atom"))
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            // Selected registration validates and retains the lexical resource
+            // identity used by destination-owned message construction.
+            Term::resource(dummy_socket_ref())
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            // The legacy registry carries this fixture through without
+            // interpreting it.
+            Term::atom(erly_symbols::Atom::from_utf8(b"socket_handle").expect("atom"))
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn dummy_socket_ref() -> ResourceRef {
+        crate::Resource::new_unregistered(()).as_resource_ref()
     }
 
     #[test]
@@ -3120,17 +3134,27 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
             4242,
         ));
-        let mk = |list: bool| PendingDelivery {
-            owner: standalone_pid(1),
-            socket_term: dummy_socket_term(),
-            kind: SocketKind::Udp,
-            message: SocketMessage::Datagram {
-                from: from.clone(),
-                data: b"hi".to_vec(),
-                ancillary: Vec::new(),
-                list,
-            },
-            emit_passive: false,
+        let mk = |list: bool| {
+            let socket_term = dummy_socket_term();
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let socket = match socket_term.view() {
+                ReprView::Resource(socket) => socket.clone(),
+                _ => unreachable!("selected dummy socket is a resource"),
+            };
+            PendingDelivery {
+                owner: standalone_pid(1),
+                socket_term,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                socket,
+                kind: SocketKind::Udp,
+                message: SocketMessage::Datagram {
+                    from: from.clone(),
+                    data: b"hi".to_vec(),
+                    ancillary: Vec::new(),
+                    list,
+                },
+                emit_passive: false,
+            }
         };
         let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
@@ -3186,9 +3210,17 @@ mod tests {
         }
         assert_eq!(chars, b"hi", "list mode delivers the bytes as a charlist");
 
+        let socket_term = dummy_socket_term();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let socket = match socket_term.view() {
+            ReprView::Resource(socket) => socket.clone(),
+            _ => unreachable!("selected dummy socket is a resource"),
+        };
         let with_ancillary = PendingDelivery {
             owner: standalone_pid(1),
-            socket_term: dummy_socket_term(),
+            socket_term,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            socket,
             kind: SocketKind::Udp,
             message: SocketMessage::Datagram {
                 from: from.clone(),
@@ -3222,16 +3254,26 @@ mod tests {
 
     #[test]
     fn classic_port_data_honours_list_binary_and_header_shapes() {
-        let delivery = |list, header| PendingDelivery {
-            owner: standalone_pid(1),
-            socket_term: dummy_socket_term(),
-            kind: SocketKind::Tcp,
-            message: SocketMessage::PortData {
-                data: b"abcd".to_vec(),
-                list,
-                header,
-            },
-            emit_passive: false,
+        let delivery = |list, header| {
+            let socket_term = dummy_socket_term();
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let socket = match socket_term.view() {
+                ReprView::Resource(socket) => socket.clone(),
+                _ => unreachable!("selected dummy socket is a resource"),
+            };
+            PendingDelivery {
+                owner: standalone_pid(1),
+                socket_term,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                socket,
+                kind: SocketKind::Tcp,
+                message: SocketMessage::PortData {
+                    data: b"abcd".to_vec(),
+                    list,
+                    header,
+                },
+                emit_passive: false,
+            }
         };
         let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
         let payload = |term: Term| {
