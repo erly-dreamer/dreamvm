@@ -34,19 +34,27 @@ fn run_pinned_otp() -> Option<String> {
     std::fs::write(
         &source_path,
         r#"-module(call_on_load_function_probe).
--export([run/1]).
+-export([run/2]).
 
-run(Binary) ->
+run(Binary, DuplicateBinary) ->
     BadType = badarg_shape(42),
     BadMissing = badarg_shape(on_load_missing),
     FinishBadType = finish_badarg_shape(42, true),
     FinishBadMissing = finish_badarg_shape(on_load_missing, true),
     FinishBadKeep = finish_badarg_shape(on_load_ok, invalid_keep),
     Prepared = erlang:prepare_loading(on_load_ok, Binary),
+    FinishLoadingBadType = finish_loading_badarg_shape([{not_a_handle}]),
+    FinishLoadingImproper = finish_loading_badarg_shape([Prepared | improper]),
+    FinishLoadingMissing = finish_loading_badarg_shape([make_ref()]),
+    DuplicatePrepared = erlang:prepare_loading(factorial, DuplicateBinary),
+    Duplicate = erlang:finish_loading([DuplicatePrepared, DuplicatePrepared]),
+    DuplicateRecovery = erlang:finish_loading([DuplicatePrepared]),
     FinishLoading = erlang:finish_loading([Prepared]),
     Success = erlang:call_on_load_function(on_load_ok),
     FinishAfter = erlang:finish_after_on_load(on_load_ok, true),
     {BadType, BadMissing, FinishBadType, FinishBadMissing, FinishBadKeep,
+     FinishLoadingBadType, FinishLoadingImproper, FinishLoadingMissing,
+     Duplicate, DuplicateRecovery,
      FinishLoading, Success, FinishAfter,
      on_load_ok:answer(),
      persistent_term:get(on_load_ok_key, missing)}.
@@ -72,6 +80,17 @@ finish_badarg_shape(Module, Keep) ->
                 _ -> {bad_stack, Stack}
             end
     end.
+
+finish_loading_badarg_shape(Prepared) ->
+    try erlang:finish_loading(Prepared) of
+        Value -> {unexpected, Value}
+    catch
+        error:badarg:Stack ->
+            case Stack of
+                [{erlang, finish_loading, [Prepared], _} | _] -> badarg;
+                _ -> {bad_stack, Stack}
+            end
+    end.
 "#,
     )
     .expect("write pinned OTP on-load probe");
@@ -88,11 +107,14 @@ finish_badarg_shape(Module, Keep) ->
     );
 
     let target = dreamvm_test_fixtures::fixture_path("on_load_ok");
+    let duplicate_target = dreamvm_test_fixtures::fixture_path("factorial");
     let eval = format!(
         "{{ok,Binary}} = file:read_file(\"{}\"), \
+         {{ok,DuplicateBinary}} = file:read_file(\"{}\"), \
          {{module,call_on_load_function_probe}} = code:load_abs(\"{}\"), \
-         io:format(\"~0p~n\", [call_on_load_function_probe:run(Binary)]), halt().",
+         io:format(\"~0p~n\", [call_on_load_function_probe:run(Binary, DuplicateBinary)]), halt().",
         target.display(),
+        duplicate_target.display(),
         directory.join("call_on_load_function_probe").display(),
     );
     let output = Command::new(&erl)
@@ -117,6 +139,6 @@ fn call_on_load_invalid_and_success_shapes_match_pinned_otp() {
     };
     assert_eq!(
         output,
-        "{badarg,badarg,badarg,badarg,badarg,{on_load,[on_load_ok]},ok,true,42,on_load_ran}\n",
+        "{badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg,{duplicated,[factorial]},ok,{on_load,[on_load_ok]},ok,true,42,on_load_ran}\n",
     );
 }

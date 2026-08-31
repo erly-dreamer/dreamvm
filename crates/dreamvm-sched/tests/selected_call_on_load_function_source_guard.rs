@@ -158,6 +158,85 @@ fn default_finish_after_on_load_keeps_the_raw_term_compatibility_path() {
 }
 
 #[test]
+fn selected_finish_loading_projects_refs_before_claiming_the_batch() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let decoder = declaration_body(interp, "fn decode_selected_prepared_code_handles(");
+    for required in [
+        ".visit_list(usize::MAX",
+        ".with_ordinary_ref(|_| ())",
+        ".try_reserve_exact(elements)",
+        ".with_ordinary_ref(Clone::clone)",
+        "RegionSetListVisit::Proper",
+    ] {
+        assert!(
+            decoder.contains(required),
+            "selected prepared-code decoder lost lexical law: {required}"
+        );
+    }
+    for old_authority in ["ReprView", "Term::", "Vec<Term>"] {
+        assert!(
+            !decoder.contains(old_authority),
+            "selected prepared-code decoder retains old authority: {old_authority}"
+        );
+    }
+
+    let selected = declaration_body(
+        interp,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n        if module_name == \"erlang\" && func_name == \"finish_loading\"",
+    );
+    for required in [
+        "decode_selected_prepared_code_handles(",
+        ".claim_many(&handles)",
+        "CodeServiceOperation::FinishLoading { inputs, claim }",
+        "self.bif_trap_step(",
+        "request_bif_badarg_materialization(\"erlang\", \"finish_loading\", 1)",
+    ] {
+        assert!(
+            selected.contains(required),
+            "selected finish-loading transaction lost authority: {required}"
+        );
+    }
+    for old_authority in [
+        "prepared_code_handles(&self.process.x_regs[0])",
+        ".view()",
+        "Term::",
+        "InterpError::Exception",
+    ] {
+        assert!(
+            !selected.contains(old_authority),
+            "selected finish-loading transaction retains old authority: {old_authority}"
+        );
+    }
+
+    let decode = selected
+        .find("decode_selected_prepared_code_handles(")
+        .expect("selected prepared-handle decode");
+    let claim = selected
+        .find(".claim_many(&handles)")
+        .expect("prepared batch claim");
+    let submit = selected
+        .find("CodeServiceOperation::FinishLoading { inputs, claim }")
+        .expect("finish-loading trap submission");
+    assert!(decode < claim && claim < submit);
+}
+
+#[test]
+fn default_finish_loading_keeps_the_raw_term_compatibility_path() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let declaration = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"erlang\"\n            && func_name == \"finish_loading\"";
+    let start = interp
+        .find(declaration)
+        .expect("default finish-loading declaration");
+    let end = interp[start..]
+        .find("\n        let args: Vec<Term>")
+        .expect("default finish-loading terminal boundary");
+    let default = &interp[start..start + end];
+    assert!(default.contains("prepared_code_handles(&self.process.x_regs[0])"));
+    assert!(default.contains("CodeServiceOperation::FinishLoading { inputs, claim }"));
+    assert!(default.contains("self.bif_trap_step("));
+}
+
+#[test]
 fn real_beam_and_pinned_otp_cover_the_complete_on_load_sequence() {
     let source = include_str!("../../dreamvm-test-fixtures/sources/on_load_ok.erl");
     assert!(source.contains("-on_load(init/0)."));
@@ -171,6 +250,8 @@ fn real_beam_and_pinned_otp_cover_the_complete_on_load_sequence() {
     assert!(pipeline.contains("raw_finish_loading_runs_public_on_load_continuation"));
     assert!(pipeline.contains("erlang:prepare_loading(finish_after_target"));
     assert!(pipeline.contains("erlang:finish_loading([Handle])"));
+    assert!(pipeline.contains("finish_loading_badarg_on_non_handle_list"));
+    assert!(pipeline.contains("finish_loading_empty_batch_returns_ok"));
     assert!(pipeline.contains("erlang:call_on_load_function(finish_after_target)"));
     assert!(pipeline.contains("erlang:finish_after_on_load(finish_after_target, true)"));
 
@@ -181,4 +262,9 @@ fn real_beam_and_pinned_otp_cover_the_complete_on_load_sequence() {
     assert!(oracle.contains("finish_badarg_shape(42, true)"));
     assert!(oracle.contains("finish_badarg_shape(on_load_missing, true)"));
     assert!(oracle.contains("finish_badarg_shape(on_load_ok, invalid_keep)"));
+    assert!(oracle.contains("finish_loading_badarg_shape([{not_a_handle}])"));
+    assert!(oracle.contains("finish_loading_badarg_shape([Prepared | improper])"));
+    assert!(oracle.contains("finish_loading_badarg_shape([make_ref()])"));
+    assert!(oracle.contains("erlang:finish_loading([DuplicatePrepared, DuplicatePrepared])"));
+    assert!(oracle.contains("erlang:finish_loading([DuplicatePrepared])"));
 }

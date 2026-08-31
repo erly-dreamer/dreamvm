@@ -983,6 +983,33 @@ fn finish_loading_badarg_on_non_handle_list() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An empty prepared-code batch is still one successful code-index flip.
+#[test]
+fn finish_loading_empty_batch_returns_ok() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("finish-loading-empty");
+
+    compile(
+        &erlc,
+        &dir,
+        "finish_loading_empty_caller",
+        "-module(finish_loading_empty_caller).\n\
+         -export([run/0]).\n\
+         run() -> erlang:finish_loading([]).\n",
+    );
+
+    let value = drive_caller(&dir, "finish_loading_empty_caller");
+    match value.view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "ok"),
+        _ => panic!("expected ok atom, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `code:root_dir/0` returns a non-empty charlist.
 ///
 /// We cannot assert an exact path (it varies by machine and install), but

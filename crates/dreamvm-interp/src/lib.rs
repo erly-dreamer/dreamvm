@@ -15396,6 +15396,64 @@ fn prepared_code_handles(term: &Term) -> Option<Vec<dreamvm_term::Ref>> {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_selected_prepared_code_handles(
+    context: &dreamvm_process::ProcessTermContext<'_>,
+    word: ExecutionWord,
+) -> Result<Vec<dreamvm_term::Ref>, ()> {
+    with_selected_resident_term(context, word, |list| {
+        let mut rejected = false;
+        let measured = list
+            .visit_list(usize::MAX, |item| match item {
+                RegionSetListItem::Element(handle) => match handle.with_ordinary_ref(|_| ()) {
+                    Ok(Some(())) => true,
+                    Ok(None) | Err(_) => {
+                        rejected = true;
+                        false
+                    }
+                },
+                RegionSetListItem::ImproperTail(_) => {
+                    rejected = true;
+                    false
+                }
+            })
+            .map_err(|_| ())?;
+        let RegionSetListVisit::Proper { elements } = measured else {
+            return Err(());
+        };
+        if rejected {
+            return Err(());
+        }
+
+        let mut handles = Vec::new();
+        handles.try_reserve_exact(elements).map_err(|_| ())?;
+        let replayed = list
+            .visit_list(usize::MAX, |item| match item {
+                RegionSetListItem::Element(handle) => {
+                    let Some(handle) = handle
+                        .with_ordinary_ref(Clone::clone)
+                        .ok()
+                        .flatten()
+                    else {
+                        rejected = true;
+                        return false;
+                    };
+                    handles.push(handle);
+                    true
+                }
+                RegionSetListItem::ImproperTail(_) => {
+                    rejected = true;
+                    false
+                }
+            })
+            .map_err(|_| ())?;
+        if rejected || !matches!(replayed, RegionSetListVisit::Proper { .. }) {
+            return Err(());
+        }
+        Ok(handles)
+    })
+}
+
 /// Detach a binary shell while retaining its immutable byte backing.
 fn detach_code_service_binary(term: &Term) -> Option<OffHeapTerm> {
     term.as_binary()?;
@@ -37154,6 +37212,63 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(InterpError::Exception(Exception::badarg_no_interner()))
             });
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if module_name == "erlang" && func_name == "finish_loading" && arity == 1 {
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            let handles = match decode_selected_prepared_code_handles(
+                terms,
+                self.process.x_regs[0],
+            ) {
+                Ok(handles) => handles,
+                Err(()) => {
+                    return Some(Err(self
+                        .process
+                        .request_bif_badarg_materialization("erlang", "finish_loading", 1)
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+            };
+            let submission = self.proc_ctx.as_ref().and_then(|ctx| {
+                let caller = ctx.resident_ops.current_pid()?.clone();
+                Some((
+                    ctx.code_service.as_ref()?.clone(),
+                    caller,
+                    Arc::clone(&ctx.prepared_code),
+                ))
+            });
+            let Some((service, caller, prepared_code)) = submission else {
+                return Some(Err(self
+                    .process
+                    .request_bif_badarg_materialization("erlang", "finish_loading", 1)
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)));
+            };
+            let Some(claim) = prepared_code.claim_many(&handles) else {
+                return Some(Err(self
+                    .process
+                    .request_bif_badarg_materialization("erlang", "finish_loading", 1)
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)));
+            };
+            let inputs = claim
+                .prepared()
+                .iter()
+                .cloned()
+                .map(|(module, bytes)| AtomicLoadInput::Binary {
+                    module,
+                    filename: dreamvm_code_server::LoadedFilename::Atom("preloaded".to_owned()),
+                    bytes,
+                })
+                .collect();
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(self.bif_trap_step(
+                service.submit(
+                    caller,
+                    CodeServiceOperation::FinishLoading { inputs, claim },
+                ),
+                is_tail,
+            ));
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if module_name == "erlang"
             && func_name == "finish_loading"
             && arity == 1
