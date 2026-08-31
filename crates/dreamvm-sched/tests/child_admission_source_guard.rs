@@ -301,7 +301,8 @@ fn native_spawner_installation_stays_scheduler_owned() {
 fn resident_effect_generation_survives_the_owner_queue() {
     let root = workspace_root();
     let source = read(root.join("crates/dreamvm-node-substrate/src/host_op.rs"));
-    let resident = declaration(&source, "Resident {", "},");
+    let host_op = rust_item(&source, "pub enum HostOp");
+    let resident = declaration(host_op, "Resident {", "},");
     assert!(resident.contains("subject: Pid"));
     assert!(resident.contains("generation: DirectoryGeneration"));
     assert!(resident.contains("op: ResidentHostOp"));
