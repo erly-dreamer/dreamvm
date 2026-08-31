@@ -610,6 +610,25 @@ impl ActivatedModuleLiteralTermRef<'_> {
         })
     }
 
+    /// Retain one exact value from an activated map for GetMapElements.
+    ///
+    /// The returned role stays inside the execution-word kernel. It carries
+    /// only the immutable owner edge required by the later fused process
+    /// import and exposes no semantic coordinate or activated backing.
+    pub(in crate::execution_word) fn prepare_get_map_elements_value_import(
+        &self,
+        object: PreparedSemanticObject,
+        pair: usize,
+    ) -> Result<super::super::persistent_map::PersistentMapPairRoot, RegionSetTermProjectionRejection>
+    {
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        };
+        source
+            .map_value_import(object, pair)
+            .map_err(map_semantic_projection_rejection)
+    }
+
     /// Lend one tuple element through the same activated owner borrow.
     pub fn with_tuple_element<R>(
         &self,

@@ -11,6 +11,10 @@
     exact_key/3,
     check_map/1,
     call_assoc_key/3,
+    get_pair/3,
+    get_dynamic_literal/2,
+    get_from_literal/1,
+    get_pair_guarded/4,
     has_keys/3,
     has_literal/1,
     preserve_on_miss/4
@@ -20,6 +24,31 @@
 get_key(Map, Key) ->
     #{Key := Value} = Map,
     Value.
+
+%% The identity call makes the first value cross a call while the second stays
+%% live, giving the lowered map operations both X and Y destination shapes.
+get_pair(Map, First, Second) ->
+    #{First := One, Second := Two} = Map,
+    {id(One), Two}.
+
+%% One dynamic key and one activated literal key share one source pattern.
+get_dynamic_literal(Map, Key) ->
+    #{Key := Dynamic, activated_key := Literal} = Map,
+    {Dynamic, Literal}.
+
+%% The map itself may be an activated module literal while its key is dynamic.
+get_from_literal(Key) ->
+    #{Key := Value} = #{1 => {literal, value}, 2 => other},
+    Value.
+
+%% A miss preserves the unrelated live sentinel used by the fallback clause.
+get_pair_guarded(Map, First, Second, Sentinel) ->
+    case Map of
+        #{First := One, Second := Two} -> {One, Two, Sentinel};
+        _ -> {absent, Sentinel}
+    end.
+
+id(Value) -> Value.
 
 %% put_map_assoc: insert/update unconditionally
 assoc_key(Map, Key, Value) ->

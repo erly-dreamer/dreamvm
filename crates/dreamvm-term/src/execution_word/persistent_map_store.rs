@@ -3915,6 +3915,70 @@ impl<'source> PreparedSemanticSource<'source> {
             }
         }
     }
+
+    /// Retain one exact value role from a semantically ordered map.
+    ///
+    /// The returned root is private to the map-value import transaction. It
+    /// exposes no Store, Fragment owner, or semantic coordinate to callers.
+    fn map_value_import_borrowed(
+        &self,
+        object: PreparedSemanticObject,
+        pair: usize,
+    ) -> Result<PersistentMapPairRoot, PersistentMapRejection> {
+        match object {
+            PreparedSemanticObject::Map(SemanticMapLocation::Store(store)) => Ok(self
+                .nested_root(store, pair, NestedRootSide::Value)?
+                .clone_for_map_pair_import()),
+            PreparedSemanticObject::Map(SemanticMapLocation::Fragment { owner, map }) => {
+                let plan = self.fragment_plan(owner)?;
+                let map_object = *plan
+                    .maps
+                    .get(map)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let order = plan
+                    .order(map)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                if pair >= order.pair_count {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let (_, value) = plan.ordered_pair(self.fragment_edge(owner)?, map_object, pair)?;
+                match value.decode()? {
+                    DecodedFragmentStorageWord::Small(value) => Ok(PersistentMapPairRoot::Inline(
+                        PortableImmediate::small(value)
+                            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?,
+                    )),
+                    DecodedFragmentStorageWord::Atom(index) => {
+                        let atom = atom_registry::resolve(index)
+                            .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?
+                            .atom_index()
+                            .atom()
+                            .clone();
+                        Ok(PersistentMapPairRoot::Inline(PortableImmediate::atom(atom)))
+                    }
+                    DecodedFragmentStorageWord::Nil => {
+                        Ok(PersistentMapPairRoot::Inline(PortableImmediate::nil()))
+                    }
+                    DecodedFragmentStorageWord::Local(reference) => {
+                        let resolved = self
+                            .fragment_edge(owner)?
+                            .fragment_backing()?
+                            .resolve_reference(reference)?;
+                        let root = self
+                            .fragment_edge(owner)?
+                            .select_semantic_child(resolved)
+                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                        Ok(PersistentMapPairRoot::Fragment(root))
+                    }
+                    DecodedFragmentStorageWord::Header(_) => {
+                        Err(PersistentMapRejection::InvalidFragmentWord)
+                    }
+                }
+            }
+            PreparedSemanticObject::Fragment { .. } => {
+                Err(PersistentMapRejection::InvalidFragmentProjection)
+            }
+        }
+    }
 }
 
 impl<'source> ExactMapKeySemanticSource for PreparedSemanticSource<'source> {
@@ -5803,6 +5867,18 @@ impl PersistentSemanticForest {
         self.source_for(index)?
             .object_field_value_borrowed(object, field)
     }
+
+    /// Retain one value from one exact semantic map root for the selected
+    /// GetMapElements transaction.
+    pub(super) fn map_value_import_at(
+        &self,
+        index: usize,
+        object: PreparedSemanticObject,
+        pair: usize,
+    ) -> Result<PersistentMapPairRoot, PersistentMapRejection> {
+        self.source_for(index)?
+            .map_value_import_borrowed(object, pair)
+    }
 }
 
 impl ExactMapKeySemanticSource for PersistentSemanticForestRoot<'_> {
@@ -5839,6 +5915,16 @@ impl ExactMapKeySemanticSource for PersistentSemanticForestRoot<'_> {
         self.forest
             .source_for(self.root)?
             .object_field_value_borrowed(object, index)
+    }
+}
+
+impl PersistentSemanticForestRoot<'_> {
+    pub(super) fn map_value_import(
+        self,
+        object: PreparedSemanticObject,
+        pair: usize,
+    ) -> Result<PersistentMapPairRoot, PersistentMapRejection> {
+        self.forest.map_value_import_at(self.root, object, pair)
     }
 }
 

@@ -2361,6 +2361,57 @@ pub struct PreparedLexicalSemanticWorkspace {
     hash_seen: HashMap<PreparedLexicalSemanticObjectLocus, PreparedLexicalSemanticHashVisit>,
     scalar_cursor: Option<PreparedLexicalSemanticScalarCursor>,
     pending_pair_capacity: Option<(usize, usize)>,
+    get_map_elements: Option<PreparedGetMapElementsSelectionState>,
+}
+
+enum PreparedGetMapElementsValueSelection {
+    Resident(RegionSetPinnedTerm),
+    Imported(PersistentMapPairRoot),
+}
+
+struct PreparedGetMapElementsSelectionState {
+    expected: usize,
+    identity: Option<RegionRootScanIdentity>,
+    qualification: Option<Arc<()>>,
+    matches: Vec<PreparedGetMapElementsMatchedValue>,
+    values: Vec<PreparedGetMapElementsValueSelection>,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedGetMapElementsMatchedValue {
+    map: PreparedLexicalSemanticObjectLocus,
+    pair: usize,
+    pair_count: usize,
+}
+
+/// Opaque ordered values selected by one complete GetMapElements read.
+///
+/// Resident roles retain publication-stamped pins. Persistent map and
+/// activated roles retain only private import owners. Neither role exposes a
+/// word, Store, Fragment, semantic object, or activated coordinate.
+#[doc(hidden)]
+#[must_use = "a GetMapElements selection must install or retire"]
+pub struct PreparedGetMapElementsSelectionBatch {
+    identity: RegionRootScanIdentity,
+    qualification: Arc<()>,
+    values: Box<[PreparedGetMapElementsValueSelection]>,
+}
+
+impl PreparedGetMapElementsSelectionBatch {
+    /// Number of values retained in original operand order.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Whether this batch still belongs to the exact activated-code epoch.
+    #[must_use]
+    pub fn matches_activated_qualification(
+        &self,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+    ) -> bool {
+        Arc::ptr_eq(&self.qualification, capability.qualification())
+    }
 }
 
 struct PreparedLexicalSemanticOperation {
@@ -2398,6 +2449,8 @@ pub enum PreparedLexicalSemanticPurpose {
     ExactHash,
     /// Exact membership of one key in one persistent map.
     MapMembership,
+    /// Exact key selection plus retained values for GetMapElements.
+    GetMapElements,
 }
 
 /// A completed operand-local semantic operation.
@@ -2640,6 +2693,7 @@ impl PreparedLexicalSemanticWorkspace {
             hash_seen: HashMap::new(),
             scalar_cursor: None,
             pending_pair_capacity: None,
+            get_map_elements: None,
         }
     }
 
@@ -2753,6 +2807,129 @@ impl PreparedLexicalSemanticWorkspace {
         }
     }
 
+    /// Reserve the current GetMapElements pair before its lexical read.
+    pub fn begin_get_map_elements_selection(
+        &mut self,
+        total: usize,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        if !matches!(
+            self.instruction_barrier,
+            Some((_, PreparedLexicalSemanticPurpose::GetMapElements))
+        ) || total != 1
+        {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        }
+        match self.get_map_elements.as_mut() {
+            Some(state) if state.expected == total => Ok(()),
+            Some(_) => Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch),
+            None => {
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(total)
+                    .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+                let mut matches = Vec::new();
+                matches
+                    .try_reserve_exact(total)
+                    .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+                if values.capacity() != total || matches.capacity() != total {
+                    return Err(PreparedLexicalSemanticWorkspaceRejection::Allocation);
+                }
+                self.get_map_elements = Some(PreparedGetMapElementsSelectionState {
+                    expected: total,
+                    identity: None,
+                    qualification: None,
+                    matches,
+                    values,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn revalidate_get_map_elements_selection(
+        &mut self,
+        identity: &RegionRootScanIdentity,
+        qualification: &Arc<()>,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        let state = self
+            .get_map_elements
+            .as_mut()
+            .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+        match (&state.identity, &state.qualification) {
+            (None, None) => {
+                state.identity = Some(identity.clone());
+                state.qualification = Some(Arc::clone(qualification));
+                Ok(())
+            }
+            (Some(observed), Some(activated))
+                if observed.same_publication(identity) && Arc::ptr_eq(activated, qualification) =>
+            {
+                Ok(())
+            }
+            (Some(observed), Some(_)) if !observed.same_publication(identity) => {
+                state.values.clear();
+                state.matches.clear();
+                state.identity = Some(identity.clone());
+                state.qualification = Some(Arc::clone(qualification));
+                if let Some(sequence) = self.operand_sequence.as_mut() {
+                    sequence.next = 0;
+                }
+                Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged)
+            }
+            (Some(_), Some(_)) => {
+                state.values.clear();
+                state.matches.clear();
+                state.identity = Some(identity.clone());
+                state.qualification = Some(Arc::clone(qualification));
+                if let Some(sequence) = self.operand_sequence.as_mut() {
+                    sequence.next = 0;
+                }
+                Err(PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged)
+            }
+            _ => Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch),
+        }
+    }
+
+    fn push_get_map_elements_match(
+        &mut self,
+        value: PreparedGetMapElementsMatchedValue,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        let state = self
+            .get_map_elements
+            .as_mut()
+            .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+        if state.matches.len() >= state.expected || state.matches.len() == state.matches.capacity()
+        {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
+        }
+        state.matches.push(value);
+        Ok(())
+    }
+
+    fn take_get_map_elements_selection(
+        &mut self,
+    ) -> Result<PreparedGetMapElementsSelectionBatch, PreparedLexicalSemanticWorkspaceRejection>
+    {
+        let state = self
+            .get_map_elements
+            .take()
+            .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+        if state.matches.len() != state.expected || state.values.len() != state.expected {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        }
+        let identity = state
+            .identity
+            .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+        let qualification = state
+            .qualification
+            .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+        Ok(PreparedGetMapElementsSelectionBatch {
+            identity,
+            qualification,
+            values: state.values.into_boxed_slice(),
+        })
+    }
+
     /// Commit one successful operand and report whether the sequence ended.
     pub fn advance_operand_sequence(
         &mut self,
@@ -2775,6 +2952,7 @@ impl PreparedLexicalSemanticWorkspace {
     pub fn finish_instruction_barrier(&mut self) {
         self.instruction_barrier = None;
         self.operand_sequence = None;
+        self.get_map_elements = None;
         self.clear();
     }
 
@@ -7743,6 +7921,22 @@ enum MultiFragmentOutputPlan {
         plan: PreparedTermBuild,
     },
     PersistentMapSnapshot(PersistentMapSnapshotBuildPlan),
+    GetMapElements(GetMapElementsBuildPlan),
+}
+
+enum GetMapElementsBuildRoot {
+    Resident { root_ordinal: usize },
+    Imported(PersistentMapPairBuildRoot),
+}
+
+enum PendingGetMapElementsBuildRoot {
+    Resident { pin_ordinal: usize },
+    Imported(PendingPersistentMapPairRoot),
+}
+
+struct GetMapElementsBuildPlan {
+    roots: Box<[GetMapElementsBuildRoot]>,
+    nested_stores: Vec<Option<HamtDescriptor>>,
 }
 
 enum PersistentMapPairBuildRoot {
@@ -10974,6 +11168,343 @@ impl RegionSetOwner {
                         inner: next_checkpoint,
                     },
                     has_more,
+                })
+            }
+            Err(mut failure) => {
+                self.handle = failure.owner.handle.take();
+                Err(RegionSetPersistentMapPairFailure {
+                    rejection: map_fragment_rejection(map_fragment_install_rejection(
+                        failure.rejection,
+                    )),
+                    retirement_incident: failure.retirement_incident.is_some(),
+                })
+            }
+        }
+    }
+
+    /// Install the value selected for the current GetMapElements pair.
+    ///
+    /// The caller supplies the complete resident root inventory. Resident
+    /// selection joins that inventory only as transaction-local suffix roots;
+    /// persistent selections enter the same stopped replacement as private
+    /// Fragment or HAMT imports. The returned existing-root cohort retains the
+    /// complete inventory prefix followed by the transient suffix. Its sole GC
+    /// wrapper publishes only the prefix and consumes the selected output.
+    #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the fused selection install keeps root inventory, atom authority, and binary accounting explicit"
+    )]
+    pub fn install_get_map_elements_selection<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        complete_root_count: usize,
+        complete_roots: impl Iterator<Item = ExecutionWord>,
+        selection: PreparedGetMapElementsSelectionBatch,
+        mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<
+        RegionSetOwnedTermCohortInstallCommit,
+        RegionSetPersistentMapPairFailure<ResolveError>,
+    > {
+        fn fail<ResolveError>(
+            rejection: RegionSetPersistentMapPairRejection<ResolveError>,
+        ) -> RegionSetPersistentMapPairFailure<ResolveError> {
+            RegionSetPersistentMapPairFailure {
+                rejection,
+                retirement_incident: false,
+            }
+        }
+
+        fn map_fragment_rejection<ResolveError>(
+            rejection: RegionSetFragmentInstallRejection,
+        ) -> RegionSetPersistentMapPairRejection<ResolveError> {
+            match rejection {
+                RegionSetFragmentInstallRejection::TermDomain(rejection) => {
+                    RegionSetPersistentMapPairRejection::TermDomain(rejection)
+                }
+                RegionSetFragmentInstallRejection::Root { .. }
+                | RegionSetFragmentInstallRejection::OwnerStorageInvariant => {
+                    RegionSetPersistentMapPairRejection::OwnerStorageInvariant
+                }
+                RegionSetFragmentInstallRejection::AllocationFailure => {
+                    RegionSetPersistentMapPairRejection::Allocation
+                }
+                RegionSetFragmentInstallRejection::Capacity
+                | RegionSetFragmentInstallRejection::YoungBinaryVHeapAccountingOverflow => {
+                    RegionSetPersistentMapPairRejection::Capacity
+                }
+                RegionSetFragmentInstallRejection::DestinationVmMismatch
+                | RegionSetFragmentInstallRejection::SourceVmMismatch
+                | RegionSetFragmentInstallRejection::InvalidSource
+                | RegionSetFragmentInstallRejection::PreparationPanicked
+                | RegionSetFragmentInstallRejection::ExportedRootCountMismatch { .. } => {
+                    RegionSetPersistentMapPairRejection::InvalidSource
+                }
+            }
+        }
+
+        let current_identity = self.root_scan_identity(lease).map_err(|rejection| {
+            fail(RegionSetPersistentMapPairRejection::TermDomain(rejection))
+        })?;
+        if !current_identity.same_publication(&selection.identity) {
+            return Err(fail(RegionSetPersistentMapPairRejection::InvalidSource));
+        }
+
+        let selected_count = selection.values.len();
+        let mut pins = Vec::new();
+        let mut pending = Vec::new();
+        pins.try_reserve_exact(selected_count)
+            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
+        pending
+            .try_reserve_exact(selected_count)
+            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
+        if !has_exact_capacity(&pins, selected_count)
+            || !has_exact_capacity(&pending, selected_count)
+        {
+            return Err(fail(RegionSetPersistentMapPairRejection::Allocation));
+        }
+        let mut imported = Vec::new();
+        imported
+            .try_reserve_exact(selected_count)
+            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
+        if !has_exact_capacity(&imported, selected_count) {
+            return Err(fail(RegionSetPersistentMapPairRejection::Allocation));
+        }
+        for value in selection.values.into_vec() {
+            match value {
+                PreparedGetMapElementsValueSelection::Resident(pin) => {
+                    let pin_ordinal = pins.len();
+                    pins.push(pin);
+                    pending.push(PendingGetMapElementsBuildRoot::Resident { pin_ordinal });
+                }
+                PreparedGetMapElementsValueSelection::Imported(root) => {
+                    let ordinal = imported.len();
+                    imported.push(root);
+                    pending.push(PendingGetMapElementsBuildRoot::Imported(
+                        PendingPersistentMapPairRoot::Fragment(ordinal),
+                    ));
+                }
+            }
+        }
+        let existing_roots = self
+            .combine_complete_roots_and_pins(
+                &current_identity,
+                complete_root_count,
+                complete_roots,
+                pins,
+            )
+            .map_err(|rejection| {
+                fail(match rejection {
+                    RegionSetPinnedTermBatchRejection::CompleteRootCountMismatch { .. } => {
+                        RegionSetPersistentMapPairRejection::Root {
+                            index: complete_root_count,
+                            rejection: RegionRootValidationRejection::OwnerStorageMalformed,
+                        }
+                    }
+                    RegionSetPinnedTermBatchRejection::Pin { .. } => {
+                        RegionSetPersistentMapPairRejection::InvalidSource
+                    }
+                    RegionSetPinnedTermBatchRejection::Allocation => {
+                        RegionSetPersistentMapPairRejection::Allocation
+                    }
+                })
+            })?;
+
+        let mut fragment_terms = Vec::new();
+        fragment_terms
+            .try_reserve_exact(imported.len())
+            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
+        let mut nested_edges = Vec::<PersistentNestedStoreEdge>::new();
+        nested_edges
+            .try_reserve_exact(imported.len())
+            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
+        let mut prepared_imports = Vec::new();
+        prepared_imports
+            .try_reserve_exact(imported.len())
+            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
+        for root in imported {
+            let prepared = match root {
+                PersistentMapPairRoot::Inline(immediate) => {
+                    let word = if let Some(value) = immediate.as_small() {
+                        ExecutionWord::small(value)
+                            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Capacity))?
+                    } else if let Some(atom) = immediate.as_atom() {
+                        let resolved = resolve_atom.resolve(atom.clone()).map_err(|rejection| {
+                            fail(RegionSetPersistentMapPairRejection::AtomResolution(
+                                rejection,
+                            ))
+                        })?;
+                        if resolved.atom() != atom
+                            || resolved.generation() != 0
+                            || resolved.reserved() != 0
+                        {
+                            return Err(fail(RegionSetPersistentMapPairRejection::AtomIdentity));
+                        }
+                        ExecutionWord::atom(resolved.index())
+                            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Capacity))?
+                    } else if immediate.is_nil() {
+                        ExecutionWord::nil()
+                    } else {
+                        return Err(fail(RegionSetPersistentMapPairRejection::InvalidSource));
+                    };
+                    PendingPersistentMapPairRoot::Inline(word)
+                }
+                PersistentMapPairRoot::Fragment(root) => {
+                    let ordinal = fragment_terms.len();
+                    fragment_terms.push(OwnedTerm::from_persistent_map_pair_fragment(root));
+                    PendingPersistentMapPairRoot::Fragment(ordinal)
+                }
+                PersistentMapPairRoot::NestedMap(edge) => {
+                    let ordinal = nested_edges
+                        .iter()
+                        .position(|candidate| candidate.same_store(&edge))
+                        .unwrap_or_else(|| {
+                            let ordinal = nested_edges.len();
+                            nested_edges.push(edge);
+                            ordinal
+                        });
+                    PendingPersistentMapPairRoot::NestedStore(ordinal)
+                }
+            };
+            prepared_imports.push(prepared);
+        }
+
+        let (fragment_roles, shared_sources) = if fragment_terms.is_empty() {
+            (
+                Vec::<PreparedOwnedTermImportRole>::new().into_boxed_slice(),
+                Vec::<PreparedSharedOwnedTermImport>::new().into_boxed_slice(),
+            )
+        } else {
+            OwnedTerm::prepare_same_vm_process_import_batch(
+                fragment_terms,
+                |_| -> Result<AtomIndex, core::convert::Infallible> {
+                    unreachable!("persistent pair Fragment roles contain no portable atoms")
+                },
+            )
+            .map_err(|_| fail(RegionSetPersistentMapPairRejection::InvalidSource))?
+            .into_import_parts()
+        };
+        let finish_import = |root: PendingPersistentMapPairRoot| -> Result<
+            PersistentMapPairBuildRoot,
+            RegionSetPersistentMapPairFailure<ResolveError>,
+        > {
+            match root {
+                PendingPersistentMapPairRoot::Inline(word) => {
+                    Ok(PersistentMapPairBuildRoot::Inline(word))
+                }
+                PendingPersistentMapPairRoot::Fragment(ordinal) => {
+                    match fragment_roles.get(ordinal) {
+                        Some(PreparedOwnedTermImportRole::SharedRoot { source, root }) => {
+                            Ok(PersistentMapPairBuildRoot::Fragment {
+                                source: *source,
+                                root: *root,
+                            })
+                        }
+                        _ => Err(fail(RegionSetPersistentMapPairRejection::InvalidSource)),
+                    }
+                }
+                PendingPersistentMapPairRoot::NestedStore(descriptor) => {
+                    Ok(PersistentMapPairBuildRoot::NestedStore { descriptor })
+                }
+            }
+        };
+        let mut finished_imports = prepared_imports
+            .into_iter()
+            .map(finish_import)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter();
+        let mut roles = Vec::new();
+        roles
+            .try_reserve_exact(selected_count)
+            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
+        for role in pending {
+            roles.push(match role {
+                PendingGetMapElementsBuildRoot::Resident { pin_ordinal } => {
+                    GetMapElementsBuildRoot::Resident {
+                        root_ordinal: complete_root_count
+                            .checked_add(pin_ordinal)
+                            .ok_or_else(|| fail(RegionSetPersistentMapPairRejection::Capacity))?,
+                    }
+                }
+                PendingGetMapElementsBuildRoot::Imported(_) => GetMapElementsBuildRoot::Imported(
+                    finished_imports
+                        .next()
+                        .ok_or_else(|| fail(RegionSetPersistentMapPairRejection::InvalidSource))?,
+                ),
+            });
+        }
+        if finished_imports.next().is_some() {
+            return Err(fail(RegionSetPersistentMapPairRejection::InvalidSource));
+        }
+
+        let mut nested_stores = Vec::new();
+        nested_stores
+            .try_reserve_exact(nested_edges.len())
+            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
+        for edge in nested_edges {
+            nested_stores.push(Some(
+                HamtDescriptor::fresh(edge.into_map_pair_store())
+                    .map_err(|_| fail(RegionSetPersistentMapPairRejection::InvalidSource))?,
+            ));
+        }
+        let mut transits = Vec::new();
+        transits
+            .try_reserve_exact(shared_sources.len())
+            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
+        let mut remaining = shared_sources.into_vec().into_iter();
+        while let Some(source) = remaining.next() {
+            let (_, binding) = match self.begin_fragment_heap_copy(lease) {
+                Ok(pair) => pair,
+                Err(rejection) => {
+                    let terminal = source.reject_heap_copy_destination(rejection);
+                    let retirement_incident = remaining.fold(false, |incident, source| {
+                        source
+                            .reject_heap_copy_destination(rejection)
+                            .retirement_panicked
+                            || incident
+                    });
+                    return Err(RegionSetPersistentMapPairFailure {
+                        rejection: RegionSetPersistentMapPairRejection::TermDomain(rejection),
+                        retirement_incident: terminal.retirement_panicked || retirement_incident,
+                    });
+                }
+            };
+            transits.push(source.into_import_heap_copy_transit(binding));
+        }
+
+        let handle = self
+            .handle
+            .take()
+            .expect("a stopped ProcessHeap retains its sole RegionSet owner");
+        let owner = Self {
+            handle: Some(handle),
+        };
+        let output_plan = MultiFragmentOutputPlan::GetMapElements(GetMapElementsBuildPlan {
+            roots: roles.into_boxed_slice(),
+            nested_stores,
+        });
+        match owner.install_multi_fragment_copy_with_output(
+            lease,
+            existing_roots,
+            transits,
+            output_plan,
+            binary_vheap_base,
+            &OwnedTermImportBatchFaultSelector::default(),
+        ) {
+            Ok(mut success) => {
+                self.handle = success.owner.handle.take();
+                Ok(RegionSetOwnedTermCohortInstallCommit {
+                    rewritten_existing_roots: Some(success.existing_roots),
+                    exported_roots: success.exported_roots,
+                    report: RegionSetFragmentInstallReport {
+                        exported_roots: selected_count,
+                        replacement_young_binary_words: success.replacement_young_binary_words,
+                        replacement_old_binary_words: success.replacement_old_binary_words,
+                        imported_young_binary_words: success.imported_binary_vheap.young_words,
+                        imported_young_binary_leases: success.imported_binary_vheap.young_leases,
+                    },
+                    retirement_incident: success.retirement_incident.is_some(),
                 })
             }
             Err(mut failure) => {
@@ -15483,6 +16014,7 @@ impl RegionSetOwner {
             MultiFragmentOutputPlan::PersistentMapSnapshot(plan) => {
                 (plan.direct_words(), plan.nested_stores.len())
             }
+            MultiFragmentOutputPlan::GetMapElements(plan) => (0, plan.nested_stores.len()),
         };
         next_direct = next_direct
             .checked_add(additional_direct_words)
@@ -15575,6 +16107,12 @@ impl RegionSetOwner {
                     additional_descriptors,
                 ));
             }
+            MultiFragmentOutputPlan::GetMapElements(_) => {
+                record_kinds.extend(core::iter::repeat_n(
+                    DescriptorRecordKind::HamtMap,
+                    additional_descriptors,
+                ));
+            }
         }
         if record_kinds.len() != descriptor.cold_len {
             return Err(FragmentHeapCopyRejection::Destination);
@@ -15586,6 +16124,7 @@ impl RegionSetOwner {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. } => exported_root_count,
             MultiFragmentOutputPlan::ImportedTermBuild { .. } => 1,
             MultiFragmentOutputPlan::PersistentMapSnapshot(_) => 1,
+            MultiFragmentOutputPlan::GetMapElements(plan) => plan.roots.len(),
         };
         let mut exported_roots = Vec::new();
         exported_roots
@@ -15893,6 +16432,50 @@ impl RegionSetOwner {
                     }
                 }
             }
+            MultiFragmentOutputPlan::GetMapElements(plan) => {
+                for (ordinal, descriptor_input) in plan.nested_stores.iter_mut().enumerate() {
+                    let index = fragment_descriptor_end
+                        .checked_add(ordinal)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let record = descriptor_input
+                        .take()
+                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                    initialize_fragment_hamt_descriptor(
+                        &mut draft,
+                        index,
+                        index
+                            .checked_sub(source.descriptor.cold_len)
+                            .and_then(|value| value.checked_add(1))
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        record,
+                        copy_faults,
+                    )?;
+                }
+                first_descriptor = first_descriptor
+                    .checked_add(plan.nested_stores.len())
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                for root in plan.roots.iter() {
+                    let word = match root {
+                        GetMapElementsBuildRoot::Resident { root_ordinal } => {
+                            rewritten_existing_roots
+                                .get(*root_ordinal)
+                                .copied()
+                                .ok_or(FragmentHeapCopyRejection::InvalidRoot)?
+                        }
+                        GetMapElementsBuildRoot::Imported(root) => {
+                            persistent_map_pair_build_root_word(
+                                root,
+                                &plans,
+                                fragment_descriptor_end,
+                                &draft,
+                                &direct,
+                            )?
+                        }
+                    };
+                    exported_roots.push(word);
+                }
+                &[]
+            }
         };
         debug_assert_eq!(first_direct, descriptor.young_len);
         debug_assert_eq!(first_descriptor, descriptor.cold_len);
@@ -15989,6 +16572,16 @@ impl RegionSetOwner {
             if !result_reachable {
                 return Err(FragmentHeapCopyRejection::InvalidReference);
             }
+            for ordinal in 0..plan.nested_stores.len() {
+                let index = fragment_descriptor_end
+                    .checked_add(ordinal)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                if reachability.descriptors.get(index) != Some(&1) {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                }
+            }
+        }
+        if let MultiFragmentOutputPlan::GetMapElements(plan) = output_plan {
             for ordinal in 0..plan.nested_stores.len() {
                 let index = fragment_descriptor_end
                     .checked_add(ordinal)
@@ -17713,6 +18306,54 @@ impl PreparedLexicalSemanticSource<'_> {
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
+
+    fn prepare_get_map_elements_value_selection(
+        &self,
+        map: PreparedLexicalSemanticObjectLocus,
+        pair: usize,
+        pair_count: usize,
+    ) -> Result<PreparedGetMapElementsValueSelection, PersistentMapRejection> {
+        let value_index = pair_count
+            .checked_add(pair)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        match (self, map) {
+            (
+                Self::Resident(source),
+                PreparedLexicalSemanticObjectLocus::Resident(LiveSemanticObject::Resident(map)),
+            ) => {
+                let word = source.resident_field_word(map, value_index)?;
+                let pin = source
+                    .owner
+                    .with_owner_term_ref(word, |term| term.pin())
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                Ok(PreparedGetMapElementsValueSelection::Resident(pin))
+            }
+            (
+                Self::Resident(source),
+                PreparedLexicalSemanticObjectLocus::Resident(LiveSemanticObject::Store {
+                    descriptor,
+                    object,
+                }),
+            ) => {
+                let descriptor = source
+                    .owner
+                    .project_hamt_descriptor(descriptor)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                descriptor
+                    .semantic
+                    .map_value_import_at(descriptor.semantic_root, object, pair)
+                    .map(PreparedGetMapElementsValueSelection::Imported)
+            }
+            (Self::Activated(source), PreparedLexicalSemanticObjectLocus::Activated(object)) => {
+                source
+                    .prepare_get_map_elements_value_import(object, pair)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+                    .map(PreparedGetMapElementsValueSelection::Imported)
+            }
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        }
+    }
 }
 
 impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
@@ -18621,6 +19262,58 @@ impl RegionSetOwner {
         }
     }
 
+    /// Project every matched GetMapElements value in one final lexical read.
+    ///
+    /// The yielding workspace retains only owner-relative map coordinates.
+    /// Resident pins and persistent import roots are created here after the
+    /// complete match sequence, so neither may cross a Service boundary.
+    #[doc(hidden)]
+    pub fn finish_get_map_elements_selection(
+        &self,
+        workspace: &mut PreparedLexicalSemanticWorkspace,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        map: PreparedLexicalSemanticOperandRef<'_>,
+    ) -> Result<PreparedGetMapElementsSelectionBatch, PreparedLexicalSemanticWorkspaceRejection>
+    {
+        let observed = self
+            .lexical_root_scan_identity(capability.vm())
+            .map_err(PreparedLexicalSemanticWorkspaceRejection::TermDomain)?;
+        workspace.revalidate_get_map_elements_selection(&observed, capability.qualification())?;
+        let source = self
+            .lexical_semantic_source(map)
+            .map_err(map_lexical_semantic_rejection)?;
+        let count = workspace
+            .get_map_elements
+            .as_ref()
+            .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?
+            .matches
+            .len();
+        for index in 0..count {
+            let matched = workspace
+                .get_map_elements
+                .as_ref()
+                .and_then(|state| state.matches.get(index))
+                .copied()
+                .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+            let value = source
+                .prepare_get_map_elements_value_selection(
+                    matched.map,
+                    matched.pair,
+                    matched.pair_count,
+                )
+                .map_err(map_lexical_semantic_rejection)?;
+            let state = workspace
+                .get_map_elements
+                .as_mut()
+                .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+            if state.values.len() == state.values.capacity() {
+                return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
+            }
+            state.values.push(value);
+        }
+        workspace.take_get_map_elements_selection()
+    }
+
     fn start_or_resume_lexical_semantic_pair_inner(
         &self,
         workspace: &mut PreparedLexicalSemanticWorkspace,
@@ -18645,7 +19338,8 @@ impl RegionSetOwner {
             PreparedLexicalSemanticPurpose::ArithmeticOrder => {
                 PreparedLexicalSemanticRelation::ArithmeticOrder
             }
-            PreparedLexicalSemanticPurpose::MapMembership => {
+            PreparedLexicalSemanticPurpose::MapMembership
+            | PreparedLexicalSemanticPurpose::GetMapElements => {
                 PreparedLexicalSemanticRelation::ExactEquality
             }
             PreparedLexicalSemanticPurpose::TotalOrder
@@ -18664,6 +19358,10 @@ impl RegionSetOwner {
         let observed = self
             .lexical_root_scan_identity(capability.vm())
             .map_err(PreparedLexicalSemanticWorkspaceRejection::TermDomain)?;
+        if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
+            workspace
+                .revalidate_get_map_elements_selection(&observed, capability.qualification())?;
+        }
         let starting = if let Some(operation) = workspace.operation.as_ref() {
             if !operation.identity.same_publication(&observed) {
                 workspace.clear();
@@ -18684,11 +19382,15 @@ impl RegionSetOwner {
             }
             workspace.clear();
             workspace.operation = Some(PreparedLexicalSemanticOperation {
-                identity: observed,
+                identity: observed.clone(),
                 qualification: Arc::clone(capability.qualification()),
                 purpose,
             });
-            if purpose != PreparedLexicalSemanticPurpose::MapMembership {
+            if !matches!(
+                purpose,
+                PreparedLexicalSemanticPurpose::MapMembership
+                    | PreparedLexicalSemanticPurpose::GetMapElements
+            ) {
                 workspace
                     .pair_tasks
                     .push(PreparedLexicalSemanticPairTask::Values {
@@ -18705,7 +19407,13 @@ impl RegionSetOwner {
         let right_source = self
             .lexical_semantic_source(right)
             .map_err(map_lexical_semantic_rejection)?;
-        if starting && purpose == PreparedLexicalSemanticPurpose::MapMembership {
+        if starting
+            && matches!(
+                purpose,
+                PreparedLexicalSemanticPurpose::MapMembership
+                    | PreparedLexicalSemanticPurpose::GetMapElements
+            )
+        {
             let SemanticValue::Object(map) = left_source
                 .value(PreparedLexicalSemanticValueLocus::Root)
                 .map_err(map_lexical_semantic_rejection)?
@@ -18916,6 +19624,18 @@ impl RegionSetOwner {
                 None => {
                     let Some(task) = workspace.pair_tasks.last().copied() else {
                         let membership = workspace.map_membership.is_some();
+                        if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
+                            let selected = workspace.map_membership.ok_or(
+                                PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                            )?;
+                            workspace.push_get_map_elements_match(
+                                PreparedGetMapElementsMatchedValue {
+                                    map: selected.map,
+                                    pair: selected.next_candidate,
+                                    pair_count: selected.pair_count,
+                                },
+                            )?;
+                        }
                         workspace.clear();
                         return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                             work_charged,
@@ -19194,6 +19914,16 @@ impl RegionSetOwner {
 
             if workspace.pair_tasks.is_empty() {
                 let membership = workspace.map_membership.is_some();
+                if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
+                    let selected = workspace
+                        .map_membership
+                        .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+                    workspace.push_get_map_elements_match(PreparedGetMapElementsMatchedValue {
+                        map: selected.map,
+                        pair: selected.next_candidate,
+                        pair_count: selected.pair_count,
+                    })?;
+                }
                 workspace.clear();
                 return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                     work_charged,
@@ -49945,6 +50675,162 @@ mod tests {
             ExecutionWord::small(8).unwrap(),
         ));
         empty.close();
+    }
+
+    #[test]
+    fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
+        fn select_resident(
+            owner: &RegionSetOwner,
+            map: ExecutionWord,
+            literal: &crate::ActivatedModuleLiteralCohort,
+        ) -> PreparedGetMapElementsSelectionBatch {
+            let mut workspace = PreparedLexicalSemanticWorkspace::new();
+            workspace.try_reserve_pair_capacity(4, 2).unwrap();
+            workspace
+                .begin_instruction_barrier(9, PreparedLexicalSemanticPurpose::GetMapElements)
+                .unwrap();
+            workspace.begin_get_map_elements_selection(1).unwrap();
+            assert_eq!(workspace.begin_operand_sequence(1).unwrap(), 0);
+            loop {
+                let role = literal.roles().first().expect("the fixture has one key");
+                let selected = literal.select_role(role).unwrap();
+                let capability = literal.lexical_semantic_capability();
+                let progress = selected
+                    .with_term_ref(|key| {
+                        owner.start_or_resume_lexical_semantic_pair(
+                            &mut workspace,
+                            &capability,
+                            PreparedLexicalSemanticPurpose::GetMapElements,
+                            PreparedLexicalSemanticOperandRef::Resident(map),
+                            PreparedLexicalSemanticOperandRef::Activated(&key),
+                            2,
+                        )
+                    })
+                    .unwrap()
+                    .unwrap();
+                match progress {
+                    PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {}
+                    PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => {
+                        workspace.try_reserve_pending_pair_capacity().unwrap();
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::Ready {
+                        result: PreparedLexicalSemanticResult::Membership(true),
+                        ..
+                    } => break,
+                    other => panic!("GetMapElements selection returned {other:?}"),
+                }
+            }
+            assert!(workspace.advance_operand_sequence().unwrap());
+            let selected = owner
+                .finish_get_map_elements_selection(
+                    &mut workspace,
+                    &literal.lexical_semantic_capability(),
+                    PreparedLexicalSemanticOperandRef::Resident(map),
+                )
+                .unwrap();
+            workspace.finish_instruction_barrier();
+            selected
+        }
+
+        let domain = Domain::new();
+        let key = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&EtfTerm::SmallInteger(2))],
+                crate::ModuleLiteralActivationIdentity::new(
+                    NonZeroU64::new(1).unwrap(),
+                    NonZeroU64::new(1).unwrap(),
+                ),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
+                    ResidentFlatMapDescriptor::new(
+                        2,
+                        FlatMapPhysicalOrder::CanonicalAtBuild,
+                        vec![
+                            ExecutionWord::small(1).unwrap(),
+                            ExecutionWord::small(10).unwrap(),
+                            ExecutionWord::small(2).unwrap(),
+                            ExecutionWord::small(20).unwrap(),
+                        ]
+                        .into_boxed_slice(),
+                    )
+                    .unwrap(),
+                ))]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let map = external_word(1);
+        let dropped = select_resident(&owner, map, &key);
+        drop(dropped);
+        assert_eq!(
+            owner
+                .with_owner_term_ref(map, |term| term.bounded_structural_len(0))
+                .unwrap()
+                .unwrap(),
+            2,
+            "dropping an unpublished selection retires its pin without changing the source"
+        );
+
+        let rejected = select_resident(&owner, map, &key);
+        let failure = owner
+            .install_get_map_elements_selection(
+                &domain.lease,
+                2,
+                [map].into_iter(),
+                rejected,
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            failure.rejection,
+            RegionSetPersistentMapPairRejection::Root { index: 2, .. }
+        ));
+        assert_eq!(
+            owner
+                .with_owner_term_ref(map, |term| term.bounded_structural_len(0))
+                .unwrap()
+                .unwrap(),
+            2,
+            "cardinality rejection leaves the published map intact"
+        );
+
+        let selected = select_resident(&owner, map, &key);
+        assert_eq!(selected.len(), 1);
+        assert!(selected.matches_activated_qualification(&key.lexical_semantic_capability()));
+        let commit = owner
+            .install_get_map_elements_selection(
+                &domain.lease,
+                1,
+                [map].into_iter(),
+                selected,
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        assert_eq!(commit.exported_roots.len(), 1);
+        assert!(
+            commit
+                .rewritten_existing_roots
+                .as_ref()
+                .is_some_and(|roots| roots.len() == 2)
+        );
+        assert_eq!(
+            commit.exported_roots[0].decode().unwrap(),
+            DecodedExecutionWord::Small(20)
+        );
+        assert_eq!(commit.report.exported_roots, 1);
+        owner.close();
     }
 
     #[test]

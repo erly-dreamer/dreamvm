@@ -40,10 +40,12 @@ fn flat_map_position(entries: &[(Term, Term)], key: &Term) -> Option<usize> {
     entries.iter().position(|(candidate, _)| candidate == key)
 }
 
-/// get_map_elements {fail, src, pairs} -- bulk map lookup with all-or-nothing
-/// binding. Each `(key, dst)` is resolved; if any key is absent the whole op
-/// fails (no partial writes). On a non-map src or a missing key with a real
-/// `fail` label, branch; with [`Label::NO_FAIL`], raise `badmatch`.
+/// get_map_elements {fail, src, pairs} -- ordered map lookup with sequential
+/// binding. Each `(key, dst)` is resolved and published before the next pair;
+/// a later miss therefore preserves the earlier writes. On a non-map src or a
+/// missing key with a real `fail` label, branch; with [`Label::NO_FAIL`], raise
+/// `badmatch` from the original map source.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_map_elements<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -57,31 +59,7 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
             // Flat map (<=32 entries): binary fast path with a bounded exact
             // fallback for lifecycle-stale ordering.
             let entries = sm.as_slice();
-            // Single-key fast path -- the dominant `#{K := V} = Map` shape. With
-            // one binding there is nothing to defer for the all-or-nothing rule,
-            // so skip the resolved-value Vec allocation entirely (arc-A: one
-            // small malloc per map-match, ~13-20 ns on the term_alloc meter).
-            if let [(key_op, dst)] = pairs {
-                let key = eval_operand(key_op, process, module)?;
-                if let Some(idx) = flat_map_position(entries, &key) {
-                    let val = entries[idx].1.clone();
-                    store_register(*dst, val, process)?;
-                    process.ip += 1;
-                } else if fail == Label::NO_FAIL {
-                    return Err(InterpError::Exception(
-                        dreamvm_error::Exception::badmatch_no_interner(map_val),
-                    ));
-                } else {
-                    process.ip = resolve_label(module, fail)?;
-                }
-                return Ok(());
-            }
-            // Multi-key: resolve every value into a scratch buffer before any
-            // store (all-or-nothing -- a later miss must leave earlier dsts
-            // untouched, and all keys are evaluated against the pre-store
-            // register file). The buffer is stack-inline for the common narrow
-            // match, so no per-call `Vec` malloc.
-            return get_map_elements_commit(process, module, fail, pairs, &map_val, |key| {
+            return get_map_elements_sequential(process, module, fail, pairs, &map_val, |key| {
                 flat_map_position(entries, key).map(|idx| entries[idx].1.clone())
             });
         }
@@ -90,24 +68,7 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
             // rather than extracting and sorting all entries O(n log n).
             // Opcode key sets are typically tiny (1-3 keys), so a loop of
             // get() calls is far cheaper than a full sort.
-            // Single-key fast path (see the `Map` arm): skip the buffer alloc.
-            if let [(key_op, dst)] = pairs {
-                let key = eval_operand(key_op, process, module)?;
-                if let Some(val) = hamt.get(&key) {
-                    let val = val.clone();
-                    store_register(*dst, val, process)?;
-                    process.ip += 1;
-                } else if fail == Label::NO_FAIL {
-                    return Err(InterpError::Exception(
-                        dreamvm_error::Exception::badmatch_no_interner(map_val),
-                    ));
-                } else {
-                    process.ip = resolve_label(module, fail)?;
-                }
-                return Ok(());
-            }
-            // Multi-key: resolve before any store (see the `Map` arm).
-            return get_map_elements_commit(process, module, fail, pairs, &map_val, |key| {
+            return get_map_elements_sequential(process, module, fail, pairs, &map_val, |key| {
                 hamt.get(key).cloned()
             });
         }
@@ -125,15 +86,14 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
     Ok(())
 }
 
-/// Shared resolve-and-commit path for `get_map_elements`' multi-key case, over
-/// either map representation. `lookup` resolves one already-evaluated key to
-/// its value (`None` if absent). Every value is resolved into an inline-backed
-/// `SmallVec` scratch (heap spill only for a rare wide match) WITHOUT writing
-/// any register, so the all-or-nothing rule holds and all keys are evaluated
-/// against the pre-store register file (a later miss leaves earlier dsts
-/// untouched). Only when every key is present are the stores committed; a miss
-/// branches to `fail`, or raises `badmatch` under [`Label::NO_FAIL`].
-fn get_map_elements_commit<P: SchedulingPolicy>(
+/// Shared ordered publication path for both map representations.
+///
+/// OTP's `get_map_elements` publishes each matched value immediately. A later
+/// miss branches or raises with those writes intact. `map_val` is the source
+/// captured before the first destination write, so a valid source/destination
+/// alias cannot change the map used for later lookups or `badmatch`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn get_map_elements_sequential<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
     fail: Label,
@@ -141,32 +101,22 @@ fn get_map_elements_commit<P: SchedulingPolicy>(
     map_val: &Term,
     mut lookup: impl FnMut(&Term) -> Option<Term>,
 ) -> Result<(), InterpError> {
-    // Inline storage for the common narrow match; SmallVec spills to the heap
-    // only for a rare wide (>8-key) match.
-    let mut resolved: SmallVec<[Term; 8]> = SmallVec::with_capacity(pairs.len());
-    let mut all_found = true;
-    for (key_op, _dst) in pairs {
+    for (key_op, dst) in pairs {
         let key = eval_operand(key_op, process, module)?;
         match lookup(&key) {
-            Some(val) => resolved.push(val),
+            Some(value) => store_register(*dst, value, process)?,
             None => {
-                all_found = false;
-                break;
+                if fail == Label::NO_FAIL {
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::badmatch_no_interner(map_val.clone()),
+                    ));
+                }
+                process.ip = resolve_label(module, fail)?;
+                return Ok(());
             }
         }
     }
-    if all_found {
-        for ((_, dst), val) in pairs.iter().zip(resolved) {
-            store_register(*dst, val, process)?;
-        }
-        process.ip += 1;
-    } else if fail == Label::NO_FAIL {
-        return Err(InterpError::Exception(
-            dreamvm_error::Exception::badmatch_no_interner(map_val.clone()),
-        ));
-    } else {
-        process.ip = resolve_label(module, fail)?;
-    }
+    process.ip += 1;
     Ok(())
 }
 
@@ -638,8 +588,9 @@ mod tests {
     //! sorted-Vec path for small maps is exercised by the oracle / integration
     //! tests.  The goal is regression coverage on the sort-path -> direct-lookup
     //! migration: a bug that accidentally re-introduces a sort would still pass
-    //! correctness-wise, but these tests confirm the right values are returned
-    //! and the all-or-nothing invariant is maintained.
+    //! correctness-wise, but these tests confirm the right values are returned,
+    //! GetMapElements publishes matches sequentially, and exact updates remain
+    //! all-or-nothing.
 
     use dreamvm_ir::{DreamModule, Label, Operand, Register};
     use dreamvm_term::{AtomIndex, ReprView, Term};
@@ -783,7 +734,7 @@ mod tests {
             "expected Exception, got {:?}",
             err
         );
-        // All-or-nothing: X(0) must not have been written.
+        // The first key missed, so no earlier pair could publish X(0).
         assert_eq!(proc.x_regs[0], Term::nil());
     }
 

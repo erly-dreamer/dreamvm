@@ -243,6 +243,128 @@ mod guarded_owned_cohort_tests {
 }
 
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod get_map_elements_selection_tests {
+    use core::{convert::Infallible, num::NonZeroU64};
+
+    use dreamvm_term::{
+        ModuleLiteralActivationIdentity, ModuleLiteralInput, PreparedLexicalSemanticOperandRef,
+        PreparedLexicalSemanticPurpose, PreparedLexicalSemanticResult,
+        PreparedLexicalSemanticWorkspace, PreparedLexicalSemanticWorkspaceProgress,
+        VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
+    };
+    use erly_etf::Term as EtfTerm;
+
+    use super::*;
+
+    #[test]
+    fn imported_selection_commits_one_opaque_cohort_after_complete_inventory() {
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm);
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let literals = lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&EtfTerm::Map(vec![(
+                    EtfTerm::SmallInteger(2),
+                    EtfTerm::Tuple(vec![EtfTerm::SmallInteger(20), EtfTerm::SmallInteger(21)]),
+                )]))],
+                ModuleLiteralActivationIdentity::new(
+                    NonZeroU64::new(1).unwrap(),
+                    NonZeroU64::new(1).unwrap(),
+                ),
+                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let mut workspace = PreparedLexicalSemanticWorkspace::new();
+        workspace.try_reserve_pair_capacity(8, 4).unwrap();
+        workspace
+            .begin_instruction_barrier(7, PreparedLexicalSemanticPurpose::GetMapElements)
+            .unwrap();
+        workspace.begin_get_map_elements_selection(1).unwrap();
+        workspace.begin_operand_sequence(1).unwrap();
+
+        loop {
+            let progress = heap.with_term_scope(|mut scope| {
+                let key = scope.small(2).unwrap();
+                let role = literals.roles().first().unwrap();
+                let selected = literals.select_role(role).unwrap();
+                let capability = literals.lexical_semantic_capability();
+                selected
+                    .with_term_ref(|map| {
+                        scope.start_or_resume_lexical_semantic_pair(
+                            &mut workspace,
+                            &capability,
+                            PreparedLexicalSemanticPurpose::GetMapElements,
+                            PreparedLexicalSemanticOperandRef::Activated(&map),
+                            PreparedLexicalSemanticOperandRef::Resident(key),
+                            2,
+                        )
+                    })
+                    .unwrap()
+            });
+            match progress.unwrap() {
+                PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {}
+                PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => {
+                    workspace.try_reserve_pending_pair_capacity().unwrap();
+                }
+                PreparedLexicalSemanticWorkspaceProgress::Ready {
+                    result: PreparedLexicalSemanticResult::Membership(true),
+                    ..
+                } => break,
+                other => panic!("GetMapElements selection returned {other:?}"),
+            }
+        }
+        assert!(workspace.advance_operand_sequence().unwrap());
+        let capability = literals.lexical_semantic_capability();
+        let selected = heap
+            .with_term_scope(|mut scope| {
+                let role = literals.roles().first().unwrap();
+                literals
+                    .select_role(role)
+                    .unwrap()
+                    .with_term_ref(|map| {
+                        scope.finish_get_map_elements_selection(
+                            &mut workspace,
+                            &capability,
+                            PreparedLexicalSemanticOperandRef::Activated(&map),
+                        )
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+        workspace.finish_instruction_barrier();
+
+        let cohort = heap
+            .with_term_scope(|mut scope| {
+                scope.install_get_map_elements_selection(
+                    &lease,
+                    selected,
+                    &capability,
+                    |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                    |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                )
+            })
+            .unwrap();
+        assert_eq!(cohort.len(), 1);
+        let mut output = heap.with_term_scope(|scope| scope.nil());
+        cohort
+            .into_values()
+            .next()
+            .unwrap()
+            .publish_into(&mut output);
+        assert_eq!(
+            heap.with_term_scope(|mut scope| {
+                scope
+                    .with_term_ref(output, |term| term.tuple_arity())
+                    .unwrap()
+                    .unwrap()
+            }),
+            Some(2)
+        );
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod off_vm_owned_plan_tests {
     use core::convert::Infallible;
 
@@ -365,11 +487,12 @@ use dreamvm_term::{
     OwnedTermCohortPreparationRejection, OwnedTermCohortRejection,
     OwnedTermImportBatchPreparationRejection, OwnedTermInstallPreparationRejection,
     OwnedTermPublicationRejection, OwnedTermTermBuildPreparationRejection,
-    PortableImmediateRejection, PreparedModuleLiteralTermBuild, PreparedModuleLiteralValueBatch,
-    PreparedOwnedTerm, PreparedOwnedTermCohort, PreparedOwnedTermImportBatch,
-    PreparedOwnedTermTermBuild, PreparedTermBuild, PreparedTermBuildPlan, RegionRootLocus,
-    RegionRootScanIdentity, RegionRootValidationRejection, RegionSetCollectionKind,
-    RegionSetCollectionRejection, RegionSetDetachedMailboxCohort, RegionSetDetachedMessageCommit,
+    PortableImmediateRejection, PreparedGetMapElementsSelectionBatch,
+    PreparedModuleLiteralTermBuild, PreparedModuleLiteralValueBatch, PreparedOwnedTerm,
+    PreparedOwnedTermCohort, PreparedOwnedTermImportBatch, PreparedOwnedTermTermBuild,
+    PreparedTermBuild, PreparedTermBuildPlan, RegionRootLocus, RegionRootScanIdentity,
+    RegionRootValidationRejection, RegionSetCollectionKind, RegionSetCollectionRejection,
+    RegionSetDetachedMailboxCohort, RegionSetDetachedMessageCommit,
     RegionSetDetachedTermDetachRejection, RegionSetFragmentDetachRejection,
     RegionSetFragmentDetachReport, RegionSetFragmentInstallFailure, RegionSetFragmentInstallReport,
     RegionSetFragmentInstallVHeapBase, RegionSetModuleLiteralTermBuildCommit,
@@ -1054,6 +1177,23 @@ impl ProcessTermScope<'_> {
             right,
             work_budget,
         )
+    }
+
+    /// Complete one GetMapElements selection without retaining a pin across
+    /// its yielding semantic slices.
+    #[doc(hidden)]
+    pub fn finish_get_map_elements_selection(
+        &mut self,
+        workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        map: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+    ) -> Result<
+        dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        dreamvm_term::PreparedLexicalSemanticWorkspaceRejection,
+    > {
+        self.heap
+            .region_set
+            .finish_get_map_elements_selection(workspace, capability, map)
     }
 
     /// Lend one retained build pin beside one current-process word.
@@ -2141,6 +2281,93 @@ impl ProcessTermScope<'_> {
             },
             next_checkpoint,
             has_more,
+        })
+    }
+
+    /// Install the current GetMapElements value as one opaque cohort.
+    ///
+    /// The lexical selection, complete holder inventory, transient resident
+    /// pins, persistent imports, and the current output enter one stopped
+    /// RegionSet replacement. Only the complete inventory prefix is published
+    /// back to process holders. The transient suffix is retired inside this
+    /// call and the result remains opaque until the opcode commits its current
+    /// destination.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the opcode transaction keeps activation, inventory, atom resolution, and selected values explicit"
+    )]
+    pub fn install_get_map_elements_selection<'roots, InventoryError, ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        selection: PreparedGetMapElementsSelectionBatch,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessBuiltTermCohort,
+        ProcessRegionPersistentMapPairFailure<InventoryError, ResolveError>,
+    > {
+        if !selection.matches_activated_qualification(capability) {
+            return Err(ProcessRegionPersistentMapPairFailure::Install(
+                RegionSetPersistentMapPairFailure {
+                    rejection: dreamvm_term::RegionSetPersistentMapPairRejection::InvalidSource,
+                    retirement_incident: false,
+                },
+            ));
+        }
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionPersistentMapPairFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let mut roots =
+            build(&mut admission).map_err(ProcessRegionPersistentMapPairFailure::Inventory)?;
+        drop(admission);
+        let complete_root_count = roots.len();
+
+        let prior_bin_vheap_size = self.heap.bin_vheap_sz;
+        let prior_bin_old_vheap_size = self.heap.bin_old_vheap_sz;
+        let prior_min_bin_vheap_size = self.heap.min_bin_vheap_size;
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: self.heap.bin_vheap,
+            old_binary_words: self.heap.bin_old_vheap,
+        };
+        let commit = self
+            .heap
+            .region_set
+            .install_get_map_elements_selection(
+                lease,
+                complete_root_count,
+                roots.iter().copied(),
+                selection,
+                resolve_atom,
+                base,
+            )
+            .map_err(ProcessRegionPersistentMapPairFailure::Install)?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            debug_assert!(rewritten.len() >= complete_root_count);
+            for (slot, word) in roots
+                .slots_mut()
+                .zip(rewritten.iter().take(complete_root_count).copied())
+            {
+                **slot = word;
+            }
+        }
+        self.heap.bin_vheap = commit.report.replacement_young_binary_words;
+        self.heap.bin_vheap_sz = prior_bin_vheap_size;
+        self.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        self.heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
+        self.heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        Ok(ProcessBuiltTermCohort {
+            words: commit.exported_roots,
+            _thread_bound: core::marker::PhantomData,
         })
     }
 

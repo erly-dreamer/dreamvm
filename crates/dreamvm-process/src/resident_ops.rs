@@ -1854,6 +1854,15 @@ trait CurrentProcessHeapBackend {
         dreamvm_term::PreparedLexicalSemanticWorkspaceProgress,
         dreamvm_term::PreparedLexicalSemanticWorkspaceFailure,
     >;
+    fn finish_get_map_elements_selection(
+        &mut self,
+        workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        map: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+    ) -> Result<
+        dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        dreamvm_term::PreparedLexicalSemanticWorkspaceRejection,
+    >;
     fn detach_owned_term_cohort(
         &mut self,
         lease: &SchedulerTermLease,
@@ -1985,6 +1994,18 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
             right,
             work_budget,
         )
+    }
+
+    fn finish_get_map_elements_selection(
+        &mut self,
+        workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        map: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+    ) -> Result<
+        dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        dreamvm_term::PreparedLexicalSemanticWorkspaceRejection,
+    > {
+        self.finish_get_map_elements_selection(workspace, capability, map)
     }
 
     fn detach_owned_term_cohort(
@@ -2353,6 +2374,23 @@ impl<'scope> ProcessTermContext<'scope> {
                 right,
                 work_budget,
             )
+    }
+
+    /// Complete one GetMapElements selection in the final lexical read before
+    /// scheduler settlement.
+    #[doc(hidden)]
+    pub fn finish_get_map_elements_selection(
+        &self,
+        workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        map: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+    ) -> Result<
+        dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        dreamvm_term::PreparedLexicalSemanticWorkspaceRejection,
+    > {
+        self.heap
+            .borrow_mut()
+            .finish_get_map_elements_selection(workspace, capability, map)
     }
 
     fn detach_owned_term_cohort(

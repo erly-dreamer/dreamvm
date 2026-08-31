@@ -4946,6 +4946,45 @@ impl Scheduler {
                             }
                         }
                     }
+                    Err(InterpError::GetMapElementsSettlementRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.install_running_get_map_elements_settlement(
+                            task,
+                            &mut heap_scope,
+                            request,
+                        ) {
+                            crate::process_kernel::RunningGetMapElementsSettlement::Installed => {
+                                continue;
+                            }
+                            crate::process_kernel::RunningGetMapElementsSettlement::Retry => {
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                            crate::process_kernel::RunningGetMapElementsSettlement::Fatal(
+                                failure,
+                            ) => {
+                                break (
+                                    Err(InterpError::GetMapElementsSettlementFailed(failure)),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                        }
+                    }
                     Err(InterpError::ListDeconstructionRequested { request }) => {
                         *slot.wakeups_scratch = iteration_wakeups;
                         *slot.signal_wakeups_scratch = iteration_signal_wakeups;

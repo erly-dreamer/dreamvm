@@ -204,6 +204,13 @@ pub(crate) enum RunningResidentMaterialization<Request, Failure> {
     Fatal(Failure),
 }
 
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningGetMapElementsSettlement {
+    Installed,
+    Retry,
+    Fatal(dreamvm_interp::GetMapElementsSettlementFailure),
+}
+
 /// Outcome of selected raw-socket deferred-message admission.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum SelectedSocketDataAdmission {
@@ -15851,6 +15858,95 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(failure) => match task.interp.abort_tuple_element_projection(request) {
                 Ok(()) => RunningResidentMaterialization::Fatal(failure),
                 Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
+            },
+        }
+    }
+
+    /// Install and publish the current GetMapElements pair.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_get_map_elements_settlement(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_interp::GetMapElementsSettlementRequest,
+    ) -> RunningGetMapElementsSettlement {
+        use dreamvm_gc::ProcessRegionPersistentMapPairFailure as InstallFailure;
+        use dreamvm_interp::GetMapElementsSettlementFailure as Failure;
+
+        let transaction = (|| {
+            let selection = task.interp.take_get_map_elements_selection(&request)?;
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let atom_table = self.context.state.arc_atom_table();
+            let capability = request.lexical_semantic_capability();
+            self.with_running_root_inventory(
+                task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    let mut retained_zero_roots = None;
+                    let installed = heap_scope.install_get_map_elements_selection(
+                        term_lease,
+                        selection,
+                        &capability,
+                        |atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok(roots)
+                        },
+                    );
+                    let installed = installed.map_err(|rejection| match rejection {
+                        InstallFailure::Inventory(_)
+                        | InstallFailure::RootScratchAllocationFailure => Failure::RootInventory,
+                        InstallFailure::TermDomain(_) => Failure::HeapInstall,
+                        InstallFailure::Install(failure) => match failure.rejection {
+                            dreamvm_term::RegionSetPersistentMapPairRejection::Allocation => {
+                                Failure::Allocation
+                            }
+                            dreamvm_term::RegionSetPersistentMapPairRejection::Root { .. } => {
+                                Failure::RootInventory
+                            }
+                            dreamvm_term::RegionSetPersistentMapPairRejection::TermDomain(_)
+                            | dreamvm_term::RegionSetPersistentMapPairRejection::MapRoot
+                            | dreamvm_term::RegionSetPersistentMapPairRejection::AtomResolution(_)
+                            | dreamvm_term::RegionSetPersistentMapPairRejection::AtomIdentity
+                            | dreamvm_term::RegionSetPersistentMapPairRejection::Capacity
+                            | dreamvm_term::RegionSetPersistentMapPairRejection::InvalidSource
+                            | dreamvm_term::RegionSetPersistentMapPairRejection::OwnerStorageInvariant => {
+                                Failure::HeapInstall
+                            }
+                        },
+                    })?;
+                    drop(retained_zero_roots.expect(
+                        "GetMapElements install admitted its complete root inventory",
+                    ));
+                    Ok::<_, Failure>(installed)
+                },
+            )
+            .map_err(|_| Failure::RootInventory)?
+        })();
+
+        match transaction {
+            Ok(results) => match task
+                .interp
+                .finish_get_map_elements_settlement(request, results)
+            {
+                Ok(()) => RunningGetMapElementsSettlement::Installed,
+                Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+            },
+            Err(Failure::Allocation | Failure::RootInventory) => {
+                match task.interp.retry_get_map_elements_settlement(request) {
+                    Ok(()) => RunningGetMapElementsSettlement::Retry,
+                    Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                }
+            }
+            Err(failure) => match task.interp.abort_get_map_elements_settlement(request) {
+                Ok(()) => RunningGetMapElementsSettlement::Fatal(failure),
+                Err(abort) => RunningGetMapElementsSettlement::Fatal(abort),
             },
         }
     }

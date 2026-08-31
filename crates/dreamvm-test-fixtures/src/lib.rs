@@ -447,6 +447,8 @@ static EEP76_PRIORITY_MSG_TEST_BEAM: &[u8] =
 static APPLY_INTERCEPT_DISPATCH_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/apply_intercept_dispatch_test.beam");
 static MAP_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/map_ops_test.beam");
+static GET_MAP_ELEMENTS_SEQUENTIAL_BEAM: &[u8] =
+    include_bytes!("../fixtures/get_map_elements_sequential.beam");
 static INIT_GET_ARGUMENT_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/init_get_argument_probe.beam");
 static MAPS_FOLD_THROW_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/maps_fold_throw_probe.beam");
@@ -2201,6 +2203,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "recv_marker_test" => RECV_MARKER_TEST_BEAM,
         "init_get_argument_probe" => INIT_GET_ARGUMENT_PROBE_BEAM,
         "map_ops_test" => MAP_OPS_TEST_BEAM,
+        "get_map_elements_sequential" => GET_MAP_ELEMENTS_SEQUENTIAL_BEAM,
         "map_term_order_diff" => MAP_TERM_ORDER_DIFF_BEAM,
         "maps_fold_throw_probe" => MAPS_FOLD_THROW_PROBE_BEAM,
         // Large-map iteration order and cross-path equality.
@@ -2828,6 +2831,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "gc_stats_probe",
         "gc_stress",
         "gen_event_probe",
+        "get_map_elements_sequential",
         "global",
         "groups_SUITE",
         "guards",

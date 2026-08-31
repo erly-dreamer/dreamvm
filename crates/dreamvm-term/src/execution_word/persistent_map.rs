@@ -278,6 +278,19 @@ impl PersistentFragmentSemanticEdge {
         self.owner.projection().map(|(backing, _)| backing)
     }
 
+    /// Retain one exact compound child selected by the immutable semantic
+    /// forest.
+    ///
+    /// This remains a purpose-local owner clone. The caller cannot recover a
+    /// root identity or backing capability and may only feed the result into
+    /// the selected map-value import transaction.
+    pub(super) fn select_semantic_child(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<SharedFragmentRoot, RootResolutionRejection> {
+        self.owner.select_internal_root(resolved)
+    }
+
     pub(super) fn module_literal_map_lineage(
         &self,
     ) -> Result<

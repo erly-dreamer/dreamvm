@@ -128,6 +128,7 @@ define_root_categories! {
     YieldingBif => (MutableSlots, "yielding_bif"),
     ResidentOperand => (MutableSlots, "resident_operand"),
     ResidentSelectVal => (MutableSlots, "resident_select_val"),
+    ResidentGetMapElementsSource => (MutableSlots, "resident_get_map_elements_source"),
     ResidentPutRecord => (MutableSlots, "resident_put_record"),
     ResidentModuleInfo => (MutableSlots, "resident_module_info"),
     ResidentStatelessBif => (MutableSlots, "resident_stateless_bif"),
@@ -1379,6 +1380,28 @@ impl RootCountPlan {
             )
             .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
         }
+        if selection.get_map_elements_source_generation().is_some() {
+            let selected = RootCategory::ResidentGetMapElementsSource;
+            if self.counts.get(selected) != 1 {
+                return Err(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange);
+            }
+            let ordinal = self
+                .category_start(selected)
+                .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)?;
+            let mut ordinals = Vec::new();
+            ordinals
+                .try_reserve_exact(1)
+                .map_err(|_| ResidentExceptionTermBuildRootMapRejection::Allocation)?;
+            if ordinals.capacity() != 1 {
+                return Err(ResidentExceptionTermBuildRootMapRejection::Allocation);
+            }
+            ordinals.push(ordinal);
+            return TermBuildRootMap::from_complete_inventory_ordinals(
+                self.capacity(),
+                ordinals.into_boxed_slice(),
+            )
+            .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
+        }
         if let Some(register) = selection.register_coordinate() {
             let ordinal = register_ordinal(register)?;
             let mut ordinals = Vec::new();
@@ -1768,6 +1791,10 @@ impl RootCountPlan {
             (
                 InterpreterExecutionRootRole::ResidentSelectVal,
                 RootCategory::ResidentSelectVal,
+            ),
+            (
+                InterpreterExecutionRootRole::ResidentGetMapElementsSource,
+                RootCategory::ResidentGetMapElementsSource,
             ),
             (
                 InterpreterExecutionRootRole::ResidentPutRecord,
@@ -3217,6 +3244,9 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
             InterpreterExecutionRootRole::YieldingBif => RootCategory::YieldingBif,
             InterpreterExecutionRootRole::ResidentOperand => RootCategory::ResidentOperand,
             InterpreterExecutionRootRole::ResidentSelectVal => RootCategory::ResidentSelectVal,
+            InterpreterExecutionRootRole::ResidentGetMapElementsSource => {
+                RootCategory::ResidentGetMapElementsSource
+            }
             InterpreterExecutionRootRole::ResidentPutRecord => RootCategory::ResidentPutRecord,
             InterpreterExecutionRootRole::ResidentModuleInfo => RootCategory::ResidentModuleInfo,
             InterpreterExecutionRootRole::ResidentStatelessBif => {
@@ -3689,7 +3719,7 @@ mod tests {
 
     #[test]
     fn category_table_is_an_exact_ordinal_bijection() {
-        assert_eq!(RootCategory::COUNT, 45);
+        assert_eq!(RootCategory::COUNT, 46);
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(RootZeroCategorySet::current_contract().len(), 11);
         #[cfg(feature = "term-heap-kernel-migration")]

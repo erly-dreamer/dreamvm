@@ -156,15 +156,16 @@ use dreamvm_process::{OutgoingMonitorTarget, ProcessTable};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     ActivatedModuleLiteralSelection, ActivatedModuleLiteralSemanticCapability,
-    ActivatedModuleLiteralTermRef, BuiltTerm, ExecutionWord, LexicalFconvF64,
-    CanonicalMapBuildBudget, LexicalFunctionArityArgument, LexicalTermClass,
+    ActivatedModuleLiteralTermRef, BuiltTerm, CanonicalMapBuildBudget, ExecutionWord,
+    LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass,
     ModuleLiteralValueBatchPreparationRejection, OwnedBinaryBytes, OwnedTerm,
-    PreparedLexicalSemanticOperandRef, PreparedLexicalSemanticPurpose,
-    PreparedLexicalSemanticResult, PreparedLexicalSemanticWorkspace,
-    PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceRejection,
-    PreparedModuleLiteralValueBatch, PreparedTermBuildPlan, RegionSetListItem, RegionSetListVisit,
-    RegionSetPinnedTerm, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-    RegionSetTermRef, SchedulerTermLease, TermBuilder,
+    PreparedGetMapElementsSelectionBatch, PreparedLexicalSemanticOperandRef,
+    PreparedLexicalSemanticPurpose, PreparedLexicalSemanticResult,
+    PreparedLexicalSemanticWorkspace, PreparedLexicalSemanticWorkspaceProgress,
+    PreparedLexicalSemanticWorkspaceRejection, PreparedModuleLiteralValueBatch,
+    PreparedTermBuildPlan, RegionSetListItem, RegionSetListVisit, RegionSetPinnedTerm,
+    RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
+    SchedulerTermLease, TermBuilder,
 };
 use dreamvm_term::{
     Arena, AtomIndex, BifRef, FunClosure, OffHeapTerm, Pid, ReprOwned, ReprView, Term,
@@ -2862,6 +2863,20 @@ pub enum InterpError {
     #[error("operand-local semantic authority failed")]
     LexicalSemanticFailure(PreparedLexicalSemanticWorkspaceRejection),
 
+    /// One matched GetMapElements pair requires scheduler-owned publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("GetMapElements requires scheduler settlement")]
+    GetMapElementsSettlementRequested {
+        request: GetMapElementsSettlementRequest,
+    },
+
+    /// The selected GetMapElements transaction failed closed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("GetMapElements settlement failed: {0}")]
+    GetMapElementsSettlementFailed(#[from] GetMapElementsSettlementFailure),
+
     /// A selected `trace_pattern` source must be detached before compilation.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -3922,6 +3937,10 @@ impl ExecutionModuleCatchOwner {
 struct ExecutionModuleDispatchBorrow(Arc<ExecutionModuleOwnerRecord>);
 
 impl ExecutionModuleDispatchBorrow {
+    fn shared_dispatch_borrow(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+
     fn module(&self) -> &DreamModule {
         match &self.0.kind {
             ExecutionModuleOwnerKind::Activated(module) => module.module(),
@@ -4377,6 +4396,8 @@ pub enum InterpreterExecutionRootRole {
     ResidentOperand,
     /// Stable source and ordered cases for one retried `select_val`.
     ResidentSelectVal,
+    /// Original map source retained across sequential GetMapElements writes.
+    ResidentGetMapElementsSource,
     /// Resident inputs and result for one retried fresh native-record build.
     ResidentPutRecord,
     /// One value awaiting or completing module-info materialization.
@@ -4703,6 +4724,9 @@ enum ResidentExceptionRootSelectionKind {
         owner: ExecutionModuleDispatchBorrow,
         value: ModuleValue,
     },
+    GetMapElementsSource {
+        generation: core::num::NonZeroU64,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4726,6 +4750,10 @@ impl core::fmt::Debug for ResidentExceptionRootSelection {
             ResidentExceptionRootSelectionKind::Activated { .. } => {
                 formatter.write_str("Activated")
             }
+            ResidentExceptionRootSelectionKind::GetMapElementsSource { generation } => formatter
+                .debug_struct("GetMapElementsSource")
+                .field("generation", generation)
+                .finish(),
         }
     }
 }
@@ -4759,6 +4787,12 @@ impl ResidentExceptionRootSelection {
         }
     }
 
+    fn get_map_elements_source(generation: core::num::NonZeroU64) -> Self {
+        Self {
+            kind: ResidentExceptionRootSelectionKind::GetMapElementsSource { generation },
+        }
+    }
+
     /// Exact X prefix selected from the complete resident inventory.
     #[must_use]
     pub fn x_prefix_count(&self) -> Option<usize> {
@@ -4766,7 +4800,8 @@ impl ResidentExceptionRootSelection {
             ResidentExceptionRootSelectionKind::XPrefix(count) => Some(*count),
             ResidentExceptionRootSelectionKind::Register(_)
             | ResidentExceptionRootSelectionKind::CallFun { .. }
-            | ResidentExceptionRootSelectionKind::Activated { .. } => None,
+            | ResidentExceptionRootSelectionKind::Activated { .. }
+            | ResidentExceptionRootSelectionKind::GetMapElementsSource { .. } => None,
         }
     }
 
@@ -4777,7 +4812,8 @@ impl ResidentExceptionRootSelection {
             ResidentExceptionRootSelectionKind::Register(register) => Some(*register),
             ResidentExceptionRootSelectionKind::XPrefix(_)
             | ResidentExceptionRootSelectionKind::CallFun { .. }
-            | ResidentExceptionRootSelectionKind::Activated { .. } => None,
+            | ResidentExceptionRootSelectionKind::Activated { .. }
+            | ResidentExceptionRootSelectionKind::GetMapElementsSource { .. } => None,
         }
     }
 
@@ -4794,7 +4830,19 @@ impl ResidentExceptionRootSelection {
             } => Some((*argument_count, *fun_register)),
             ResidentExceptionRootSelectionKind::XPrefix(_)
             | ResidentExceptionRootSelectionKind::Register(_)
-            | ResidentExceptionRootSelectionKind::Activated { .. } => None,
+            | ResidentExceptionRootSelectionKind::Activated { .. }
+            | ResidentExceptionRootSelectionKind::GetMapElementsSource { .. } => None,
+        }
+    }
+
+    /// Exact retained GetMapElements source holder selected for `badmatch`.
+    #[must_use]
+    pub fn get_map_elements_source_generation(&self) -> Option<core::num::NonZeroU64> {
+        match self.kind {
+            ResidentExceptionRootSelectionKind::GetMapElementsSource { generation } => {
+                Some(generation)
+            }
+            _ => None,
         }
     }
 
@@ -4872,6 +4920,7 @@ impl ResidentExceptionMaterializationRequest {
 struct PendingResidentExceptionMaterialization {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
+    retire_get_map_elements: Option<core::num::NonZeroU64>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -7839,6 +7888,70 @@ struct ResidentSelectValCohort {
     target: Option<Label>,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentGetMapElementsHolder {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    owner: ExecutionModuleDispatchBorrow,
+    fail: Label,
+    /// Original resident map source, independent of destination aliasing.
+    ///
+    /// A literal source is immutable under `owner` and needs no resident root.
+    resident_source: Option<ProcessWord>,
+    destinations: Box<[(Register, ResidentOperandDestination)]>,
+    next_pair: usize,
+    selection: Option<PreparedGetMapElementsSelectionBatch>,
+}
+
+/// Rootless request for one completed GetMapElements semantic selection.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a GetMapElements request must settle or retire"]
+pub struct GetMapElementsSettlementRequest {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    owner: ExecutionModuleDispatchBorrow,
+    _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for GetMapElementsSettlementRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("GetMapElementsSettlementRequest")
+            .field("generation", &self.generation)
+            .field("resume_ip", &self.resume_ip)
+            .field("module", &self.owner.module().module_name())
+            .finish()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl GetMapElementsSettlementRequest {
+    /// Lend the exact activated-code qualification retained by this opcode.
+    #[must_use]
+    pub fn lexical_semantic_capability(&self) -> ActivatedModuleLiteralSemanticCapability<'_> {
+        self.owner.activated_module().lexical_semantic_capability()
+    }
+}
+
+/// Failure of one sequential selected GetMapElements pair settlement.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum GetMapElementsSettlementFailure {
+    #[error("stale GetMapElements request")]
+    StaleRequest,
+    #[error("GetMapElements holder allocation failed")]
+    Allocation,
+    #[error("GetMapElements complete root inventory rejected")]
+    RootInventory,
+    #[error("GetMapElements heap install rejected")]
+    HeapInstall,
+    #[error("GetMapElements result cardinality changed")]
+    ResultCardinality,
+}
+
 /// Allocation-free postcommit coordinate for one resident SelectVal cohort.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -8107,7 +8220,7 @@ fn assert_yielding_build_capabilities_are_move_only_and_thread_bound() {
 impl InterpreterExecutionRootRole {
     /// Every role in exact ordinal order.
     #[doc(hidden)]
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::XRegister,
         Self::YStack,
         Self::ProcessDictionaryKey,
@@ -8122,6 +8235,7 @@ impl InterpreterExecutionRootRole {
         Self::ModuleActivationRetry,
         Self::ResidentOperand,
         Self::ResidentSelectVal,
+        Self::ResidentGetMapElementsSource,
         Self::ResidentPutRecord,
         Self::ResidentModuleInfo,
         Self::ResidentIntrospectSource,
@@ -9412,6 +9526,10 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     #[cfg(feature = "term-heap-kernel-migration")]
     next_resident_select_val_generation: Option<core::num::NonZeroU64>,
     #[cfg(feature = "term-heap-kernel-migration")]
+    resident_get_map_elements: Option<ResidentGetMapElementsHolder>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    next_get_map_elements_generation: Option<core::num::NonZeroU64>,
+    #[cfg(feature = "term-heap-kernel-migration")]
     resident_put_record: Option<ResidentPutRecordCohort>,
     #[cfg(feature = "term-heap-kernel-migration")]
     next_resident_put_record_generation: Option<core::num::NonZeroU64>,
@@ -10268,6 +10386,15 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
             }
             suspended()
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::GetMapElementsSettlementRequested { request } => {
+            if process.abort_get_map_elements_settlement(request).is_err() {
+                panic!("inline GetMapElements request rejected its exact abort")
+            }
+            suspended()
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::GetMapElementsSettlementFailed(_) => suspended(),
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::SelectedTracePatternSourceRequested { request } => {
             if process
@@ -16439,6 +16566,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
                 next_resident_select_val_generation: _next_resident_select_val_generation,
             #[cfg(feature = "term-heap-kernel-migration")]
+                resident_get_map_elements: _resident_get_map_elements,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                next_get_map_elements_generation: _next_get_map_elements_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
                 resident_put_record: _resident_put_record,
             #[cfg(feature = "term-heap-kernel-migration")]
                 next_resident_put_record_generation: _next_resident_put_record_generation,
@@ -16753,6 +16884,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             resident_select_val: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             next_resident_select_val_generation: Some(core::num::NonZeroU64::MIN),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_get_map_elements: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            next_get_map_elements_generation: Some(core::num::NonZeroU64::MIN),
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_put_record: None,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -18998,6 +19133,140 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_get_map_elements_request(
+        &self,
+        request: &GetMapElementsSettlementRequest,
+    ) -> Result<(), GetMapElementsSettlementFailure> {
+        let holder = self
+            .resident_get_map_elements
+            .as_ref()
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || self.ip != request.resume_ip
+            || holder.selection.is_none()
+            || holder.destinations.iter().any(|(register, prepared)| {
+                !self.prepared_operand_destination_matches(*register, *prepared)
+            })
+        {
+            return Err(GetMapElementsSettlementFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Withdraw the exact completed semantic selection for scheduler install.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_get_map_elements_selection(
+        &mut self,
+        request: &GetMapElementsSettlementRequest,
+    ) -> Result<PreparedGetMapElementsSelectionBatch, GetMapElementsSettlementFailure> {
+        self.validate_get_map_elements_request(request)?;
+        self.resident_get_map_elements
+            .as_mut()
+            .and_then(|holder| holder.selection.take())
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)
+    }
+
+    /// Retire only the current unpublished pair so the unchanged opcode can
+    /// rebuild it without losing the source or already committed prefix.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retry_get_map_elements_settlement(
+        &mut self,
+        request: GetMapElementsSettlementRequest,
+    ) -> Result<(), GetMapElementsSettlementFailure> {
+        let holder = self
+            .resident_get_map_elements
+            .as_ref()
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || self.ip != request.resume_ip
+            || holder.selection.is_some()
+        {
+            return Err(GetMapElementsSettlementFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Publish the current matched value and advance the pair cursor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_get_map_elements_settlement(
+        &mut self,
+        request: GetMapElementsSettlementRequest,
+        results: dreamvm_gc::ProcessBuiltTermCohort,
+    ) -> Result<(), GetMapElementsSettlementFailure> {
+        let mut holder = self
+            .resident_get_map_elements
+            .take()
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || self.ip != request.resume_ip
+            || holder.selection.is_some()
+        {
+            self.resident_get_map_elements = Some(holder);
+            return Err(GetMapElementsSettlementFailure::StaleRequest);
+        }
+        if results.len() != 1 || holder.next_pair >= holder.destinations.len() {
+            self.resident_get_map_elements = Some(holder);
+            return Err(GetMapElementsSettlementFailure::ResultCardinality);
+        }
+        let result = results
+            .into_values()
+            .next()
+            .ok_or(GetMapElementsSettlementFailure::ResultCardinality)?;
+        let destination = holder.destinations[holder.next_pair].1;
+        let next_pair = holder
+            .next_pair
+            .checked_add(1)
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+        let next_ip = if next_pair == holder.destinations.len() {
+            Some(
+                self.ip
+                    .checked_add(1)
+                    .ok_or(GetMapElementsSettlementFailure::StaleRequest)?,
+            )
+        } else {
+            None
+        };
+        result.publish_into(self.prepared_operand_destination_slot(destination));
+        holder.next_pair = next_pair;
+        if let Some(next_ip) = next_ip {
+            self.ip = next_ip;
+        } else {
+            self.resident_get_map_elements = Some(holder);
+        }
+        Ok(())
+    }
+
+    /// Drop a failed selected map transaction without publishing a register.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn abort_get_map_elements_settlement(
+        &mut self,
+        request: GetMapElementsSettlementRequest,
+    ) -> Result<(), GetMapElementsSettlementFailure> {
+        let holder = self
+            .resident_get_map_elements
+            .as_ref()
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || !holder.owner.same_dispatch_owner(&request.owner)
+        {
+            return Err(GetMapElementsSettlementFailure::StaleRequest);
+        }
+        self.resident_get_map_elements = None;
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn publish_prepared_operand(
         &mut self,
         source: PreparedOperand,
@@ -20899,6 +21168,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
         }
+        let retire_get_map_elements = roots.get_map_elements_source_generation();
+        if let Some(expected) = retire_get_map_elements {
+            let holder = self
+                .resident_get_map_elements
+                .as_ref()
+                .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+            if holder.generation != expected || holder.resident_source.is_none() {
+                return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+            }
+        }
         let generation = self
             .next_resident_exception_generation
             .ok_or(ResidentExceptionMaterializationFailure::GenerationExhausted)?;
@@ -20910,6 +21189,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             Some(PendingResidentExceptionMaterialization {
                 generation,
                 resume_ip: self.ip,
+                retire_get_map_elements,
             });
         Ok(InterpError::ResidentExceptionMaterializationRequested {
             request: ResidentExceptionMaterializationRequest {
@@ -21135,6 +21415,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_get_map_elements_badmatch_materialization(
+        &mut self,
+        generation: core::num::NonZeroU64,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let source = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let tag = builder.atom(Atom::known("badmatch"))?;
+            let reason = builder.tuple(&[tag, source])?;
+            let roles = builder.tuple(&[reason])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
+        self.request_resident_exception_materialization(
+            ResidentExceptionRootSelection::get_map_elements_source(generation),
+            plan,
+            ResidentExceptionInstallMetadata::fresh_reason(dreamvm_error::Class::Error),
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn request_native_record_field_error_materialization(
         &mut self,
         module: Atom,
@@ -21332,9 +21636,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: ResidentExceptionMaterializationRequest,
     ) -> Result<(), ResidentExceptionMaterializationFailure> {
         self.validate_resident_exception_materialization(&request)?;
-        self.pending_resident_exception_materialization
+        let pending = self
+            .pending_resident_exception_materialization
             .take()
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+        if let Some(generation) = pending.retire_get_map_elements {
+            if self
+                .resident_get_map_elements
+                .as_ref()
+                .is_some_and(|holder| holder.generation == generation)
+            {
+                self.resident_get_map_elements = None;
+            }
+        }
         Ok(())
     }
 
@@ -21347,9 +21661,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         exception: ResidentException,
     ) -> Result<(), ResidentExceptionMaterializationFailure> {
         self.validate_resident_exception_materialization(&request)?;
-        self.pending_resident_exception_materialization
+        let pending = self
+            .pending_resident_exception_materialization
             .take()
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+        if let Some(generation) = pending.retire_get_map_elements {
+            if self
+                .resident_get_map_elements
+                .as_ref()
+                .is_some_and(|holder| holder.generation == generation)
+            {
+                self.resident_get_map_elements = None;
+            }
+        }
         self.install_resident_exception(exception);
         Ok(())
     }
@@ -23991,6 +24315,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(source) = self
+                    .resident_get_map_elements
+                    .as_mut()
+                    .and_then(|holder| holder.resident_source.as_mut())
+                {
+                    visit(
+                        InterpreterExecutionRootRole::ResidentGetMapElementsSource,
+                        source,
+                    );
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
                 if let Some(holder) = self.resident_put_record.as_mut() {
                     for slot in &mut holder.values {
                         visit(InterpreterExecutionRootRole::ResidentPutRecord, slot);
@@ -24046,6 +24381,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 assert!(
                     self.resident_select_val.is_none(),
                     "hibernate root scope excludes select_val materialization"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.resident_get_map_elements.is_none(),
+                    "hibernate root scope excludes GetMapElements settlement"
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 assert!(
@@ -24185,6 +24525,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .resident_select_val
                         .as_ref()
                         .map_or(0, |holder| holder.values.len());
+                    counts[InterpreterExecutionRootRole::ResidentGetMapElementsSource as usize] =
+                        usize::from(
+                            self.resident_get_map_elements
+                                .as_ref()
+                                .and_then(|holder| holder.resident_source.as_ref())
+                                .is_some(),
+                        );
                     counts[InterpreterExecutionRootRole::ResidentPutRecord as usize] = self
                         .resident_put_record
                         .as_ref()
@@ -24231,6 +24578,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 assert!(
                     self.resident_operand.is_none(),
                     "hibernate root scope excludes operand materialization"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.resident_get_map_elements.is_none(),
+                    "hibernate root scope excludes GetMapElements settlement"
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 assert!(
@@ -31030,6 +31382,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fcalls: &mut i32,
         purpose: PreparedLexicalSemanticPurpose,
     ) -> Result<PreparedLexicalSemanticResult, InterpError> {
+        self.selected_semantic_pair_with_resident_left(left, None, right, ip, fcalls, purpose)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_semantic_pair_with_resident_left(
+        &mut self,
+        left_coordinate: &Operand,
+        resident_left: Option<ProcessWord>,
+        right: &Operand,
+        ip: usize,
+        fcalls: &mut i32,
+        purpose: PreparedLexicalSemanticPurpose,
+    ) -> Result<PreparedLexicalSemanticResult, InterpError> {
         const SEMANTIC_SLICE_WORK: usize = 64;
 
         let Self {
@@ -31091,12 +31456,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         let module = cur_module.activated_module();
-        let left = match resolve_lexical_semantic_operand(left, process, module) {
-            Ok(left) => left,
-            Err(rejection) => {
-                context.workspace.finish_instruction_barrier();
-                return Err(rejection);
-            }
+        let left = match resident_left {
+            Some(left) => LexicalSemanticOperand::Resident(left),
+            None => match resolve_lexical_semantic_operand(left_coordinate, process, module) {
+                Ok(left) => left,
+                Err(rejection) => {
+                    context.workspace.finish_instruction_barrier();
+                    return Err(rejection);
+                }
+            },
         };
         let right = match resolve_lexical_semantic_operand(right, process, module) {
             Ok(right) => right,
@@ -31157,7 +31525,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 result,
             }) => {
                 charge_lexical_semantic_work(fcalls, work_charged);
-                if purpose != PreparedLexicalSemanticPurpose::MapMembership {
+                if !matches!(
+                    purpose,
+                    PreparedLexicalSemanticPurpose::MapMembership
+                        | PreparedLexicalSemanticPurpose::GetMapElements
+                ) {
                     context.workspace.finish_instruction_barrier();
                 }
                 Ok(result)
@@ -31262,15 +31634,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
             ));
         };
+        if !found {
+            let context = self
+                .proc_ctx
+                .as_deref_mut()
+                .and_then(|context| context.lexical_semantics.as_mut())
+                .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+            context.workspace.finish_instruction_barrier();
+            return Ok(false);
+        }
         let context = self
             .proc_ctx
             .as_deref_mut()
             .and_then(|context| context.lexical_semantics.as_mut())
             .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
-        if !found {
-            context.workspace.finish_instruction_barrier();
-            return Ok(false);
-        }
         let complete = context
             .workspace
             .advance_operand_sequence()
@@ -31283,6 +31660,271 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 resume_ip: ip,
                 allocation_retry: false,
             })
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_get_map_elements(
+        &mut self,
+        fail: Label,
+        source: &Operand,
+        pairs: &[(Operand, Register)],
+    ) -> Result<(), InterpError> {
+        if pairs.is_empty() {
+            self.process.ip += 1;
+            return Ok(());
+        }
+        let ip = self.process.ip;
+        let owner = self.cur_module.owner().dispatch_borrow();
+        if self.process.resident_get_map_elements.is_none() {
+            let resident_source = match resolve_lexical_semantic_operand(
+                source,
+                self.process,
+                self.cur_module.activated_module(),
+            )? {
+                LexicalSemanticOperand::Resident(source) => Some(source),
+                LexicalSemanticOperand::Activated(_) => None,
+            };
+            let mut destinations = Vec::new();
+            destinations
+                .try_reserve_exact(pairs.len())
+                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            if destinations.capacity() != pairs.len() {
+                return Err(GetMapElementsSettlementFailure::Allocation.into());
+            }
+            for (_, register) in pairs {
+                destinations.push((
+                    *register,
+                    self.process.reserve_operand_destination(*register)?,
+                ));
+            }
+            let generation = self
+                .process
+                .next_get_map_elements_generation
+                .ok_or(GetMapElementsSettlementFailure::Allocation)?;
+            self.process.resident_get_map_elements = Some(ResidentGetMapElementsHolder {
+                generation,
+                resume_ip: ip,
+                owner: owner.shared_dispatch_borrow(),
+                fail,
+                resident_source,
+                destinations: destinations.into_boxed_slice(),
+                next_pair: 0,
+                selection: None,
+            });
+            self.process.next_get_map_elements_generation = generation
+                .get()
+                .checked_add(1)
+                .and_then(core::num::NonZeroU64::new);
+        }
+        let holder = self
+            .process
+            .resident_get_map_elements
+            .as_ref()
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+        if holder.resume_ip != ip
+            || holder.fail != fail
+            || !holder.owner.same_dispatch_owner(&owner)
+            || holder.destinations.len() != pairs.len()
+            || holder.next_pair >= pairs.len()
+            || holder
+                .destinations
+                .iter()
+                .zip(pairs)
+                .any(|((register, prepared), (_, expected))| {
+                    register != expected
+                        || !self
+                            .process
+                            .prepared_operand_destination_matches(*register, *prepared)
+                })
+            || holder.selection.is_some()
+        {
+            return Err(GetMapElementsSettlementFailure::StaleRequest.into());
+        }
+
+        let key_index = self
+            .process
+            .resident_get_map_elements
+            .as_ref()
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
+            .next_pair;
+        {
+            let context = self
+                .proc_ctx
+                .as_deref_mut()
+                .and_then(|context| context.lexical_semantics.as_mut())
+                .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+            context
+                .workspace
+                .begin_instruction_barrier(ip, PreparedLexicalSemanticPurpose::GetMapElements)
+                .map_err(InterpError::LexicalSemanticFailure)?;
+            context
+                .workspace
+                .begin_get_map_elements_selection(1)
+                .map_err(InterpError::LexicalSemanticFailure)?;
+            context
+                .workspace
+                .begin_operand_sequence(1)
+                .map_err(InterpError::LexicalSemanticFailure)?;
+        }
+        let resident_source = self
+            .process
+            .resident_get_map_elements
+            .as_ref()
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
+            .resident_source;
+        let mut fcalls = self.process.fcalls;
+        let result = self.selected_semantic_pair_with_resident_left(
+            source,
+            resident_source,
+            &pairs[key_index].0,
+            ip,
+            &mut fcalls,
+            PreparedLexicalSemanticPurpose::GetMapElements,
+        );
+        self.process.fcalls = fcalls;
+        let PreparedLexicalSemanticResult::Membership(found) = result? else {
+            return Err(InterpError::LexicalSemanticFailure(
+                PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+            ));
+        };
+        let context = self
+            .proc_ctx
+            .as_deref_mut()
+            .and_then(|context| context.lexical_semantics.as_mut())
+            .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+        if !found {
+            context.workspace.finish_instruction_barrier();
+            if fail == Label::NO_FAIL {
+                let holder = self
+                    .process
+                    .resident_get_map_elements
+                    .as_ref()
+                    .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+                let request = match holder.resident_source {
+                    Some(_) => self
+                        .process
+                        .request_get_map_elements_badmatch_materialization(holder.generation),
+                    None => {
+                        self.process.resident_get_map_elements = None;
+                        self.process
+                            .request_tagged_operand_error_materialization(source, owner, "badmatch")
+                    }
+                };
+                return Err(
+                    request.unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
+                );
+            }
+            self.process.resident_get_map_elements = None;
+            self.process.ip = resolve_label(&self.cur_module, fail)?;
+            return Ok(());
+        }
+        let complete = {
+            let context = self
+                .proc_ctx
+                .as_deref_mut()
+                .and_then(|context| context.lexical_semantics.as_mut())
+                .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+            context
+                .workspace
+                .advance_operand_sequence()
+                .map_err(InterpError::LexicalSemanticFailure)?
+        };
+        if !complete {
+            return Err(InterpError::LexicalSemanticService {
+                resume_ip: ip,
+                allocation_retry: false,
+            });
+        }
+        let selection =
+            match self.finish_selected_get_map_elements_selection(source, resident_source) {
+                Ok(selection) => selection,
+                Err(InterpError::LexicalSemanticFailure(
+                    PreparedLexicalSemanticWorkspaceRejection::PublicationChanged
+                    | PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged,
+                )) => {
+                    return Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry: false,
+                    });
+                }
+                Err(failure) => {
+                    self.proc_ctx
+                        .as_deref_mut()
+                        .and_then(|context| context.lexical_semantics.as_mut())
+                        .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?
+                        .workspace
+                        .finish_instruction_barrier();
+                    self.process.resident_get_map_elements = None;
+                    return Err(failure);
+                }
+            };
+        self.proc_ctx
+            .as_deref_mut()
+            .and_then(|context| context.lexical_semantics.as_mut())
+            .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?
+            .workspace
+            .finish_instruction_barrier();
+        let holder = self
+            .process
+            .resident_get_map_elements
+            .as_mut()
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+        holder.selection = Some(selection);
+        Err(InterpError::GetMapElementsSettlementRequested {
+            request: GetMapElementsSettlementRequest {
+                generation: holder.generation,
+                resume_ip: ip,
+                owner: holder.owner.shared_dispatch_borrow(),
+                _thread_bound: core::marker::PhantomData,
+            },
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_selected_get_map_elements_selection(
+        &mut self,
+        source: &Operand,
+        resident_source: Option<ProcessWord>,
+    ) -> Result<PreparedGetMapElementsSelectionBatch, InterpError> {
+        let process = &self.process;
+        let module = self.cur_module.activated_module();
+        let source = match resident_source {
+            Some(source) => LexicalSemanticOperand::Resident(source),
+            None => resolve_lexical_semantic_operand(source, process, module)?,
+        };
+        let proc_ctx = self
+            .proc_ctx
+            .as_deref_mut()
+            .ok_or(InterpError::MissingLexicalTermLender)?;
+        let terms = proc_ctx
+            .term_context
+            .ok_or(InterpError::MissingLexicalTermLender)?;
+        let context = proc_ctx
+            .lexical_semantics
+            .as_mut()
+            .ok_or(InterpError::LexicalSemanticWorkspaceRequested {
+                resume_ip: process.ip,
+            })?;
+        let capability = module.lexical_semantic_capability();
+        match source {
+            LexicalSemanticOperand::Resident(word) => terms
+                .finish_get_map_elements_selection(
+                    context.workspace,
+                    &capability,
+                    PreparedLexicalSemanticOperandRef::Resident(word),
+                )
+                .map_err(InterpError::LexicalSemanticFailure),
+            LexicalSemanticOperand::Activated(selected) => selected
+                .with_term_ref(|map| {
+                    terms.finish_get_map_elements_selection(
+                        context.workspace,
+                        &capability,
+                        PreparedLexicalSemanticOperandRef::Activated(&map),
+                    )
+                })
+                .map_err(|_| InterpError::MalformedLexicalOperand)?
+                .map_err(InterpError::LexicalSemanticFailure),
         }
     }
 
@@ -51013,7 +51655,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.selected_get_map_elements(*fail, src, pairs)?;
+            return Ok(DispatchStep::Continue);
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::maps::get_map_elements(self.process, &self.cur_module, *fail, src, pairs)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Ok(DispatchStep::Continue)
     }
 
@@ -70488,11 +71137,11 @@ mod tests {
         assert_eq!(process.x_regs[1], val);
     }
 
-    // GetMapElements single-key MISS takes the fail label (fast path), and
-    // multi-key is ATOMIC: a partial miss writes NO registers (buffer path).
-    // Guards the single-vs-multi split that skips the resolved-Vec for one key.
+    // GetMapElements publishes each pair in order. A later miss preserves the
+    // earlier writes, and a destination that aliases the source cannot change
+    // the original map used for later lookups.
     #[test]
-    fn get_map_elements_single_miss_fails_and_multi_is_atomic() {
+    fn get_map_elements_partial_miss_and_source_alias_are_sequential() {
         let atom_table = make_atom_table();
         let bif_table = BifTable::new();
         let present = Term::atom_indexed(atom_table.intern("present").unwrap());
@@ -70522,8 +71171,7 @@ mod tests {
             "single-key miss must not write the destination register"
         );
 
-        // --- multi-key PARTIAL miss (present then absent): atomic -- NEITHER
-        // X1 nor X2 is written; the fail label is taken.
+        // A later miss preserves the first destination write.
         let multi = minimal_module(vec![
             Instruction::GetMapElements {
                 fail: Label(1),
@@ -70545,10 +71193,38 @@ mod tests {
         let _ = run(&mut process, &multi, &bif_table, None);
         assert_eq!(
             process.x_regs[1],
-            Term::from(-1i64),
-            "atomic multi-key: no register is written when any key is absent"
+            v1,
+            "the first match publishes before the later miss"
         );
         assert_eq!(process.x_regs[2], Term::from(-2i64), "X2 also untouched");
+
+        // The first destination may alias the source register. The second
+        // lookup must still observe the original map captured at opcode entry.
+        let second = Term::atom_indexed(atom_table.intern("second").unwrap());
+        let v2 = Term::from(22i64);
+        let alias_map = Term::map_from_pairs(vec![
+            (present.clone(), Term::from(11i64)),
+            (second.clone(), v2.clone()),
+        ]);
+        let alias = minimal_module(vec![
+            Instruction::GetMapElements {
+                fail: Label(1),
+                src: Operand::Register(Register::X(0)),
+                pairs: vec![
+                    (lit!(present), Register::X(0)),
+                    (lit!(second), Register::X(2)),
+                ],
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.x_regs[0] = alias_map;
+        process.ip = 0;
+        let _ = run(&mut process, &alias, &bif_table, None);
+        assert_eq!(process.x_regs[0], Term::from(11i64));
+        assert_eq!(process.x_regs[2], v2);
     }
 
     // PutMapAssoc: inserts/updates key in map
