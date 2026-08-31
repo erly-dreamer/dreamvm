@@ -1,0 +1,169 @@
+//! Differential: selected `code:ensure_modules_loaded/1`, DREAM vs pinned OTP 29.
+//!
+//! OTP accepts one proper list of module atoms, deduplicates it, loads normal
+//! candidates as a batch, and completes on-load candidates before returning
+//! (`kernel/src/code.erl:1314-1356`). The Erlang function owns
+//! `function_clause` metadata for every other input shape.
+
+mod support;
+
+use support::{otp_root, tempdir};
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const TARGET_SRC: &str = r#"-module(dream_code_ensure_many_target).
+-export([ping/0]).
+
+ping() -> pong.
+"#;
+
+const ON_LOAD_SRC: &str = r#"-module(dream_code_ensure_many_on_load).
+-on_load(init/0).
+-export([ping/0]).
+
+init() -> ok.
+ping() -> on_load_ok.
+"#;
+
+const PROBE_SRC: &str = r#"-module(dream_code_ensure_many_probe).
+-export([main/0]).
+
+line(Label, Value) -> io:format("~s -> ~0p~n", [Label, Value]).
+
+invalid(Value) ->
+    try code:ensure_modules_loaded(Value) of
+        Result -> {returned, Result}
+    catch
+        Class:Reason:Stack ->
+            case Stack of
+                [{M, F, Args, _} | _] when is_list(Args) ->
+                    {Class, Reason, {M, F, length(Args), hd(Args)}};
+                [Frame | _] ->
+                    {unexpected_frame, Class, Reason, Frame};
+                [] ->
+                    {unexpected_empty_stack, Class, Reason}
+            end
+    end.
+
+main() ->
+    Target = dream_code_ensure_many_target,
+    OnLoad = dream_code_ensure_many_on_load,
+    line("empty", code:ensure_modules_loaded([])),
+    line("loaded", code:ensure_modules_loaded([erlang])),
+    line("target_before", code:is_loaded(Target)),
+    line("unloaded", code:ensure_modules_loaded([Target])),
+    line("target_call", Target:ping()),
+    line("duplicate", code:ensure_modules_loaded([Target, Target])),
+    line("missing_mix", code:ensure_modules_loaded([Target, dream_code_ensure_many_absent])),
+    line("on_load", code:ensure_modules_loaded([OnLoad])),
+    line("on_load_call", OnLoad:ping()),
+    line("invalid_element", invalid([Target, 7])),
+    line("improper", invalid([Target | improper_tail])),
+    line("non_list", invalid(Target)),
+    halt(0).
+"#;
+
+fn compile(erlc: &Path, out_dir: &Path) {
+    let target = out_dir.join("dream_code_ensure_many_target.erl");
+    let on_load = out_dir.join("dream_code_ensure_many_on_load.erl");
+    let probe = out_dir.join("dream_code_ensure_many_probe.erl");
+    std::fs::write(&target, TARGET_SRC).expect("write ensure-many target source");
+    std::fs::write(&on_load, ON_LOAD_SRC).expect("write ensure-many on-load source");
+    std::fs::write(&probe, PROBE_SRC).expect("write ensure-many probe source");
+    let output = Command::new(erlc)
+        .arg("-o")
+        .arg(out_dir)
+        .arg(&target)
+        .arg(&on_load)
+        .arg(&probe)
+        .output()
+        .expect("run pinned erlc");
+    assert!(
+        output.status.success(),
+        "pinned erlc failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn command(binary: PathBuf, dream: bool, otp_root: &Path, code_dir: &Path) -> Command {
+    let mut command = Command::new(binary);
+    if dream {
+        command.arg("erl");
+    }
+    command
+        .args(["-noshell", "-pa"])
+        .arg(code_dir)
+        .args(["-eval", "dream_code_ensure_many_probe:main()."])
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off");
+    command
+}
+
+fn run(mut command: Command) -> String {
+    let output = command.output().expect("run ensure-many probe");
+    assert!(
+        output.status.success(),
+        "ensure-many probe failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+fn verdicts(output: &str) -> String {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains(" -> "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn selected_code_ensure_modules_loaded_matches_pinned_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let code_dir = tempdir("code-ensure-modules-loaded-selected");
+    compile(&otp_root.join("bin").join("erlc"), &code_dir);
+
+    let oracle = run(command(
+        otp_root.join("bin").join("erl"),
+        false,
+        &otp_root,
+        &code_dir,
+    ));
+    let oracle_verdicts = verdicts(&oracle);
+    for expected in [
+        "empty -> ok",
+        "loaded -> ok",
+        "target_before -> false",
+        "unloaded -> ok",
+        "target_call -> pong",
+        "duplicate -> ok",
+        "missing_mix -> {error,[{dream_code_ensure_many_absent,nofile}]}",
+        "on_load -> ok",
+        "on_load_call -> on_load_ok",
+        "invalid_element -> {error,function_clause,{code,ensure_modules_loaded,1,[dream_code_ensure_many_target,7]}}",
+        "improper -> {error,function_clause,{code,ensure_modules_loaded,1,[dream_code_ensure_many_target|improper_tail]}}",
+        "non_list -> {error,function_clause,{code,ensure_modules_loaded,1,dream_code_ensure_many_target}}",
+    ] {
+        assert!(
+            oracle_verdicts.contains(expected),
+            "OTP code:ensure_modules_loaded/1 oracle drifted: expected {expected:?}\nOTP said:\n{oracle_verdicts}",
+        );
+    }
+
+    let dream = run(command(support::dream_bin(), true, &otp_root, &code_dir));
+    assert_eq!(
+        verdicts(&dream),
+        oracle_verdicts,
+        "code:ensure_modules_loaded/1 must match OTP\n=== DREAM ===\n{dream}\n=== OTP ===\n{oracle}",
+    );
+}

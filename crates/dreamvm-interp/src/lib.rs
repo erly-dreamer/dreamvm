@@ -14944,6 +14944,60 @@ fn decode_selected_charlist(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn decode_selected_atom_list(
+    context: &dreamvm_process::ProcessTermContext<'_>,
+    word: ExecutionWord,
+) -> Result<Vec<erly_symbols::Atom>, ()> {
+    with_selected_resident_term(context, word, |list| {
+        let mut rejected = false;
+        let measured = list
+            .visit_list(usize::MAX, |item| match item {
+                RegionSetListItem::Element(module) => match module.as_atom() {
+                    Ok(Some(_)) => true,
+                    Ok(None) | Err(_) => {
+                        rejected = true;
+                        false
+                    }
+                },
+                RegionSetListItem::ImproperTail(_) => {
+                    rejected = true;
+                    false
+                }
+            })
+            .map_err(|_| ())?;
+        let RegionSetListVisit::Proper { elements } = measured else {
+            return Err(());
+        };
+        if rejected {
+            return Err(());
+        }
+
+        let mut modules = Vec::new();
+        modules.try_reserve_exact(elements).map_err(|_| ())?;
+        let replayed = list
+            .visit_list(usize::MAX, |item| match item {
+                RegionSetListItem::Element(module) => {
+                    let Some(module) = module.as_atom().ok().flatten() else {
+                        rejected = true;
+                        return false;
+                    };
+                    modules.push(module);
+                    true
+                }
+                RegionSetListItem::ImproperTail(_) => {
+                    rejected = true;
+                    false
+                }
+            })
+            .map_err(|_| ())?;
+        if rejected || !matches!(replayed, RegionSetListVisit::Proper { .. }) {
+            return Err(());
+        }
+        Ok(modules)
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_resident_pid(value: &RegionSetTermRef<'_>) -> Result<Pid, ()> {
     value.with_pid(Clone::clone).map_err(|_| ())?.ok_or(())
 }
@@ -15660,6 +15714,25 @@ fn term_to_charlist_string(term: &Term) -> Option<String> {
                 };
                 let codepoint = u32::try_from(codepoint).ok()?;
                 string.push(char::from_u32(codepoint)?);
+                cursor = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn term_to_module_list(term: &Term) -> Option<Vec<erly_symbols::Atom>> {
+    let mut modules = Vec::new();
+    let mut cursor = term;
+    loop {
+        match cursor.view() {
+            ReprView::Nil => return Some(modules),
+            ReprView::Cons(head, tail) => {
+                let ReprView::Atom(module) = head.view() else {
+                    return None;
+                };
+                modules.push(module.atom().clone());
                 cursor = tail;
             }
             _ => return None,
@@ -34977,6 +35050,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         if module_name == "code"
+            && func_name == "ensure_modules_loaded"
+            && arity == 1
+            && term_to_module_list(&self.process.x_regs[0]).is_none()
+        {
+            // `code.erl:ensure_modules_loaded/1` owns the function-clause
+            // frame. The raw compatibility dispatcher retains only a proper
+            // list of module atoms.
+            return None;
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        if module_name == "code"
             && func_name == "load_file"
             && arity == 1
             && !matches!(self.process.x_regs[0].view(), ReprView::Atom(_))
@@ -35044,6 +35128,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let selected_ensure_loaded_operation = None;
         let selected_ensure_loaded = selected_ensure_loaded_operation.is_some();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_ensure_modules_loaded_operation =
+            if module_name == "code" && func_name == "ensure_modules_loaded" && arity == 1 {
+                let terms = self.proc_ctx.as_deref()?.term_context?;
+                let modules = decode_selected_atom_list(terms, self.process.x_regs[0]).ok()?;
+                Some(CodeServiceOperation::EnsureModulesLoaded(modules))
+            } else {
+                None
+            };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let selected_ensure_modules_loaded_operation = None;
+        let selected_ensure_modules_loaded = selected_ensure_modules_loaded_operation.is_some();
         #[cfg(feature = "term-heap-kernel-migration")]
         let selected_load_file_operation =
             if module_name == "code" && func_name == "load_file" && arity == 1 {
@@ -35129,6 +35225,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let selected_where_is_file = selected_where_is_file_operation.is_some();
         let operation = if selected_ensure_loaded {
             selected_ensure_loaded_operation
+        } else if selected_ensure_modules_loaded {
+            selected_ensure_modules_loaded_operation
         } else if selected_load_file {
             selected_load_file_operation
         } else if selected_stick_module {
@@ -35214,6 +35312,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if selected_ensure_loaded {
             // Keep an unavailable selected load in interpreted `code.beam`;
             // the synchronous raw-term query is not a selected fallback.
+            return None;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if selected_ensure_modules_loaded {
+            // Keep an unavailable selected load in interpreted `code.beam`;
+            // the synchronous raw-term operation is not a selected fallback.
             return None;
         }
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -35341,8 +35445,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Some(CodeServiceOperation::EnsureLoaded(m))
                 }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ("ensure_modules_loaded", 1) => Some(CodeServiceOperation::EnsureModulesLoaded(
-                module_list(&args[0])?,
+                term_to_module_list(&args[0])?,
             )),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             ("load_file", 1) => Some(CodeServiceOperation::LoadFile(module(&args[0])?)),

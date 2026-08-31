@@ -220,6 +220,144 @@ fn selected_code_ensure_loaded_uses_lexical_admission_and_the_code_service_termi
 }
 
 #[test]
+fn selected_code_ensure_modules_loaded_uses_one_frozen_atom_list_transaction() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
+    let decoder = source
+        .split_once("fn decode_selected_atom_list(")
+        .expect("selected atom-list decoder remains present")
+        .1
+        .split_once("fn selected_resident_pid(")
+        .expect("selected atom-list decoder remains bounded")
+        .0;
+    for required in [
+        "with_selected_resident_term(context, word",
+        "visit_list(usize::MAX",
+        "RegionSetListItem::Element(module)",
+        "RegionSetListItem::ImproperTail(_)",
+        "module.as_atom()",
+        "RegionSetListVisit::Proper { elements }",
+        "try_reserve_exact(elements)",
+        "modules.push(module)",
+    ] {
+        assert!(
+            decoder.contains(required),
+            "selected atom-list decoder lost law: {required}"
+        );
+    }
+    assert!(!decoder.contains(".view()"));
+
+    let funnel = source
+        .split_once("fn try_intercept_code(")
+        .expect("code intercept funnel remains present")
+        .1
+        .split_once("fn normalized_code_service_operation(")
+        .expect("normalization remains adjacent to the funnel")
+        .0;
+    let admission = funnel
+        .split_once("let selected_ensure_modules_loaded_operation =")
+        .expect("selected ensure_modules_loaded admission remains present")
+        .1
+        .split_once("let selected_ensure_modules_loaded =")
+        .expect("selected ensure_modules_loaded admission remains bounded")
+        .0;
+    for required in [
+        "module_name == \"code\"",
+        "func_name == \"ensure_modules_loaded\"",
+        "arity == 1",
+        "decode_selected_atom_list(terms, self.process.x_regs[0])",
+        "CodeServiceOperation::EnsureModulesLoaded(modules)",
+    ] {
+        assert!(
+            admission.contains(required),
+            "selected code:ensure_modules_loaded/1 lost admission law: {required}"
+        );
+    }
+    for forbidden in [".view()", "Term::", "Exception::", "NativeOutcome"] {
+        assert!(
+            !admission.contains(forbidden),
+            "selected code:ensure_modules_loaded/1 recovered raw authority: {forbidden}"
+        );
+    }
+    let default_invalid_escape = funnel
+        .split_once(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"code\"\n            && func_name == \"ensure_modules_loaded\"",
+        )
+        .expect("default invalid ensure_modules_loaded escape remains cfg-bounded")
+        .1
+        .split_once(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"code\"\n            && func_name == \"load_file\"",
+        )
+        .expect("default invalid ensure_modules_loaded escape remains bounded")
+        .0;
+    assert!(default_invalid_escape.contains("term_to_module_list"));
+    assert!(default_invalid_escape.contains("return None;"));
+    assert!(funnel.contains("service.submit(caller, operation)"));
+    assert!(funnel.contains(
+        "if selected_ensure_modules_loaded {\n            // Keep an unavailable selected load"
+    ));
+
+    let normalized = source
+        .split_once("fn normalized_code_service_operation(")
+        .expect("code operation normalization remains present")
+        .1
+        .split_once("fn try_intercept_file(")
+        .expect("normalization remains bounded before the next intercept")
+        .0;
+    assert!(normalized.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            (\"ensure_modules_loaded\", 1) =>"
+    ));
+
+    let scheduler = fs::read_to_string(
+        manifest
+            .parent()
+            .expect("workspace crates directory")
+            .join("dreamvm-sched/src/code_service.rs"),
+    )
+    .expect("scheduler code-service source");
+    let prepare = scheduler
+        .split_once("CodeServiceOperation::EnsureModulesLoaded(modules) =>")
+        .expect("ensure-many preparation remains present")
+        .1
+        .split_once("CodeServiceOperation::AtomicLoad(inputs) =>")
+        .expect("ensure-many preparation remains bounded")
+        .0;
+    for required in [
+        "modules.sort_by",
+        "modules.dedup()",
+        ".is_loaded(&module)",
+        "resolved_candidate(module.clone()",
+        "PreparedCodeOperation::EnsureMany",
+        "candidates",
+        "errors",
+    ] {
+        assert!(
+            prepare.contains(required),
+            "scheduler lost ensure-many preparation law: {required}"
+        );
+    }
+    let install = declaration_body(&scheduler, "fn install_ensure_many(");
+    for required in [
+        "candidate.info.on_load.is_some()",
+        "activate_code_candidate_batch(&normal)",
+        "server.module_activation_retry(&candidate.module)",
+        "PendingActivation::EnsureMany",
+        "continue_ensure_hooks(on_load, errors, reductions)",
+    ] {
+        assert!(
+            install.contains(required),
+            "scheduler lost ensure-many install law: {required}"
+        );
+    }
+    let hooks = declaration_body(&scheduler, "fn continue_ensure_hooks(");
+    assert!(hooks.contains("error_list(errors)"));
+    assert!(hooks.contains("finish_code_operation"));
+    let completion = declaration_body(&scheduler, "fn selected_code_completion(");
+    assert!(completion.contains("dreamvm_error::resume::return_build"));
+    assert!(completion.contains("builder.select_result(value)"));
+}
+
+#[test]
 fn selected_code_load_file_uses_lexical_admission_and_the_code_service_terminal() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
