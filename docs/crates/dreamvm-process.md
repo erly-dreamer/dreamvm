@@ -667,6 +667,16 @@ sender's sequence clock and active token commit only after detachment succeeds.
 A failed detach therefore restores the complete sender state. Drain installs
 the payload and optional label together or retires their one cohort.
 
+The selected classic-inet owner-transfer scan uses that same exact-current
+mailbox authority without exposing a generic flush API. Each bounded pass
+inspects one priority-lane or ordinary-lane candidate. `Keep` advances only the
+matching cursor, while a forward detaches one duplicated immutable payload
+role for the message and its RECEIVE event, commits the exact removal, and
+hands the cohort to the common selected send path. Retry retains the source,
+cursor, trace token, and transfer acknowledgement together. A target-owner
+grant is a purpose-specific signal, so fatal exits retain precedence over the
+next scan or grant pass.
+
 `Process::execution_root_counts` returns opaque exact counts by
 `ProcessExecutionRootKind`, including active and inbox sequence labels, inbox
 messages and signal roles, deferred-message roots, pending dictionary keys and
@@ -862,7 +872,8 @@ and deferred reason replacement rewrite this same trace owner before any
 publication.
 
 The selected process types do not complete every publisher. Direct, exit,
-distribution, timer, socket, native-inbox, and remaining raw
+distribution, timer, socket publishers other than the joined classic-inet
+owner-transfer route, native-inbox, and remaining raw
 `ResidentOwner` routes must each join the same holder law before the feature is
 a complete production cut. No fallback claim treats these process-local
 protocols as all-holder or scheduler authority.
@@ -1772,7 +1783,10 @@ thread and then drives the structure from the survivor.
 The selected `process.rs` migration rows cover VM-qualified process admission,
 the opaque count and visitor census, and sequence-token rollback after a
 rejected exact-current detach. Selected inbox rows cover empty-root and
-identity-only staging. `tests/resident_ops_source_guard.rs` pins the
+identity-only staging. Classic-inet transfer evidence pins one exact candidate
+detach and removal, RECEIVE preparation before removal and SEND publication,
+retry without duplicate delivery, and target-grant service after the fatal
+signal gate. `tests/resident_ops_source_guard.rs` pins the
 exact-current detachment, opaque root census, signal mint/install/publish,
 reply-cell, and cold-owner capability boundaries. The process oracle in
 `tests/oracle.rs` uses committed cases; entries with executable OTP expressions

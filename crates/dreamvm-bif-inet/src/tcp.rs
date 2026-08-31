@@ -270,12 +270,12 @@ fn register_socket_on(
     (key, rref)
 }
 
-fn lookup_listener(rref: &dreamvm_term::ResourceRef) -> Option<Resource<ListenerState>> {
+pub(crate) fn lookup_listener(rref: &dreamvm_term::ResourceRef) -> Option<Resource<ListenerState>> {
     let key = rref.as_ptr() as usize;
     current_or_standalone_tcp_registry().listener(key)
 }
 
-fn lookup_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<SocketState>> {
+pub(crate) fn lookup_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<SocketState>> {
     let key = rref.as_ptr() as usize;
     current_or_standalone_tcp_registry().socket(key)
 }
@@ -3427,9 +3427,10 @@ pub fn test_close_listener(registry: &TcpRegistry, term: &Term) {
 /// Transfer the controlling process of `Socket` to `NewOwner`. The controlling
 /// process is the target of active-mode socket messages
 /// (`{tcp, Socket, Data}`, `{tcp_closed, Socket}`); after a transfer those
-/// messages -- and any already queued to the old owner -- belong to `NewOwner`.
+/// messages belong to `NewOwner`, including any already queued to the old
+/// owner.
 ///
-/// This BIF:
+/// In the default composition this stateless BIF:
 /// - validates `(Resource, Pid)` arguments (`badarg` on a non-socket / non-pid,
 ///   matching OTP's `is_port(S), is_pid(NewOwner)` head guard);
 /// - records `NewOwner` as the socket's controlling pid on the resource
@@ -3441,11 +3442,12 @@ pub fn test_close_listener(registry: &TcpRegistry, term: &Term) {
 /// The OTP owner-check (`{error, not_owner}` when the caller is not the current
 /// owner) uses the *caller* pid from `async_bif::owning_pid_attribution()`.
 ///
-/// The flush of already-queued `{tcp, Socket, _}` / `{tcp_closed, Socket}`
-/// messages from the old owner's mailbox to the new owner's mailbox
+/// The default-only flush of already-queued `{tcp, Socket, _}` /
+/// `{tcp_closed, Socket}` messages from the old owner's mailbox to the new
+/// owner's mailbox
 /// (`inet:tcp_sync_input/3`) needs cross-process mailbox access, which lives
 /// *above* this crate in the layer DAG (`ProcessBifCtx`, in `dreamvm-interp`).
-/// So the flush leg runs in the interpreter, which intercepts
+/// So that flush leg runs in the default interpreter, which intercepts
 /// `gen_tcp:controlling_process/2`, calls this BIF for the gate + re-target, and
 /// then sweeps the caller's mailbox with [`is_sync_input_message`] as the
 /// forward predicate. Recording the owner here is the layer-correct half of the
@@ -3454,6 +3456,7 @@ pub fn test_close_listener(registry: &TcpRegistry, term: &Term) {
 ///
 /// OTP: `inet:tcp_controlling_process/2`, reached via
 /// `gen_tcp:controlling_process/2`.
+#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "controlling_process", arity = 2, cost = 5)]
 pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     // Head guard: `is_port(S), is_pid(NewOwner)`. A non-socket or non-pid
@@ -3545,14 +3548,10 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
 
 /// Does `msg` belong to the active-mode message stream of `socket`?
 ///
-/// The flush leg of `controlling_process/2` re-delivers socket messages that
-/// were already enqueued in the old owner's mailbox to the new owner. This is
-/// the pure shape-match half of that decision: it identifies the mailbox terms
-/// OTP's `inet:tcp_sync_input/3` forwards, restricted to messages naming *this*
-/// socket. The interpreter (which owns the mailbox + the cross-process send)
-/// drives the actual sweep-and-forward via `ProcessBifCtx::flush_mailbox_matching`
-/// using this predicate -- the inet crate sits below the process/mailbox layer
-/// in the DAG and cannot reach a mailbox itself.
+/// The default-only flush leg of `controlling_process/2` re-delivers socket
+/// messages already enqueued in the old owner's mailbox. This is its pure
+/// shape-match half. The selected composition classifies the same OTP shapes
+/// through its paused provider source and scheduler-owned mailbox transaction.
 ///
 /// Socket identity is term identity (`Term`'s `PartialEq` compares a resource
 /// by pointer), so only messages whose socket element *is* this socket match.

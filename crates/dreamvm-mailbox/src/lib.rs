@@ -10,8 +10,9 @@
 //! messages. A `receive` expression scans that queue in arrival order for the
 //! first message matching a pattern, removes it, and binds the pattern
 //! variable; non-matching messages stay in place for a later scan. A sweep is
-//! the same ordered walk, used to relocate or drop buffered messages, such as
-//! forwarding them to a new controlling process during handoff.
+//! the same ordered walk, used to relocate or drop buffered messages. The
+//! default composition uses it for the legacy controlling-process handoff;
+//! selected inet transfer uses a bounded exact-current transaction instead.
 //!
 //! # Example
 //!
@@ -71,8 +72,10 @@ use dreamvm_term::Term;
 ///
 /// A sweep is a synchronous pass over the running process's own mailbox. The
 /// inbox visits messages in receive order and asks the caller to choose one of
-/// three outcomes. DREAM uses forwarding for `inet` controlling-process
-/// handoff; removal is available to other in-VM mailbox drains.
+/// three outcomes. The default composition uses forwarding for its synchronous
+/// `inet` controlling-process sweep; selected inet transfer uses a bounded
+/// exact-current transaction above this generic legacy authority. Removal is
+/// available to other in-VM mailbox drains.
 ///
 /// The action is generic over the forward target type `F` so this crate does
 /// not have to name a pid type. `dreamvm-process` supplies its canonical pid

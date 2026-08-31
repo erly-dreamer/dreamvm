@@ -452,6 +452,19 @@ pub enum Signal {
         fence: dreamvm_resources::ResidentIntrospectReplyFence,
     },
 
+    /// Ordered target-side commit for selected `inet:controlling_process/2`.
+    ///
+    /// The old owner publishes this only after forwarding every matching
+    /// mailbox message ahead of the ownership cutoff. Serving the signal while
+    /// the target is resident commits the passive provider authority to this
+    /// process. Dropping the signal on target exit leaves the provider passive
+    /// under the old owner and completes the caller with `badarg`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    InetControlOwnerGrant {
+        /// Move-only passive socket authority and caller acknowledgement.
+        grant: dreamvm_resources::inet_control::SelectedInetControlGrant,
+    },
+
     /// An alias-tagged message signal (`AliasRef ! Msg`, the OTP 24+
     /// `[alias|Ref]` reply target). The RECEIVER-SIDE half of DREAM's
     /// alias-message model: the alias-active decision is deferred to the
@@ -642,6 +655,10 @@ impl Signal {
             Self::IntrospectReply { fence } => {
                 let _: &dreamvm_resources::ResidentIntrospectReplyFence = fence;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::InetControlOwnerGrant { grant } => {
+                let _: &dreamvm_resources::inet_control::SelectedInetControlGrant = grant;
+            }
             Self::AliasMsg {
                 alias,
                 msg,
@@ -717,6 +734,7 @@ impl Signal {
             | Self::ProcessLivenessReply { .. }
             | Self::IntrospectRequest { .. }
             | Self::IntrospectReply { .. }
+            | Self::InetControlOwnerGrant { .. }
             | Self::DeferredMessage { .. } => {}
         }
     }
@@ -779,6 +797,7 @@ impl Signal {
             | Self::ProcessLivenessReply { .. }
             | Self::IntrospectRequest { .. }
             | Self::IntrospectReply { .. }
+            | Self::InetControlOwnerGrant { .. }
             | Self::DeferredMessage { .. } => {}
         }
     }

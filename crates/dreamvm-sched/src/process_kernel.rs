@@ -251,6 +251,21 @@ pub(crate) enum RunningResidentSendSettlement {
     Fatal(dreamvm_interp::SelectedSendFailure),
 }
 
+/// Outcome of one bounded selected classic-inet ownership-transfer pass.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningResidentInetControlSettlement {
+    /// One matching message is ready for the common send transaction.
+    Send(crate::task::PendingResidentSend),
+    /// The exact paused source or prepared forwarding step must retry.
+    Retry(crate::task::PendingResidentInetControl),
+    /// A pending fatal exit must run before the restored transfer holder.
+    SignalFirst(crate::task::PendingResidentInetControl),
+    /// Grant publication or a passive terminal follows an installed final wait.
+    Wait,
+    /// An invariant or postpublication incident retires the transfer.
+    Fatal(dreamvm_interp::SelectedSendFailure),
+}
+
 /// Source-free Rust-host send preflight outcome.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RustHostResidentSendPreflightOutcome {
@@ -13169,6 +13184,221 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
+    /// Advance one selected `inet:controlling_process/2` transaction.
+    ///
+    /// Each call inspects at most one mailbox candidate. Matching messages
+    /// publish RECEIVE before committing their exact removal, then enter the
+    /// common selected send transaction with the same paused source, ack, and
+    /// final trap. An empty scan publishes the rootless target grant unless a
+    /// queued TCP closed notification was forwarded during the scan, in which
+    /// case the old owner finishes passively after the complete matching
+    /// prefix has been forwarded.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn drive_running_selected_inet_control(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        mut pending: crate::task::PendingResidentInetControl,
+    ) -> RunningResidentInetControlSettlement {
+        use crate::task::{
+            PendingResidentInetControlForward, PendingResidentReceiveTrace, PendingResidentSend,
+        };
+        use dreamvm_interp::SelectedSendFailure as Failure;
+        use dreamvm_process::ResidentInetControlMailboxPreparation as Preparation;
+
+        let pid = self.process().pid.clone();
+        if self.process().has_pending_fatal_exit() {
+            return RunningResidentInetControlSettlement::SignalFirst(pending);
+        }
+        if pending.forward.is_none() {
+            let x_extent = task.interp.x_regs.len();
+            let y_extent = task.interp.y_stack.len();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let identity_domain = self.identity_domain().clone();
+            let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+            let source = pending.source.as_ref();
+            let prepared = self.with_running_root_inventory(
+                task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    inventory.prepare_next_exact_resident_inet_control_message(
+                        &term_context,
+                        term_lease,
+                        source,
+                        &identity_domain,
+                    )
+                },
+            );
+            match prepared {
+                Ok(Ok(Preparation::Empty)) => {
+                    if pending.saw_tcp_closed {
+                        self.install_running_inet_control_final_wait(pending.final_trap);
+                        let result = pending.source.finish_passive(
+                            dreamvm_resources::inet_control::SelectedInetControlResult::Ok,
+                        );
+                        pending.ack.complete(result);
+                        return RunningResidentInetControlSettlement::Wait;
+                    }
+                    let route = match self
+                        .context
+                        .state
+                        .prepare_resident_delivery_route(&pending.new_owner)
+                    {
+                        Ok(Some(route)) => route,
+                        Ok(None) => {
+                            self.install_running_inet_control_final_wait(pending.final_trap);
+                            drop(
+                                dreamvm_resources::inet_control::SelectedInetControlGrant::new(
+                                    pending.source,
+                                    pending.ack,
+                                ),
+                            );
+                            return RunningResidentInetControlSettlement::Wait;
+                        }
+                        Err(()) => {
+                            return RunningResidentInetControlSettlement::Retry(pending);
+                        }
+                    };
+                    let grant = dreamvm_resources::inet_control::SelectedInetControlGrant::new(
+                        pending.source,
+                        pending.ack,
+                    );
+                    let delivery = match route.prepare_inet_control_owner_grant(grant) {
+                        Ok(delivery) => delivery,
+                        Err((_route, grant)) => {
+                            let (source, ack) = grant.into_parts();
+                            pending.source = source;
+                            pending.ack = ack;
+                            return RunningResidentInetControlSettlement::Retry(pending);
+                        }
+                    };
+                    if let Err(incident) = {
+                        self.install_running_inet_control_final_wait(pending.final_trap);
+                        dreamvm_process::commit_prepared_resident_signal_delivery(
+                            &mut self.context,
+                            delivery,
+                        )
+                    } {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return RunningResidentInetControlSettlement::Wait;
+                }
+                Ok(Ok(Preparation::Advanced)) => {
+                    return RunningResidentInetControlSettlement::Retry(pending);
+                }
+                Ok(Ok(Preparation::Forward {
+                    removal,
+                    message,
+                    trace,
+                    saw_tcp_closed,
+                })) => {
+                    let trace = trace.and_then(|(event_message, token)| {
+                        let vm = self
+                            .vm_registries
+                            .expect("an active selected inet transfer retains exact VM registries");
+                        dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event(
+                            vm,
+                            &pid,
+                            event_message,
+                            token,
+                        )
+                        .map(|(tracer, recipe)| PendingResidentReceiveTrace::new(tracer, recipe))
+                    });
+                    pending.forward = Some(PendingResidentInetControlForward {
+                        removal,
+                        message,
+                        trace,
+                    });
+                    pending.saw_tcp_closed |= saw_tcp_closed;
+                }
+                Ok(Err(
+                    dreamvm_process::ResidentInetControlMailboxPreparationFailure::ColdState(_)
+                    | dreamvm_process::ResidentInetControlMailboxPreparationFailure::Detach(_),
+                )) => return RunningResidentInetControlSettlement::Retry(pending),
+                Ok(Err(
+                    dreamvm_process::ResidentInetControlMailboxPreparationFailure::Candidate(_)
+                    | dreamvm_process::ResidentInetControlMailboxPreparationFailure::Term(_)
+                    | dreamvm_process::ResidentInetControlMailboxPreparationFailure::Projection(_),
+                ))
+                | Err(_) => {
+                    return RunningResidentInetControlSettlement::Fatal(Failure::Detach);
+                }
+            }
+        }
+
+        let mut forward = pending
+            .forward
+            .take()
+            .expect("one prepared inet forward retains its exact source");
+        if let Some(trace) = forward.trace.take() {
+            let (tracer, recipe) = trace.into_parts();
+            let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+                Ok(Some(route)) => Some(route),
+                Ok(None) => {
+                    drop(PendingResidentReceiveTrace::new(tracer, recipe));
+                    None
+                }
+                Err(()) => {
+                    forward.trace = Some(PendingResidentReceiveTrace::new(tracer, recipe));
+                    pending.forward = Some(forward);
+                    return RunningResidentInetControlSettlement::Retry(pending);
+                }
+            };
+            if let Some(route) = route {
+                let delivery = match route.prepare_seq_trace_receive(recipe) {
+                    Ok(delivery) => delivery,
+                    Err(failure) => {
+                        forward.trace = Some(PendingResidentReceiveTrace::new(
+                            tracer,
+                            failure.into_recipe(),
+                        ));
+                        pending.forward = Some(forward);
+                        return RunningResidentInetControlSettlement::Retry(pending);
+                    }
+                };
+                if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut self.context,
+                    delivery,
+                ) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return RunningResidentInetControlSettlement::Fatal(Failure::Publication);
+                }
+            }
+        }
+
+        self.with_resident_ops(heap_scope, |residents| {
+            residents.commit_exact_current_inet_control_forward(&pid, forward.removal);
+        });
+        let target = pending.new_owner.clone();
+        RunningResidentInetControlSettlement::Send(PendingResidentSend::inet_control_owned(
+            target,
+            forward.message,
+            pending,
+        ))
+    }
+
+    /// Restore the exact final inet wait while the old-owner lease is active.
+    ///
+    /// This write is allocation-free and precedes every action that can settle
+    /// the acknowledgement or publish/drop the target grant. The caller's
+    /// task still retains the running root inventory, so no later seat lookup
+    /// can reject after the provider owner became externally visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_inet_control_final_wait(
+        &mut self,
+        future: dreamvm_process::TrapFuture,
+    ) {
+        assert!(
+            self.process().pending_trap.is_none(),
+            "one running inet transfer owns one displaced final wait"
+        );
+        self.process_mut().pending_trap = Some(future);
+        self.process_mut().status = ProcessStatus::TrapWaiting;
+    }
+
     /// Settle one selected BEAM or native send in OTP publication order.
     ///
     /// Target liveness is frozen before source detach. Every ordinary trace,
@@ -13659,7 +13889,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 let payload = destination.bind_payload(payload_message);
                 PendingResidentSend::Prepared {
-                    completion: crate::task::PendingResidentSendCompletion::NativeFiber(completion),
+                    completion,
                     provider_generation,
                     ordinary,
                     seq_trace,
@@ -14272,6 +14502,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     crate::host_attachment::retire_panic_contained(incident);
                     return RunningResidentSendSettlement::Fatal(Failure::Publication);
                 }
+                let crate::task::PendingResidentSendCompletion::NativeFiber(completion) =
+                    completion
+                else {
+                    unreachable!("only native-fiber monitor prepublication reports no process")
+                };
                 return match finish_selected_native_fiber_no_process(completion) {
                     Ok(outcome) => RunningResidentSendSettlement::Installed(
                         crate::task::PendingResidentSendOutcome::NativeFiber(outcome),
@@ -14397,6 +14632,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     crate::task::PendingResidentSendOutcome::RustHostComplete,
                 )
             }
+            crate::task::PendingResidentSendCompletion::InetControl(pending) => {
+                RunningResidentSendSettlement::Installed(
+                    crate::task::PendingResidentSendOutcome::InetControl(pending),
+                )
+            }
         }
     }
 
@@ -14451,7 +14691,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PendingNativeFiberSendContinuation::EffectDone,
             )
             | PendingResidentSendCompletion::Beam(_)
-            | PendingResidentSendCompletion::RustHost => {
+            | PendingResidentSendCompletion::RustHost
+            | PendingResidentSendCompletion::InetControl(_) => {
                 SelectedNativeFiberPrepublication::Continue
             }
         }
@@ -14660,7 +14901,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 failure
             }
-            crate::task::PendingResidentSendCompletion::RustHost => failure,
+            crate::task::PendingResidentSendCompletion::RustHost
+            | crate::task::PendingResidentSendCompletion::InetControl(_) => failure,
         }
     }
 
@@ -22602,6 +22844,104 @@ impl ProcessKernel {
             lease.finish_parked();
         }
         Ok(updated)
+    }
+
+    /// Join one quiesced classic-inet reader to its old-owner Task.
+    ///
+    /// The scheduler calls this only after its generic socket-delivery drain
+    /// has materialized the retained FIFO and registry queue under the old
+    /// owner. The exact final trap is removed only inside the active resident
+    /// lease. Registry pause and holder installation then form one local
+    /// transaction: a pause error restores the trap before settling the ack,
+    /// while a successful pause makes the Task runnable with the move-only
+    /// paused source and the same trap in its inet holder.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn accept_selected_inet_control_quiesced(
+        &mut self,
+        completion: crate::io::SelectedInetControlQuiesced,
+    ) -> bool {
+        if self.residents.claim_current_thread().is_err() {
+            return false;
+        }
+        let caller = completion.caller.clone();
+        let Some(mut lease) = (match self.residents.lease_pid(&caller) {
+            Ok(lease) => lease,
+            Err(_) => return false,
+        }) else {
+            return false;
+        };
+        let mut completion = Some(completion);
+        let admitted = lease
+            .with_active_beam(|scope| {
+                let (task, _heap_scope, _store_roots, mut resident) = scope.into_parts();
+                if resident.process().status != ProcessStatus::TrapWaiting
+                    || resident.process().pending_trap.is_none()
+                    || task.pending_resident_materialization.is_some()
+                {
+                    return None;
+                }
+                let crate::io::SelectedInetControlQuiesced {
+                    caller: exact_caller,
+                    new_owner,
+                    source,
+                    ack,
+                } = completion
+                    .take()
+                    .expect("one inet quiescence completion is consumed once");
+                if exact_caller != resident.process().pid || source.old_owner() != &exact_caller {
+                    drop(source);
+                    drop(ack);
+                    return Some(false);
+                }
+                let final_trap = resident
+                    .process_mut()
+                    .pending_trap
+                    .take()
+                    .expect("an admitted inet completion owns its exact final wait");
+                match source.pause_registry() {
+                    Ok(source) => {
+                        assert!(
+                            task.pending_resident_materialization
+                                .replace(crate::task::PendingResidentMaterialization::InetControl(
+                                    crate::task::PendingResidentInetControl::new(
+                                        new_owner, source, final_trap, ack,
+                                    ),
+                                ))
+                                .is_none(),
+                            "one selected Task owns one inet transfer"
+                        );
+                        resident.process_mut().status = ProcessStatus::Runnable;
+                        Some(true)
+                    }
+                    Err(result) => {
+                        resident.process_mut().pending_trap = Some(final_trap);
+                        resident.process_mut().status = ProcessStatus::TrapWaiting;
+                        ack.complete(result);
+                        Some(false)
+                    }
+                }
+            })
+            .ok()
+            .flatten();
+        match admitted {
+            Some(true) => {
+                assert!(
+                    lease.finish_queued(false),
+                    "a joined inet transfer retains its exact BEAM seat"
+                );
+                true
+            }
+            Some(false) => {
+                lease.finish_parked();
+                true
+            }
+            None => {
+                lease
+                    .restore_origin()
+                    .expect("a rejected inet completion restores its exact old-owner seat");
+                false
+            }
+        }
     }
 
     /// Reserve one private parentless process for active publication.
@@ -33193,6 +33533,10 @@ impl ProcessKernel {
                 Signal::IntrospectReply { fence } => {
                     fence.complete();
                     let _ = self.publish_pending_trap(pid);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Signal::InetControlOwnerGrant { grant } => {
+                    grant.commit(resident_pid.clone());
                 }
                 _ => {}
             }

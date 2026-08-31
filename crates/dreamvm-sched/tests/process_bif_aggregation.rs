@@ -3,7 +3,7 @@
 //! The interpreter's process-aware BIF dispatch consults a single
 //! [`ProcessBifTable`] (`Environment::bifs::process_bif_table`).
 //! `ProcessBifTable::new` builds it from the shared
-//! `dreamvm_process::ProcessBifRegistration` inventory -- every process-aware
+//! `dreamvm_process::ProcessBifRegistration` inventory. Every process-aware
 //! BIF in every linked crate, collected at link time.
 //!
 //! `dreamvm-bif-ssl` is the one non-`dreamvm-bif-erlang` such crate:
@@ -11,10 +11,10 @@
 //! ownership during a handover, so it is a process-aware BIF rather than only
 //! a stateless `BifTable` entry. Because it submits against the
 //! shared inventory, `ProcessBifTable::new` collects it automatically in any
-//! binary that links the ssl crate -- no manual `extend_from` aggregation.
+//! binary that links the ssl crate, with no manual `extend_from` aggregation.
 //! `dreamvm-bif-inet` and `dreamvm-bif-pg` have no process-aware BIFs.
 //!
-//! These tests drive the REAL production aggregation -- they build a
+//! These tests drive the REAL production aggregation. They build a
 //! `Scheduler` (which runs `Environment::new`, the production wiring) and assert
 //! against the live `process_bif_table`. No mocks: a mock here would assert on
 //! the mock, not the VM (CLAUDE.md test discipline).
@@ -62,10 +62,10 @@ fn ssl_controlling_process_resolves_through_aggregated_table() {
     );
 }
 
-/// `gen_tcp:controlling_process/2` is a STATELESS `BifFn` in
-/// `dreamvm_bif_inet::BIF_REGISTRY`, not a process-aware BIF -- inet exposes no
-/// `PROCESS_BIF_REGISTRY`. It must therefore NOT appear in the process-BIF
-/// table; the aggregation only pulls genuine process-aware registries.
+/// In the default composition, direct `gen_tcp:controlling_process/2` is a
+/// stateless `BifFn` in `dreamvm_bif_inet::BIF_REGISTRY`. The selected route is
+/// a lexical scheduler transaction. Neither is a process-aware BIF, so neither
+/// belongs in the process-BIF table.
 #[test]
 fn inet_controlling_process_is_not_in_the_process_bif_table() {
     let sched = Scheduler::new(AtomTable::default(), BifTable::new());
@@ -74,7 +74,8 @@ fn inet_controlling_process_is_not_in_the_process_bif_table() {
 
     assert!(
         table.lookup("gen_tcp", "controlling_process", 2).is_none(),
-        "gen_tcp:controlling_process/2 is a stateless BifFn (dreamvm-bif-inet has no \
-         process-aware registry) and must not leak into the process-BIF table"
+        "the default direct gen_tcp:controlling_process/2 is a stateless BifFn and \
+         the selected route is a lexical scheduler transaction; neither belongs \
+         in the process-BIF table"
     );
 }

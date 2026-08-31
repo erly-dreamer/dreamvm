@@ -121,6 +121,9 @@ mod error;
 #[cfg(feature = "fault-inject")]
 pub mod fault_inject;
 pub mod http_delivery;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub mod inet_control;
 pub mod io_accounting;
 #[doc(hidden)]
 pub mod loaded_resource_call;

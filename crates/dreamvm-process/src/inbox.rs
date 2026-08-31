@@ -6604,6 +6604,10 @@ enum StagedSignalKind {
     IntrospectReply {
         fence: dreamvm_resources::ResidentIntrospectReplyFence,
     },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    InetControlOwnerGrant {
+        grant: dreamvm_resources::inet_control::SelectedInetControlGrant,
+    },
     DeferredMessage {
         id: u64,
     },
@@ -6720,6 +6724,10 @@ impl StagedSignalKind {
             Self::IntrospectReply { fence } => {
                 let _: &dreamvm_resources::ResidentIntrospectReplyFence = fence;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::InetControlOwnerGrant { grant } => {
+                let _: &dreamvm_resources::inet_control::SelectedInetControlGrant = grant;
+            }
             Self::DeferredMessage { id } => {
                 let _: &u64 = id;
             }
@@ -6783,6 +6791,9 @@ impl StagedSignal {
             }),
             StagedSignalKind::IntrospectReply { fence } => {
                 ResidentStagedSignal::Identity(Signal::IntrospectReply { fence })
+            }
+            StagedSignalKind::InetControlOwnerGrant { grant } => {
+                ResidentStagedSignal::Identity(Signal::InetControlOwnerGrant { grant })
             }
             StagedSignalKind::Monitor {
                 ref_id,
@@ -6856,6 +6867,9 @@ impl StagedSignal {
                 observe_self_as_running,
             },
             Signal::IntrospectReply { fence } => StagedSignalKind::IntrospectReply { fence },
+            Signal::InetControlOwnerGrant { grant } => {
+                StagedSignalKind::InetControlOwnerGrant { grant }
+            }
             Signal::DeferredMessage { id } => StagedSignalKind::DeferredMessage { id },
             Signal::Exit { .. }
             | Signal::PortExit { .. }
@@ -7536,6 +7550,23 @@ impl PreparedResidentSignalBatch {
         let batch = PreparedOwnedBatch::try_with_capacity(1)?;
         Ok(Self {
             entry: Some(entry),
+            batch,
+        })
+    }
+
+    /// Prepare one identity signal while returning its exact source on a
+    /// carrier-allocation refusal.
+    pub(crate) fn try_identity_recover(
+        signal: Signal,
+    ) -> Result<Self, (std::collections::TryReserveError, Signal)> {
+        let batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(error) => return Err((error, signal)),
+        };
+        Ok(Self {
+            entry: Some(StagedEntry::Signal(Box::new(
+                StagedSignal::from_identity_signal(signal),
+            ))),
             batch,
         })
     }

@@ -6,8 +6,9 @@
 //! `inet_sctp:open/1 -> inet:open_bind/8 -> prim_inet:open/3`, and DREAM hosts
 //! no `inet_drv` port-driver protocol, so the whole module answered
 //! `{error, eafnosupport}`. Unlike `gen_tcp` and `gen_udp`, OTP 29.0.5 gives
-//! `gen_sctp` no `inet_backend => socket` clause -- `lib/kernel/src/gen_sctp.erl`
-//! has no socket-backend path and `inet_sctp.erl` calls `prim_inet` throughout --
+//! `gen_sctp` no `inet_backend => socket` clause.
+//! `lib/kernel/src/gen_sctp.erl` has no socket-backend path, and
+//! `inet_sctp.erl` calls `prim_inet` throughout,
 //! so the module cannot be routed onto DREAM's modern `socket` host either. The
 //! high-level entry points are therefore intercepted, exactly as `gen_tcp` and
 //! `gen_udp` are.
@@ -17,9 +18,11 @@
 //! An SCTP descriptor is a [`crate::resource::DatagramSocket::Sctp`] living in
 //! the same per-VM registry as `gen_udp`, so registry lookup, `inet:close/1`,
 //! `inet:port/1`, `inet:sockname/1`, `inet:getstat/1,2`, `inet:info/1`,
-//! controlling-process transfer, and owner-exit cleanup are the datagram
-//! machinery already written for UDP. Only the wire format differs, and it
-//! differs a lot: every send may carry an `SCTP_SNDRCV` control message naming
+//! default-composition controlling-process transfer, and owner-exit cleanup
+//! are the datagram machinery already written for UDP. The selected
+//! composition recognizes queued SCTP tuples in UDP transfer grammar but has
+//! no direct `gen_sctp:controlling_process/2` producer. Only the wire format differs, and it
+//! differs a lot. Every send may carry an `SCTP_SNDRCV` control message naming
 //! the association and stream, and every receive returns either user data or --
 //! with `MSG_NOTIFICATION` set -- an association notification *in place of*
 //! data. [`crate::sctp_sys`] owns those syscalls.
@@ -51,7 +54,7 @@
 //! - `gen_sctp:connect/3,4,5`, `connect_init/3,4,5`
 //! - `gen_sctp:send/3,4`, `recv/1,2`
 //! - `gen_sctp:eof/2`, `abort/2`, `peeloff/2`
-//! - `gen_sctp:controlling_process/2`, `error_string/1`
+//! - `gen_sctp:controlling_process/2` (default composition), `error_string/1`
 //!
 //! `gen_sctp:connectx_init/3,4,5` is deliberately *not* hosted: it needs
 //! `sctp_connectx(3)`'s multi-homed INIT, which has no `socket(2)`-level
@@ -1899,11 +1902,12 @@ pub fn bif_sctp_peeloff_2(socket_term: Term, assoc: Term) -> Result<Term, Except
 
 /// `gen_sctp:controlling_process(Socket, Pid) -> ok | {error, Reason}`
 ///
-/// Shares the `gen_udp` transfer, which re-targets active-mode delivery and
-/// re-homes the owner used by the process-exit sweep.
+/// In the default composition, shares the `gen_udp` transfer, which retargets
+/// active-mode delivery and re-homes the owner used by the process-exit sweep.
 ///
 /// OTP: `lib/kernel/src/gen_sctp.erl:controlling_process/2` ->
 /// `inet:udp_controlling_process/2`.
+#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 #[dreamvm_bif_macro::bif(module = "gen_sctp", name = "controlling_process", arity = 2, cost = 5)]
 pub fn bif_sctp_controlling_process_2(
     socket_term: Term,

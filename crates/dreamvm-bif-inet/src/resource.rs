@@ -2156,6 +2156,23 @@ impl SocketInner {
             .store(active_budget_for(mode), std::sync::atomic::Ordering::SeqCst);
         self.rearm.notify_one();
     }
+
+    /// Force the active reader passive and wait until it returns the read half.
+    ///
+    /// `controlling_process/2` uses this as its provider-side cutoff. Once the
+    /// returned future completes, the reader can no longer publish an
+    /// old-owner delivery; bytes observed across the transition remain in the
+    /// shared framing buffer for a later re-arm.
+    pub(crate) async fn quiesce_active_reader(&self) -> Result<(), ()> {
+        self.arm_budget(dreamvm_resources::socket_delivery::ActiveMode::Passive);
+        match passive_read_half(self).await {
+            Ok(guard) => {
+                drop(guard);
+                Ok(())
+            }
+            Err(_) => Err(()),
+        }
+    }
 }
 
 fn publish_active_terminal(

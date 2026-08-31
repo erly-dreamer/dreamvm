@@ -61,9 +61,9 @@ use crate::message_observation::{
     AliasStageOutcome, LocalDeliveryOutcome, MailboxTargetState, MessageCounters, MessageSnapshot,
 };
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_traits::{ExportLookup, LocalPidDomain, TraceCodeBarrier, TraceMatchSpecValidator};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::NativeSpawner;
+use dreamvm_bif_traits::{ExportLookup, LocalPidDomain, TraceCodeBarrier, TraceMatchSpecValidator};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_mailbox::SweepAction;
 use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
@@ -3777,6 +3777,34 @@ impl PreparedResidentSeqTraceReceiveFailure {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentDeliveryRoute {
+    /// Bind one selected classic-inet owner grant without losing its passive
+    /// provider source when signal-carrier allocation refuses admission.
+    #[doc(hidden)]
+    pub fn prepare_inet_control_owner_grant(
+        self,
+        grant: dreamvm_resources::inet_control::SelectedInetControlGrant,
+    ) -> Result<
+        PreparedResidentSignalDelivery,
+        (
+            PreparedResidentDeliveryRoute,
+            dreamvm_resources::inet_control::SelectedInetControlGrant,
+        ),
+    > {
+        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity_recover(
+            crate::Signal::InetControlOwnerGrant { grant },
+        ) {
+            Ok(batch) => batch,
+            Err((_, crate::Signal::InetControlOwnerGrant { grant })) => {
+                return Err((self, grant));
+            }
+            Err((_, _)) => unreachable!("inet grant recovery preserves its exact signal"),
+        };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Bind one allocation-complete inbound distribution link signal.
     #[doc(hidden)]
     pub fn prepare_dist_link(
@@ -16806,9 +16834,10 @@ impl ProcessTable {
         .is_some()
     }
 
-    /// Synchronous self-mailbox sweep with full `Keep`/`Remove`/`Forward`
-    /// handling: the in-VM form of a caller-side `receive Pat -> ... after 0`
-    /// drain over the running process's OWN mailbox.
+    /// Default-composition synchronous self-mailbox sweep with full
+    /// `Keep`/`Remove`/`Forward` handling: the in-VM form of a caller-side
+    /// `receive Pat -> ... after 0` drain over the running process's own
+    /// mailbox. Selected inet transfer uses its exact-current bounded driver.
     ///
     /// `who` is the sweeping process (it scans its own mailbox -- OTP never
     /// rewrites another process's mailbox cross-process). For each message in
@@ -16820,8 +16849,9 @@ impl ProcessTable {
     /// - [`SweepAction::Remove`]: the message is dropped. No term crosses a
     ///   process boundary.
     /// - [`SweepAction::Forward`]: the message is removed here and re-sent
-    ///   to `to` via [`ProcessTable::send`] (the `inet` `controlling_process/2`
-    ///   ownership-handoff case). Routing through `send` is deliberate: it
+    ///   to `to` via [`ProcessTable::send`] (the default `inet`
+    ///   `controlling_process/2` ownership-handoff case). Routing through
+    ///   `send` is deliberate: it
     ///   inherits `push_with_token`'s C4 off-heap detach (and, on the target,
     ///   the cross-scheduler delivery machinery) so a term moving into another
     ///   process's arena is never left dangling. The forward is delivered with

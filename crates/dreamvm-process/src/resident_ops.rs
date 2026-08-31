@@ -475,8 +475,9 @@ impl<C> ResidentCallbacks<C> {
         export_lookup: ExportLookupCallback<C>,
         trace_match_spec_validator: TraceMatchSpecValidatorCallback<C>,
         trace_code_barrier: TraceCodeBarrierCallback<C>,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        native_spawner: NativeSpawnerCallback<C>,
+        #[cfg(not(feature = "term-heap-kernel-migration"))] native_spawner: NativeSpawnerCallback<
+            C,
+        >,
         semantics: ResidentSemanticCallbacks<C>,
     ) -> Self {
         Self {
@@ -2646,6 +2647,51 @@ pub enum ResidentFiberReceivePreparation {
     },
 }
 
+/// Why one selected classic-inet mailbox candidate could not be prepared.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentInetControlMailboxPreparationFailure {
+    /// The mailbox coordinate changed before the purpose terminal consumed it.
+    Candidate(crate::ResidentReceiveCandidateRejection),
+    /// The process owner rejected the lexical candidate projection.
+    Term(RegionSetTermRefRejection),
+    /// The socket-specific classifier rejected the candidate graph.
+    Projection(RegionSetTermProjectionRejection),
+    /// The message and optional trace roles could not detach atomically.
+    Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure),
+    /// A live trace label required cold receiver state before removal.
+    ColdState(std::collections::TryReserveError),
+}
+
+/// Allocation-complete removal proof for one forwarded inet mailbox message.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentInetControlForward {
+    removal: PreparedResidentReceiveRemoval,
+}
+
+/// One bounded selected controlling-process mailbox step.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ResidentInetControlMailboxPreparation {
+    /// No message remains at either selected receive cursor.
+    Empty,
+    /// The current message is unrelated and the exact cursor advanced.
+    Advanced,
+    /// One matching message is detached and ready for receive-then-send.
+    Forward {
+        /// Allocation-complete exact mailbox removal proof.
+        removal: PreparedResidentInetControlForward,
+        /// Exact application message to forward.
+        message: OwnedTerm,
+        /// Sole sequential receive-event copy when the entry carried a token.
+        trace: Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
+        /// This message is TCP's closed notification and latches no-retarget.
+        saw_tcp_closed: bool,
+    },
+}
+
 /// Why one selected send source could not become a complete owned transaction.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
@@ -2873,6 +2919,114 @@ fn resident_fiber_receive_match(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessTermContext<'_> {
+    /// Inspect and prepare one selected classic-inet mailbox transfer step.
+    ///
+    /// Classification remains inside the process owner and advances unrelated
+    /// entries without acquiring an owner. A matching entry detaches the
+    /// application message and optional RECEIVE roles as one same-backing
+    /// cohort, while the exact mailbox removal remains behind the returned
+    /// allocation-complete proof.
+    #[doc(hidden)]
+    pub fn prepare_next_exact_resident_inet_control_message(
+        &self,
+        process: &mut Process,
+        lease: &SchedulerTermLease,
+        source: &dyn dreamvm_resources::inet_control::SelectedPausedInetControlSource,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<ResidentInetControlMailboxPreparation, ResidentInetControlMailboxPreparationFailure>
+    {
+        use dreamvm_resources::inet_control::SelectedInetMailboxDisposition;
+
+        let Some(candidate) = process
+            .inbox
+            .next_resident_receive_candidate()
+            .map_err(ResidentInetControlMailboxPreparationFailure::Candidate)?
+        else {
+            return Ok(ResidentInetControlMailboxPreparation::Empty);
+        };
+        let generation = candidate.generation();
+        let rare_is_none = process.rare.is_none();
+        let prepared = process
+            .inbox
+            .with_resident_fiber_receive_candidate_words(&candidate, |payload, live_trace| {
+                let mut disposition = None;
+                self.with_term_ref(payload, &mut |message| {
+                    disposition = Some(source.classify_message(&message));
+                })
+                .map_err(ResidentInetControlMailboxPreparationFailure::Term)?;
+                let disposition = disposition
+                    .expect("one successful inet candidate lend invokes its classifier")
+                    .map_err(ResidentInetControlMailboxPreparationFailure::Projection)?;
+                if disposition == SelectedInetMailboxDisposition::Keep {
+                    return Ok(None);
+                }
+
+                let prepared_rare = if live_trace.is_some() && rare_is_none {
+                    Some(
+                        crate::process::ProcessRareStateBox::try_new(identity_domain.clone())
+                            .map_err(ResidentInetControlMailboxPreparationFailure::ColdState)?,
+                    )
+                } else {
+                    None
+                };
+                let roots = [
+                    payload,
+                    payload,
+                    live_trace.as_ref().map_or(payload, |(label, _)| *label),
+                ];
+                let root_count = if live_trace.is_some() { 3 } else { 1 };
+                let cohort = self
+                    .detach_owned_term_cohort(lease, &roots[..root_count])
+                    .map_err(ResidentInetControlMailboxPreparationFailure::Detach)?;
+                let mut roles = cohort.into_terms();
+                let message = roles
+                    .next()
+                    .expect("one inet forward retains its application message");
+                let trace = live_trace.map(|(_, metadata)| {
+                    let event_message = roles
+                        .next()
+                        .expect("one traced inet forward retains its event message");
+                    let label = roles
+                        .next()
+                        .expect("one traced inet forward retains its live label");
+                    (
+                        event_message,
+                        crate::OwnedSeqTraceToken::new(label, metadata),
+                    )
+                });
+                assert!(
+                    roles.next().is_none(),
+                    "an inet forward consumes every declared cohort role"
+                );
+                Ok(Some((
+                    PreparedResidentInetControlForward {
+                        removal: PreparedResidentReceiveRemoval {
+                            generation,
+                            prepared_rare,
+                            live_token: trace.is_some(),
+                        },
+                    },
+                    message,
+                    trace,
+                    disposition == SelectedInetMailboxDisposition::ForwardAndLatchClosed,
+                )))
+            })
+            .map_err(ResidentInetControlMailboxPreparationFailure::Candidate)??;
+        let Some((removal, message, trace, saw_tcp_closed)) = prepared else {
+            process
+                .inbox
+                .advance_resident_receive_candidate(&candidate)
+                .map_err(ResidentInetControlMailboxPreparationFailure::Candidate)?;
+            return Ok(ResidentInetControlMailboxPreparation::Advanced);
+        };
+        Ok(ResidentInetControlMailboxPreparation::Forward {
+            removal,
+            message,
+            trace,
+            saw_tcp_closed,
+        })
+    }
+
     /// Inspect and prepare one bounded selected BEAM-fiber receive step.
     ///
     /// The current mailbox word and optional live trace label remain inside
@@ -4665,6 +4819,25 @@ impl<'a> ResidentOps<'a> {
             let process = process.expect("the exact current resident remains installed");
             commit_prepared_resident_fiber_receive_removal_from(process, prepared)
         })
+    }
+
+    /// Commit one selected inet mailbox forwarding removal without changing
+    /// the old owner's unrelated receive timer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_exact_current_inet_control_forward(
+        &mut self,
+        pid: &Pid,
+        prepared: PreparedResidentInetControlForward,
+    ) {
+        assert!(
+            self.addresses_current(pid),
+            "an inet mailbox commit remains bound to the exact current resident"
+        );
+        self.write_process(pid, |process| {
+            let process = process.expect("the exact inet old owner remains installed");
+            commit_prepared_resident_receive_payload_from(process, prepared.removal);
+        });
     }
 
     /// Remove the current message from a native resident's mailbox.

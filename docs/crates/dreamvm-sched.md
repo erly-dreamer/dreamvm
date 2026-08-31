@@ -82,7 +82,8 @@ thread:
   classifications, and run-lane membership for this scheduler.
 - `SchedulerIo`, including the port table and the receiving halves of
   distribution, host-operation, substrate-query, child-spawn, and
-  cross-scheduler channels, plus the module-preparation completion channel.
+  cross-scheduler channels, plus module-preparation and selected classic-inet
+  reader-quiescence completion channels.
 - One optional nonresident file-device service. Its concrete context can
   publish an already reserved device mailbox, classify mailbox liveness, and
   consume one native message. It receives no PID, resident attachment, raw
@@ -94,6 +95,16 @@ thread:
 The box exists only on the scheduler that installs `file_server_2`; no
 resident, process, mailbox, or ordinary queue entry gains a field or per-slot
 operation.
+
+Selected classic-inet owner transfer stages reader-quiescence completions
+before accepting them. It then completes any retained delivery suffix and
+performs one fresh registry drain, retrying that exact batch until the full
+pre-cutoff prefix is resident under the old owner. The scheduler installs the
+caller's final trap before starting provider work and again before any passive
+finish or target grant can publish. Each mailbox pass services fatal signals
+first, so kill and exit cannot be overtaken by forwarding or ownership change.
+The provider remains passive until the grant is accepted and all fallible
+mailbox and trace preparation has completed.
 
 `Task` contains interpreter execution state and its loaded code-generation
 anchor. It deliberately does not contain a second `Process`. Each
@@ -1156,6 +1167,9 @@ shape:
 - Fold socket and port delivery, completed traps, distribution events, host
   effects, substrate queries, child-spawn requests, Rust hosts, the
   file-device service, and cross-scheduler signals into scheduler-owned state.
+  Selected classic-inet quiescence completions are staged before socket
+  delivery. After any retained delivery suffix completes, the slot performs a
+  fresh live-registry drain and admits that batch before pausing the provider.
 - Drain wakeups again. This second drain is load-bearing: an inbound event may
   make a process runnable after the first drain, and returning `Drained` before
   enqueueing it would strand the process.
@@ -1590,6 +1604,14 @@ An asynchronous BIF returns a trap future instead of calling
 exception into the saved interpreter state, and re-enqueues the process. Exit
 cleanup cancels and reaps a pending trap. Trap candidates are indexed; do not
 replace that with a full resident scan.
+
+Selected classic-inet owner transfer parks one final trap before provider work
+starts. A purpose-specific resident holder retains the paused source, mailbox
+cursor, trace state, and caller acknowledgement through forwarding retries.
+The target grant remains an ordered signal, and the provider restores its
+sampled active mode only while that live target serves the grant. Passive
+finish, cancellation, target exit, and provider drop settle the same parked
+future without introducing a second result path.
 
 A queued exit that the parked process would observe interrupts its trap. Fatal
 exits and direct `exit/2` requests interrupt; a trapped linked exit stays
@@ -2576,6 +2598,13 @@ runtime invariant violations. Fail loudly in
 debug checks or at the narrow assertion that proves the invariant; do not
 continue with corrupted lifecycle state.
 
+Classic-inet owner transfer rolls back before the provider cutoff: trap-seat,
+runtime, channel, or quiescence admission failure leaves the reader and owner
+unchanged. After the registry is paused, cancellation and target rejection
+fail closed with the old owner retained and the provider passive. A dead target
+returns `badarg` only after the already-selected matching prefix is forwarded
+or dropped, preserving OTP's partial effects and unrelated mailbox values.
+
 Known design constraints that should guide changes:
 
 - Host operations share ingress and process ownership, but their application is
@@ -2605,6 +2634,11 @@ The crate's integration suites cover, among other things:
   serving-thread stress.
 - Async traps, socket and port delivery, native callbacks, fibers, mailbox
   awaits, timers, and exit interruption.
+- Classic-inet cutoff barriers with and without a retained delivery suffix,
+  RECEIVE-before-removal-before-SEND ordering, mailbox retry without duplicate
+  delivery, target grant and fatal-signal precedence, cancellation and drop,
+  and pinned OTP active, closed, cross-protocol, SCTP-tuple, dead-target, and
+  error-frame behavior.
 - Distribution signals, links, monitors, registered names, aliases, and
   cross-scheduler process queries. Inbound registered-name monitor coverage
   includes ref-keyed cancellation after name reassignment and connection loss

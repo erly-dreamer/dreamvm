@@ -112,6 +112,8 @@ mod resolve;
 mod resource;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected_build;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_controlling_process;
 // Native `gen_sctp` host. SCTP descriptors share the datagram registry with
 // `gen_udp`; only the wire format is its own.
 pub(crate) mod sctp;
@@ -149,6 +151,12 @@ pub use monitor::{
     InetMonitorRegistry, clear_current_monitor_registry, set_current_monitor_registry,
 };
 pub use resource::{ListenerState, SocketState};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use selected_controlling_process::{
+    SelectedInetControlAdmission, admit as admit_selected_inet_control,
+    wait_trap as selected_inet_control_wait_trap,
+};
 // Pre-boot view of what `inet_config` will derive about this box. The launcher
 // must name the node before the VM (and therefore `inet_db`) exists, so it
 // reads the hostname and resolver domain here rather than inventing its own
@@ -182,9 +190,9 @@ pub use tcp::{test_close_listener, test_register_listener_owned};
 pub use tcp::arm_pending_connect_active;
 // Cross-crate socket-fd extraction for prim_file:sendfile/8.
 pub use tcp::extract_socket_fd;
-// controlling_process/2 flush leg: the pure shape-match predicate the
-// interpreter drives over the old owner's mailbox (the inet crate sits below
-// the process/mailbox layer and cannot run the sweep itself).
+// Default controlling_process/2 flush leg: the pure shape-match predicate the
+// interpreter drives over the old owner's mailbox. The selected composition
+// uses the scheduler-owned transaction instead.
 pub use tcp::is_sync_input_message;
 // UDP equivalent of the above.
 pub use udp::close_owned_udp_for_owner;
@@ -192,9 +200,8 @@ pub use udp::close_owned_udp_for_owner;
 pub use udp::close_owned_udp_for_owner_with_owned_reason;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use udp::close_owned_udp_for_owner_with_reason;
-// UDP flush-predicate for gen_udp:controlling_process/2's mailbox sweep leg.
-// The interpreter drives the sweep; this predicate identifies which queued
-// messages belong to the transferred socket (OTP inet.erl:4666 udp_sync_input/2).
+// Default UDP flush predicate for gen_udp:controlling_process/2. The selected
+// composition classifies the same OTP shapes through its paused source.
 pub use udp::is_udp_sync_input_message;
 // I/O-shaped trap adapters. The neutral scheduling machinery lives in
 // dreamvm-resources so unrelated layer-6 crates do not depend on networking.

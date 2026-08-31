@@ -1909,6 +1909,7 @@ impl ProcessBifCtx<'_> {
     ///
     /// OTP: `lib/kernel/src/inet.erl` (`tcp_controlling_process/2` ->
     /// `tcp_sync_input/3`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn flush_mailbox_matching<D>(
         &mut self,
         who: &dreamvm_term::Pid,
@@ -2662,6 +2663,37 @@ pub struct SelectedSendRequest {
     _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
 }
 
+/// Move-only selected classic-inet ownership transfer admitted by one caller.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "an admitted inet ownership transfer must start or retire"]
+pub struct SelectedInetControlRequest {
+    /// Scheduler-local old owner that admitted the transfer.
+    pub caller: Pid,
+    /// Proposed new controlling process.
+    pub new_owner: Pid,
+    /// Exact live provider authority before reader quiescence.
+    pub source: Box<dyn dreamvm_resources::inet_control::SelectedInetControlSource>,
+    /// Sole completion producer paired with `final_trap`.
+    pub ack: dreamvm_resources::inet_control::SelectedInetControlAck,
+    /// Exact caller wait that returns `ok` or `{error, Reason}`.
+    pub final_trap: dreamvm_error::TrapFuture,
+    /// Instruction selected by the normal BIF trap continuation law.
+    pub resume_ip: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for SelectedInetControlRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SelectedInetControlRequest")
+            .field("caller", &self.caller)
+            .field("new_owner", &self.new_owner)
+            .field("resume_ip", &self.resume_ip)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl core::fmt::Debug for SelectedSendRequest {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -2900,6 +2932,15 @@ pub enum InterpError {
     SelectedSendRequested {
         /// Exact same-IP request.
         request: SelectedSendRequest,
+    },
+
+    /// One selected classic-inet reader must quiesce before mailbox transfer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("selected inet controlling-process transfer requested")]
+    SelectedInetControlRequested {
+        /// Exact provider, completion, and caller continuation.
+        request: SelectedInetControlRequest,
     },
 
     /// One bounded selected trace compiler or evaluator yielded.
@@ -10426,6 +10467,11 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
             suspended()
         }
         #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::SelectedInetControlRequested { request } => {
+            contain_inline_owned_drop(request);
+            suspended()
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::SelectedTraceSemanticService { .. } => {
             process.selected_trace_pattern_compile = None;
             process.selected_call_trace = None;
@@ -15373,6 +15419,16 @@ fn decode_selected_pid(
     word: ExecutionWord,
 ) -> Result<Pid, ()> {
     with_selected_resident_term(context, word, |value| selected_resident_pid(&value))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_selected_resource_ref(
+    context: &dreamvm_process::ProcessTermContext<'_>,
+    word: ExecutionWord,
+) -> Result<dreamvm_term::ResourceRef, ()> {
+    with_selected_resident_term(context, word, |value| {
+        value.as_resource_ref().map_err(|_| ())?.ok_or(())
+    })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -41418,17 +41474,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }))
     }
 
-    /// Intercept `gen_tcp:controlling_process/2` / `gen_udp:controlling_process/2`
-    /// to run the OTP `tcp_sync_input/3` / `udp_sync_input/2` flush leg after the
-    /// native owner-gate + re-target.
+    /// In the default composition, intercept `gen_tcp:controlling_process/2` /
+    /// `gen_udp:controlling_process/2` to run the OTP `tcp_sync_input/3` /
+    /// `udp_sync_input/2` flush after the native owner gate and retarget.
     ///
     /// DREAM reimplemented inet as a native BIF, so the Erlang-level
     /// `inet:tcp_controlling_process/2` (which runs in the old owner and does a
     /// `receive ... after 0` self-mailbox drain-and-forward to the new owner) is
     /// gone. The native BIF (`dreamvm_bif_inet`) does the owner-gate, records the
-    /// new owner, and re-targets the *delivery registry* (future messages) -- but
-    /// any socket messages already enqueued in the old owner's mailbox before the
-    /// transfer would be stranded. This intercept restores the flush: it forwards
+    /// new owner, and retargets the *delivery registry* for future messages.
+    /// Without the flush, socket messages already enqueued in the old owner's
+    /// mailbox before the transfer would be stranded. This intercept forwards
     /// those queued `{tcp, S, _}` / `{tcp_closed, S}` / ... messages to the new
     /// owner, matching C BEAM.
     ///
@@ -41436,8 +41492,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// process/mailbox layer in the DAG and has no `ProcessBifCtx` (only the
     /// caller pid, via the `owning_pid_attribution` thread-local, which is why
     /// the owner-gate works but the flush does not). So the intercept lives here,
-    /// where the mailbox + cross-process send are reachable -- the same posture
-    /// as the port / send / code intercepts.
+    /// where the mailbox and cross-process send are reachable, like the port,
+    /// send, and code intercepts.
     ///
     /// Flow:
     /// 1. Run the native BIF (owner-gate, `set_owner`, registry re-target).
@@ -41448,12 +41504,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///    `{error, _}` (not_owner / einval) skips the flush, as OTP does.
     ///
     /// Returns `None` (fall through to the generic BIF path) when there is no
-    /// `ProcessBifCtx` (off-slot single-process mode) -- without a mailbox the
+    /// `ProcessBifCtx` (off-slot single-process mode). Without a mailbox the
     /// flush is moot, and the native BIF still records the owner.
     ///
     /// OTP: `lib/kernel/src/inet.erl:4584` (`tcp_controlling_process/2`),
     /// `:4622` (`tcp_sync_input/3`); `:4623` (`udp_controlling_process/2`),
     /// `:4666` (`udp_sync_input/2`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_intercept_inet_controlling_process(
         &mut self,
         module_name: &str,
@@ -41542,6 +41599,77 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         Some(self.finish_intercept_value(ret, is_tail))
+    }
+
+    /// Admit selected classic-inet owner transfer without materializing either
+    /// argument as an owning `Term`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_intercept_inet_controlling_process(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        let protocol = match module_name {
+            "gen_tcp" => dreamvm_resources::inet_control::SelectedInetControlProtocol::Tcp,
+            "gen_udp" => dreamvm_resources::inet_control::SelectedInetControlProtocol::Udp,
+            _ => return None,
+        };
+        if func_name != "controlling_process" || arity != 2 {
+            return None;
+        }
+        let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context) else {
+            return None;
+        };
+        let socket = match decode_selected_resource_ref(terms, self.process.x_regs[0]) {
+            Ok(socket) => socket,
+            Err(()) => return None,
+        };
+        let new_owner = match decode_selected_pid(terms, self.process.x_regs[1]) {
+            Ok(owner) => owner,
+            Err(()) => return None,
+        };
+        let caller = self.process.pid.clone();
+        let admission =
+            dreamvm_bif_inet::admit_selected_inet_control(socket, protocol, &caller, &new_owner);
+        if matches!(
+            admission,
+            dreamvm_bif_inet::SelectedInetControlAdmission::FallThrough
+        ) {
+            return None;
+        }
+
+        let (ack, wait) = dreamvm_resources::inet_control::SelectedInetControlAck::channel();
+        let final_trap = dreamvm_bif_inet::selected_inet_control_wait_trap(wait);
+        let trapped = match self.bif_trap_step(final_trap, is_tail) {
+            Err(InterpError::Trapped { resume_ip, future }) => (resume_ip, future.0),
+            other => return Some(other),
+        };
+        match admission {
+            dreamvm_bif_inet::SelectedInetControlAdmission::Return(result) => {
+                ack.complete(result);
+                Some(Err(InterpError::Trapped {
+                    resume_ip: trapped.0,
+                    future: DebugFuture(trapped.1),
+                }))
+            }
+            dreamvm_bif_inet::SelectedInetControlAdmission::Transfer(source) => {
+                Some(Err(InterpError::SelectedInetControlRequested {
+                    request: SelectedInetControlRequest {
+                        caller,
+                        new_owner,
+                        source,
+                        ack,
+                        final_trap: trapped.1,
+                        resume_ip: trapped.0,
+                    },
+                }))
+            }
+            dreamvm_bif_inet::SelectedInetControlAdmission::FallThrough => {
+                unreachable!("bytecode fallthrough returned before allocating completion")
+            }
+        }
     }
 
     /// OTP's `CONTEXT_REDS / 100` cost for command, control, close, and info.
@@ -56581,6 +56709,11 @@ fn drain_signals_inner(
             Signal::IntrospectReply { fence } => {
                 fence.complete();
                 let _ = ctx.resident_ops.publish_pending_trap(caller_erl_pid);
+                DrainOutcome::Discard
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::InetControlOwnerGrant { grant } => {
+                grant.commit(caller_erl_pid.clone());
                 DrainOutcome::Discard
             }
             Signal::DeferredMessage { id } => {

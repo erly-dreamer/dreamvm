@@ -11159,6 +11159,100 @@ impl Scheduler {
         }
     }
 
+    /// Stage classic-inet reader barriers before the old-owner delivery drain.
+    ///
+    /// Receiving the completion establishes that every earlier provider write
+    /// is already visible to the shared delivery registry. Retaining the owned
+    /// completion batch across the immediately following generic drain creates
+    /// the required happens-before barrier without pausing that registry yet.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn stage_selected_inet_control_quiescence(&mut self) {
+        if self.io.pending_inet_control_quiescence.is_some() {
+            return;
+        }
+        let staged = self.io.inet_control_rx.drain_owned();
+        if !staged.is_empty() {
+            self.io.pending_inet_control_quiescence =
+                Some(crate::io::PendingSelectedInetControlQuiescence {
+                    completions: staged,
+                    delivery_barrier: Default::default(),
+                });
+        }
+    }
+
+    /// Mark the ordinary delivery pass as the required post-quiescence drain.
+    ///
+    /// A retained suffix predating the barrier must finish first. Only a pass
+    /// that starts with no retained suffix performs a fresh destructive drain
+    /// of the live registry and therefore closes the reader cutoff.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn begin_selected_inet_control_delivery_barrier(&mut self) {
+        let Some(staged) = self.io.pending_inet_control_quiescence.as_mut() else {
+            return;
+        };
+        staged
+            .delivery_barrier
+            .begin_ordinary_pass(self.io.pending_selected_socket_deliveries.is_some());
+    }
+
+    /// Start the fresh registry drain after an older retained suffix clears.
+    ///
+    /// This second pass is necessary when the ordinary pass entered with a
+    /// pre-barrier retry cursor. It cannot be folded into settlement: the
+    /// quiescence completion remains owned until every delivery from this
+    /// fresh drain is admitted under the old owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn finish_selected_inet_control_delivery_barrier(&mut self) {
+        let needs_fresh_drain = self
+            .io
+            .pending_inet_control_quiescence
+            .as_ref()
+            .is_some_and(|staged| {
+                staged
+                    .delivery_barrier
+                    .needs_followup_pass(self.io.pending_selected_socket_deliveries.is_some())
+            });
+        if !needs_fresh_drain {
+            return;
+        }
+        self.io
+            .pending_inet_control_quiescence
+            .as_mut()
+            .expect("checked staged inet quiescence")
+            .delivery_barrier
+            .begin_followup_pass();
+        self.deliver_async_io_messages();
+    }
+
+    /// Pause and admit barriers after the post-quiescence delivery drain.
+    ///
+    /// A retained socket-delivery suffix means the generic drain stopped on
+    /// allocation refusal, so the staged completion stays untouched. Once the
+    /// suffix is empty, the quiesced reader cannot add a later write and every
+    /// earlier write has materialized under the old owner. Only then may the
+    /// provider registry pause and the mailbox-forwarding holder become live.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn settle_selected_inet_control_quiescence(&mut self) {
+        let retained_suffix = self.io.pending_selected_socket_deliveries.is_some();
+        if self
+            .io
+            .pending_inet_control_quiescence
+            .as_ref()
+            .is_some_and(|staged| !staged.delivery_barrier.allows_settlement(retained_suffix))
+        {
+            return;
+        }
+        let Some(mut staged) = self.io.pending_inet_control_quiescence.take() else {
+            return;
+        };
+        for completion in staged.completions.by_ref() {
+            let _ = self
+                .kernel
+                .accept_selected_inet_control_quiesced(completion);
+        }
+        debug_assert!(staged.completions.is_empty());
+    }
+
     /// Publish one bounded FIFO slice of installed process-group events.
     ///
     /// A failed recipe preparation or destination transaction restores the

@@ -11,7 +11,7 @@
 //! counters, the owner-EOL sweep -- is written once and only the family-specific
 //! construction, peer rendering, and IP-level options branch. Async BIFs
 //! (`send/3,4`, `recv/2,3`) trap via `trap_io`; sync
-//! BIFs (`open`, `close`, `controlling_process`) do not.
+//! BIFs (`open`, `close`, and default-only `controlling_process`) do not.
 //!
 //! ## Active mode
 //!
@@ -45,7 +45,8 @@
 //! - `gen_udp:close/1`
 //! - `gen_udp:send/3,4`
 //! - `gen_udp:recv/2,3`
-//! - `gen_udp:controlling_process/2`
+//! - `gen_udp:controlling_process/2` (direct BIF in the default composition,
+//!   scheduler transaction in the selected composition)
 //! - `inet:gethostbyname/1,2,3` and `gethostbyname_tm/3`
 //! - Multicast setopts via `inet:setopts/2`
 
@@ -354,7 +355,7 @@ impl UdpInner {
 
     /// Wait until an active receive selected the reconnect notification and
     /// dropped its datagram future. No synchronous lock crosses the await.
-    async fn wait_active_reader_quiescent(&self) {
+    pub(crate) async fn wait_active_reader_quiescent(&self) {
         loop {
             let quiesced = self.reconnect.reader_quiesced.notified();
             tokio::pin!(quiesced);
@@ -798,7 +799,7 @@ pub(crate) fn register_udp(res: Resource<UdpSocketState>) -> (usize, dreamvm_ter
     (key, rref)
 }
 
-fn lookup_udp(rref: &dreamvm_term::ResourceRef) -> Option<Resource<UdpSocketState>> {
+pub(crate) fn lookup_udp(rref: &dreamvm_term::ResourceRef) -> Option<Resource<UdpSocketState>> {
     let key = rref.as_ptr() as usize;
     current_or_standalone_udp_registry().get(key)
 }
@@ -3021,19 +3022,21 @@ fn udp_recv_tuple(
 
 /// `gen_udp:controlling_process(Socket, NewOwner) -> ok | {error, Reason}`
 ///
-/// Transfer the controlling process of a UDP socket to `NewOwner`. OTP's
+/// Default-composition transfer of a UDP socket to `NewOwner`. OTP's
 /// `udp_controlling_process/2` rejects a transfer by a non-owner with
 /// `{error, not_owner}`, mirroring the TCP path.
 ///
 /// OTP: `gen_udp:controlling_process/2` -> `inet:udp_controlling_process/2`.
+#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "controlling_process", arity = 2, cost = 5)]
 pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     udp_controlling_process(socket_term, pid_term)
 }
 
-/// The shared `controlling_process/2` transfer for every datagram-registry
-/// socket. `gen_sctp:controlling_process/2` reaches the same body: OTP routes
-/// both through `inet:udp_controlling_process/2`.
+/// The default-composition `controlling_process/2` transfer for every
+/// datagram-registry socket. `gen_sctp:controlling_process/2` reaches the same
+/// body there because OTP routes both through `inet:udp_controlling_process/2`.
+#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 pub(crate) fn udp_controlling_process(
     socket_term: Term,
     pid_term: Term,
@@ -3077,9 +3080,9 @@ pub(crate) fn udp_controlling_process(
 ///
 /// This is the UDP counterpart to `tcp::is_sync_input_message`. It identifies
 /// the mailbox terms `inet:udp_sync_input/2` forwards when
-/// `gen_udp:controlling_process/2` transfers ownership. The interpreter drives
-/// the actual sweep via `ProcessBifCtx::flush_mailbox_matching` using this
-/// predicate.
+/// `gen_udp:controlling_process/2` transfers ownership. The default interpreter
+/// drives the sweep with this predicate. The selected scheduler transaction
+/// applies the same grammar through its paused source.
 ///
 /// Forwarded shapes (OTP `inet:udp_sync_input/2`):
 /// - `{udp, S, _IP, _Port, _Data}`
@@ -3087,9 +3090,7 @@ pub(crate) fn udp_controlling_process(
 /// - `{S, {data, _Data}}`
 /// - `{inet_async, S, _Ref, _Status}`
 /// - `{inet_reply, S, _Status}`
-///
-/// `{sctp, S, _, _, _}` is also in OTP's clause list but DREAM does not
-/// implement SCTP, so it is omitted.
+/// - `{sctp, S, _Address, _Port, _Payload}`
 ///
 /// OTP: `inet:udp_sync_input/2`.
 pub fn is_udp_sync_input_message(msg: &Term, socket: &Term) -> bool {
@@ -3099,6 +3100,8 @@ pub fn is_udp_sync_input_message(msg: &Term, socket: &Term) -> bool {
     match elems {
         // {udp, S, _IP, _Port, _Data}
         [tag, s, _, _, _] if crate::tcp::is_atom_named(tag, "udp") && s == socket => true,
+        // {sctp, S, _Address, _Port, _Payload}
+        [tag, s, _, _, _] if crate::tcp::is_atom_named(tag, "sctp") && s == socket => true,
         // {udp_closed, S}
         [tag, s] if crate::tcp::is_atom_named(tag, "udp_closed") && s == socket => true,
         // {S, {data, _Data}} -- the socket itself is the tag element.
@@ -7547,6 +7550,7 @@ mod tests {
     // OTP inet.erl:4666 (udp_sync_input/2) forwards to the new owner:
     //   {udp, S, IP, Port, Data}
     //   {udp_closed, S}
+    //   {sctp, S, Address, Port, Payload}
     //   {S, {data, _}}
     //   {inet_async, S, Ref, Status}
     //   {inet_reply, S, Status}
@@ -7554,7 +7558,7 @@ mod tests {
     // These are the exact shapes the predicate must match.
     // -----------------------------------------------------------------------
 
-    /// `is_udp_sync_input_message` correctly identifies the five UDP message
+    /// `is_udp_sync_input_message` correctly identifies the six UDP/SCTP message
     /// shapes that `gen_udp:controlling_process/2`'s flush leg forwards to the
     /// new owner.
     ///
@@ -7580,6 +7584,18 @@ mod tests {
         assert!(
             is_udp_sync_input_message(&udp_msg, &socket),
             "{{udp, S, IP, Port, Data}} must match"
+        );
+
+        let sctp_msg = Term::tuple(vec![
+            mk_atom("sctp"),
+            socket.clone(),
+            mk_atom("127_0_0_1"),
+            Term::from(1234_i64),
+            Term::binary(b"payload".to_vec()),
+        ]);
+        assert!(
+            is_udp_sync_input_message(&sctp_msg, &socket),
+            "{{sctp, S, Address, Port, Payload}} must match"
         );
 
         let udp_closed = Term::tuple(vec![mk_atom("udp_closed"), socket.clone()]);

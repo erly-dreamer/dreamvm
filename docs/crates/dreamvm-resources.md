@@ -572,6 +572,19 @@ lower layer:
 - `alias_trace` and `fault_inject` provide explicitly gated diagnostics for
   narrow concurrency investigations.
 
+Selected classic-inet ownership transfer uses a move-only source progression
+in this crate. The live source can become quiesced only after its reader stops
+publishing old-owner deliveries, and becomes paused only after a fresh
+post-quiescence delivery-registry drain. The paused source is then consumed by
+exactly one retarget, passive finish, or rollback terminal. Its paired
+acknowledgement and wait cell preserve one final result across scheduler retry,
+target exit, cancellation, and provider drop without carrying a process term.
+The source's TCP and UDP tags select the called wrapper's mailbox grammar, not
+the concrete resource kind: either wrapper can resolve any live classic TCP,
+listener, or UDP handle, as OTP permits. UDP grammar also recognizes queued
+SCTP tuples, but this does not create a direct selected `gen_sctp` transfer
+route.
+
 `DistInbox`, `SocketDeliveryRegistry`, and `OsSignalInbox` are constructed with
 the same `VmIdentityDomain` as their VM's `ProcessState` and resident Stores.
 Distribution events, socket controlling-process updates, and native signal

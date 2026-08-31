@@ -56,6 +56,7 @@ pub(crate) enum PendingResidentMaterialization {
     FiberGenCall(PendingResidentFiberGenCall),
     FiberMultiCall(PendingResidentFiberMultiCall),
     Send(PendingResidentSend),
+    InetControl(PendingResidentInetControl),
     ReceiveRemoval(PendingResidentReceiveRemoval),
     ExceptionFrom(PendingResidentExceptionFromSequence),
 }
@@ -1249,7 +1250,7 @@ pub(crate) enum PendingResidentSend {
     NativeUnprepared {
         target: PendingResidentSendTarget,
         source: PendingNativeResidentSendSource,
-        completion: PendingNativeFiberSendContinuation,
+        completion: PendingResidentSendCompletion,
     },
     NativePreparing {
         destination: PendingResidentSendDestination,
@@ -1259,7 +1260,7 @@ pub(crate) enum PendingResidentSend {
         routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
         source: PendingNativeResidentSendSource,
-        completion: PendingNativeFiberSendContinuation,
+        completion: PendingResidentSendCompletion,
     },
     SourcesPrepared {
         preflight: PendingResidentSendPreflight,
@@ -1284,7 +1285,9 @@ impl PendingResidentSend {
         Self::NativeUnprepared {
             target: target.into(),
             source: PendingNativeResidentSendSource::Encode(recipe),
-            completion: PendingNativeFiberSendContinuation::EffectDone,
+            completion: PendingResidentSendCompletion::NativeFiber(
+                PendingNativeFiberSendContinuation::EffectDone,
+            ),
         }
     }
 
@@ -1295,7 +1298,21 @@ impl PendingResidentSend {
         Self::NativeUnprepared {
             target: target.into(),
             source: PendingNativeResidentSendSource::Owned(message),
-            completion: PendingNativeFiberSendContinuation::EffectDone,
+            completion: PendingResidentSendCompletion::NativeFiber(
+                PendingNativeFiberSendContinuation::EffectDone,
+            ),
+        }
+    }
+
+    pub(crate) fn inet_control_owned(
+        target: Pid,
+        message: dreamvm_term::OwnedTerm,
+        completion: PendingResidentInetControl,
+    ) -> Self {
+        Self::NativeUnprepared {
+            target: PendingResidentSendTarget::Pid(target),
+            source: PendingNativeResidentSendSource::Owned(message),
+            completion: PendingResidentSendCompletion::InetControl(Box::new(completion)),
         }
     }
 
@@ -1307,7 +1324,7 @@ impl PendingResidentSend {
         Self::NativeUnprepared {
             target: PendingResidentSendTarget::Pid(target),
             source: PendingNativeResidentSendSource::Encode(recipe),
-            completion,
+            completion: PendingResidentSendCompletion::NativeFiber(completion),
         }
     }
 
@@ -1319,7 +1336,9 @@ impl PendingResidentSend {
         Self::NativeUnprepared {
             target: PendingResidentSendTarget::Registered { name, target },
             source: PendingNativeResidentSendSource::Encode(recipe),
-            completion: PendingNativeFiberSendContinuation::EffectDone,
+            completion: PendingResidentSendCompletion::NativeFiber(
+                PendingNativeFiberSendContinuation::EffectDone,
+            ),
         }
     }
 
@@ -1335,7 +1354,9 @@ impl PendingResidentSend {
                 reply_ref: None,
             },
             source: PendingNativeResidentSendSource::Encode(recipe),
-            completion: PendingNativeFiberSendContinuation::EffectDone,
+            completion: PendingResidentSendCompletion::NativeFiber(
+                PendingNativeFiberSendContinuation::EffectDone,
+            ),
         }
     }
 
@@ -1353,7 +1374,7 @@ impl PendingResidentSend {
                 reply_ref: Some(reply_ref),
             },
             source: PendingNativeResidentSendSource::Encode(recipe),
-            completion,
+            completion: PendingResidentSendCompletion::NativeFiber(completion),
         }
     }
 
@@ -1528,6 +1549,7 @@ pub(crate) enum PendingResidentSendCompletion {
     Beam(SelectedSendRequest),
     NativeFiber(PendingNativeFiberSendContinuation),
     RustHost,
+    InetControl(Box<PendingResidentInetControl>),
 }
 
 /// Move-only continuation selected before one native-fiber send starts.
@@ -1554,6 +1576,50 @@ pub(crate) enum PendingResidentSendOutcome {
     BeamContinue,
     NativeFiber(PendingNativeFiberSendSuccess),
     RustHostComplete,
+    InetControl(Box<PendingResidentInetControl>),
+}
+
+/// One selected classic-inet transfer retained by its old-owner task.
+///
+/// The final trap future is the same owner installed when provider quiescence
+/// started. It moves into this holder while the scheduler forwards the exact
+/// mailbox prefix, then returns to the process trap slot after the target
+/// grant is published.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentInetControl {
+    pub(crate) new_owner: Pid,
+    pub(crate) source: Box<dyn dreamvm_resources::inet_control::SelectedPausedInetControlSource>,
+    pub(crate) final_trap: dreamvm_process::TrapFuture,
+    pub(crate) ack: dreamvm_resources::inet_control::SelectedInetControlAck,
+    pub(crate) saw_tcp_closed: bool,
+    pub(crate) forward: Option<PendingResidentInetControlForward>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentInetControl {
+    pub(crate) fn new(
+        new_owner: Pid,
+        source: Box<dyn dreamvm_resources::inet_control::SelectedPausedInetControlSource>,
+        final_trap: dreamvm_process::TrapFuture,
+        ack: dreamvm_resources::inet_control::SelectedInetControlAck,
+    ) -> Self {
+        Self {
+            new_owner,
+            source,
+            final_trap,
+            ack,
+            saw_tcp_closed: false,
+            forward: None,
+        }
+    }
+}
+
+/// One inet mailbox source retained between receive-trace publication retries.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentInetControlForward {
+    pub(crate) removal: dreamvm_process::PreparedResidentInetControlForward,
+    pub(crate) message: dreamvm_term::OwnedTerm,
+    pub(crate) trace: Option<PendingResidentReceiveTrace>,
 }
 
 /// Postcommit native-fiber outcome installed exactly once by the scheduler.

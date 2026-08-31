@@ -78,8 +78,13 @@ discarded without permitting handle-key reuse after `2^32` allocations.
   operation-specific resume errors and dead-worker handling through the same
   seam without inheriting socket `{error, closed}` semantics.
 - Active-mode TCP and UDP messages go only to the current controlling process.
-  `controlling_process/2` also moves already-queued socket messages from the old
-  owner's mailbox through interpreter-owned mailbox helpers.
+  In the default composition, `controlling_process/2` retargets the provider
+  before an interpreter-owned helper sweeps the old owner's mailbox. In the
+  selected composition, one scheduler transaction quiesces the reader, stages
+  its completion, drains any retained suffix, performs a fresh registry drain,
+  pauses delivery, forwards the matching mailbox prefix, and grants ownership
+  to the live target. No delivery admitted before the cutoff can appear under
+  the new owner, and no delivery admitted after it can return to the old owner.
 - Deferred active-HTTP charlists are process-lifecycle state: on-heap partial
   terms are GC roots, while `message_queue_data = off_heap` builds directly in
   independent fragments and stays outside heap/root accounting. The non-`Send`
@@ -148,6 +153,24 @@ pool and every Phoenix endpoint on the Cowboy adapter arrives in.
 The native path covers the ordinary `gen_tcp` and `gen_udp` lifecycle:
 listen/open, connect, accept, send, receive, shutdown, close, endpoint queries,
 ownership transfer, active delivery, socket monitoring, and owner-exit cleanup.
+In the selected composition, `controlling_process/2` is one transaction across
+the provider, delivery registry, old-owner mailbox, and new owner. It first
+quiesces the active reader, admits the complete pre-cutoff delivery prefix
+under the old owner, pauses future delivery, and forwards matching priority and
+ordinary mailbox messages in their existing order. Sequence tracing publishes
+RECEIVE before the exact removal and SEND. Only then does the new owner receive
+the grant and the reader resume with its prior `true`, `once`, or counted
+active mode. Cancellation before the registry cutoff restores the old reader;
+after the cutoff it leaves the socket passive rather than exposing two owners.
+
+The called wrapper selects the forwarding grammar, while any live classic TCP
+socket, TCP listener, or UDP socket can pass the common inet ownership gate, as
+in OTP. UDP grammar includes SCTP-shaped messages already queued for that
+socket without enabling a selected SCTP provider route. A forwarded
+`tcp_closed` notification latches passive completion but does not truncate the
+remaining matching prefix. Malformed handles, malformed owners, and closed
+resources fall through to the loaded OTP wrappers so their distinct exception
+frames and closed-result shapes remain authoritative.
 `inet:monitor/1` delivers the classic
 `{'DOWN', Ref, port, Socket, Reason}` shape on explicit close or owner death;
 `inet:cancel_monitor/1` retires an active monitor. Both IPv4 and IPv6 stream
@@ -377,17 +400,22 @@ delayed result before `enotconn`.
 
 `gen_sctp` is hosted natively over `IPPROTO_SCTP` descriptors that live in the
 same per-VM datagram registry as `gen_udp`, so registry lookup, `inet:close/1`,
-`inet:port/1`, `inet:sockname/1`, `inet:getstat/1,2`, `inet:info/1`,
-controlling-process transfer, and owner-exit cleanup are the machinery the
-datagram host already provides. `open/0,1,2` binds a `seqpacket` (one-to-many,
+`inet:port/1`, `inet:sockname/1`, `inet:getstat/1,2`, `inet:info/1`, and
+owner-exit cleanup are the machinery the datagram host already provides. The
+default composition also provides the direct `controlling_process/2` route.
+The selected composition has no direct `gen_sctp` ownership-transfer producer;
+its UDP mailbox grammar still recognizes and forwards queued
+`{sctp, Socket, Address, Port, Payload}` values during a transfer invoked
+through the UDP wrapper. `open/0,1,2` binds a `seqpacket` (one-to-many,
 the default) or `stream` (one-to-one) socket, applying OTP's `#sctp_opts{}`
 defaults: binary mode, passive delivery, a 65536-byte `buffer`, and the default
 `sctp_events` subscription. `listen/2` takes OTP's boolean or backlog argument.
 `connect/3,4,5` blocks until the association's `comm_up`
 `#sctp_assoc_change{}` arrives and returns that record, `connect_init/3,4,5`
 returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,
-`eof/2`, `abort/2`, `peeloff/2`, `close/1`, `controlling_process/2`, and
-`error_string/1` complete the module.
+`eof/2`, `abort/2`, `peeloff/2`, `close/1`, and `error_string/1` complete the
+shared surface. Direct `controlling_process/2` is default-only until selected
+SCTP admission joins the provider transaction.
 
 Every message carries its association: sends attach an `SCTP_SNDRCV` control
 message naming the association and stream, and receives report the
@@ -780,8 +808,10 @@ claims that the behavior is permanently out of scope.
   a resource here would therefore report success with an unusable handle. This
   gap requires a real port-driver compatibility model or a deliberate complete
   replacement for `prim_inet`, not a resource-returning `open` shim.
-- `gen_sctp` is hosted natively (see the supported surface above) with two
-  deliberate boundaries. The address-bearing options `sctp_primary_addr`,
+- `gen_sctp` is hosted natively (see the supported surface above) with three
+  deliberate boundaries. The selected composition has no direct
+  `gen_sctp:controlling_process/2` producer; only the default composition
+  exposes that route. The address-bearing options `sctp_primary_addr`,
   `sctp_set_peer_primary_addr`, `sctp_peer_addr_params`, `sctp_status`, and
   `sctp_get_peer_addr_info` answer `{error, einval}` where OTP answers the
   value: their kernel structures embed a `sockaddr_storage` under a
@@ -1087,7 +1117,12 @@ HTTP active mode, controlling-process mailbox transfer, modern `socket`
 operations and live metadata, pathname and Linux abstract Unix-domain streams
 and datagrams, the classic active-mode ladder, the full classic option sweep,
 modern select/nowait behavior, and `net`
-operations. Relevant test files live under `crates/dreamvm-cli/tests/` with
+operations. The controlling-process evidence pins the pre-cutoff buffered
+prefix, unrelated-message retention, the post-cutoff suffix and future owner,
+active `true`, `once`, and counted modes, TCP closed latching, queued SCTP tuple
+forwarding under UDP grammar, cross-protocol calls, dead-target partial
+effects, and wrapper-owned error frames. Relevant test files live under
+`crates/dreamvm-cli/tests/` with
 `dream_inet_*`,
 `dream_socket_*`, and `dream_net_*` names.
 

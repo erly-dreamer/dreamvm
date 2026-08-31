@@ -126,6 +126,8 @@ enum PendingResidentMaterializationAttempt {
     FiberEval(crate::task::PreparedResidentFiberEval),
     FiberResolver(crate::task::PreparedResidentFiberResolver),
     FiberDeliver(dreamvm_process::FiberDeliver),
+    InetWaitInstalled,
+    InetSignalFirst(crate::task::PendingResidentInetControl),
     ExceptionFrom(crate::task::CompletedResidentExceptionFromSequence),
     Retry(PendingResidentMaterialization),
     Fatal(InterpError),
@@ -3025,7 +3027,15 @@ impl Scheduler {
                 // delivered message that targets a parked owner unparks it; this runs
                 // before Store dequeue so a freshly-woken owner is on the run queue
                 // before the Drained check (same contract as the wakeup drains above).
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.stage_selected_inet_control_quiescence();
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.begin_selected_inet_control_delivery_barrier();
                 self.deliver_async_io_messages();
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.finish_selected_inet_control_delivery_barrier();
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.settle_selected_inet_control_quiescence();
 
                 // Serve purge live-frame scans for tasks parked in a trapping BIF before
                 // polling trap completions. Ordinary cross-process introspection still
@@ -4161,6 +4171,13 @@ impl Scheduler {
                                 ) => unreachable!(
                                     "a running Task terminal cannot complete a RustHost send"
                                 ),
+                                crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                    crate::task::PendingResidentSendOutcome::InetControl(
+                                        pending,
+                                    ),
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::InetControl(*pending),
+                                ),
                                 crate::process_kernel::RunningResidentSendSettlement::Retry(
                                     pending,
                                 ) => {
@@ -4175,6 +4192,35 @@ impl Scheduler {
                                         InterpError::SelectedSendFailed(failure),
                                     )
                                 }
+                            }
+                        }
+                        PendingResidentMaterialization::InetControl(pending) => {
+                            match active_kernel.drive_running_selected_inet_control(
+                                task,
+                                &mut heap_scope,
+                                pending,
+                            ) {
+                                crate::process_kernel::RunningResidentInetControlSettlement::Send(
+                                    pending,
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::Send(pending),
+                                ),
+                                crate::process_kernel::RunningResidentInetControlSettlement::Retry(
+                                    pending,
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::InetControl(pending),
+                                ),
+                                crate::process_kernel::RunningResidentInetControlSettlement::SignalFirst(
+                                    pending,
+                                ) => PendingResidentMaterializationAttempt::InetSignalFirst(pending),
+                                crate::process_kernel::RunningResidentInetControlSettlement::Wait => {
+                                    PendingResidentMaterializationAttempt::InetWaitInstalled
+                                }
+                                crate::process_kernel::RunningResidentInetControlSettlement::Fatal(
+                                    failure,
+                                ) => PendingResidentMaterializationAttempt::Fatal(
+                                    InterpError::SelectedSendFailed(failure),
+                                ),
                             }
                         }
                         PendingResidentMaterialization::ReceiveRemoval(pending) => {
@@ -4370,6 +4416,22 @@ impl Scheduler {
                                 std::mem::take(slot.signal_wakeups_scratch),
                                 std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|_| operand_materialization_elapsed),
+                            );
+                        }
+                        PendingResidentMaterializationAttempt::InetWaitInstalled => {
+                            debug_assert_eq!(
+                                active_kernel.process().status,
+                                ProcessStatus::TrapWaiting
+                            );
+                            debug_assert!(active_kernel.process().pending_trap.is_some());
+                            finish_slot!(RunResult::Waiting(erl_pid));
+                        }
+                        PendingResidentMaterializationAttempt::InetSignalFirst(pending) => {
+                            assert!(
+                                task.pending_resident_materialization
+                                    .replace(PendingResidentMaterialization::InetControl(pending))
+                                    .is_none(),
+                                "one inet transfer restores one signal-first holder"
                             );
                         }
                         PendingResidentMaterializationAttempt::ExceptionFrom(completed) => {
@@ -5344,6 +5406,11 @@ impl Scheduler {
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::RustHostComplete,
                             ) => unreachable!("a BEAM send request cannot settle a RustHost reply"),
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::InetControl(_),
+                            ) => unreachable!(
+                                "a BEAM send request cannot settle an inet owner transfer"
+                            ),
                             crate::process_kernel::RunningResidentSendSettlement::Retry(
                                 pending,
                             ) => {
@@ -7749,6 +7816,71 @@ impl Scheduler {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 Err(error @ InterpError::SelectValMaterializationFailed(_)) => {
                     RunResult::Exception(erl_pid, error)
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(InterpError::SelectedInetControlRequested { request }) => {
+                    let dreamvm_interp::SelectedInetControlRequest {
+                        caller,
+                        new_owner,
+                        source,
+                        ack,
+                        final_trap,
+                        resume_ip,
+                    } = request;
+
+                    // The exact Ack waiter becomes the resident's final trap
+                    // before reader quiescence can publish any effect. Every
+                    // later cutoff and mailbox-forwarding retry retains this
+                    // same future; there is no post-retarget trap admission.
+                    slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
+                    if !active_kernel.install_pending_trap(&erl_pid, final_trap) {
+                        // Trap-seat refusal precedes every provider effect.
+                        // Retiring the untouched source preserves the old
+                        // owner and reader mode; Ack fail-closes after the sole
+                        // Wait has already been rejected.
+                        drop(source);
+                        drop(ack);
+                        active_kernel.install_running_resident_transaction_failure(
+                            task,
+                            &mut heap_scope,
+                        );
+                        active_kernel.process_mut().status = ProcessStatus::Runnable;
+                        RunResult::Yielded(erl_pid)
+                    } else {
+                    task.interp.ip = resume_ip;
+
+                    let sender = slot.io.inet_control_tx.clone();
+                    let notify = Arc::clone(&slot.io.socket_delivery_notify);
+                    match tokio::runtime::Handle::try_current() {
+                        Ok(handle) => {
+                            handle.spawn(async move {
+                                match source.begin_quiesce().await {
+                                    Ok(source) => sender.send(crate::io::SelectedInetControlQuiesced {
+                                        caller,
+                                        new_owner,
+                                        source,
+                                        ack,
+                                    }),
+                                    Err(result) => ack.complete(result),
+                                }
+                                notify.notify_one();
+                            });
+                        }
+                        Err(_) => {
+                            // No provider work started. Dropping the source
+                            // preserves the old owner and Ack publishes the
+                            // fail-closed result into the installed waiter.
+                            drop(source);
+                            ack.complete(
+                                dreamvm_resources::inet_control::SelectedInetControlResult::Error(
+                                    dreamvm_resources::inet_control::SelectedInetControlError::Einval,
+                                ),
+                            );
+                            notify.notify_one();
+                        }
+                    }
+                    RunResult::Waiting(erl_pid)
+                    }
                 }
                 Err(InterpError::Trapped { resume_ip, future }) => {
                     // The process called a blocking I/O BIF that trapped.

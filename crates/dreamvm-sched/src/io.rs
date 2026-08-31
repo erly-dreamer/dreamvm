@@ -20,6 +20,8 @@ use std::sync::Arc;
 use dreamvm_node_substrate::NativeApplyPending;
 use dreamvm_port::{PortIdGenerator, PortTable};
 use dreamvm_process::RoutedPidSignal;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::cross_sched::OwnedBatchDrain;
 use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
@@ -33,6 +35,96 @@ use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 use crate::NoprocReply;
 use crate::autoload::{AutoloadCompletion, AutoloadPrepared, ModuleLoadIntentId};
 use crate::code_service::CodeOperationPrepared;
+
+/// One provider-quiescence result returning to its old-owner scheduler.
+///
+/// The provider source remains typed and move-only across the off-thread
+/// boundary. The scheduler either installs it in the exact caller task or
+/// drops it, which restores the pre-cutoff active mode.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedInetControlQuiesced {
+    pub(crate) caller: DreamPid,
+    pub(crate) new_owner: DreamPid,
+    pub(crate) source: Box<dyn dreamvm_resources::inet_control::SelectedQuiescedInetControlSource>,
+    pub(crate) ack: dreamvm_resources::inet_control::SelectedInetControlAck,
+}
+
+/// Quiesced inet transfers retained through one fresh delivery-registry drain.
+///
+/// `fresh_socket_drain_started` is deliberately separate from the generic
+/// retained-delivery cursor. A cursor that predates the quiescence barrier may
+/// have to finish first, but completing it does not prove that the registry was
+/// drained after the reader published quiescence.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingSelectedInetControlQuiescence {
+    pub(crate) completions: OwnedBatchDrain<SelectedInetControlQuiesced>,
+    pub(crate) delivery_barrier: SelectedInetControlDeliveryBarrier,
+}
+
+/// Phase gate for the live-registry drain that follows reader quiescence.
+#[derive(Default)]
+pub(crate) struct SelectedInetControlDeliveryBarrier {
+    fresh_socket_drain_started: bool,
+}
+
+impl SelectedInetControlDeliveryBarrier {
+    pub(crate) fn begin_ordinary_pass(&mut self, retained_suffix: bool) {
+        if !retained_suffix {
+            self.fresh_socket_drain_started = true;
+        }
+    }
+
+    pub(crate) fn needs_followup_pass(&self, retained_suffix: bool) -> bool {
+        !self.fresh_socket_drain_started && !retained_suffix
+    }
+
+    pub(crate) fn begin_followup_pass(&mut self) {
+        assert!(
+            !self.fresh_socket_drain_started,
+            "the post-quiescence registry drain starts exactly once"
+        );
+        self.fresh_socket_drain_started = true;
+    }
+
+    pub(crate) fn allows_settlement(&self, retained_suffix: bool) -> bool {
+        self.fresh_socket_drain_started && !retained_suffix
+    }
+}
+
+#[cfg(test)]
+mod selected_inet_control_barrier_tests {
+    use super::SelectedInetControlDeliveryBarrier;
+
+    #[test]
+    fn quiescence_without_an_old_suffix_marks_the_ordinary_pass_fresh() {
+        let mut barrier = SelectedInetControlDeliveryBarrier::default();
+
+        barrier.begin_ordinary_pass(false);
+
+        assert!(!barrier.needs_followup_pass(false));
+        assert!(barrier.allows_settlement(false));
+        assert!(!barrier.allows_settlement(true));
+    }
+
+    #[test]
+    fn quiescence_behind_an_old_suffix_requires_a_fresh_followup_pass() {
+        let mut barrier = SelectedInetControlDeliveryBarrier::default();
+
+        // An older admission-failure suffix is retried first. The reader's
+        // final pre-quiescence delivery can already be waiting in the live
+        // registry, so clearing this suffix cannot authorize settlement.
+        barrier.begin_ordinary_pass(true);
+        assert!(!barrier.allows_settlement(true));
+
+        // Once the old suffix clears, the completion remains staged while a
+        // fresh registry drain begins. A refusal in that fresh batch still
+        // blocks settlement until its exact retained suffix is admitted.
+        assert!(barrier.needs_followup_pass(false));
+        barrier.begin_followup_pass();
+        assert!(!barrier.allows_settlement(true));
+        assert!(barrier.allows_settlement(false));
+    }
+}
 
 pub(crate) type DistInboxRoutes = Arc<Vec<(DistInboxSender, Arc<tokio::sync::Notify>)>>;
 
@@ -317,6 +409,15 @@ pub struct SchedulerIo {
     /// Completion lane for off-thread explicit code-operation preparation.
     pub(crate) code_operation_tx: CrossSchedSender<CodeOperationPrepared>,
     pub(crate) code_operation_rx: CrossSchedReceiver<CodeOperationPrepared>,
+
+    /// Typed classic-inet reader-quiescence completions.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) inet_control_tx: CrossSchedSender<SelectedInetControlQuiesced>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) inet_control_rx: CrossSchedReceiver<SelectedInetControlQuiesced>,
+    /// Quiescence observed before the post-reader socket-delivery drain.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_inet_control_quiescence: Option<PendingSelectedInetControlQuiescence>,
 
     /// Wake signal for an idle scheduler when a socket reader task pushes an
     /// active-mode [`dreamvm_resources::socket_delivery::SocketMessage`].
@@ -608,6 +709,8 @@ impl SchedulerIo {
         let (routed_pid_inbox_tx, routed_pid_inbox_rx) = Channel::<RoutedPidSignal>::new();
         let (autoload_tx, autoload_rx) = Channel::<AutoloadPrepared>::new();
         let (code_operation_tx, code_operation_rx) = Channel::<CodeOperationPrepared>::new();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (inet_control_tx, inet_control_rx) = Channel::<SelectedInetControlQuiesced>::new();
         Self {
             port_table: PortTable::with_vm_resources_and_id_generator(
                 io_accounting,
@@ -636,6 +739,12 @@ impl SchedulerIo {
             autoload_rx,
             code_operation_tx,
             code_operation_rx,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            inet_control_tx,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            inet_control_rx,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_inet_control_quiescence: None,
             socket_delivery_notify: Arc::new(tokio::sync::Notify::new()),
             pending_dist_replies: Vec::new(),
             pending_halt: None,

@@ -988,8 +988,9 @@ impl Environment {
         // mailbox-flush owner-handover). No manual per-crate aggregation: the
         // old `extend_from(dreamvm_bif_ssl::PROCESS_BIF_REGISTRY)` step is gone
         // now that both crates submit against the shared inventory. `-inet` and
-        // `-pg` have no process-aware BIFs (inet's `controlling_process/2` is a
-        // stateless `BifFn`; pg dispatches through its own async path).
+        // `-pg` have no process-aware BIFs. Inet's default direct
+        // `controlling_process/2` is a stateless `BifFn`, while selected inet
+        // uses its lexical scheduler transaction; pg uses its own async path.
         // The stateless table retains the executable-embedded cost overlay
         // used for its inventory and extensions. Hand that SAME immutable
         // overlay to both process-context poles before freezing the tables;

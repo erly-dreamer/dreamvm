@@ -562,6 +562,83 @@ struct SocketRegistration {
     finished: bool,
 }
 
+/// Why one selected controlling-process pause rejected before mutation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum SocketOwnerTransferPauseError {
+    /// The active-delivery registration was already removed.
+    Missing,
+    /// The registration does not name the requested socket resource.
+    SocketMismatch,
+    /// The caller is no longer the registration's controlling process.
+    NotOwner,
+    /// The provider resource closed while its registry claim was retained.
+    ProviderClosed,
+}
+
+/// Exact passive registry claim retained across one ownership transfer.
+///
+/// Creation changes only the active mode. Drop deliberately leaves the
+/// registration passive and old-owned, which is OTP's post-pause state after
+/// `port_connect` rejects the new owner. A successful commit changes owner and
+/// restores the sampled active mode under one registry lock.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a paused socket owner transfer must commit or remain passive"]
+pub struct SocketOwnerTransferPause {
+    registry: Arc<SocketDeliveryRegistry>,
+    id: u64,
+    socket: ResourceRef,
+    old_owner: Pid,
+    prior_active: ActiveMode,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SocketOwnerTransferPause {
+    /// Active state sampled before the registry became passive.
+    #[must_use]
+    pub fn prior_active(&self) -> ActiveMode {
+        self.prior_active
+    }
+
+    /// Commit owner and sampled active mode together.
+    ///
+    /// Failure leaves any surviving registration passive. It indicates a
+    /// concurrent close or owner replacement rather than a retryable capacity
+    /// failure.
+    pub fn commit_with_owner(
+        self,
+        new_owner: Pid,
+        set_provider_owner: impl FnOnce(&Pid) -> bool,
+    ) -> Result<(), SocketOwnerTransferPauseError> {
+        if !self.registry.accepts_owner(&new_owner) {
+            return Err(SocketOwnerTransferPauseError::Missing);
+        }
+        let mut registry = self
+            .registry
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registration = registry
+            .sockets
+            .get_mut(&self.id)
+            .ok_or(SocketOwnerTransferPauseError::Missing)?;
+        if !registration.socket.ptr_eq(&self.socket) {
+            return Err(SocketOwnerTransferPauseError::SocketMismatch);
+        }
+        if registration.owner != self.old_owner {
+            return Err(SocketOwnerTransferPauseError::NotOwner);
+        }
+        if !set_provider_owner(&new_owner) {
+            return Err(SocketOwnerTransferPauseError::ProviderClosed);
+        }
+        registration.owner = new_owner;
+        registration.active = self.prior_active;
+        Ok(())
+    }
+}
+
 /// A message ready for the scheduler to enqueue, with its destination owner and
 /// the transport's atom family. Built by [`drain`] from buffered
 /// [`SocketMessage`]s after applying the active-mode state machine.
@@ -894,6 +971,48 @@ impl SocketDeliveryRegistry {
             }
             None => false,
         }
+    }
+
+    /// Pause one exact registration before a controlling-process mailbox sweep.
+    ///
+    /// Socket identity and old-owner authority are validated under the same
+    /// lock that changes active mode. No channel item is consumed. The caller
+    /// separately quiesces the provider reader before treating the returned
+    /// token as the mailbox cutoff.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn pause_owner_transfer(
+        self: &Arc<Self>,
+        id: u64,
+        socket: &ResourceRef,
+        old_owner: &Pid,
+    ) -> Result<SocketOwnerTransferPause, SocketOwnerTransferPauseError> {
+        let prior_active = {
+            let mut registry = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let registration = registry
+                .sockets
+                .get_mut(&id)
+                .ok_or(SocketOwnerTransferPauseError::Missing)?;
+            if !registration.socket.ptr_eq(socket) {
+                return Err(SocketOwnerTransferPauseError::SocketMismatch);
+            }
+            if &registration.owner != old_owner {
+                return Err(SocketOwnerTransferPauseError::NotOwner);
+            }
+            let prior_active = registration.active;
+            registration.active = ActiveMode::Passive;
+            prior_active
+        };
+        Ok(SocketOwnerTransferPause {
+            registry: Arc::clone(self),
+            id,
+            socket: socket.clone(),
+            old_owner: old_owner.clone(),
+            prior_active,
+        })
     }
 
     /// Return the number of currently registered sockets.
@@ -2744,6 +2863,200 @@ mod tests {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn dummy_socket_ref() -> ResourceRef {
         crate::Resource::new_unregistered(()).as_resource_ref()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn registered_owner(registry: &SocketDeliveryRegistry, id: u64) -> Pid {
+        registry
+            .inner
+            .lock()
+            .expect("socket delivery registry poisoned")
+            .sockets
+            .get(&id)
+            .expect("registered socket")
+            .owner
+            .clone()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn owner_transfer_pause_commits_provider_and_registry_before_rearming() {
+        let registry = Arc::new(test_registry());
+        let old_owner = test_pid(&registry, 70);
+        let new_owner = test_pid(&registry, 71);
+        let socket = dummy_socket_ref();
+        let id = registry
+            .register(
+                old_owner.clone(),
+                Term::resource(socket.clone()),
+                SocketKind::Tcp,
+            )
+            .expect("local socket registration");
+        assert!(registry.arm(id, ActiveMode::True, old_owner.clone(), None));
+
+        let pause = registry
+            .pause_owner_transfer(id, &socket, &old_owner)
+            .expect("exact old-owner pause");
+        assert_eq!(pause.prior_active(), ActiveMode::True);
+        assert_eq!(registry.active_mode(id), Some(ActiveMode::Passive));
+
+        let mut provider_owner = old_owner.clone();
+        pause
+            .commit_with_owner(new_owner.clone(), |owner| {
+                provider_owner = owner.clone();
+                true
+            })
+            .expect("retarget exact socket");
+
+        assert_eq!(provider_owner, new_owner);
+        assert_eq!(registered_owner(&registry, id), new_owner);
+        assert_eq!(registry.active_mode(id), Some(ActiveMode::True));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn owner_transfer_cutoff_drains_old_prefix_before_new_owner_delivery() {
+        let registry = Arc::new(test_registry());
+        let old_owner = test_pid(&registry, 79);
+        let new_owner = test_pid(&registry, 80);
+        let socket = dummy_socket_ref();
+        let (tx, rx) = channel();
+        let id = registry
+            .register(
+                old_owner.clone(),
+                Term::resource(socket.clone()),
+                SocketKind::Udp,
+            )
+            .expect("local socket registration");
+        assert!(registry.arm(id, ActiveMode::True, old_owner.clone(), Some(rx),));
+
+        tx.send(SocketMessage::Data(b"old-prefix".to_vec()))
+            .expect("reader publication before quiescence");
+        let old_prefix = registry.drain();
+        assert_eq!(old_prefix.len(), 1);
+        assert_eq!(old_prefix[0].owner, old_owner);
+
+        let pause = registry
+            .pause_owner_transfer(id, &socket, &old_owner)
+            .expect("cutoff after old-prefix drain");
+        pause
+            .commit_with_owner(new_owner.clone(), |_| true)
+            .expect("retarget exact socket");
+
+        tx.send(SocketMessage::Data(b"new-suffix".to_vec()))
+            .expect("reader publication after rearm");
+        let new_suffix = registry.drain();
+        assert_eq!(new_suffix.len(), 1);
+        assert_eq!(new_suffix[0].owner, new_owner);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn dropped_owner_transfer_pause_leaves_old_owner_passive() {
+        let registry = Arc::new(test_registry());
+        let old_owner = test_pid(&registry, 72);
+        let socket = dummy_socket_ref();
+        let id = registry
+            .register(
+                old_owner.clone(),
+                Term::resource(socket.clone()),
+                SocketKind::Udp,
+            )
+            .expect("local socket registration");
+        assert!(registry.arm(id, ActiveMode::Once, old_owner.clone(), None));
+
+        let pause = registry
+            .pause_owner_transfer(id, &socket, &old_owner)
+            .expect("exact old-owner pause");
+        drop(pause);
+
+        assert_eq!(registered_owner(&registry, id), old_owner);
+        assert_eq!(registry.active_mode(id), Some(ActiveMode::Passive));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn owner_transfer_pause_rejects_stale_authority_without_mutation() {
+        let registry = Arc::new(test_registry());
+        let old_owner = test_pid(&registry, 73);
+        let other_owner = test_pid(&registry, 74);
+        let socket = dummy_socket_ref();
+        let other_socket = dummy_socket_ref();
+        let id = registry
+            .register(
+                old_owner.clone(),
+                Term::resource(socket.clone()),
+                SocketKind::Tcp,
+            )
+            .expect("local socket registration");
+        assert!(registry.arm(id, ActiveMode::True, old_owner.clone(), None));
+
+        assert!(matches!(
+            registry.pause_owner_transfer(id, &other_socket, &old_owner),
+            Err(SocketOwnerTransferPauseError::SocketMismatch)
+        ));
+        assert!(matches!(
+            registry.pause_owner_transfer(id, &socket, &other_owner),
+            Err(SocketOwnerTransferPauseError::NotOwner)
+        ));
+        assert_eq!(registered_owner(&registry, id), old_owner);
+        assert_eq!(registry.active_mode(id), Some(ActiveMode::True));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn owner_transfer_provider_failure_retires_active_mode() {
+        let registry = Arc::new(test_registry());
+        let old_owner = test_pid(&registry, 75);
+        let new_owner = test_pid(&registry, 76);
+        let socket = dummy_socket_ref();
+        let id = registry
+            .register(
+                old_owner.clone(),
+                Term::resource(socket.clone()),
+                SocketKind::Tcp,
+            )
+            .expect("local socket registration");
+        assert!(registry.arm(id, ActiveMode::True, old_owner.clone(), None));
+        let pause = registry
+            .pause_owner_transfer(id, &socket, &old_owner)
+            .expect("exact old-owner pause");
+
+        assert_eq!(
+            pause.commit_with_owner(new_owner, |_| false),
+            Err(SocketOwnerTransferPauseError::ProviderClosed)
+        );
+        assert_eq!(registered_owner(&registry, id), old_owner);
+        assert_eq!(registry.active_mode(id), Some(ActiveMode::Passive));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn owner_transfer_rejects_foreign_target_after_pause() {
+        let registry = Arc::new(test_registry());
+        let old_owner = test_pid(&registry, 77);
+        let foreign_owner = VmIdentityDomain::new()
+            .mint_pid(78, 0)
+            .expect("foreign owner");
+        let socket = dummy_socket_ref();
+        let id = registry
+            .register(
+                old_owner.clone(),
+                Term::resource(socket.clone()),
+                SocketKind::Udp,
+            )
+            .expect("local socket registration");
+        assert!(registry.arm(id, ActiveMode::Once, old_owner.clone(), None));
+        let pause = registry
+            .pause_owner_transfer(id, &socket, &old_owner)
+            .expect("exact old-owner pause");
+
+        assert_eq!(
+            pause.commit_with_owner(foreign_owner, |_| true),
+            Err(SocketOwnerTransferPauseError::Missing)
+        );
+        assert_eq!(registered_owner(&registry, id), old_owner);
+        assert_eq!(registry.active_mode(id), Some(ActiveMode::Passive));
     }
 
     #[test]

@@ -2911,6 +2911,52 @@ impl<'roots> RunningRootInventory<'roots> {
         result
     }
 
+    /// Inspect and prepare one selected classic-inet mailbox transfer step.
+    ///
+    /// The complete running inventory remains live through lexical socket
+    /// classification and cohort detach. Only the process-owned removal proof
+    /// and immutable message/trace roles leave this purpose terminal.
+    pub(crate) fn prepare_next_exact_resident_inet_control_message(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        source: &dyn dreamvm_resources::inet_control::SelectedPausedInetControlSource,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<
+        dreamvm_process::ResidentInetControlMailboxPreparation,
+        dreamvm_process::ResidentInetControlMailboxPreparationFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ExecutionRootSet::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("an inet mailbox transfer requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "an inet mailbox transfer retains its complete running root plan"
+        );
+
+        let result = term_context.prepare_next_exact_resident_inet_control_message(
+            process,
+            term_lease,
+            source,
+            identity_domain,
+        );
+        drop((interp, zero, table));
+        result
+    }
+
     /// Detach one BEAM send source through the complete running inventory.
     ///
     /// The interpreter re-resolves the unchanged X1 root only inside this
