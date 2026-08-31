@@ -4717,8 +4717,8 @@ impl DreamNode {
     ///
     /// # Errors
     ///
-    /// A per-peer connection-level failure (`DistError::Connection`) is
-    /// absorbed into node-down fan-out, not returned as `Err` -- see
+    /// A per-peer physical failure (`DistError::Connection` or `DistError::Tls`)
+    /// is absorbed into node-down fan-out, not returned as `Err`. See
     /// "Node-down handling" above. Returns [`NodeCoordError::Transport`] for
     /// any other transport error while gathering or routing a peer's events,
     /// while gathering or routing a peer's events.
@@ -4811,7 +4811,7 @@ impl DreamNode {
                 Ok(events) => events,
                 // Transport-level connection error -> the peer is gone; OTP folds
                 // these into `connection_closed`.
-                Err(DistError::Connection(_)) => {
+                Err(DistError::Connection(_) | DistError::Tls(_)) => {
                     closed.push((node, NodeDownCause::ConnectionClosed));
                     continue;
                 }

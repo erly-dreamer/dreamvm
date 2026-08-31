@@ -1399,9 +1399,9 @@ impl PeerConnection {
     /// here and folded into `Ok(PollOutcome { closed: Some(..), .. })`
     /// instead of an `Err`, closing the connection to bound atom-table
     /// growth from a flooding peer. A transport error while sending the
-    /// optimistic `UNLINK_ID_ACK` reply is folded the same way when it is
-    /// `DistError::Connection`; any other kind of send failure there
-    /// propagates.
+    /// optimistic `UNLINK_ID_ACK` reply is folded the same way when it is a
+    /// physical `DistError::Connection` or `DistError::Tls`; any other send
+    /// failure propagates.
     pub async fn route_events_to_inbox(
         &mut self,
         events: Vec<DistEvent>,
@@ -1530,7 +1530,7 @@ impl PeerConnection {
                                 to: from.clone(),
                             }) {
                                 match err {
-                                    DistError::Connection(_) => {
+                                    DistError::Connection(_) | DistError::Tls(_) => {
                                         return Ok(PollOutcome {
                                             routed,
                                             closed: Some(NodeDownCause::ConnectionClosed),
