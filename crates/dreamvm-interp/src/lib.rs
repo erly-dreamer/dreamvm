@@ -34930,7 +34930,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         // Raw `erlang:delete_module/1` shares the serialized delete operation;
         // every other operation here belongs to `code:*`.
-        let operation = if module_name == "code" {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        if module_name == "code"
+            && func_name == "which"
+            && arity == 1
+            && !matches!(self.process.x_regs[0].view(), ReprView::Atom(_))
+        {
+            // `code.erl:which/1` owns the function-clause frame. The raw query
+            // can answer valid atoms, but its metadata-free compatibility
+            // exception must not intercept an invalid call.
+            return None;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_which_operation =
+            if module_name == "code" && func_name == "which" && arity == 1 {
+                let terms = self.proc_ctx.as_deref()?.term_context?;
+                let module = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                    value.as_atom().map_err(|_| ())?.ok_or(())
+                })
+                .ok()?;
+                Some(CodeServiceOperation::Which(module))
+            } else {
+                None
+            };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let selected_which_operation = None;
+        let selected_which = selected_which_operation.is_some();
+        let operation = if selected_which {
+            selected_which_operation
+        } else if module_name == "code" {
             self.normalized_code_service_operation(func_name, arity)
         } else if module_name == "erlang" && func_name == "delete_module" && arity == 1 {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -35000,6 +35028,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 };
                 return Some(self.bif_trap_step(future, is_tail));
             }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if selected_which {
+            // A selected process without a live code-service admission must
+            // continue through loaded `code.beam`; it must never recover the
+            // synchronous raw-term query below.
+            return None;
         }
         if module_name != "code" {
             return None;
@@ -35248,6 +35283,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 module: module(&args[0])?,
                 raw: false,
             }),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ("which", 1) => Some(CodeServiceOperation::Which(module(&args[0])?)),
             ("where_is_file", 1) => Some(CodeServiceOperation::WhereIsFile(charlist(&args[0])?)),
             _ => None,
