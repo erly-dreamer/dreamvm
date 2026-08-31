@@ -196,7 +196,7 @@ fn selected_reverse_exit_fixture_pins_identical_fanout_and_preframe_failure() {
         "async fn selected_owned_reverse_exits_convert_before_identical_peer_fanout()",
         "fn process_table(",
     );
-    assert_eq!(fixture.matches("attach_selected_test_peer(").count(), 2);
+    assert_eq!(fixture.matches("attach_test_peer(").count(), 2);
     assert_eq!(fixture.matches("next_selected_test_message(").count(), 4);
     assert!(fixture.contains("OwnedSeqTraceToken::fixture("));
     assert!(fixture.contains("EtfTerm::SmallInteger(1)"));
