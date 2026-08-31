@@ -63,7 +63,9 @@ fn scheduler_with_module(bytes: &[u8]) -> Scheduler {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
     let lowered: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched.register_module(Arc::new(lowered));
+    sched
+        .activate_portable_module(Arc::new(lowered))
+        .expect("activate custom epmd callback module");
     sched
 }
 
