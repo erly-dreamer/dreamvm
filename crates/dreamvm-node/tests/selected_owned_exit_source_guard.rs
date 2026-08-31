@@ -21,7 +21,7 @@ fn selected_node_excludes_every_raw_term_exit_authority() {
         "pub async fn send_spawn_link_exit(",
         "pub async fn send_exit2(",
         "pub async fn send_exit2_alias(",
-        "pub async fn flush_local_link_exit(",
+        "pub(crate) async fn flush_local_link_exit(",
     ] {
         let attributes = preceding_attributes(node, method);
         assert!(attributes.contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"));
@@ -104,12 +104,14 @@ fn selected_reverse_exit_converts_every_owner_before_peer_fanout() {
     let node = include_str!("../src/node.rs");
     let flush = between(
         node,
-        "pub async fn flush_local_link_exit_owned(",
+        "pub(crate) async fn flush_local_link_exit_owned(",
         "pub async fn send_queued_link_noproc(",
     );
     let reason = flush.find("let reason_etf = owned_to_etf(reason)").unwrap();
     let token = flush.find("let token_etf = trace_token").unwrap();
-    let peers = flush.find("for peer in self.pool.values_mut()").unwrap();
+    let peers = flush
+        .find("for (peer_name, peer) in &mut self.pool")
+        .unwrap();
     assert!(reason < token && token < peers);
     assert!(flush.contains("notify_local_exit(pid, &reason_etf, token_etf.as_ref())"));
     assert!(!flush.contains("&Term"));
@@ -170,7 +172,7 @@ fn selected_driver_routes_only_owned_exit_carriers() {
     let selected_reverse = between(
         reverse,
         "#[cfg(feature = \"term-heap-kernel-migration\")]",
-        "if let Err(e) = result",
+        "match result",
     );
     assert!(selected_reverse.contains(".flush_local_link_exit_owned("));
     assert!(!selected_reverse.contains(".flush_local_link_exit("));
@@ -220,12 +222,85 @@ fn selected_driver_routes_only_owned_exit_carriers() {
 }
 
 #[test]
+fn reverse_exit_capacity_retry_and_failed_peer_retirement_are_source_exact() {
+    let process = include_str!("../../dreamvm-process/src/table.rs");
+    let drain = between(
+        process,
+        "pub struct PendingDistLinkExitDrain",
+        "impl std::iter::FusedIterator for PendingDistLinkExitDrain",
+    );
+    assert!(drain.contains("entries: OwnedBatchDrain<PendingDistLinkExit>"));
+    assert!(drain.contains("pub fn restore_front("));
+    let state = between(
+        process,
+        "pub fn take_pending_dist_link_exits(",
+        "pub fn take_pending_dist_relationship_noprocs(",
+    );
+    assert!(state.contains("PendingDistLinkExitDrain::from_owned"));
+    assert!(state.contains("restore_pending_dist_link_exits"));
+    assert!(state.contains("self.pending_dist_link_exits.restore_front"));
+
+    let outbox = include_str!("../../dreamvm-sched/src/dist_outbox.rs");
+    let outbox = between(
+        outbox,
+        "pub fn take_link_exits(",
+        "pub fn take_relationship_noprocs(",
+    );
+    assert!(outbox.contains("PendingDistLinkExitDrain"));
+    assert!(outbox.contains("restore_link_exits"));
+
+    let node = include_str!("../src/node.rs");
+    let admission = between(
+        node,
+        "pub(crate) fn prepare_reverse_exit_fanout(",
+        "pub(crate) async fn flush_local_link_exit(",
+    );
+    assert!(admission.contains(".try_reserve_exact(self.pool.len())"));
+    let selected = between(
+        node,
+        "pub(crate) async fn flush_local_link_exit_owned(",
+        "pub async fn send_queued_link_noproc(",
+    );
+    assert!(selected.contains("for (peer_name, peer) in &mut self.pool"));
+    assert!(selected.contains("failures.push(ReverseExitPeerFailure"));
+
+    let driver = include_str!("../src/driver.rs");
+    let drive = between(
+        driver,
+        "pub(crate) async fn flush_dist_link_exits(",
+        "async fn flush_pending_dist_unlinks",
+    );
+    assert!(
+        drive.find("node.prepare_reverse_exit_fanout()").unwrap()
+            < drive.find("let PendingDistLinkExit").unwrap()
+    );
+    assert!(drive.contains("pending.restore_front(entry)"));
+    assert!(drive.contains("node.fail_uncertain_connection(&failure.peer, inbox)"));
+
+    let runtime = include_str!("../src/runtime.rs");
+    assert!(runtime.contains("pending_link_exits: Option<PendingDistLinkExitDrain>"));
+    let worker = between(
+        runtime,
+        "async fn flush_worker_ops(",
+        "async fn flush_dynamic_worker_ops(",
+    );
+    assert!(
+        worker.find("if limit == 0").unwrap()
+            < worker.find("self.pending_link_exits.take()").unwrap()
+    );
+    assert!(
+        worker.find("self.pending_link_exits.take()").unwrap()
+            < worker.find("self.worker_ops_rx.try_recv()").unwrap()
+    );
+}
+
+#[test]
 fn selected_reverse_exit_fixture_pins_identical_fanout_and_preframe_failure() {
     let node = include_str!("../src/node.rs");
     let fixture = between(
         node,
         "async fn selected_owned_reverse_exits_convert_before_identical_peer_fanout()",
-        "fn process_table(",
+        "async fn selected_reverse_exit_attempts_healthy_peer_then_retires_saturated_peer()",
     );
     assert_eq!(fixture.matches("attach_test_peer(").count(), 2);
     assert_eq!(fixture.matches("next_selected_test_message(").count(), 4);

@@ -1554,6 +1554,83 @@ pub struct PendingDistLinkExit {
     pub trace_token: Option<crate::OwnedSeqTraceToken>,
 }
 
+/// Allocation-preserving FIFO claim of pending reverse link-exit fanout.
+///
+/// The node driver may restore the current entry ahead of the untouched suffix
+/// when failed-peer bookkeeping cannot be reserved before the first wire
+/// attempt. The selected queue keeps its original owned segments; the default
+/// queue keeps the allocation from the claimed `Vec` in reverse/pop order.
+#[doc(hidden)]
+#[must_use = "a claimed reverse link-exit drain must be consumed or restored"]
+pub struct PendingDistLinkExitDrain {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    entries: Vec<PendingDistLinkExit>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    entries: OwnedBatchDrain<PendingDistLinkExit>,
+}
+
+impl PendingDistLinkExitDrain {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn from_vec(mut entries: Vec<PendingDistLinkExit>) -> Self {
+        entries.reverse();
+        Self { entries }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn from_owned(entries: OwnedBatchDrain<PendingDistLinkExit>) -> Self {
+        Self { entries }
+    }
+
+    /// Restore one unattempted entry ahead of the untouched FIFO suffix.
+    ///
+    /// This operation allocates and drops nothing.
+    pub fn restore_front(&mut self, entry: PendingDistLinkExit) -> Result<(), PendingDistLinkExit> {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.entries.push(entry);
+            Ok(())
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.entries.restore_front(entry)
+        }
+    }
+
+    /// Number of unconsumed entries retained by this claim.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether this claim retains no unconsumed entry.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl Iterator for PendingDistLinkExitDrain {
+    type Item = PendingDistLinkExit;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.entries.pop()
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.entries.next()
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len(), Some(self.len()))
+    }
+}
+
+impl std::iter::FusedIterator for PendingDistLinkExitDrain {}
+impl ExactSizeIterator for PendingDistLinkExitDrain {}
+
 impl PendingDistLinkExit {
     /// This pending link exit owns a detached reason and trace token, and has
     /// no process-GC roots.
@@ -8718,12 +8795,44 @@ impl ProcessState {
     /// `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` (link-death op), then drops
     /// the entries. The local link half was already torn down by
     /// [`ProcessTable::exit_process`].
-    pub fn take_pending_dist_link_exits(&mut self) -> Vec<PendingDistLinkExit> {
+    pub fn take_pending_dist_link_exits(&mut self) -> PendingDistLinkExitDrain {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let pending = std::mem::take(&mut self.pending_dist_link_exits);
+        let pending =
+            PendingDistLinkExitDrain::from_vec(std::mem::take(&mut self.pending_dist_link_exits));
         #[cfg(feature = "term-heap-kernel-migration")]
-        let pending = self.pending_dist_link_exits.drain().collect();
+        let pending = PendingDistLinkExitDrain::from_owned(self.pending_dist_link_exits.drain());
         pending
+    }
+
+    /// Restore an unattempted reverse link-exit claim to the empty FIFO.
+    ///
+    /// The node driver uses this only when failed-peer batch admission rejects
+    /// before the first connection is touched. A concurrent publication makes
+    /// restoration fail closed and returns the exact drain unchanged.
+    #[doc(hidden)]
+    pub fn restore_pending_dist_link_exits(
+        &mut self,
+        mut pending: PendingDistLinkExitDrain,
+    ) -> Result<(), PendingDistLinkExitDrain> {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            if !self.pending_dist_link_exits.is_empty() {
+                return Err(pending);
+            }
+            pending.entries.reverse();
+            self.pending_dist_link_exits = pending.entries;
+            Ok(())
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            match self.pending_dist_link_exits.restore_front(pending.entries) {
+                Ok(()) => Ok(()),
+                Err(entries) => {
+                    pending.entries = entries;
+                    Err(pending)
+                }
+            }
+        }
     }
 
     /// Drain queued inbound distribution relationships that must receive an
@@ -25393,18 +25502,19 @@ mod tests {
         let reason = Term::from(99i64); // stands in for `boom`
         t.exit_process(&dying, ExitReason::Abnormal(reason.clone()));
 
-        let pending = t.take_pending_dist_link_exits();
+        let mut pending = t.take_pending_dist_link_exits();
         assert_eq!(
             pending.len(),
             1,
             "a dying process must queue exactly one PendingDistLinkExit"
         );
+        let pending = pending.next().unwrap();
         assert_eq!(
-            pending[0].pid, dying,
+            pending.pid, dying,
             "the queued entry must carry the DYING pid as the DOP_EXIT From"
         );
         assert_eq!(
-            pending[0].reason, reason,
+            pending.reason, reason,
             "the queued entry must carry the exit reason for the wire DOP_EXIT"
         );
     }
@@ -25444,10 +25554,11 @@ mod tests {
         let boom = Term::from(7i64);
         t.exit_process(&dying, ExitReason::Abnormal(boom.clone()));
 
-        let pending = t.take_pending_dist_link_exits();
+        let mut pending = t.take_pending_dist_link_exits();
         assert_eq!(pending.len(), 1, "one reverse-exit intent queued");
+        let pending = pending.next().unwrap();
         assert_eq!(
-            pending[0].reason, boom,
+            pending.reason, boom,
             "abnormal reason must reach the wire DOP_EXIT verbatim"
         );
     }

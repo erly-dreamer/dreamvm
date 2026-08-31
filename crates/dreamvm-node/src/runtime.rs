@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use dreamvm_host_runtime::SchedulerRuntimeService;
 use dreamvm_node_substrate::ReplyScope;
+use dreamvm_process::PendingDistLinkExitDrain;
 use dreamvm_sched::{Scheduler, SchedulerId};
 
 use crate::driver::WorkerDistOp;
@@ -37,6 +38,7 @@ pub struct DistributionRuntime {
     control: Option<tokio::sync::mpsc::UnboundedReceiver<DistributionControlRequest>>,
     worker_ops_tx: mpsc::Sender<WorkerDistOp>,
     worker_ops_rx: mpsc::Receiver<WorkerDistOp>,
+    pending_link_exits: Option<PendingDistLinkExitDrain>,
     dynamic_workers: Option<DynamicWorkerBinding>,
     coordinator_notify: Option<Arc<tokio::sync::Notify>>,
     worker_node_name: Option<erly_symbols::NodeName>,
@@ -298,6 +300,7 @@ impl DistributionRuntime {
             control: None,
             worker_ops_tx,
             worker_ops_rx,
+            pending_link_exits: None,
             dynamic_workers: None,
             coordinator_notify: None,
             worker_node_name: None,
@@ -623,12 +626,25 @@ impl SchedulerRuntimeService for DistributionRuntime {
 
 impl DistributionRuntime {
     async fn flush_worker_ops(&mut self, scheduler: &mut Scheduler, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
         #[cfg(feature = "term-heap-kernel-migration")]
         if self.node.selected_dist_outbound_pending() {
             return 0;
         }
         let mut drained = 0;
-        for _ in 0..limit {
+        if let Some(pending) = self.pending_link_exits.take() {
+            let inbox = scheduler.dist_inbox_sender();
+            if let Some(pending) =
+                crate::driver::flush_dist_link_exits(&mut self.node, pending, &inbox).await
+            {
+                self.pending_link_exits = Some(pending);
+                return drained;
+            }
+            drained += 1;
+        }
+        for _ in drained..limit {
             let Ok(op) = self.worker_ops_rx.try_recv() else {
                 break;
             };
@@ -672,7 +688,13 @@ impl DistributionRuntime {
                         .await;
                 }
                 WorkerDistOp::LinkExits(batch) => {
-                    crate::driver::flush_dist_link_exits(&mut self.node, batch).await;
+                    let inbox = scheduler.dist_inbox_sender();
+                    if let Some(batch) =
+                        crate::driver::flush_dist_link_exits(&mut self.node, batch, &inbox).await
+                    {
+                        self.pending_link_exits = Some(batch);
+                        return drained;
+                    }
                 }
                 WorkerDistOp::RelationshipNoprocs(batch) => {
                     let inbox = scheduler.dist_inbox_sender();
@@ -759,7 +781,13 @@ impl DistributionRuntime {
                         .await;
                 }
                 WorkerDistOp::LinkExits(batch) => {
-                    crate::driver::flush_dist_link_exits(&mut self.node, batch).await;
+                    let inbox = scheduler.dist_inbox_sender();
+                    if let Some(batch) =
+                        crate::driver::flush_dist_link_exits(&mut self.node, batch, &inbox).await
+                    {
+                        self.pending_link_exits = Some(batch);
+                        return drained;
+                    }
                 }
                 WorkerDistOp::RelationshipNoprocs(batch) => {
                     let inbox = scheduler.dist_inbox_sender();
@@ -1148,11 +1176,11 @@ mod tests {
             demonitors[0].target,
             dreamvm_process::DistMonitorTarget::Pid(target)
         );
-        let WorkerDistOp::LinkExits(link_exits) = queued.try_recv().unwrap() else {
+        let WorkerDistOp::LinkExits(mut link_exits) = queued.try_recv().unwrap() else {
             panic!("process link cleanup must follow monitor teardown in the worker FIFO");
         };
         assert_eq!(link_exits.len(), 1);
-        assert_eq!(link_exits[0].pid, watcher);
+        assert_eq!(link_exits.next().unwrap().pid, watcher);
         assert!(queued.try_recv().is_err());
     }
 

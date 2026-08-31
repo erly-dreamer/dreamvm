@@ -1008,6 +1008,23 @@ async fn tls_full_output_rejects_noproc_and_teardown_controls_atomically() {
         "the non-reading TLS peer must retain a queue at the transport cap"
     );
 
+    let reverse_exit_error = peer
+        .notify_local_exit(
+            &teardown_local,
+            &EtfTerm::Atom(erly_symbols::Atom::known("reverse_exit")),
+            None,
+        )
+        .await
+        .expect_err("the saturated TLS queue rejects reverse link-exit fanout");
+    assert!(matches!(
+        reverse_exit_error,
+        DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. })
+    ));
+    assert!(
+        peer.dist_links.contains(&teardown_local, &teardown_remote),
+        "a rejected TLS reverse exit leaves the exact link for connection teardown"
+    );
+
     peer.dist_links.insert(local.clone(), remote.clone());
     let link_error = peer
         .send_queued_link_noproc(&local, &remote_identity)

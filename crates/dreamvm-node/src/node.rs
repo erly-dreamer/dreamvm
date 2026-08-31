@@ -121,6 +121,37 @@ pub struct SeedDialOutcome {
     pub failed: Vec<(NodeName, String)>,
 }
 
+/// Allocation-complete bookkeeping for one reverse link-exit peer sweep.
+pub(crate) struct ReverseExitFanoutAdmission {
+    failures: Vec<ReverseExitPeerFailure>,
+}
+
+/// One peer whose reverse link-exit transport became uncertain.
+pub(crate) struct ReverseExitPeerFailure {
+    pub(crate) peer: NodeName,
+    pub(crate) error: DistError,
+}
+
+/// Exact failures collected after every peer was attempted once.
+pub(crate) struct ReverseExitPeerFailures {
+    failures: Vec<ReverseExitPeerFailure>,
+}
+
+impl IntoIterator for ReverseExitPeerFailures {
+    type Item = ReverseExitPeerFailure;
+    type IntoIter = std::vec::IntoIter<ReverseExitPeerFailure>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.failures.into_iter()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REJECT_NEXT_REVERSE_EXIT_FANOUT_ADMISSION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// First retry interval applied to a dropped peer after its first failed
 /// re-dial. Matches the daemon's 2-second sweep cadence so the early retries
 /// stay prompt (a flapping peer heals within seconds).
@@ -4486,40 +4517,54 @@ impl DreamNode {
     /// # Errors
     ///
     /// Returns [`NodeCoordError::Transport`] if encoding `reason` or
-    /// `trace_token` to ETF fails, or if any per-peer `DOP_EXIT` send fails. A
-    /// per-peer send failure does not stop the walk: every peer is still
-    /// notified, and the first error encountered is returned after the full
-    /// sweep completes.
+    /// `trace_token` to ETF fails before fanout. Per-peer transport failures
+    /// are returned as an exact batch after every peer has been attempted.
+    /// Reserve exact failure bookkeeping before a reverse-exit source is
+    /// consumed or any connection is touched.
+    pub(crate) fn prepare_reverse_exit_fanout(&self) -> Result<ReverseExitFanoutAdmission, ()> {
+        #[cfg(test)]
+        if REJECT_NEXT_REVERSE_EXIT_FANOUT_ADMISSION.with(|fault| fault.replace(false)) {
+            return Err(());
+        }
+        let mut failures = Vec::new();
+        failures
+            .try_reserve_exact(self.pool.len())
+            .map_err(|_| ())?;
+        Ok(ReverseExitFanoutAdmission { failures })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reject_next_reverse_exit_fanout_admission() {
+        REJECT_NEXT_REVERSE_EXIT_FANOUT_ADMISSION.with(|fault| fault.set(true));
+    }
+
     #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn flush_local_link_exit(
+    pub(crate) async fn flush_local_link_exit(
         &mut self,
+        admission: ReverseExitFanoutAdmission,
         pid: &DreamPid,
         reason: &Term,
         trace_token: Option<&OffHeapTerm>,
-    ) -> Result<(), NodeCoordError> {
+    ) -> Result<ReverseExitPeerFailures, NodeCoordError> {
         let reason_etf = dream_to_etf(reason)?;
         let token_etf = trace_token
             .map(|token| dream_to_etf(token.as_term()))
             .transpose()?;
 
-        // RESILIENCE (mirrors exit_local_process): one peer's socket failure
-        // must not skip the reverse `DOP_EXIT` to the other peers. Collect the
-        // first error and surface it after every peer has been notified.
-        let mut first_error: Option<NodeCoordError> = None;
-        for peer in self.pool.values_mut() {
-            if let Err(e) = peer
+        let ReverseExitFanoutAdmission { mut failures } = admission;
+        for (peer_name, peer) in &mut self.pool {
+            if let Err(error) = peer
                 .conn
                 .notify_local_exit(pid, &reason_etf, token_etf.as_ref())
                 .await
-                && first_error.is_none()
             {
-                first_error = Some(NodeCoordError::Transport(e));
+                failures.push(ReverseExitPeerFailure {
+                    peer: peer_name.clone(),
+                    error,
+                });
             }
         }
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        Ok(ReverseExitPeerFailures { failures })
     }
 
     /// Consume selected reason and seq-trace owners before reverse-exit fanout.
@@ -4530,37 +4575,38 @@ impl DreamNode {
     ///
     /// # Errors
     ///
-    /// Returns [`NodeCoordError::Transport`] for owned conversion or peer
-    /// transport failure. Peer failures do not stop the remaining fanout.
+    /// Returns [`NodeCoordError::Transport`] for owned conversion before
+    /// fanout. Per-peer transport failures are returned as an exact batch and
+    /// do not stop the remaining fanout.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub async fn flush_local_link_exit_owned(
+    pub(crate) async fn flush_local_link_exit_owned(
         &mut self,
+        admission: ReverseExitFanoutAdmission,
         pid: &DreamPid,
         reason: OwnedTerm,
         trace_token: Option<OwnedSeqTraceToken>,
-    ) -> Result<(), NodeCoordError> {
+    ) -> Result<ReverseExitPeerFailures, NodeCoordError> {
         let reason_etf = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
         let token_etf = trace_token
             .map(|token| owned_seq_trace_to_etf(pid, token))
             .transpose()
             .map_err(NodeCoordError::Transport)?;
 
-        let mut first_error: Option<NodeCoordError> = None;
-        for peer in self.pool.values_mut() {
+        let ReverseExitFanoutAdmission { mut failures } = admission;
+        for (peer_name, peer) in &mut self.pool {
             if let Err(error) = peer
                 .conn
                 .notify_local_exit(pid, &reason_etf, token_etf.as_ref())
                 .await
-                && first_error.is_none()
             {
-                first_error = Some(NodeCoordError::Transport(error));
+                failures.push(ReverseExitPeerFailure {
+                    peer: peer_name.clone(),
+                    error,
+                });
             }
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        Ok(ReverseExitPeerFailures { failures })
     }
 
     /// Send `DOP_EXIT` with reason `noproc` for one queued inbound link and
@@ -5170,11 +5216,19 @@ mod tests {
     };
     #[cfg(feature = "term-heap-kernel-migration")]
     use dreamvm_term::{OwnedTerm, Pid as DreamPid, Ref as DreamRef};
+    #[cfg(all(
+        not(feature = "term-heap-kernel-migration"),
+        feature = "test-observability"
+    ))]
+    use dreamvm_term::{Pid as DreamPid, Term};
+    #[cfg(feature = "test-observability")]
     use erly_etf::Term as EtfTerm;
     #[cfg(feature = "term-heap-kernel-migration")]
     use erly_symbols::Ref as ErlRef;
     use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 
+    #[cfg(feature = "test-observability")]
+    use dreamvm_distribution::DistError;
     use dreamvm_distribution::NodeDownCause;
     use dreamvm_test_epmd::EpmdGuard;
 
@@ -5502,7 +5556,7 @@ mod tests {
         (peer, accepted.expect("accept selected node test peer"))
     }
 
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     async fn next_selected_test_message(
         connection: &mut erly_erldist_tokio::DistConnection,
     ) -> erly_erldist::DistMessage {
@@ -5534,7 +5588,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     fn assert_selected_reverse_exit(
         message: erly_erldist::DistMessage,
         from: &DreamPid,
@@ -5547,12 +5601,12 @@ mod tests {
             to: wire_to,
             reason: EtfTerm::Atom(wire_reason),
             trace_token: wire_token,
-        } = message
+        } = &message
         else {
             panic!("selected reverse link exit must use PayloadExit");
         };
-        assert_eq!(wire_from, from.to_erly());
-        assert_eq!(wire_to, to.to_erly());
+        assert_eq!(wire_from, &from.to_erly());
+        assert_eq!(wire_to, &to.to_erly());
         assert_eq!(wire_reason.as_str(), reason);
         assert_eq!(wire_token.as_ref(), trace_token);
     }
@@ -5608,8 +5662,6 @@ mod tests {
     #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
     #[tokio::test]
     async fn selected_owned_reverse_exits_convert_before_identical_peer_fanout() {
-        use dreamvm_distribution::DistError;
-
         let atoms = atom_table();
         let mut node = dream_node(&atoms);
         let (peer_a, mut remote_a) = attach_test_peer(&mut node, "owned-exit-a@127.0.0.1", 2).await;
@@ -5627,7 +5679,9 @@ mod tests {
 
         assert!(node.bind_spawn_reply_link(&peer_a, &local, &child_a));
         assert!(node.bind_spawn_reply_link(&peer_b, &local, &child_b));
+        let admission = node.prepare_reverse_exit_fanout().unwrap();
         node.flush_local_link_exit_owned(
+            admission,
             &local,
             OwnedTerm::portable_atom(Atom::known("plain_reason")),
             None,
@@ -5665,7 +5719,9 @@ mod tests {
             Some(local.clone()),
             true,
         );
+        let admission = node.prepare_reverse_exit_fanout().unwrap();
         node.flush_local_link_exit_owned(
+            admission,
             &local,
             OwnedTerm::portable_atom(Atom::known("traced_reason")),
             Some(token),
@@ -5696,8 +5752,10 @@ mod tests {
             Some(local.clone()),
             true,
         );
+        let admission = node.prepare_reverse_exit_fanout().unwrap();
         assert!(matches!(
             node.flush_local_link_exit_owned(
+                admission,
                 &local,
                 OwnedTerm::portable_atom(Atom::known("rejected_reason")),
                 Some(invalid),
@@ -5725,6 +5783,115 @@ mod tests {
                 .dist_links
                 .contains(&local, &child_b.to_erly())
         );
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[tokio::test]
+    async fn selected_reverse_exit_attempts_healthy_peer_then_retires_saturated_peer() {
+        let atoms = atom_table();
+        let mut node = dream_node(&atoms);
+        let (saturated, _stalled_remote) =
+            attach_test_peer(&mut node, "owned-exit-full@127.0.0.1", 2).await;
+        let (healthy, mut healthy_remote) =
+            attach_test_peer(&mut node, "owned-exit-live@127.0.0.1", 3).await;
+        let local = DreamPid::external(ErlPid::new(
+            Atom::known("dream@localhost"),
+            101,
+            0,
+            node.node_creation(),
+        ));
+        let saturated_child = DreamPid::external(ErlPid::new(
+            Atom::known("owned-exit-full@127.0.0.1"),
+            102,
+            0,
+            2,
+        ));
+        let healthy_child = DreamPid::external(ErlPid::new(
+            Atom::known("owned-exit-live@127.0.0.1"),
+            103,
+            0,
+            3,
+        ));
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        node.pool
+            .get_mut(&saturated)
+            .unwrap()
+            .conn
+            .send_exit2_preencoded(
+                &local,
+                &saturated_child,
+                EtfTerm::Binary(vec![0xD7; 24 * 1024 * 1024]),
+                None,
+            )
+            .await
+            .expect("the first frame may overshoot the bounded plaintext queue");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        node.pool
+            .get_mut(&saturated)
+            .unwrap()
+            .conn
+            .send_exit2(
+                &local,
+                &saturated_child,
+                &Term::binary(vec![0xD7; 24 * 1024 * 1024]),
+            )
+            .await
+            .expect("the first frame may overshoot the bounded plaintext queue");
+        assert!(
+            node.pool
+                .get(&saturated)
+                .unwrap()
+                .conn
+                .pending_write_bytes()
+                >= 16 * 1024 * 1024
+        );
+        assert!(node.bind_spawn_reply_link(&saturated, &local, &saturated_child));
+        assert!(node.bind_spawn_reply_link(&healthy, &local, &healthy_child));
+
+        let admission = node.prepare_reverse_exit_fanout().unwrap();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let failures = node
+            .flush_local_link_exit_owned(
+                admission,
+                &local,
+                OwnedTerm::portable_atom(Atom::known("fanout_reason")),
+                None,
+            )
+            .await
+            .unwrap();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let failures = node
+            .flush_local_link_exit(
+                admission,
+                &local,
+                &Term::atom(Atom::known("fanout_reason")),
+                None,
+            )
+            .await
+            .unwrap();
+        let failures = failures.into_iter().collect::<Vec<_>>();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].peer, saturated);
+        assert!(matches!(
+            &failures[0].error,
+            DistError::Connection(erly_erldist_tokio::DistTokioError::WriteBufferFull { .. })
+        ));
+        assert_selected_reverse_exit(
+            next_selected_test_message(&mut healthy_remote).await,
+            &local,
+            &healthy_child,
+            "fanout_reason",
+            None,
+        );
+
+        let (inbox, _receiver) =
+            dreamvm_resources::DistInbox::new_in_domain(node.identity_domain.clone());
+        for failure in failures {
+            node.fail_uncertain_connection(&failure.peer, &inbox);
+        }
+        assert!(!node.pool.contains_key(&saturated));
+        assert!(node.pool.contains_key(&healthy));
     }
 
     fn process_table(at: &Arc<AtomTable>) -> ProcessTable {

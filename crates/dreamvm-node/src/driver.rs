@@ -15,9 +15,9 @@ use dreamvm_distribution::term_conv::{
 };
 use dreamvm_process::{
     OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
-    PendingDistLink, PendingDistLinkExit, PendingDistMonitor, PendingDistRelationshipNoproc,
-    PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest,
-    PendingDistUnlink,
+    PendingDistLink, PendingDistLinkExit, PendingDistLinkExitDrain, PendingDistMonitor,
+    PendingDistRelationshipNoproc, PendingDistSpawnLink, PendingDistSpawnMonitor,
+    PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
 };
 use dreamvm_resources::{DistEvent, DistInboxSender, DistMonitorObject, DistMonitorRecipient};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1890,7 +1890,7 @@ pub(crate) enum WorkerDistOp {
     SpawnLinks(Vec<DetachedDistSpawnLink>),
     SpawnMonitors(Vec<PendingDistSpawnMonitor>),
     RelationshipNoprocs(Vec<PendingDistRelationshipNoproc>),
-    LinkExits(Vec<PendingDistLinkExit>),
+    LinkExits(PendingDistLinkExitDrain),
     Unlinks(Vec<PendingDistUnlink>),
     NoprocReplies(Vec<NoprocReply>),
 }
@@ -3333,15 +3333,33 @@ pub(crate) async fn flush_dist_relationship_noprocs(
 /// one peer is logged, not fatal (the other peers were still notified).
 async fn flush_pending_dist_link_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler.dist_outbox().take_link_exits();
-    flush_dist_link_exits(node, pending).await;
+    let inbox = scheduler.dist_inbox_sender();
+    if let Some(pending) = flush_dist_link_exits(node, pending, &inbox).await {
+        scheduler
+            .dist_outbox()
+            .restore_link_exits(pending)
+            .unwrap_or_else(|_| {
+                panic!("exclusive scheduler turn received new reverse-exit work during restore")
+            });
+    }
 }
 
 /// Send reverse link-death fanout collected from any scheduler worker.
-pub(crate) async fn flush_dist_link_exits(node: &mut DreamNode, pending: Vec<PendingDistLinkExit>) {
-    if pending.is_empty() {
-        return;
-    }
-    for entry in pending {
+pub(crate) async fn flush_dist_link_exits(
+    node: &mut DreamNode,
+    mut pending: PendingDistLinkExitDrain,
+    inbox: &DistInboxSender,
+) -> Option<PendingDistLinkExitDrain> {
+    while let Some(entry) = pending.next() {
+        let admission = match node.prepare_reverse_exit_fanout() {
+            Ok(admission) => admission,
+            Err(()) => {
+                pending.restore_front(entry).unwrap_or_else(|_| {
+                    panic!("reverse-exit drain already retained an unattempted front entry")
+                });
+                return Some(pending);
+            }
+        };
         let PendingDistLinkExit {
             pid,
             reason,
@@ -3349,21 +3367,36 @@ pub(crate) async fn flush_dist_link_exits(node: &mut DreamNode, pending: Vec<Pen
         } = entry;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let result = node
-            .flush_local_link_exit(&pid, &reason, trace_token.as_ref())
+            .flush_local_link_exit(admission, &pid, &reason, trace_token.as_ref())
             .await;
         #[cfg(feature = "term-heap-kernel-migration")]
         let result = node
-            .flush_local_link_exit_owned(&pid, reason, trace_token)
+            .flush_local_link_exit_owned(admission, &pid, reason, trace_token)
             .await;
-        if let Err(e) = result {
-            tracing::debug!(
-                target: "dreamvm_node::dist_exit",
-                pid = ?pid,
-                error = %e,
-                "flush_local_link_exit transport error; reverse DOP_EXIT not delivered to a peer"
-            );
+        match result {
+            Ok(failures) => {
+                for failure in failures {
+                    node.fail_uncertain_connection(&failure.peer, inbox);
+                    tracing::debug!(
+                        target: "dreamvm_node::dist_exit",
+                        pid = ?pid,
+                        peer = %failure.peer,
+                        error = %failure.error,
+                        "reverse link-exit transport failed; exact uncertain peer retired"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: "dreamvm_node::dist_exit",
+                    pid = ?pid,
+                    %error,
+                    "reverse link-exit source conversion rejected before peer fanout"
+                );
+            }
         }
     }
+    None
 }
 
 /// Drain `pending_dist_unlinks` and route each via `DreamNode::send_unlink`
@@ -4140,6 +4173,39 @@ mod tests {
             }),
             "failed link signals: {signals:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn reverse_exit_admission_restores_current_and_suffix_in_fifo() {
+        use dreamvm_process::{ExitReason, SpawnOpts};
+
+        let mut scheduler = new_test_scheduler();
+        activate_test_identity(&scheduler, "driver-exit-retry@identity.test", 0);
+        let first = scheduler.test_admit_resident(SpawnOpts::default());
+        let second = scheduler.test_admit_resident(SpawnOpts::default());
+        scheduler.terminate_process(&first, ExitReason::Normal);
+        scheduler.terminate_process(&second, ExitReason::Normal);
+
+        let pending = scheduler.dist_outbox().take_link_exits();
+        assert_eq!(pending.len(), 2);
+        let mut node = DreamNode::start(
+            NodeName::parse("driver-exit-retry@identity.test").unwrap(),
+            "cookie",
+            scheduler.arc_atom_table(),
+        )
+        .expect("construct reverse-exit retry node");
+        DreamNode::reject_next_reverse_exit_fanout_admission();
+        let inbox = scheduler.dist_inbox_sender();
+        let pending = flush_dist_link_exits(&mut node, pending, &inbox)
+            .await
+            .expect("capacity rejection returns the exact unattempted drain");
+        assert_eq!(pending.len(), 2);
+        assert!(scheduler.dist_outbox().restore_link_exits(pending).is_ok());
+
+        let mut restored = scheduler.dist_outbox().take_link_exits();
+        assert_eq!(restored.next().unwrap().pid, first);
+        assert_eq!(restored.next().unwrap().pid, second);
+        assert!(restored.next().is_none());
     }
 
     /// The regression for the `erpc:multicall` noconnection hang:

@@ -10,19 +10,19 @@
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::PendingDistSend;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
-    PendingOwnedDistSend, PreparedOwnedDistSendAdmission, ResidentOwnedSendPayload,
-};
-use dreamvm_process::{
-    PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistLinkExit,
+    PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistLinkExitDrain,
     PendingDistMonitor, PendingDistNameMonitorBind, PendingDistRelationshipNoproc,
     PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest,
     PendingDistUnlink, PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor,
 };
-use dreamvm_term::{Ref as DreamRef, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::{
+    PendingOwnedDistSend, PreparedOwnedDistSendAdmission, ResidentOwnedSendPayload,
+};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
+use dreamvm_term::{Ref as DreamRef, Term};
 
 use crate::ProcessKernel;
 
@@ -125,8 +125,23 @@ impl DistOutbox<'_> {
 
     /// Claim the reverse link-death signals a local exit owes its remote
     /// linkers.
-    pub fn take_link_exits(&mut self) -> Vec<PendingDistLinkExit> {
+    pub fn take_link_exits(&mut self) -> PendingDistLinkExitDrain {
         self.kernel.state_mut().take_pending_dist_link_exits()
+    }
+
+    /// Restore one unattempted reverse link-exit claim after preflight refusal.
+    ///
+    /// This succeeds only while no later producer has published into the
+    /// emptied queue. The scheduler drive calls it in the same exclusive turn
+    /// as the claim, before allowing another process slice to run.
+    #[doc(hidden)]
+    pub fn restore_link_exits(
+        &mut self,
+        pending: PendingDistLinkExitDrain,
+    ) -> Result<(), PendingDistLinkExitDrain> {
+        self.kernel
+            .state_mut()
+            .restore_pending_dist_link_exits(pending)
     }
 
     /// Claim the exact `noproc` responses an inbound relationship request owes
