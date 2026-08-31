@@ -124,6 +124,66 @@ fn valid_code_mutations_submit_and_dynamic_misses_escape() {
 }
 
 #[test]
+fn selected_raw_delete_uses_lexical_admission_and_the_code_service_terminal() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
+    let funnel = source
+        .split_once("fn try_intercept_code(")
+        .expect("code intercept funnel remains present")
+        .1
+        .split_once("fn normalized_code_service_operation(")
+        .expect("normalization remains adjacent to the funnel")
+        .0;
+    let raw_delete = funnel
+        .split_once("func_name == \"delete_module\" && arity == 1")
+        .expect("raw delete admission remains in the code-service funnel")
+        .1;
+    let raw_delete = raw_delete
+        .split_once("} else {")
+        .expect("raw delete admission remains bounded")
+        .0;
+    let selected = raw_delete
+        .split_once("#[cfg(feature = \"term-heap-kernel-migration\")]")
+        .expect("raw delete has a selected admission")
+        .1;
+
+    for required in [
+        "with_selected_resident_term(",
+        "value.as_atom()",
+        "request_bif_badarg_materialization(\"erlang\", \"delete_module\", 1)",
+        "CodeServiceOperation::Delete { module, raw: true }",
+    ] {
+        assert!(
+            selected.contains(required),
+            "selected raw delete lost lexical/code-service law: {required}"
+        );
+    }
+    for forbidden in [".view()", "Term::", "Exception::", "NativeOutcome"] {
+        assert!(
+            !selected.contains(forbidden),
+            "selected raw delete recovered legacy authority: {forbidden}"
+        );
+    }
+
+    let scheduler = fs::read_to_string(
+        manifest
+            .parent()
+            .expect("workspace crates directory")
+            .join("dreamvm-sched/src/code_service.rs"),
+    )
+    .expect("scheduler code-service source");
+    let delete = declaration_body(&scheduler, "fn apply_delete(");
+    assert!(delete.contains("DeleteResult::Deleted"));
+    assert!(delete.contains("DeleteResult::NotLoaded if raw"));
+    assert!(delete.contains("DeleteResult::OldOccupied | DeleteResult::NifLoadInFlight if raw"));
+    assert!(delete.contains("self.finish_code_operation(code_reply(result, reductions));"));
+
+    let completion = declaration_body(&scheduler, "fn selected_code_completion(");
+    assert!(completion.contains("dreamvm_error::resume::return_build"));
+    assert!(completion.contains("dreamvm_error::resume::raise_build"));
+}
+
+#[test]
 fn scheduler_code_service_owns_each_normalized_mutation() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let scheduler = fs::read_to_string(

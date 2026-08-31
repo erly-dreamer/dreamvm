@@ -4,8 +4,8 @@
 //! using the committed `arith` fixture as the loaded module. It checks both
 //! parts of the observable contract:
 //!
-//! - return values for an unknown module, a loaded module, and a repeated
-//!   deletion; and
+//! - return values for an unknown module, a loaded module, a repeated
+//!   deletion, and a non-atom argument; and
 //! - invalidation of `function_exported/3` and `module_loaded/1` after deletion.
 
 use std::path::Path;
@@ -70,10 +70,12 @@ fn probe_eval(dir: &Path) -> String {
          Del1 = erlang:delete_module(arith), \
          Del2 = (catch erlang:delete_module(arith)), \
          Del2Class = case Del2 of {{'EXIT', {{C, _}}}} -> C; Other -> Other end, \
+         Invalid = (catch erlang:delete_module(42)), \
+         InvalidClass = case Invalid of {{'EXIT', {{IC, _}}}} -> IC; IOther -> IOther end, \
          Fe2 = erlang:function_exported(arith, add, 2), \
          Ml2 = erlang:module_loaded(arith), \
-         io:format(\"RESULT: loaded=~p/~p unknown=~p del1=~p del2=~p invalidated=~p/~p~n\", \
-                   [Fe1, Ml1, Unknown, Del1, Del2Class, Fe2, Ml2]), \
+         io:format(\"RESULT: loaded=~p/~p unknown=~p del1=~p del2=~p invalid=~p invalidated=~p/~p~n\", \
+                   [Fe1, Ml1, Unknown, Del1, Del2Class, InvalidClass, Fe2, Ml2]), \
          halt().",
         dir = dir.to_string_lossy(),
     )
@@ -115,7 +117,7 @@ fn delete_module_return_contract_and_dispatch_invalidation_like_otp() {
     // Pin the OTP contract directly so a reference drift is caught too.
     assert_eq!(
         ref_line,
-        "RESULT: loaded=true/true unknown=undefined del1=true del2=badarg invalidated=false/false",
+        "RESULT: loaded=true/true unknown=undefined del1=true del2=badarg invalid=badarg invalidated=false/false",
         "unexpected OTP delete_module contract"
     );
 

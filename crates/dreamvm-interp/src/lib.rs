@@ -34085,12 +34085,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let operation = if module_name == "code" {
             self.normalized_code_service_operation(func_name, arity)
         } else if module_name == "erlang" && func_name == "delete_module" && arity == 1 {
-            match self.process.x_regs[0].view() {
-                ReprView::Atom(module) => Some(CodeServiceOperation::Delete {
-                    module: module.atom().clone(),
-                    raw: true,
-                }),
-                _ => None,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                match self.process.x_regs[0].view() {
+                    ReprView::Atom(module) => Some(CodeServiceOperation::Delete {
+                        module: module.atom().clone(),
+                        raw: true,
+                    }),
+                    _ => None,
+                }
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let terms = self.proc_ctx.as_deref()?.term_context?;
+                let module =
+                    match with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                        value.as_atom().map_err(|_| ())?.ok_or(())
+                    }) {
+                        Ok(module) => module,
+                        Err(()) => {
+                            return Some(Err(self
+                                .process
+                                .request_bif_badarg_materialization("erlang", "delete_module", 1)
+                                .unwrap_or_else(
+                                    InterpError::ResidentExceptionMaterializationFailed,
+                                )));
+                        }
+                    };
+                Some(CodeServiceOperation::Delete { module, raw: true })
             }
         } else {
             return None;
