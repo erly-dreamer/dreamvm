@@ -320,6 +320,118 @@ fn selected_code_load_file_uses_lexical_admission_and_the_code_service_terminal(
 }
 
 #[test]
+fn selected_code_stick_module_uses_lexical_admission_and_the_code_service_terminal() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
+    let funnel = source
+        .split_once("fn try_intercept_code(")
+        .expect("code intercept funnel remains present")
+        .1
+        .split_once("fn normalized_code_service_operation(")
+        .expect("normalization remains adjacent to the funnel")
+        .0;
+    let admission = funnel
+        .split_once("let selected_stick_module_operation =")
+        .expect("selected stick-module admission remains present")
+        .1
+        .split_once("let selected_stick_module =")
+        .expect("selected stick-module admission remains bounded")
+        .0;
+    for required in [
+        "module_name == \"code\"",
+        "matches!(func_name, \"stick_mod\" | \"unstick_mod\")",
+        "arity == 1",
+        "with_selected_resident_term(",
+        "self.process.x_regs[0]",
+        "value.as_atom()",
+        ".ok()?",
+        "CodeServiceOperation::StickModule",
+        "stick: func_name == \"stick_mod\"",
+    ] {
+        assert!(
+            admission.contains(required),
+            "selected code sticky-module admission lost law: {required}"
+        );
+    }
+    for forbidden in [".view()", "Term::", "Exception::", "NativeOutcome"] {
+        assert!(
+            !admission.contains(forbidden),
+            "selected code sticky-module admission recovered raw authority: {forbidden}"
+        );
+    }
+    let default_invalid_escape = funnel
+        .split_once(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"code\"\n            && matches!(func_name, \"stick_mod\" | \"unstick_mod\")",
+        )
+        .expect("default invalid sticky-module escape remains cfg-bounded")
+        .1
+        .split_once(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"code\"\n            && func_name == \"which\"",
+        )
+        .expect("default invalid sticky-module escape remains bounded")
+        .0;
+    assert!(default_invalid_escape.contains("ReprView::Atom(_)"));
+    assert!(default_invalid_escape.contains("return None;"));
+    assert!(funnel.contains("service.submit(caller, operation)"));
+    assert!(funnel.contains(
+        "if selected_stick_module {\n            // Keep an unavailable selected mutation"
+    ));
+
+    let normalized = source
+        .split_once("fn normalized_code_service_operation(")
+        .expect("code operation normalization remains present")
+        .1
+        .split_once("fn try_intercept_file(")
+        .expect("normalization remains bounded before the next intercept")
+        .0;
+    assert!(normalized.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            (\"stick_mod\", 1) | (\"unstick_mod\", 1)"
+    ));
+
+    let scheduler = fs::read_to_string(
+        manifest
+            .parent()
+            .expect("workspace crates directory")
+            .join("dreamvm-sched/src/code_service.rs"),
+    )
+    .expect("scheduler code-service source");
+    let prepare = scheduler
+        .split_once("CodeServiceOperation::StickModule { module, stick } =>")
+        .expect("stick-module preparation remains present")
+        .1
+        .split_once("CodeServiceOperation::AddPath")
+        .expect("stick-module preparation remains bounded")
+        .0;
+    for required in [
+        "PreparedCodeOperation::StickModule",
+        "module",
+        "stick",
+        "reductions: 1",
+    ] {
+        assert!(
+            prepare.contains(required),
+            "scheduler lost frozen stick-module preparation law: {required}"
+        );
+    }
+    let apply = declaration_body(&scheduler, "fn apply_stick_module(");
+    for required in [
+        "server.module_activation_retry(&module)",
+        "PendingActivation::StickModule",
+        "server.stick_module(module)",
+        "server.unstick_module(&module)",
+        "finish_code_operation(code_reply(Ok(atom(\"true\")), reductions))",
+    ] {
+        assert!(
+            apply.contains(required),
+            "scheduler lost sticky-module apply law: {required}"
+        );
+    }
+    let completion = declaration_body(&scheduler, "fn selected_code_completion(");
+    assert!(completion.contains("dreamvm_error::resume::return_build"));
+    assert!(completion.contains("builder.select_result(value)"));
+}
+
+#[test]
 fn selected_code_which_uses_lexical_admission_and_the_code_service_terminal() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
