@@ -9806,6 +9806,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .map(dreamvm_process::SelectedDistSpawnTicket::take_outcome);
                 Ok(RunningYieldingSlice::Complete { dist_spawn })
             }
+            (
+                Ok(dreamvm_error::YieldingBifStep::Trap { future, reductions }),
+                dreamvm_error::YieldingResumeTerminal::Active,
+            ) => {
+                if !task.interp.resident_yielding_trap_is_unguarded()
+                    || task.pending_selected_dist_spawn.is_some()
+                {
+                    drop(future);
+                    task.interp.retire_resident_yielding_bif();
+                    drop(task.pending_selected_dist_spawn.take());
+                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                }
+                let pid = self.process().pid.clone();
+                if !ResidentOwner::install_pending_trap(&mut self.context, &pid, future) {
+                    task.interp.retire_resident_yielding_bif();
+                    return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+                }
+                task.interp.charge_resident_yielding_reductions(reductions);
+                task.interp.complete_direct_yielding_tail_return();
+                task.interp.retire_resident_yielding_bif();
+                Ok(RunningYieldingSlice::TrapInstalled)
+            }
             (Err(error), dreamvm_error::YieldingResumeTerminal::Active)
             | (Err(error), dreamvm_error::YieldingResumeTerminal::Failed) => {
                 task.interp.retire_resident_yielding_bif();
@@ -21087,6 +21109,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RunningYieldingSlice {
     Yielded,
+    TrapInstalled,
     Complete {
         dist_spawn: Option<dreamvm_process::SelectedDistSpawnTicketOutcome>,
     },
@@ -21335,6 +21358,15 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         self.task
             .interp
             .resident_yielding_atom_identity(self.heap_scope, root)
+    }
+
+    fn resource_ref(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<dreamvm_term::ResourceRef>, dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .resident_yielding_resource_ref(self.heap_scope, root)
     }
 
     fn take_owned_roots(

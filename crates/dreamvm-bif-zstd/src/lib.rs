@@ -44,10 +44,12 @@
 //! ## Runtime stance and limitations
 //!
 //! All libzstd FFI is confined to one private module; the BIF bodies speak only
-//! Rust values to it. The streaming NIFs are regular (not dirty-scheduled):
-//! each call compresses or decompresses at most one output buffer (about
-//! 128 KiB) and returns to the scheduler, so a large payload never monopolises
-//! a scheduler thread.
+//! Rust values to it. The streaming NIFs are regular: each call compresses or
+//! decompresses at most one output buffer (about 128 KiB) and returns to the
+//! scheduler, so a large payload never monopolises a scheduler thread. The
+//! selected provider matches OTP's dirty-CPU attribution for the two dictionary
+//! loads and two prepared-dictionary constructors. Those workers receive only
+//! typed resources, owned bytes, and scalar options.
 //!
 //! This crate downgrades the workspace `unsafe_code = "forbid"` to `deny` so
 //! one audited FFI function (`get_frame_header`, which the safe `zstd_safe`
@@ -62,20 +64,36 @@
 //! `error:not_on_controlling_process`, matching OTP's `get_zstd_context` guard.
 
 mod backend;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use selected::ZSTD_LEAF_COUNT;
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use backend::{
     CodecOutcome, CompressCtx, CompressDict, DecompressCtx, DecompressDict, EndDirective,
     ParamError, ParamGet, ParamValue,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_macro::bif;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_nif::{Bytes, EncodeExt};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::Resource;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::async_bif::owning_pid_attribution;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{Pid, ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -83,26 +101,31 @@ use erly_symbols::Atom;
 // ---------------------------------------------------------------------------
 
 /// A first-party (compile-time) atom term, untabled and bounded by the type.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom(name: &str) -> Term {
     Term::atom(Atom::known(name))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ok() -> Term {
     atom("ok")
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn badarg() -> Exception {
     Exception::badarg_no_interner()
 }
 
 /// `error:not_on_controlling_process`: a context used off its creating
 /// process (OTP `get_zstd_context`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn not_on_controlling_process() -> Exception {
     Exception::error(atom("not_on_controlling_process"))
 }
 
 /// `error:{zstd_error, <<Msg>>}`: a libzstd error, the shape
 /// `zstd:get_frame_header/1` catches and `make_zstd_error` produces.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn zstd_error(msg: &str) -> Exception {
     Exception::error(Term::tuple(vec![
         atom("zstd_error"),
@@ -112,6 +135,7 @@ fn zstd_error(msg: &str) -> Exception {
 
 /// Map a [`ParamError`] to the precise OTP exception, given the original key /
 /// value terms for the `{badarg, {invalid_*, _}}` reasons.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn param_exception(e: ParamError, key: &Term, value: &Term) -> Exception {
     match e {
         ParamError::InvalidKey => Exception::error(Term::tuple(vec![
@@ -128,6 +152,7 @@ fn param_exception(e: ParamError, key: &Term, value: &Term) -> Exception {
 
 /// Encode a `get_parameter` result as its term (integer / boolean atom /
 /// strategy atom).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn param_get_term(g: ParamGet) -> Term {
     match g {
         ParamGet::Int(n) => Term::int(n),
@@ -139,6 +164,7 @@ fn param_get_term(g: ParamGet) -> Term {
 /// Decode a `set_parameter` value term into the representation-agnostic
 /// [`ParamValue`]. `None` for a value that is neither an integer nor an atom,
 /// an `invalid_value` for every parameter kind, matching the C NIF.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_param_value(t: &Term) -> Option<ParamValue> {
     if let Some(a) = t.as_atom() {
         return Some(match a.atom().as_str() {
@@ -157,11 +183,13 @@ fn decode_param_value(t: &Term) -> Option<ParamValue> {
 /// mismatch to `badarg`, the same contract a C NIF's `enif_get_*` failure
 /// produces. Normal (non-dirty) BIFs receive raw `Term`s from the `#[bif]`
 /// shim, so each typed argument is decoded here at the top of the body.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode<T: dreamvm_nif::Decode>(t: &Term) -> Result<T, Exception> {
     T::decode(dreamvm_nif::TermRef::new(t)).map_err(|_| badarg())
 }
 
 /// Borrowed twin of [`decode`] for the zero-copy set (`&[u8]`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_ref<'a, T: dreamvm_nif::DecodeRef<'a>>(t: &'a Term) -> Result<T, Exception> {
     T::decode_ref(dreamvm_nif::TermRef::new(t)).map_err(|_| badarg())
 }
@@ -171,14 +199,17 @@ fn decode_ref<'a, T: dreamvm_nif::DecodeRef<'a>>(t: &'a Term) -> Result<T, Excep
 // ---------------------------------------------------------------------------
 
 /// Types that record their creating process for the controlling-process guard.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 trait Owned {
     fn owner(&self) -> Option<&Pid>;
 }
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl Owned for CompressCtx {
     fn owner(&self) -> Option<&Pid> {
         CompressCtx::owner(self)
     }
 }
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl Owned for DecompressCtx {
     fn owner(&self) -> Option<&Pid> {
         DecompressCtx::owner(self)
@@ -193,6 +224,7 @@ impl Owned for DecompressCtx {
 ///
 /// The owner check is skipped when there is no ambient pid (off a scheduler
 /// slot), so single-process test use is unaffected.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn with_ctx_mut<T: Owned + Send + Sync + 'static, R>(
     ctx: &Resource<T>,
     f: impl FnOnce(&mut T) -> Result<R, Exception>,
@@ -213,6 +245,7 @@ fn with_ctx_mut<T: Owned + Send + Sync + 'static, R>(
 
 /// Shared-borrow counterpart of [`with_ctx_mut`] for the read-only NIFs
 /// (`get_*_parameter_nif`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn with_ctx<T: Owned + Send + Sync + 'static, R>(
     ctx: &Resource<T>,
     f: impl FnOnce(&T) -> Result<R, Exception>,
@@ -233,6 +266,7 @@ fn with_ctx<T: Owned + Send + Sync + 'static, R>(
 
 /// Build the `{continue|flush|done, ...}` result term for a codec step, exactly
 /// as `codec_nif` in `zstd_nif.c`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn codec_term(outcome: CodecOutcome) -> Term {
     match outcome {
         CodecOutcome::ContinueRem { remainder, output } => Term::tuple(vec![
@@ -252,12 +286,14 @@ fn codec_term(outcome: CodecOutcome) -> Term {
 // Compression context NIFs
 // ===========================================================================
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "zstd", name = "init_compress_nif", arity = 0, cost = 20)]
 fn init_compress_nif() -> Result<Term, Exception> {
     let ctx = CompressCtx::new(owning_pid_attribution());
     Ok(Resource::new(ctx).to_term())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "zstd", name = "compress_stream_nif", arity = 3, cost = 100)]
 fn compress_stream_nif(ctx: Term, data: Term, directive: Term) -> Result<Term, Exception> {
     let ctx: Resource<CompressCtx> = decode(&ctx)?;
@@ -275,6 +311,7 @@ fn compress_stream_nif(ctx: Term, data: Term, directive: Term) -> Result<Term, E
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "zstd",
     name = "set_pledged_src_size_nif",
@@ -291,6 +328,7 @@ fn set_pledged_src_size_nif(ctx: Term, size: Term) -> Result<Term, Exception> {
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "zstd",
     name = "set_compress_parameter_nif",
@@ -315,6 +353,7 @@ fn set_compress_parameter_nif(ctx: Term, key: Term, value: Term) -> Result<Term,
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "zstd",
     name = "get_compress_parameter_nif",
@@ -335,6 +374,7 @@ fn get_compress_parameter_nif(ctx: Term, key: Term) -> Result<Term, Exception> {
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "zstd",
     name = "load_compress_dictionary_nif",
@@ -351,6 +391,7 @@ fn load_compress_dictionary_nif(ctx: Term, dict: Term) -> Result<Term, Exception
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "zstd",
     name = "ref_compress_dictionary_nif",
@@ -367,6 +408,7 @@ fn ref_compress_dictionary_nif(ctx: Term, dict: Term) -> Result<Term, Exception>
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "zstd", name = "compress_reset_nif", arity = 1, cost = 20)]
 fn compress_reset_nif(ctx: Term) -> Result<Term, Exception> {
     let ctx: Resource<CompressCtx> = decode(&ctx)?;
@@ -376,12 +418,14 @@ fn compress_reset_nif(ctx: Term) -> Result<Term, Exception> {
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "zstd", name = "compress_close_nif", arity = 1, cost = 20)]
 fn compress_close_nif(ctx: Term) -> Result<Term, Exception> {
     let ctx: Resource<CompressCtx> = decode(&ctx)?;
-    // `close` drops the wrapped context immediately (OTP's
-    // `enif_release_resource` / free); subsequent use sees a closed resource ->
-    // badarg. Idempotent and owner-agnostic (OTP's close does not owner-check).
+    // OTP obtains the live, caller-owned context before releasing its handle.
+    // A repeated close therefore fails the same live-context lookup with
+    // `badarg`, and a foreign close preserves the controlling-process error.
+    with_ctx(&ctx, |_| Ok(()))?;
     ctx.close();
     Ok(ok())
 }
@@ -390,12 +434,14 @@ fn compress_close_nif(ctx: Term) -> Result<Term, Exception> {
 // Decompression context NIFs
 // ===========================================================================
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "zstd", name = "init_decompress_nif", arity = 0, cost = 20)]
 fn init_decompress_nif() -> Result<Term, Exception> {
     let ctx = DecompressCtx::new(owning_pid_attribution());
     Ok(Resource::new(ctx).to_term())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "zstd", name = "decompress_stream_nif", arity = 3, cost = 100)]
 fn decompress_stream_nif(ctx: Term, data: Term, directive: Term) -> Result<Term, Exception> {
     let ctx: Resource<DecompressCtx> = decode(&ctx)?;
@@ -411,6 +457,7 @@ fn decompress_stream_nif(ctx: Term, data: Term, directive: Term) -> Result<Term,
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "zstd",
     name = "set_decompress_parameter_nif",
@@ -433,6 +480,7 @@ fn set_decompress_parameter_nif(ctx: Term, key: Term, value: Term) -> Result<Ter
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "zstd",
     name = "get_decompress_parameter_nif",
@@ -453,6 +501,7 @@ fn get_decompress_parameter_nif(ctx: Term, key: Term) -> Result<Term, Exception>
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "zstd",
     name = "load_decompress_dictionary_nif",
@@ -469,6 +518,7 @@ fn load_decompress_dictionary_nif(ctx: Term, dict: Term) -> Result<Term, Excepti
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "zstd",
     name = "ref_decompress_dictionary_nif",
@@ -485,6 +535,7 @@ fn ref_decompress_dictionary_nif(ctx: Term, dict: Term) -> Result<Term, Exceptio
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "zstd", name = "decompress_reset_nif", arity = 1, cost = 20)]
 fn decompress_reset_nif(ctx: Term) -> Result<Term, Exception> {
     let ctx: Resource<DecompressCtx> = decode(&ctx)?;
@@ -494,9 +545,11 @@ fn decompress_reset_nif(ctx: Term) -> Result<Term, Exception> {
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "zstd", name = "decompress_close_nif", arity = 1, cost = 20)]
 fn decompress_close_nif(ctx: Term) -> Result<Term, Exception> {
     let ctx: Resource<DecompressCtx> = decode(&ctx)?;
+    with_ctx(&ctx, |_| Ok(()))?;
     ctx.close();
     Ok(ok())
 }
@@ -505,6 +558,7 @@ fn decompress_close_nif(ctx: Term) -> Result<Term, Exception> {
 // Dictionary NIFs
 // ===========================================================================
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "zstd", name = "create_cdict_nif", arity = 2, cost = 100)]
 fn create_cdict_nif(dict: Term, level: Term) -> Result<Term, Exception> {
     let dict: Bytes = decode(&dict)?; // owned binary (was Vec<u8>-as-binary; now the Bytes newtype, v0.8 B2)
@@ -522,6 +576,7 @@ fn create_cdict_nif(dict: Term, level: Term) -> Result<Term, Exception> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "zstd", name = "create_ddict_nif", arity = 1, cost = 100)]
 fn create_ddict_nif(dict: Term) -> Result<Term, Exception> {
     let dict: Bytes = decode(&dict)?; // owned binary (was Vec<u8>-as-binary; now the Bytes newtype, v0.8 B2)
@@ -534,6 +589,7 @@ fn create_ddict_nif(dict: Term) -> Result<Term, Exception> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "zstd",
     name = "getDictId_fromCDict_nif",
@@ -546,6 +602,7 @@ fn get_dict_id_from_cdict_nif(dict: Term) -> Result<Term, Exception> {
         .map_err(|_| badarg())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "zstd",
     name = "getDictId_fromDDict_nif",
@@ -558,12 +615,14 @@ fn get_dict_id_from_ddict_nif(dict: Term) -> Result<Term, Exception> {
         .map_err(|_| badarg())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "zstd", name = "getDictId_fromDict_nif", arity = 1, cost = 10)]
 fn get_dict_id_from_dict_nif(dict: Term) -> Result<Term, Exception> {
     let dict: Bytes = decode(&dict)?; // owned binary (was Vec<u8>-as-binary; now the Bytes newtype, v0.8 B2)
     Ok(backend::dict_id_from_dict(&dict).to_term())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "zstd",
     name = "getDictId_fromFrame_nif",
@@ -579,6 +638,7 @@ fn get_dict_id_from_frame_nif(frame: Term) -> Result<Term, Exception> {
 // Frame header NIF
 // ===========================================================================
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "zstd", name = "get_frame_header_nif", arity = 1, cost = 10)]
 fn get_frame_header_nif(frame: Term) -> Result<Term, Exception> {
     let frame: &[u8] = decode_ref(&frame)?;
@@ -607,4 +667,20 @@ fn get_frame_header_nif(frame: Term) -> Result<Term, Exception> {
         ),
     ]);
     Ok(Term::tuple(vec![atom("ok"), map]))
+}
+
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_context_close_is_badarg() {
+        let compress = Resource::new(CompressCtx::new(None)).to_term();
+        assert!(compress_close_nif_inner(compress.clone()).is_ok());
+        assert!(compress_close_nif_inner(compress).is_err());
+
+        let decompress = Resource::new(DecompressCtx::new(None)).to_term();
+        assert!(decompress_close_nif_inner(decompress.clone()).is_ok());
+        assert!(decompress_close_nif_inner(decompress).is_err());
+    }
 }

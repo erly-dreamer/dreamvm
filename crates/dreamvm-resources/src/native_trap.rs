@@ -863,6 +863,51 @@ where
     ))
 }
 
+/// Admit one selected blocking operation from an already-running yielding
+/// continuation.
+///
+/// This is the narrow bridge from process-owned lexical collection to the
+/// existing bounded blocking substrate. The continuation has already copied
+/// every byte and projected every resource into host-owned identity before it
+/// calls this function. Only plain `Send` data and the semantic resume-recipe
+/// constructor enter the worker future.
+///
+/// # Errors
+///
+/// Returns [`BlockingSubmitError`] when the VM's bounded blocking workers
+/// cannot admit the operation. Rejection publishes no future and runs no
+/// operation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn trap_blocking_resume_future_with<T, OP, Build, Dead>(
+    op: OP,
+    build: Build,
+    dead: Dead,
+) -> Result<dreamvm_error::TrapFuture, BlockingSubmitError>
+where
+    T: Send + 'static,
+    OP: FnOnce(CancelToken) -> T + Send + 'static,
+    Build: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+    Dead: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+{
+    assert!(
+        async_bif::owning_pid_attribution().is_some(),
+        "yielding-to-trap admission requires one attributed scheduler process"
+    );
+    let cancel = CancelToken::new();
+    let guard = CancelOnDrop::new(cancel.clone());
+    let task = submit_blocking_with(crate::blocking_pool::current(), cancel, op)?;
+    let (slot, producer) = task.into_parts();
+    tracing::trace!(target: "dreamvm_resources::trap", "yielding_trap_blocking_armed");
+    Ok(finish_slot_resume_future(
+        slot,
+        producer,
+        Some(guard),
+        build,
+        dead,
+    ))
+}
+
 /// Assert that a synchronous fallback cannot be running inside DREAM's scheduler.
 ///
 /// The scheduler installs its VM state for the outer run loop, then publishes a
@@ -1429,6 +1474,87 @@ mod resume_tests {
             TrapCompletion::Resume(_)
         ));
         assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn yielding_blocking_future_carries_only_a_resume_recipe() {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let ready_builds = Arc::clone(&builds);
+        async_bif::set_current_pid(test_pid());
+        let future = trap_blocking_resume_future_with(
+            |_cancel| 42_u32,
+            move |_value| {
+                ready_builds.fetch_add(1, Ordering::SeqCst);
+                return_ok()
+            },
+            return_ok,
+        )
+        .expect("yielding worker is admitted");
+        async_bif::clear_current_pid();
+
+        assert!(matches!(
+            await_completion(NativeOutcome::Trap(future)).await,
+            TrapCompletion::Resume(_)
+        ));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_yielding_blocking_future_cancels_its_worker() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+        async_bif::set_current_pid(test_pid());
+        let future = trap_blocking_resume_future_with(
+            move |cancel| {
+                started_tx.send(()).expect("observe worker start");
+                while !cancel.is_cancelled() {
+                    std::thread::yield_now();
+                }
+                cancelled_tx.send(()).expect("observe cancellation");
+            },
+            |()| return_ok(),
+            return_ok,
+        )
+        .expect("yielding worker is admitted");
+        async_bif::clear_current_pid();
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocking worker must start");
+        drop(future);
+        cancelled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("dropping the future must request cancellation");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saturated_yielding_blocking_admission_runs_no_operation() {
+        let accounting = Arc::new(crate::blocking_pool::BlockingPoolAccounting::default());
+        let mut reservations = Vec::new();
+        while let Ok(reservation) = accounting.try_admit_tokio() {
+            reservations.push(reservation);
+        }
+        crate::blocking_pool::set_current(Arc::clone(&accounting));
+        async_bif::set_current_pid(test_pid());
+
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_ran = Arc::clone(&ran);
+        let failure = match trap_blocking_resume_future_with(
+            move |_cancel| {
+                worker_ran.store(true, Ordering::SeqCst);
+            },
+            |()| return_ok(),
+            return_ok,
+        ) {
+            Ok(_) => panic!("saturated yielding admission must reject"),
+            Err(failure) => failure,
+        };
+
+        assert_eq!(failure, BlockingSubmitError::Saturated);
+        assert!(!ran.load(Ordering::SeqCst));
+        async_bif::clear_current_pid();
+        crate::blocking_pool::clear_current();
+        drop(reservations);
     }
 
     #[tokio::test]

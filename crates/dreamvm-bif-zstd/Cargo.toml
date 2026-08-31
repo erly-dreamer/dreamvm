@@ -6,6 +6,14 @@ publish.workspace = true
 license.workspace = true
 description = "Native implementation of OTP zstd NIF primitives for DREAM"
 
+[features]
+term-heap-kernel-migration = [
+    "dreamvm-bif-traits/term-heap-kernel-migration",
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-resources/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
+
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
@@ -16,6 +24,7 @@ dreamvm-nif = { path = "../dreamvm-nif" }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 tokio = { workspace = true }
+num-traits = { workspace = true }
 # C-backed libzstd bindings. No mature pure-Rust *encoder* exists (ruzstd is
 # decode-only), so compress requires the C library; using it for decompress too
 # keeps one mature codec + one API. FFI is isolated to `backend.rs` per the

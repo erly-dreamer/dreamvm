@@ -41,6 +41,7 @@ fn selected_facade_forwards_every_live_provider_boundary() {
         "dreamvm-bif-file",
         "dreamvm-bif-inet",
         "dreamvm-bif-jiffy",
+        "dreamvm-bif-zstd",
         "dreamvm-bif-lists",
         "dreamvm-bif-maps",
         "dreamvm-bif-os-mon",
@@ -64,28 +65,6 @@ fn selected_facade_forwards_every_live_provider_boundary() {
         assert!(
             selected.contains(&format!("\"{provider}/term-heap-kernel-migration\"")),
             "selected facade omitted {provider}"
-        );
-    }
-}
-
-#[test]
-fn providers_without_a_selected_boundary_are_not_silently_forwarded() {
-    let facade = manifest("dreamvm");
-    let selected = selected_feature_body(&facade);
-    for deferred in ["dreamvm-bif-zstd"] {
-        assert!(
-            !manifest(deferred).contains("term-heap-kernel-migration = ["),
-            "{deferred} now has a selected boundary and must join the closure"
-        );
-        assert!(
-            !selected.contains(&format!("{deferred}/term-heap-kernel-migration")),
-            "the facade cannot forward an absent {deferred} boundary"
-        );
-        assert!(
-            facade.contains(&format!(
-                "{deferred} = {{ path = \"../{deferred}\", optional = true }}"
-            )),
-            "{deferred} must be absent from the selected facade link graph"
         );
     }
 }

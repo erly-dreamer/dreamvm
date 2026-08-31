@@ -23,21 +23,48 @@
 //! ([`CompressCtx::stream`] / [`DecompressCtx::stream`]) replicates OTP's
 //! `codec_nif` output-buffer protocol (see [`CodecOutcome`]).
 //!
-//! ## Bounded per call (why no dirty offload)
+//! ## Scheduler placement
 //!
 //! Each streaming step compresses or decompresses at most one output-buffer
 //! chunk (`ZSTD_CStreamOutSize`, about 128 KiB) before returning to the
 //! scheduler. OTP marks these NIFs regular (flag 0) for the same reason: the
 //! `codec_loop` bytecode yields between calls under normal reduction
-//! accounting, so a large payload never monopolises a scheduler thread. DREAM
-//! keeps them regular BIFs.
+//! accounting, so a large payload never monopolises a scheduler thread. The
+//! selected provider keeps those stream leaves regular and transfers OTP's
+//! four dirty dictionary leaves to the bounded blocking pool only after every
+//! byte and resource has entered plain host ownership.
 
 use std::collections::HashMap;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_nif::resource;
 use dreamvm_resources::Resource;
 use dreamvm_term::Pid;
 use zstd::zstd_safe::{self, CCtx, CDict, CParameter, DCtx, DDict, DParameter, Strategy, zstd_sys};
+
+#[cfg(feature = "term-heap-kernel-migration")]
+macro_rules! selected_nif_resource {
+    ($resource:ty, $name:literal) => {
+        impl dreamvm_resources::NifResource for $resource {
+            const RESOURCE_NAME: &'static str = $name;
+
+            fn live_count() -> &'static std::sync::atomic::AtomicUsize {
+                static COUNT: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                &COUNT
+            }
+        }
+
+        dreamvm_resources::inventory::submit! {
+            dreamvm_resources::ResourceTypeInfo {
+                name: $name,
+                live: || dreamvm_resources::load_count(
+                    <$resource as dreamvm_resources::NifResource>::live_count(),
+                ),
+            }
+        }
+    };
+}
 
 /// libzstd's default compression level (`ZSTD_CLEVEL_DEFAULT`); the value
 /// `zstd:compress/1` and a fresh context report for `compressionLevel`.
@@ -269,7 +296,10 @@ fn decode_value(kind: &CKind, value: &ParamValue) -> Result<i32, ParamError> {
 /// A streaming compression context (`ZSTD_CCtx`), the resource behind OTP's
 /// `{compress, Ref}`. Created by `init_compress_nif`, driven by
 /// `compress_stream_nif`, and reset/closed by the matching NIFs.
-#[resource(name = "zstd_compress_context")]
+#[cfg_attr(
+    not(feature = "term-heap-kernel-migration"),
+    resource(name = "zstd_compress_context")
+)]
 pub(crate) struct CompressCtx {
     cctx: CCtx<'static>,
     /// The process that created the context (`enif_self` in `init_compress_nif`).
@@ -285,6 +315,9 @@ pub(crate) struct CompressCtx {
     /// copying the dict term into `ctx->dict`.
     pinned_dict: Option<Resource<CompressDict>>,
 }
+
+#[cfg(feature = "term-heap-kernel-migration")]
+selected_nif_resource!(CompressCtx, "zstd_compress_context");
 
 impl CompressCtx {
     pub(crate) fn new(owner: Option<Pid>) -> Self {
@@ -383,7 +416,10 @@ impl CompressCtx {
 
 /// A streaming decompression context (`ZSTD_DCtx`), the resource behind OTP's
 /// `{decompress, Ref}`.
-#[resource(name = "zstd_decompress_context")]
+#[cfg_attr(
+    not(feature = "term-heap-kernel-migration"),
+    resource(name = "zstd_decompress_context")
+)]
 pub(crate) struct DecompressCtx {
     dctx: DCtx<'static>,
     owner: Option<Pid>,
@@ -392,6 +428,9 @@ pub(crate) struct DecompressCtx {
     window_log_max: Option<i32>,
     pinned_dict: Option<Resource<DecompressDict>>,
 }
+
+#[cfg(feature = "term-heap-kernel-migration")]
+selected_nif_resource!(DecompressCtx, "zstd_decompress_context");
 
 impl DecompressCtx {
     pub(crate) fn new(owner: Option<Pid>) -> Self {
@@ -529,17 +568,29 @@ fn run_codec(
 
 /// A prepared compression dictionary (`ZSTD_CDict`), the resource behind OTP's
 /// `{cdict, Ref}`.
-#[resource(name = "zstd_compress_dict")]
+#[cfg_attr(
+    not(feature = "term-heap-kernel-migration"),
+    resource(name = "zstd_compress_dict")
+)]
 pub(crate) struct CompressDict {
     cdict: CDict<'static>,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+selected_nif_resource!(CompressDict, "zstd_compress_dict");
+
 /// A prepared decompression dictionary (`ZSTD_DDict`), the resource behind OTP's
 /// `{ddict, Ref}`.
-#[resource(name = "zstd_decompress_dict")]
+#[cfg_attr(
+    not(feature = "term-heap-kernel-migration"),
+    resource(name = "zstd_decompress_dict")
+)]
 pub(crate) struct DecompressDict {
     ddict: DDict<'static>,
 }
+
+#[cfg(feature = "term-heap-kernel-migration")]
+selected_nif_resource!(DecompressDict, "zstd_decompress_dict");
 
 /// Build a `CDict` at `level` (`create_cdict_nif`). `None` on the (rare) null
 /// return, surfaced by the caller as `{error, invalid_compress_dict}`.

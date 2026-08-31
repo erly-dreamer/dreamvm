@@ -25,13 +25,17 @@ fn production_constructs_one_destination_scoped_resume_context() {
         resume
             .matches("charge_resident_yielding_reductions")
             .count(),
-        2,
-        "yield and completion each charge their one returned slice"
+        3,
+        "yield, completion, and trap transfer each charge their returned slice"
     );
     assert!(resume.contains("restore_resident_yielding_continuation"));
     assert!(resume.contains("retire_resident_yielding_bif"));
+    assert!(resume.contains("resident_yielding_trap_is_unguarded"));
+    assert!(resume.contains("ResidentOwner::install_pending_trap"));
+    assert!(resume.contains("RunningYieldingSlice::TrapInstalled"));
     assert!(run_loop.contains("has_resident_yielding_bif"));
     assert!(run_loop.contains("resume_running_yielding_bif"));
+    assert!(run_loop.contains("RunningYieldingSlice::TrapInstalled"));
 }
 
 #[test]

@@ -1,4 +1,6 @@
 //! Differential oracle test for `dreamvm-bif-zstd`.
+
+#![cfg(not(feature = "term-heap-kernel-migration"))]
 //!
 //! Replays `tests/oracles/zstd_oracle.toml` -- authored by
 //! `cargo xtask gen-zstd-oracle` driving the pinned OTP 29.0.5's own `zstd`

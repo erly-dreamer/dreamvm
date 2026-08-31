@@ -22916,6 +22916,39 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Project one retained yielding root as an opaque native resource.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_resource_ref(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<dreamvm_term::ResourceRef>, dreamvm_error::YieldingResumeFailure> {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| term.as_resource_ref())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Whether the current yielding call may transfer into an async trap.
+    ///
+    /// A yielding guard call cannot suspend across an external readiness
+    /// boundary because its failure label is a process-local bytecode
+    /// coordinate. Zstd's NIF leaves enter through ordinary `CallExt` sites,
+    /// so they always carry `NO_FAIL` here.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resident_yielding_trap_is_unguarded(&self) -> bool {
+        self.yielding_bif.is_some() && self.yielding_bif_fail == Label::NO_FAIL
+    }
+
     /// Detach and release one exact ordered yielding-root cohort.
     ///
     /// The resident slots remain occupied until the complete immutable cohort

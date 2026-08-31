@@ -151,6 +151,8 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 /// (such as the `dreamvm_test` veneer). A test-capability VM passes its
 /// construction-time capability set.
 pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_erlang::BifTable {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let _zstd_inventory_link_anchor = dreamvm_bif_zstd::ZSTD_LEAF_COUNT;
     build_bif_table_with_capabilities_and_cost_overlay(capabilities, EMBEDDED_BIF_COST_OVERLAY)
 }
 

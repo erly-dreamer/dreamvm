@@ -132,13 +132,13 @@ direct provider that exposes a selected boundary, including ASN.1, crypto,
 file, network, list, map, operating-system monitor, password, SSL, logging,
 persistent-term, ETS, and the scheduler stack. Each provider therefore owns
 the shape of its reachable selected rows; the facade cannot accidentally unify
-a default `[Term]` callback with the selected error and term ABI.
-
-`jiffy` and `zstd` do not yet expose selected provider boundaries, so the
-selected composition does not link, forward, or revive them. The default
-facade enables both optional legacy providers explicitly. They remain
-shared-boundary stops until their complete producers and consumers move to a
-purpose-specific selected authority.
+a default `[Term]` callback with the selected error and term ABI. Jiffy and
+Zstd are included in that selected provider closure. Jiffy retains JSON roots
+through its process-owned yielding slab. Zstd uses the same lexical yielding
+authority for all OTP leaves, then transfers only owned bytes and typed
+resources to the bounded blocking pool for OTP's four dirty CPU operations.
+The default facade continues to enable both providers through its explicit
+legacy registry composition.
 
 The composition root also owns the production embedded BIF-cost overlay. It is
 currently empty: no measured value has passed scheduler-semantics review. The

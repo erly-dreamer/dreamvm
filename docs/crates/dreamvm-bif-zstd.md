@@ -5,7 +5,7 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 ## What this crate is
 
 The OTP `zstd` stdlib module, answered natively over libzstd. DREAM implements
-the module's low-level `-nifs([...])` primitives (~23 leaves:
+the module's 24 low-level `-nifs([...])` primitives:
 `init_compress_nif`, `compress_stream_nif`, `set_compress_parameter_nif`,
 `create_cdict_nif`, `get_frame_header_nif`, ...); the real `zstd.beam` bytecode
 does all the orchestration (`context/2`, `codec_loop`, `finish_1`, `stream/2`,
@@ -25,8 +25,12 @@ the `-nifs` leaves and letting OTP's own bytecode drive them is both simpler and
 strictly more faithful: one-shot, streaming, dictionary, parameters, and frame
 introspection all work through one mechanism.
 
-The crate is the `crypto`/`dreamvm-bif-crypto` shape (a `BIF_REGISTRY` extended
-into the merged table by `dreamvm::build_bif_table`, plus inventory).
+The default crate is the `crypto`/`dreamvm-bif-crypto` shape (a `BIF_REGISTRY`
+extended into the merged table by `dreamvm::build_bif_table`, plus inventory).
+The selected term-kernel composition registers the same complete leaf set
+lexically. Each selected body starts a process-owned yielding continuation,
+so no `Term`, execution word, or prepared build plan crosses the provider
+boundary.
 
 ## Surface (complete; no `notsup` gaps)
 
@@ -49,16 +53,25 @@ into the merged table by `dreamvm::build_bif_table`, plus inventory).
 `term_to_binary(T, [{compressed, zstd}])` is a SEPARATE erts surface (not
 `zstd.beam`); it is not this crate's scope and is tracked elsewhere.
 
-## Bounded per call -> regular BIFs (not dirty)
+## Scheduler placement and dirty CPU leaves
 
 Each `*_stream_nif` call compresses/decompresses at most one output-buffer chunk
 (`ZSTD_CStreamOutSize` ~= 128 KiB) before returning, exactly as OTP marks its
 stream NIFs regular (flag 0). The `codec_loop` bytecode yields between calls
 under normal reduction accounting, so a large payload never monopolises a
 scheduler thread. This dissolves the "compression is unbounded CPU" concern the
-retired one-shot dirty kernel faced. The chunked loop is the mechanism, so no
-`spawn_blocking` offload is needed. (The NIF-4 dirty-offload mechanism is still
-exercised by the file BIFs; zstd no longer uses it.)
+retired one-shot dirty kernel faced. These stream leaves and the remaining
+bounded context and inspection leaves run as regular BIF continuations.
+
+OTP marks exactly four leaves dirty CPU: loading a byte dictionary into a
+compression or decompression context, and constructing a prepared compression
+or decompression dictionary. In the selected composition, the continuation
+first copies the complete byte source and projects the exact typed resource.
+It then atomically transfers those host-owned values into DREAM's bounded,
+cancellable blocking pool. The worker returns a semantic result or exception
+recipe; destination-owned term construction happens only after the scheduler
+rejoins the process. Admission rejection raises `system_limit`, dropping a
+parked process cancels the worker, and neither path retains a process root.
 
 ## Backend (ADR 0021 necessary-FFI)
 
@@ -79,9 +92,11 @@ same library OTP bundles, so frames interoperate.
 A libzstd context is single-owner in OTP (`get_zstd_context` compares the caller
 pid to the creator). DREAM captures the creating process
 (`owning_pid_attribution`) at `init_*_nif` and enforces the guard on every
-subsequent context NIF; a cross-process use raises
+subsequent context NIF, including close; a cross-process use raises
 `error:not_on_controlling_process`. Off a scheduler slot (unit tests) there is no
-ambient pid, so the guard is inert.
+ambient pid, so the guard is inert. A successful close releases the resource
+exactly once; a repeated close raises `badarg`, matching OTP's live-context
+lookup.
 
 ## `get_parameter/2` fidelity (OTP 29 oracle-verified)
 
@@ -117,7 +132,8 @@ Every one of those tests needs a live OTP install and skips without it, so the
 committed oracle at `tests/oracles/zstd_oracle.toml` carries the same evidence
 offline. `cargo xtask gen-zstd-oracle` authors it by driving the pinned OTP's
 own `zstd` module, and `tests/oracle.rs` replays it through the registered NIF
-surface (`BIF_REGISTRY` lookups with the argument shapes `zstd.erl` uses), so
+default surface (`BIF_REGISTRY` lookups with the argument shapes `zstd.erl`
+uses), so
 the assertions run on every `cargo nextest run` with no toolchain present:
 
 - `kind = "frame"` (8 entries): DREAM's decompress loop, driven as `zstd.erl`'s
@@ -145,5 +161,5 @@ covered by `zstd_diff.rs`; the multi-thread codec loop by the same.
 
 Layer 6 (a BIF crate), depends on `dreamvm-term`, `dreamvm-error`,
 `dreamvm-bif-traits`, `dreamvm-bif-macro`, `dreamvm-resources`, `dreamvm-nif`,
-`erly-symbols`, `inventory`, `tokio`, and the C-backed `zstd` crate
+`erly-symbols`, `inventory`, `num-traits`, `tokio`, and the C-backed `zstd` crate
 (`experimental` feature).

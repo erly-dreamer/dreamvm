@@ -4482,6 +4482,9 @@ impl Scheduler {
                                 elapsed,
                             );
                         }
+                        Ok(crate::process_kernel::RunningYieldingSlice::TrapInstalled) => {
+                            finish_slot!(RunResult::Waiting(erl_pid));
+                        }
                         Ok(crate::process_kernel::RunningYieldingSlice::Complete {
                             dist_spawn,
                         }) => {

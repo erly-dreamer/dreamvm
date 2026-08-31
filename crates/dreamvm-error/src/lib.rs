@@ -1502,6 +1502,10 @@ pub enum YieldingBifStep {
     /// The native call atomically published its selected return or exception.
     #[cfg(feature = "term-heap-kernel-migration")]
     Complete { reductions: u32 },
+    /// The selected continuation completed every process-root projection and
+    /// transferred plain host sources into one cancellable async trap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Trap { future: TrapFuture, reductions: u32 },
 }
 
 /// Opaque identity of one process-resident root retained by a yielding BIF.
@@ -1961,6 +1965,15 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Project one retained opaque resource handle into host-owned identity.
+    fn resource_ref(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::ResourceRef>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Detach one ordered retained-root cohort into canonical ownership.
     ///
     /// This operation is method-atomic. Rejection leaves every supplied root
@@ -2385,6 +2398,20 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<Option<erly_symbols::Atom>, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.atom_identity(root)
+    }
+
+    /// Project one retained opaque resource handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the owner-joined resource projection.
+    pub fn resource_ref(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::ResourceRef>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.resource_ref(root)
     }
 
     /// Consume an ordered retained-root cohort into canonical owned roles.

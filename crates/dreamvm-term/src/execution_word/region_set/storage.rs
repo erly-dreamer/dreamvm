@@ -3502,6 +3502,36 @@ impl RegionSetTermRef<'_> {
         })
     }
 
+    /// Project one opaque resource handle from this exact resident owner.
+    ///
+    /// The returned handle clones only the resource's reference-counted
+    /// allocation identity. It exposes no descriptor coordinate or owner
+    /// capability, and it preserves the resource's current open or closed
+    /// state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when an external resident descriptor is
+    /// malformed for this owner.
+    pub fn as_resource_ref(&self) -> Result<Option<ResourceRef>, RegionSetTermProjectionRejection> {
+        Ok(match self.external_descriptor()? {
+            Some(ResidentDescriptorView::Resource(descriptor)) => Some(descriptor.resource.clone()),
+            Some(
+                ResidentDescriptorView::BigInt(_)
+                | ResidentDescriptorView::Float(_)
+                | ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::MagicRef(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_)
+                | ResidentDescriptorView::NativeRecord(_),
+            )
+            | None => None,
+        })
+    }
+
     /// Compare one resident source with a validator-admitted `select_val` case.
     ///
     /// OTP admits homogeneous integer, float, or atom case tables. This narrow
@@ -39066,6 +39096,38 @@ mod tests {
             })
             .unwrap();
         owner.close();
+    }
+
+    #[test]
+    fn lexical_resource_projection_clones_exact_identity_and_closed_state() {
+        let domain = Domain::new();
+        let (resource_ref, close_calls, drops) = resource_fixture(None);
+        let alias = resource_ref.clone();
+        let owner =
+            RegionSetOwner::build(&domain.lease, resource_only_input(resource_ref, 1)).unwrap();
+
+        owner
+            .with_term_ref(&domain.lease, external_word(1), |term| {
+                let projected = term
+                    .as_resource_ref()
+                    .expect("the resident descriptor is well formed")
+                    .expect("the resident term is a resource");
+                assert!(projected.ptr_eq(&alias));
+                assert!(!projected.is_closed());
+                projected.close();
+            })
+            .unwrap();
+        assert!(alias.is_closed());
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+
+        owner
+            .with_term_ref(&domain.lease, ExecutionWord::nil(), |term| {
+                assert!(term.as_resource_ref().unwrap().is_none());
+            })
+            .unwrap();
+        owner.close();
+        drop(alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]
