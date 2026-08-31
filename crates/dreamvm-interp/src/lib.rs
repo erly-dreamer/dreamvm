@@ -34977,6 +34977,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         if module_name == "code"
+            && func_name == "load_file"
+            && arity == 1
+            && !matches!(self.process.x_regs[0].view(), ReprView::Atom(_))
+        {
+            // `code.erl:load_file/1` owns the function-clause frame. The raw
+            // compatibility dispatcher retains only valid atom requests.
+            return None;
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        if module_name == "code"
             && func_name == "which"
             && arity == 1
             && !matches!(self.process.x_regs[0].view(), ReprView::Atom(_))
@@ -35015,6 +35025,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let selected_ensure_loaded_operation = None;
         let selected_ensure_loaded = selected_ensure_loaded_operation.is_some();
         #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_load_file_operation =
+            if module_name == "code" && func_name == "load_file" && arity == 1 {
+                let terms = self.proc_ctx.as_deref()?.term_context?;
+                let module = with_selected_resident_term(
+                    terms,
+                    self.process.x_regs[0],
+                    |value| value.as_atom().map_err(|_| ())?.ok_or(()),
+                )
+                .ok()?;
+                Some(CodeServiceOperation::LoadFile(module))
+            } else {
+                None
+            };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let selected_load_file_operation = None;
+        let selected_load_file = selected_load_file_operation.is_some();
+        #[cfg(feature = "term-heap-kernel-migration")]
         let selected_which_operation =
             if module_name == "code" && func_name == "which" && arity == 1 {
                 let terms = self.proc_ctx.as_deref()?.term_context?;
@@ -35043,6 +35070,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let selected_where_is_file = selected_where_is_file_operation.is_some();
         let operation = if selected_ensure_loaded {
             selected_ensure_loaded_operation
+        } else if selected_load_file {
+            selected_load_file_operation
         } else if selected_which {
             selected_which_operation
         } else if selected_where_is_file {
@@ -35122,6 +35151,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if selected_ensure_loaded {
             // Keep an unavailable selected load in interpreted `code.beam`;
             // the synchronous raw-term query is not a selected fallback.
+            return None;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if selected_load_file {
+            // Keep an unavailable selected load in interpreted `code.beam`;
+            // the synchronous raw-term operation is not a selected fallback.
             return None;
         }
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -35234,6 +35269,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ("ensure_modules_loaded", 1) => Some(CodeServiceOperation::EnsureModulesLoaded(
                 module_list(&args[0])?,
             )),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ("load_file", 1) => Some(CodeServiceOperation::LoadFile(module(&args[0])?)),
             ("load_abs", 1) => {
                 let base = std::path::PathBuf::from(term_to_path_string(&args[0])?);

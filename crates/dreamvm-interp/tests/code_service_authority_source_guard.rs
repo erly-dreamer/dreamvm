@@ -220,6 +220,106 @@ fn selected_code_ensure_loaded_uses_lexical_admission_and_the_code_service_termi
 }
 
 #[test]
+fn selected_code_load_file_uses_lexical_admission_and_the_code_service_terminal() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
+    let funnel = source
+        .split_once("fn try_intercept_code(")
+        .expect("code intercept funnel remains present")
+        .1
+        .split_once("fn normalized_code_service_operation(")
+        .expect("normalization remains adjacent to the funnel")
+        .0;
+    let admission = funnel
+        .split_once("let selected_load_file_operation =")
+        .expect("selected load_file admission remains present")
+        .1
+        .split_once("let selected_load_file =")
+        .expect("selected load_file admission remains bounded")
+        .0;
+    for required in [
+        "module_name == \"code\"",
+        "func_name == \"load_file\"",
+        "arity == 1",
+        "with_selected_resident_term(",
+        "self.process.x_regs[0]",
+        "value.as_atom()",
+        ".ok()?",
+        "CodeServiceOperation::LoadFile(module)",
+    ] {
+        assert!(
+            admission.contains(required),
+            "selected code:load_file/1 lost admission law: {required}"
+        );
+    }
+    for forbidden in [".view()", "Term::", "Exception::", "NativeOutcome"] {
+        assert!(
+            !admission.contains(forbidden),
+            "selected code:load_file/1 recovered raw-term authority: {forbidden}"
+        );
+    }
+    let default_invalid_escape = funnel
+        .split_once(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"code\"\n            && func_name == \"load_file\"",
+        )
+        .expect("default invalid load_file escape remains cfg-bounded")
+        .1
+        .split_once(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"code\"\n            && func_name == \"which\"",
+        )
+        .expect("default invalid load_file escape remains bounded")
+        .0;
+    assert!(default_invalid_escape.contains("ReprView::Atom(_)"));
+    assert!(default_invalid_escape.contains("return None;"));
+    assert!(funnel.contains("service.submit(caller, operation)"));
+    assert!(
+        funnel
+            .contains("if selected_load_file {\n            // Keep an unavailable selected load")
+    );
+
+    let normalized = source
+        .split_once("fn normalized_code_service_operation(")
+        .expect("code operation normalization remains present")
+        .1
+        .split_once("fn try_intercept_file(")
+        .expect("normalization remains bounded before the next intercept")
+        .0;
+    assert!(normalized.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            (\"load_file\", 1) =>"
+    ));
+
+    let scheduler = fs::read_to_string(
+        manifest
+            .parent()
+            .expect("workspace crates directory")
+            .join("dreamvm-sched/src/code_service.rs"),
+    )
+    .expect("scheduler code-service source");
+    let prepare = scheduler
+        .split_once("CodeServiceOperation::LoadFile(module) =>")
+        .expect("load_file preparation remains present")
+        .1
+        .split_once("CodeServiceOperation::LoadAbs")
+        .expect("load_file preparation remains bounded")
+        .0;
+    for required in [
+        "resolved_candidate(module, &path, &atom_table, &bif_table)",
+        "kind: SingleLoadKind::Load",
+        "code_error(reason)",
+        "PreparedCodeOperation::Single",
+        "PreparedCodeOperation::Reply",
+    ] {
+        assert!(
+            prepare.contains(required),
+            "scheduler lost frozen code:load_file/1 transaction law: {required}"
+        );
+    }
+    let completion = declaration_body(&scheduler, "fn selected_code_completion(");
+    assert!(completion.contains("dreamvm_error::resume::return_build"));
+    assert!(completion.contains("builder.select_result(value)"));
+}
+
+#[test]
 fn selected_code_which_uses_lexical_admission_and_the_code_service_terminal() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source = fs::read_to_string(manifest.join("src/lib.rs")).expect("interpreter source");
