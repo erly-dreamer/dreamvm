@@ -878,11 +878,12 @@ fn dream_escript_code_module_status_list_form_like_otp() {
 /// `escript` runs the same `.beam` on C BEAM. `probe/0` catches three undef
 /// flavours and keeps only the USER-MODULE prefix of each trace (frames in
 /// `[tu, nomod, lists]`), dropping the escript/`erl_eval`/boot tail frames that
-/// differ by design between the two runtimes. The remaining prefix -- the
-/// synthesised callee frame plus the correct caller frames WITH their source
-/// lines -- must be identical. A regression on either half (missing synthetic
-/// frame, integer arity instead of args, or a stray tail-caller frame) flips
-/// the stdout and fails the assertion.
+/// differ by design between the two runtimes. Direct `CallExt`, dynamic
+/// `erlang:apply/2`, and dynamic `erlang:apply/3` each exercise tail and
+/// non-tail misses. The remaining prefix, including the synthesised callee
+/// frame and exact caller frames with source lines, must be identical. A
+/// regression on either half (missing synthetic frame, integer arity instead
+/// of args, or a stray tail-caller frame) flips stdout and fails the assertion.
 #[test]
 fn dream_escript_undef_stacktrace_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
@@ -897,15 +898,24 @@ fn dream_escript_undef_stacktrace_matches_otp() {
     //   line 3: tcaller/0  -- TAIL undef (no args)
     //   line 4: ncaller/0  -- NON-tail undef (result consumed by `1 + _`)
     //   line 5: acaller/0  -- TAIL undef WITH args (lists:nonexistent(1, 2))
+    //   lines 6-9: apply/2 and apply/3, each in tail and non-tail position
     let tu_src = "-module(tu).\n\
                   -export([probe/0]).\n\
                   tcaller() -> nomod:nofun().\n\
                   ncaller() -> 1 + nomod:nofun().\n\
                   acaller() -> lists:nonexistent(1, 2).\n\
+                  apply2_tcaller(M, F) -> G = fun M:F/0, erlang:apply(G, []).\n\
+                  apply2_ncaller(M, F) -> G = fun M:F/0, 1 + erlang:apply(G, []).\n\
+                  apply3_tcaller(M, F) -> erlang:apply(M, F, []).\n\
+                  apply3_ncaller(M, F) -> 1 + erlang:apply(M, F, []).\n\
                   probe() ->\n\
                   \x20\x20\x20\x20[user_prefix(catch tcaller()),\n\
                   \x20\x20\x20\x20\x20user_prefix(catch ncaller()),\n\
-                  \x20\x20\x20\x20\x20user_prefix(catch acaller())].\n\
+                  \x20\x20\x20\x20\x20user_prefix(catch acaller()),\n\
+                  \x20\x20\x20\x20\x20user_prefix(catch apply2_tcaller(nomod, nofun)),\n\
+                  \x20\x20\x20\x20\x20user_prefix(catch apply2_ncaller(nomod, nofun)),\n\
+                  \x20\x20\x20\x20\x20user_prefix(catch apply3_tcaller(nomod, nofun)),\n\
+                  \x20\x20\x20\x20\x20user_prefix(catch apply3_ncaller(nomod, nofun))].\n\
                   user_prefix({'EXIT', {undef, Stack}}) ->\n\
                   \x20\x20\x20\x20{undef, [F || F = {M, _, _, _} <- Stack,\n\
                   \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20lists:member(M, [tu, nomod, lists])]};\n\
@@ -936,12 +946,23 @@ fn dream_escript_undef_stacktrace_matches_otp() {
         "sanity: OTP undef trace must carry the synthesised callee frames; got {:?}",
         otp.stdout
     );
+    assert_eq!(
+        otp.stdout.matches("{nomod,nofun,[],[]}").count(),
+        6,
+        "sanity: direct, apply/2, and apply/3 misses all need synthetic frames; got {:?}",
+        otp.stdout
+    );
     // The tail-caller frames (tcaller/0, acaller/0) must be ABSENT, the
-    // non-tail caller (ncaller/0) PRESENT -- proves OTP's tail-omission shape.
+    // corresponding non-tail callers PRESENT. This proves OTP's tail-omission
+    // shape at all three dispatch boundaries.
     assert!(
         !otp.stdout.contains("{tu,tcaller")
             && !otp.stdout.contains("{tu,acaller")
-            && otp.stdout.contains("{tu,ncaller,0,"),
+            && !otp.stdout.contains("{tu,apply2_tcaller")
+            && !otp.stdout.contains("{tu,apply3_tcaller")
+            && otp.stdout.contains("{tu,ncaller,0,")
+            && otp.stdout.contains("{tu,apply2_ncaller,2,")
+            && otp.stdout.contains("{tu,apply3_ncaller,2,"),
         "sanity: OTP omits tail-callers, keeps the non-tail caller; got {:?}",
         otp.stdout
     );

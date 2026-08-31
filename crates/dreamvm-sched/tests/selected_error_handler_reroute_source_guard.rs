@@ -48,6 +48,49 @@ fn cfg_block<'source>(source: &'source str, cfg: &str) -> &'source str {
     panic!("cfg block must close: {cfg}")
 }
 
+fn call_arguments<'source>(source: &'source str, call: &str) -> Vec<&'source str> {
+    let mut calls = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(relative) = source[search_from..].find(call) {
+        let args_start = search_from + relative + call.len();
+        let mut depth = 1usize;
+        for (offset, byte) in source.as_bytes()[args_start..].iter().enumerate() {
+            match *byte {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let end = args_start + offset;
+                        calls.push(&source[args_start..end]);
+                        search_from = end + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(search_from > args_start, "call must close: {call}");
+    }
+    calls
+}
+
+fn top_level_argument_count(arguments: &str) -> usize {
+    let mut delimiters = Vec::new();
+    let mut commas = 0usize;
+    for byte in arguments.bytes() {
+        match byte {
+            b'(' | b'[' | b'{' => delimiters.push(byte),
+            b')' | b']' | b'}' => {
+                delimiters.pop().expect("nested call delimiter must pair");
+            }
+            b',' if delimiters.is_empty() => commas += 1,
+            _ => {}
+        }
+    }
+    assert!(delimiters.is_empty(), "nested call delimiters must close");
+    commas + usize::from(!arguments.trim_end().ends_with(','))
+}
+
 #[test]
 fn selected_error_handler_reroutes_snapshot_before_mutation() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
@@ -168,6 +211,79 @@ fn every_live_undefined_call_producer_propagates_the_holder_request() {
 }
 
 #[test]
+fn selected_autoload_undef_uses_the_resident_exception_terminal() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let autoload = declaration_body(interp, "fn signal_autoload(");
+    assert!(!autoload.contains("args_or_arity"));
+
+    let selected_start = autoload
+        .find("#[cfg(feature = \"term-heap-kernel-migration\")]")
+        .expect("selected undef statement");
+    let selected_end = autoload[selected_start..]
+        .find("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+        .map(|offset| selected_start + offset)
+        .expect("default undef block follows selected statement");
+    let selected = &autoload[selected_start..selected_end];
+    for required in [
+        "request_synthetic_undef_materialization(",
+        "target_module.atom().clone()",
+        "function_atom.atom().clone()",
+        "arity as usize",
+        "is_tail",
+    ] {
+        assert!(
+            selected.contains(required),
+            "selected undef lost {required}"
+        );
+    }
+    for old_authority in [
+        "Term::",
+        "args_list_for_undef",
+        "Exception::",
+        "InterpError::Exception",
+    ] {
+        assert!(
+            !selected.contains(old_authority),
+            "selected autoload undef retains {old_authority}"
+        );
+    }
+
+    let default = cfg_block(
+        autoload,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+    );
+    assert!(default.contains("Exception::undef_with_mfa_no_interner"));
+    assert!(default.contains("self.args_list_for_undef(arity)"));
+    assert!(default.contains("InterpError::Exception(exc)"));
+
+    let calls = call_arguments(interp, ".signal_autoload(");
+    assert_eq!(
+        calls.len(),
+        12,
+        "every live autoload producer is inventoried"
+    );
+    for arguments in calls {
+        assert_eq!(
+            top_level_argument_count(arguments),
+            6,
+            "autoload callers pass only site, MFA, admission, and tail state"
+        );
+        for removed in ["Term::", "args_list", "x_regs"] {
+            assert!(
+                !arguments.contains(removed),
+                "autoload caller retains removed raw argument authority: {removed}"
+            );
+        }
+    }
+
+    let request = declaration_body(interp, "fn request_synthetic_undef_materialization(");
+    assert!(request.contains("ResidentExceptionRootSelection::x_prefix(arity)"));
+    assert!(request.contains("PreparedTermBuildPlan::build(arity"));
+    assert!(request.contains("undef_with_synthetic_frame_omitting_raise_site"));
+    assert!(request.contains("undef_with_synthetic_frame()"));
+}
+
+#[test]
 fn real_beam_and_pinned_otp_pin_both_error_handler_consumers() {
     let custom = include_str!("../../dreamvm-cli/tests/dream_custom_error_handler_diff.rs");
     for required in [
@@ -199,6 +315,25 @@ fn real_beam_and_pinned_otp_pin_both_error_handler_consumers() {
         assert!(
             external.contains(required),
             "external-fun oracle lost {required}"
+        );
+    }
+
+    let frames = include_str!("../../dreamvm-cli/tests/dream_escript_run.rs");
+    for required in [
+        "dream_escript_undef_stacktrace_matches_otp",
+        "mise OTP 29.0.5",
+        "{nomod,nofun,[],[]}",
+        "{lists,nonexistent,[1,2],[]}",
+        "!otp.stdout.contains(\"{tu,tcaller\")",
+        "!otp.stdout.contains(\"{tu,apply2_tcaller\")",
+        "!otp.stdout.contains(\"{tu,apply3_tcaller\")",
+        "otp.stdout.contains(\"{tu,ncaller,0,\")",
+        "otp.stdout.contains(\"{tu,apply2_ncaller,2,\")",
+        "otp.stdout.contains(\"{tu,apply3_ncaller,2,\")",
+    ] {
+        assert!(
+            frames.contains(required),
+            "undef frame oracle lost {required}"
         );
     }
 }

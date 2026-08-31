@@ -29510,7 +29510,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 module,
                 function,
                 arity,
-                Term::int(i64::from(arity)),
                 can_autoload,
                 is_tail,
             );
@@ -29857,7 +29856,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         target_module: AtomIndex,
         function_atom: AtomIndex,
         arity: u32,
-        args_or_arity: Term,
         autoload_possible: bool,
         is_tail: bool,
     ) -> Result<DispatchStep, InterpError> {
@@ -29879,22 +29877,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 arity,
                 DispatchOutcome::Undef,
             );
-            let _ = args_or_arity;
-            // OTP `build_stacktrace` uses the actual args list for the top undef
-            // frame (not the integer arity). Build it from x_regs[0..arity] so
-            // OTP patterns like `{error, undef, [{Mod, check_config, [Config], _}|_]}`
-            // (in `logger_server:check_formatter`) match correctly.
-            let exc = Exception::undef_with_mfa_no_interner(
-                Term::atom_indexed(target_module.clone()),
-                Term::atom_indexed(function_atom.clone()),
-                self.args_list_for_undef(arity),
-            );
-            let exc = if is_tail {
-                exc.with_omitted_raise_site_frame()
-            } else {
-                exc
-            };
-            return Err(InterpError::Exception(exc));
+            #[cfg(feature = "term-heap-kernel-migration")]
+            return Err(self
+                .process
+                .request_synthetic_undef_materialization(
+                    target_module.atom().clone(),
+                    function_atom.atom().clone(),
+                    arity as usize,
+                    is_tail,
+                )
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                // OTP `build_stacktrace` uses the actual args list for the top undef
+                // frame (not the integer arity). Build it from x_regs[0..arity] so
+                // OTP patterns like `{error, undef, [{Mod, check_config, [Config], _}|_]}`
+                // (in `logger_server:check_formatter`) match correctly.
+                let exc = Exception::undef_with_mfa_no_interner(
+                    Term::atom_indexed(target_module.clone()),
+                    Term::atom_indexed(function_atom.clone()),
+                    self.args_list_for_undef(arity),
+                );
+                let exc = if is_tail {
+                    exc.with_omitted_raise_site_frame()
+                } else {
+                    exc
+                };
+                return Err(InterpError::Exception(exc));
+            }
         }
         trace_dispatch(
             site,
@@ -40275,7 +40286,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         m_idx.clone(),
                         f_idx.clone(),
                         eff_arity,
-                        apply_a.clone(),
                         can_autoload,
                         is_tail,
                     ));
@@ -40608,7 +40618,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         target_module,
                         target_function,
                         eff_arity,
-                        self.process.x_regs[1].clone(),
                         true,
                         is_tail,
                     ))
@@ -43257,7 +43266,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 target_module,
                 target_function,
                 arity,
-                Term::int(arity as i64),
                 autoload_possible,
                 is_tail,
             ));
@@ -45410,7 +45418,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         target_module.clone(),
                         target_function.clone(),
                         dest_arity,
-                        Term::int(dest_arity as i64),
                         can_autoload,
                         false,
                     );
@@ -45525,7 +45532,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         target_module.clone(),
                         target_function.clone(),
                         dest_arity,
-                        Term::int(dest_arity as i64),
                         false,
                         false,
                     );
@@ -45764,7 +45770,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         target_module.clone(),
                         target_function.clone(),
                         dest_arity,
-                        Term::int(dest_arity as i64),
                         can_autoload,
                         true,
                     );
@@ -45837,7 +45842,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         target_module.clone(),
                         target_function.clone(),
                         dest_arity,
-                        Term::int(dest_arity as i64),
                         false,
                         true,
                     );
@@ -51203,15 +51207,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .and_then(|ctx| ctx.module_table.as_ref())
                             .is_some_and(|mt| mt.get(&closure.module).is_some());
                         if !module_present && self.proc_ctx.is_some() && !already_failed {
-                            let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
-                                Term::cons(self.process.x_regs[i].clone(), acc)
-                            });
                             return self.signal_autoload(
                                 label,
                                 closure.module.clone(),
                                 closure.function.clone(),
                                 arity,
-                                args_list,
                                 true,
                                 dealloc.is_some(),
                             );
@@ -51325,15 +51325,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let autoload_possible = self.proc_ctx.is_some()
                         && !self.process.autoload_already_failed(&closure.module);
                     if autoload_possible {
-                        let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
-                            Term::cons(self.process.x_regs[i].clone(), acc)
-                        });
                         return self.signal_autoload(
                             label,
                             closure.module.clone(),
                             closure.function.clone(),
                             arity,
-                            args_list,
                             true,
                             dealloc.is_some(),
                         );
@@ -51666,7 +51662,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         mod_idx.clone(),
                         fun_idx.clone(),
                         *arity,
-                        Term::int(*arity as i64),
                         ctx.code_server.is_some(),
                         false,
                     );
@@ -51789,7 +51784,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         mod_idx.clone(),
                         fun_idx.clone(),
                         *arity,
-                        Term::int(*arity as i64),
                         can_autoload,
                         true,
                     );
