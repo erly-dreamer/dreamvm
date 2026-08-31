@@ -20856,6 +20856,66 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         )
     }
 
+    /// Materialize the `erlang:apply/3` frame raised by an `apply` opcode whose
+    /// dynamic module or function operand is not an atom.
+    ///
+    /// OTP's `fixed_apply` rewrites the logical BIF arguments to
+    /// `{X[arity], X[arity + 1], X[0..arity]}` before calling `handle_error`
+    /// with the `erlang:apply/3` MFA. Keep the register file immutable here and
+    /// express that reorder solely in the destination-owned build plan, so a
+    /// root-inventory retry observes the exact original instruction inputs.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_apply_badarg_materialization(
+        &mut self,
+        arity: usize,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        let root_count = arity
+            .checked_add(2)
+            .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+        if root_count > self.x_regs.len() {
+            return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+        }
+        let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+            let module_argument = builder.existing(
+                roots
+                    .get(arity)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let function_argument = builder.existing(
+                roots
+                    .get(arity + 1)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let mut arguments = builder.nil()?;
+            for ordinal in (0..arity).rev() {
+                let value = builder.existing(
+                    roots
+                        .get(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                arguments = builder.cons(value, arguments)?;
+            }
+            let mut apply_arguments = builder.nil()?;
+            apply_arguments = builder.cons(arguments, apply_arguments)?;
+            apply_arguments = builder.cons(function_argument, apply_arguments)?;
+            apply_arguments = builder.cons(module_argument, apply_arguments)?;
+            let reason = builder.atom(Atom::known("badarg"))?;
+            let module = builder.atom(Atom::known("erlang"))?;
+            let function = builder.atom(Atom::known("apply"))?;
+            let error_info_key = builder.atom(Atom::known("module"))?;
+            let error_info_value = builder.atom(Atom::known("erl_erts_errors"))?;
+            let error_info = builder.singleton_map(error_info_key, error_info_value)?;
+            let roles = builder.tuple(&[reason, module, function, apply_arguments, error_info])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
+        self.request_resident_exception_materialization(
+            ResidentExceptionRootSelection::x_prefix(root_count),
+            plan,
+            ResidentExceptionInstallMetadata::bif_badarg_with_synthetic_frame(),
+        )
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn request_function_clause_materialization(
         &mut self,
@@ -51933,6 +51993,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let (mod_idx, fun_idx) = match (mod_term.view(), fun_term_arg.view()) {
             (ReprView::Atom(m), ReprView::Atom(f)) => (m.clone(), f.clone()),
             _ => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                return Err(self
+                    .process
+                    .request_apply_badarg_materialization(arity_usize)
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 return Err(InterpError::Exception(
                     dreamvm_error::Exception::badarg_no_interner(),
                 ));
@@ -52183,6 +52249,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let (mod_idx, fun_idx) = match (mod_term.view(), fun_term_arg.view()) {
             (ReprView::Atom(m), ReprView::Atom(f)) => (m.clone(), f.clone()),
             _ => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                return Err(self
+                    .process
+                    .request_apply_badarg_materialization(arity_usize)
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 return Err(InterpError::Exception(
                     dreamvm_error::Exception::badarg_no_interner(),
                 ));
