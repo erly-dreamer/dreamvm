@@ -4695,6 +4695,10 @@ pub struct ResidentExceptionRootSelection {
 enum ResidentExceptionRootSelectionKind {
     XPrefix(usize),
     Register(Register),
+    CallFun {
+        argument_count: usize,
+        fun_register: Option<Register>,
+    },
     Activated {
         owner: ExecutionModuleDispatchBorrow,
         value: ModuleValue,
@@ -4711,6 +4715,14 @@ impl core::fmt::Debug for ResidentExceptionRootSelection {
             ResidentExceptionRootSelectionKind::Register(register) => {
                 formatter.debug_tuple("Register").field(register).finish()
             }
+            ResidentExceptionRootSelectionKind::CallFun {
+                argument_count,
+                fun_register,
+            } => formatter
+                .debug_struct("CallFun")
+                .field("argument_count", argument_count)
+                .field("fun_register", fun_register)
+                .finish(),
             ResidentExceptionRootSelectionKind::Activated { .. } => {
                 formatter.write_str("Activated")
             }
@@ -4732,6 +4744,15 @@ impl ResidentExceptionRootSelection {
         }
     }
 
+    fn call_fun(argument_count: usize, fun_register: Option<Register>) -> Self {
+        Self {
+            kind: ResidentExceptionRootSelectionKind::CallFun {
+                argument_count,
+                fun_register,
+            },
+        }
+    }
+
     fn activated(owner: ExecutionModuleDispatchBorrow, value: ModuleValue) -> Self {
         Self {
             kind: ResidentExceptionRootSelectionKind::Activated { owner, value },
@@ -4744,6 +4765,7 @@ impl ResidentExceptionRootSelection {
         match &self.kind {
             ResidentExceptionRootSelectionKind::XPrefix(count) => Some(*count),
             ResidentExceptionRootSelectionKind::Register(_)
+            | ResidentExceptionRootSelectionKind::CallFun { .. }
             | ResidentExceptionRootSelectionKind::Activated { .. } => None,
         }
     }
@@ -4754,6 +4776,24 @@ impl ResidentExceptionRootSelection {
         match &self.kind {
             ResidentExceptionRootSelectionKind::Register(register) => Some(*register),
             ResidentExceptionRootSelectionKind::XPrefix(_)
+            | ResidentExceptionRootSelectionKind::CallFun { .. }
+            | ResidentExceptionRootSelectionKind::Activated { .. } => None,
+        }
+    }
+
+    /// Ordered call arguments and the separately retained fun coordinate.
+    ///
+    /// `None` represents a valid but never-written X register, whose lexical
+    /// value is nil and therefore has no physical root inventory ordinal.
+    #[must_use]
+    pub fn call_fun_coordinates(&self) -> Option<(usize, Option<Register>)> {
+        match &self.kind {
+            ResidentExceptionRootSelectionKind::CallFun {
+                argument_count,
+                fun_register,
+            } => Some((*argument_count, *fun_register)),
+            ResidentExceptionRootSelectionKind::XPrefix(_)
+            | ResidentExceptionRootSelectionKind::Register(_)
             | ResidentExceptionRootSelectionKind::Activated { .. } => None,
         }
     }
@@ -4832,6 +4872,13 @@ impl ResidentExceptionMaterializationRequest {
 struct PendingResidentExceptionMaterialization {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum ResidentCallFunExceptionKind {
+    BadFun,
+    BadArity,
 }
 
 /// Failure to preserve one atomic resident-exception catch unwind.
@@ -20617,6 +20664,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return Err(ResidentExceptionMaterializationFailure::StaleRequest);
             }
         }
+        if let Some((argument_count, fun_register)) = roots.call_fun_coordinates() {
+            if argument_count > self.x_regs.len() {
+                return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+            }
+            if let Some(register) = fun_register {
+                let available = match register {
+                    Register::X(index) => usize::from(index) < self.x_regs.len(),
+                    Register::Y(index) => usize::from(index) < self.y_top,
+                };
+                if !available {
+                    return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+                }
+            }
+        }
         let generation = self
             .next_resident_exception_generation
             .ok_or(ResidentExceptionMaterializationFailure::GenerationExhausted)?;
@@ -20639,6 +20700,74 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 _thread_bound: core::marker::PhantomData,
             },
         })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_call_fun_exception_materialization(
+        &mut self,
+        argument_count: usize,
+        fun_register: Option<Register>,
+        kind: ResidentCallFunExceptionKind,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        let fun_local_root = match fun_register {
+            Some(Register::X(index)) if usize::from(index) < argument_count => {
+                Some(usize::from(index))
+            }
+            Some(_) => Some(argument_count),
+            None => None,
+        };
+        let fun_is_appended = fun_register.is_some_and(|register| {
+            !matches!(register, Register::X(index) if usize::from(index) < argument_count)
+        });
+        let root_count = argument_count
+            .checked_add(usize::from(fun_is_appended))
+            .ok_or(ResidentExceptionMaterializationFailure::BuildPlan)?;
+        let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+            let fun = match fun_local_root {
+                Some(ordinal) => builder.existing(
+                    roots
+                        .get(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?,
+                None => builder.nil()?,
+            };
+            let reason = match kind {
+                ResidentCallFunExceptionKind::BadFun => {
+                    let tag = builder.atom(Atom::known("badfun"))?;
+                    builder.tuple(&[tag, fun])?
+                }
+                ResidentCallFunExceptionKind::BadArity => {
+                    let mut arguments = builder.nil()?;
+                    for ordinal in (0..argument_count).rev() {
+                        let value = builder.existing(
+                            roots
+                                .get(ordinal)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?;
+                        arguments = builder.cons(value, arguments)?;
+                    }
+                    let call = builder.tuple(&[fun, arguments])?;
+                    let tag = builder.atom(Atom::known("badarity"))?;
+                    builder.tuple(&[tag, call])?
+                }
+            };
+            let roles = builder.tuple(&[reason])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
+        let metadata = match kind {
+            ResidentCallFunExceptionKind::BadFun => {
+                ResidentExceptionInstallMetadata::call_fun_badfun()
+            }
+            ResidentCallFunExceptionKind::BadArity => {
+                ResidentExceptionInstallMetadata::call_fun_badarity()
+            }
+        };
+        self.request_resident_exception_materialization(
+            ResidentExceptionRootSelection::call_fun(argument_count, fun_register),
+            plan,
+            metadata,
+        )
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -51319,6 +51448,48 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
+    /// Classify one call-fun source without letting its owner-relative word
+    /// escape, then park the existing resident exception transaction when the
+    /// opcode must raise before dispatch.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_call_fun_exception(
+        &mut self,
+        fun_register: Register,
+        argument_count: usize,
+    ) -> Result<Option<InterpError>, InterpError> {
+        let terms = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.term_context)
+            .ok_or(InterpError::MissingLexicalTermLender)?;
+        let callable_arity = with_lexical_operand(
+            &Operand::Register(fun_register),
+            self.process,
+            self.cur_module.activated_module(),
+            terms,
+            |term| {
+                term.callable_arity()
+                    .map_err(|_| InterpError::MalformedLexicalOperand)
+            },
+        )?;
+        let kind = match callable_arity {
+            None => ResidentCallFunExceptionKind::BadFun,
+            Some(arity) if usize::try_from(arity).ok() != Some(argument_count) => {
+                ResidentCallFunExceptionKind::BadArity
+            }
+            Some(_) => return Ok(None),
+        };
+        let retained_fun_register = match fun_register {
+            Register::X(index) if usize::from(index) >= self.process.x_regs.len() => None,
+            register => Some(register),
+        };
+        let request = self
+            .process
+            .request_call_fun_exception_materialization(argument_count, retained_fun_register, kind)
+            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed);
+        Ok(Some(request))
+    }
+
     /// call_fun {arity} -- invoke the fun in X[arity] with X[0..arity-1].
     ///
     /// X[arity] must be a Repr::Fun. On entry to the closure body,
@@ -51338,6 +51509,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let arity_usize = *arity as usize;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let fun_index =
+                u16::try_from(*arity).map_err(|_| InterpError::UnsupportedInstruction {
+                    opcode: 0,
+                    name: "call_fun register coordinate",
+                })?;
+            if let Some(request) =
+                self.selected_call_fun_exception(Register::X(fun_index), arity_usize)?
+            {
+                return Err(request);
+            }
+        }
         // Read the fun slot via `read_x`: a never-written valid index (>= the
         // grown bank, < X_REG_COUNT) yields nil rather than panicking on a raw
         // index -- the eager-1024 read contract, preserved after the right-size.
@@ -51358,6 +51542,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let arity_usize = *arity as usize;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let fun_index =
+                u16::try_from(*arity).map_err(|_| InterpError::UnsupportedInstruction {
+                    opcode: 0,
+                    name: "call_fun_last register coordinate",
+                })?;
+            if let Some(request) =
+                self.selected_call_fun_exception(Register::X(fun_index), arity_usize)?
+            {
+                return Err(request);
+            }
+        }
         let fun_term = read_x(self.process, arity_usize);
         self.dispatch_call_fun_term(fun_term, *arity, "CallFunLast", Some(*dealloc))
     }
@@ -51392,10 +51589,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let arity_usize = arity as usize;
         let closure = match fun_term.view() {
             ReprView::Fun(f) => f,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             _ => {
                 let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
                 return Err(InterpError::Exception(exc));
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            _ => return Err(InterpError::MalformedLexicalOperand),
         };
         // A wire-decoded local closure (NEW_FUN_EXT off distribution /
         // binary_to_term) carries a placeholder function atom + the u32::MAX
@@ -51409,6 +51609,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Some(self.cur_module.activated_module()),
             self.process.module_table.as_ref(),
         );
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if closure.arity as usize != arity_usize {
             let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
                 Term::cons(self.process.x_regs[i].clone(), acc)
@@ -51902,6 +52103,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(request) = self.selected_call_fun_exception(*fun_reg, *arity as usize)? {
+            return Err(request);
+        }
         let fun_term = eval_register(*fun_reg, self.process)?;
         self.dispatch_call_fun_term(fun_term, *arity, "CallFun2", None)
     }
@@ -51917,6 +52122,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(request) = self.selected_call_fun_exception(*fun_reg, *arity as usize)? {
+            return Err(request);
+        }
         let fun_term = eval_register(*fun_reg, self.process)?;
         self.dispatch_call_fun_term(fun_term, *arity, "CallFun2Last", Some(*dealloc))
     }

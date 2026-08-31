@@ -1312,6 +1312,28 @@ impl RootCountPlan {
         self,
         selection: dreamvm_interp::ResidentExceptionRootSelection,
     ) -> Result<TermBuildRootMap, ResidentExceptionTermBuildRootMapRejection> {
+        let register_ordinal = |register| {
+            let (category, local) = match register {
+                dreamvm_ir::Register::X(index) => {
+                    let local = usize::from(index);
+                    if local >= self.x_extent {
+                        return Err(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange);
+                    }
+                    (RootCategory::XRegister, local)
+                }
+                dreamvm_ir::Register::Y(index) => {
+                    let logical = usize::from(index);
+                    if logical >= self.y_extent {
+                        return Err(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange);
+                    }
+                    (RootCategory::YStack, self.y_extent - 1 - logical)
+                }
+            };
+            self.category_start(category)
+                .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)?
+                .checked_add(local)
+                .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)
+        };
         if let Some(count) = selection.x_prefix_count() {
             return self.x_register_prefix_term_build_root_map(count).map_err(
                 |failure| match failure {
@@ -1327,34 +1349,38 @@ impl RootCountPlan {
                 },
             );
         }
+        if let Some((argument_count, fun_register)) = selection.call_fun_coordinates() {
+            if argument_count > self.x_extent {
+                return Err(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange);
+            }
+            let fun_is_appended = fun_register.is_some_and(|register| {
+                !matches!(register, dreamvm_ir::Register::X(index)
+                    if usize::from(index) < argument_count)
+            });
+            let root_count = argument_count
+                .checked_add(usize::from(fun_is_appended))
+                .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)?;
+            let mut ordinals = Vec::new();
+            ordinals
+                .try_reserve_exact(root_count)
+                .map_err(|_| ResidentExceptionTermBuildRootMapRejection::Allocation)?;
+            if ordinals.capacity() != root_count {
+                return Err(ResidentExceptionTermBuildRootMapRejection::Allocation);
+            }
+            ordinals.extend(0..argument_count);
+            if fun_is_appended {
+                let register = fun_register
+                    .ok_or(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange)?;
+                ordinals.push(register_ordinal(register)?);
+            }
+            return TermBuildRootMap::from_complete_inventory_ordinals(
+                self.capacity(),
+                ordinals.into_boxed_slice(),
+            )
+            .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
+        }
         if let Some(register) = selection.register_coordinate() {
-            let ordinal = |register| {
-                let (category, local) = match register {
-                    dreamvm_ir::Register::X(index) => {
-                        let local = usize::from(index);
-                        if local >= self.x_extent {
-                            return Err(
-                                ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange,
-                            );
-                        }
-                        (RootCategory::XRegister, local)
-                    }
-                    dreamvm_ir::Register::Y(index) => {
-                        let logical = usize::from(index);
-                        if logical >= self.y_extent {
-                            return Err(
-                                ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange,
-                            );
-                        }
-                        (RootCategory::YStack, self.y_extent - 1 - logical)
-                    }
-                };
-                self.category_start(category)
-                    .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)?
-                    .checked_add(local)
-                    .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)
-            };
-            let ordinal = ordinal(register)?;
+            let ordinal = register_ordinal(register)?;
             let mut ordinals = Vec::new();
             ordinals
                 .try_reserve_exact(1)

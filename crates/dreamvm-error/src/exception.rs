@@ -403,6 +403,37 @@ impl ResidentExceptionInstallMetadata {
         }
     }
 
+    /// Prepare one opcode-local OTP `error:{badfun, Value}` terminal.
+    ///
+    /// The atomic transaction supplies the complete reason tuple. The live
+    /// interpreted frame is already the exact raise site, so this metadata
+    /// adds no synthetic frame and never omits the caller for a tail opcode.
+    #[must_use]
+    pub fn call_fun_badfun() -> Self {
+        Self::call_fun_error(10)
+    }
+
+    /// Prepare one opcode-local OTP `error:{badarity, {Fun, Args}}` terminal.
+    ///
+    /// The atomic transaction supplies the complete reason tuple. The live
+    /// interpreted frame is already the exact raise site, so this metadata
+    /// adds no synthetic frame and never omits the caller for a tail opcode.
+    #[must_use]
+    pub fn call_fun_badarity() -> Self {
+        Self::call_fun_error(11)
+    }
+
+    fn call_fun_error(reason_code: u8) -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::generic_error().with_reason_code(reason_code),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
+                .expect("a value-only call-fun error layout cannot conflict"),
+        }
+    }
+
     /// Prepare one OTP `error:badarg` with a synthetic BIF top frame.
     ///
     /// The atomic transaction supplies the reason, synthetic module,
