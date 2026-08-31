@@ -149,6 +149,26 @@ admission scheduler.
 There is no raw-file ownership-transfer extension because OTP exposes none.
 Closing a tombstone returns `{error, einval}`.
 
+Raw positioned I/O is part of the canonical provider inventory in the selected
+composition. `prim_file:pread/{2,3}` and `prim_file:pwrite/{2,3}` retain the
+descriptor, list spine, tuple fields, and iodata as process-owned roots while
+they classify the request. Iodata copying is bounded to 64 KiB per yielding
+slice. Only the projected descriptor resource, numeric plan, and owned bytes
+enter the blocking worker. The default composition uses the same semantic
+worker, including its lock on the original descriptor rather than a cloned
+host file, so close and controller-down ordering do not depend on composition.
+
+The list forms preserve OTP's progressive effects. Each valid pwrite pair is
+performed in order, and writes before a later malformed pair remain visible.
+The returned `{error, {N, Reason}}` counts only complete preceding pairs.
+Empty vectors return before consulting a closed descriptor. A structurally
+invalid leading pair raises `function_clause`; invalid iodata is the value
+`{error, badarg}`; and numeric type and range failures remain distinct as
+`badarg` and `einval`. Blocking-pool rejection raises `system_limit` without
+opening, reading, or writing the descriptor. Dropping a parked operation
+cancels its worker and releases the exact retained handle, allowing a pending
+controller-down close to complete.
+
 Every `{error, Reason}` that reports an OS failure names the errno the syscall
 actually set, the way `erl_errno_id()` does for C BEAM. A socket error crossing
 `sendfile/8` therefore stays `econnreset` rather than collapsing to `eio`, and

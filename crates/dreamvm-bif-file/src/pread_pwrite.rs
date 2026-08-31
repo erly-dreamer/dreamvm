@@ -33,12 +33,252 @@
 //! `sendfile.rs` / `copy.rs`.
 
 use std::fs::File;
+use std::sync::Arc;
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use num_traits::ToPrimitive as _;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::iolist::flatten_iolist;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedPosition {
+    Value(u64),
+    Badarg,
+    Einval,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedListTerminal {
+    Badarg,
+    FunctionClause,
+}
+
+pub(crate) enum SelectedPositionedRequest {
+    PreadOne {
+        handle: Arc<crate::handles::PrimFileHandle>,
+        offset: SelectedPosition,
+        size: SelectedPosition,
+    },
+    PreadMany {
+        handle: Arc<crate::handles::PrimFileHandle>,
+        pairs: Vec<(SelectedPosition, SelectedPosition)>,
+        terminal: Option<SelectedListTerminal>,
+    },
+    PwriteOne {
+        handle: Arc<crate::handles::PrimFileHandle>,
+        offset: SelectedPosition,
+        data: Vec<u8>,
+    },
+    PwriteMany {
+        handle: Arc<crate::handles::PrimFileHandle>,
+        pairs: Vec<(SelectedPosition, Vec<u8>)>,
+        terminal: Option<SelectedListTerminal>,
+    },
+}
+
+pub(crate) enum SelectedPositionedTerminal {
+    Reply(crate::trap::FileReply),
+    FunctionClause,
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn positioned_number(term: &Term) -> SelectedPosition {
+    match term.view() {
+        ReprView::Int(value) => u64::try_from(value)
+            .map(SelectedPosition::Value)
+            .unwrap_or(SelectedPosition::Einval),
+        ReprView::BigInt(value) => value
+            .to_u64()
+            .map(SelectedPosition::Value)
+            .unwrap_or(SelectedPosition::Einval),
+        ReprView::Float(_) => SelectedPosition::Einval,
+        _ => SelectedPosition::Badarg,
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn dispatch_positioned(request: SelectedPositionedRequest) -> Result<NativeOutcome, Exception> {
+    crate::trap::trap_io_cancellable_try_build(
+        move |token| run_selected_positioned(request, token),
+        |terminal| match terminal {
+            SelectedPositionedTerminal::Reply(reply) => Ok(reply.into_term()),
+            SelectedPositionedTerminal::FunctionClause => {
+                Err(Exception::function_clause_no_interner())
+            }
+        },
+    )
+}
+
+fn selected_position(value: SelectedPosition) -> Result<u64, Atom> {
+    match value {
+        SelectedPosition::Value(value) => Ok(value),
+        SelectedPosition::Badarg => Err(Atom::known("badarg")),
+        SelectedPosition::Einval => Err(Atom::known("einval")),
+    }
+}
+
+fn selected_pread_once(
+    file: &File,
+    offset: SelectedPosition,
+    size: SelectedPosition,
+    token: &dreamvm_resources::CancelToken,
+) -> Result<PreadItem, Atom> {
+    let offset = selected_position(offset)?;
+    let size = selected_position(size)?;
+    let size = usize::try_from(size).map_err(|_| Atom::known("einval"))?;
+    blocking_pread_once_cancellable(file, offset, size, token)
+}
+
+fn selected_pwrite_once(
+    file: &File,
+    offset: SelectedPosition,
+    data: &[u8],
+    token: &dreamvm_resources::CancelToken,
+) -> Result<(), Atom> {
+    let offset = selected_position(offset)?;
+    blocking_pwrite_loop_cancellable(file, offset, data, token)
+}
+
+/// Run one selected positioned-I/O plan after bounded lexical projection.
+///
+/// The worker locks the original handle rather than cloning the descriptor.
+/// This preserves owner-down/close ordering: a close admitted before this
+/// worker observes `None`, while a close racing after admission is completed
+/// by `PendingCloseGuard` when the operation releases the exact source.
+pub(crate) fn run_selected_positioned(
+    request: SelectedPositionedRequest,
+    token: dreamvm_resources::CancelToken,
+) -> SelectedPositionedTerminal {
+    use crate::trap::FileReply;
+
+    let (handle, empty, leading_terminal) = match &request {
+        SelectedPositionedRequest::PreadOne { handle, .. }
+        | SelectedPositionedRequest::PwriteOne { handle, .. } => (Arc::clone(handle), None, None),
+        SelectedPositionedRequest::PreadMany {
+            handle,
+            pairs,
+            terminal,
+        } => (
+            Arc::clone(handle),
+            pairs
+                .is_empty()
+                .then(|| FileReply::ok_value(FileReply::list([]))),
+            pairs.is_empty().then_some(*terminal).flatten(),
+        ),
+        SelectedPositionedRequest::PwriteMany {
+            handle,
+            pairs,
+            terminal,
+        } => (
+            Arc::clone(handle),
+            pairs.is_empty().then(FileReply::ok),
+            pairs.is_empty().then_some(*terminal).flatten(),
+        ),
+    };
+
+    if let Some(terminal) = leading_terminal {
+        return match terminal {
+            SelectedListTerminal::Badarg => {
+                SelectedPositionedTerminal::Reply(FileReply::error(Atom::known("badarg")))
+            }
+            SelectedListTerminal::FunctionClause => SelectedPositionedTerminal::FunctionClause,
+        };
+    }
+    if let Some(reply) = empty {
+        return SelectedPositionedTerminal::Reply(reply);
+    }
+
+    let guard = handle
+        .file_ref()
+        .lock()
+        .expect("PrimFileHandle mutex poisoned in positioned worker");
+    let Some(file) = guard.as_ref() else {
+        let reply = match request {
+            SelectedPositionedRequest::PwriteMany { .. } => FileReply::tuple([
+                FileReply::atom("error"),
+                FileReply::tuple([FileReply::integer(0), FileReply::atom("einval")]),
+            ]),
+            _ => FileReply::error(Atom::known("einval")),
+        };
+        return SelectedPositionedTerminal::Reply(reply);
+    };
+
+    let terminal = match request {
+        SelectedPositionedRequest::PreadOne { offset, size, .. } => {
+            match selected_pread_once(file, offset, size, &token) {
+                Ok(PreadItem::Eof) => FileReply::atom("eof"),
+                Ok(PreadItem::Bin(bytes)) => FileReply::ok_value(FileReply::binary(bytes)),
+                Err(reason) => FileReply::error(reason),
+            }
+        }
+        SelectedPositionedRequest::PreadMany {
+            pairs, terminal, ..
+        } => {
+            let mut items = Vec::with_capacity(pairs.len());
+            for (offset, size) in pairs {
+                match selected_pread_once(file, offset, size, &token) {
+                    Ok(PreadItem::Eof) => items.push(FileReply::atom("eof")),
+                    Ok(PreadItem::Bin(bytes)) => items.push(FileReply::binary(bytes)),
+                    Err(reason) => {
+                        return SelectedPositionedTerminal::Reply(FileReply::error(reason));
+                    }
+                }
+            }
+            if let Some(terminal) = terminal {
+                return match terminal {
+                    SelectedListTerminal::Badarg => {
+                        SelectedPositionedTerminal::Reply(FileReply::error(Atom::known("badarg")))
+                    }
+                    SelectedListTerminal::FunctionClause => {
+                        SelectedPositionedTerminal::FunctionClause
+                    }
+                };
+            }
+            FileReply::ok_value(FileReply::list(items))
+        }
+        SelectedPositionedRequest::PwriteOne { offset, data, .. } => {
+            match selected_pwrite_once(file, offset, &data, &token) {
+                Ok(()) => FileReply::ok(),
+                Err(reason) => FileReply::error(reason),
+            }
+        }
+        SelectedPositionedRequest::PwriteMany {
+            pairs, terminal, ..
+        } => {
+            let mut successes = 0usize;
+            for (offset, data) in pairs {
+                match selected_pwrite_once(file, offset, &data, &token) {
+                    Ok(()) => successes += 1,
+                    Err(reason) => {
+                        return SelectedPositionedTerminal::Reply(FileReply::tuple([
+                            FileReply::atom("error"),
+                            FileReply::tuple([
+                                FileReply::integer(successes),
+                                FileReply::Atom(reason),
+                            ]),
+                        ]));
+                    }
+                }
+            }
+            if let Some(terminal) = terminal {
+                return match terminal {
+                    SelectedListTerminal::Badarg => {
+                        SelectedPositionedTerminal::Reply(FileReply::error(Atom::known("badarg")))
+                    }
+                    SelectedListTerminal::FunctionClause => {
+                        SelectedPositionedTerminal::FunctionClause
+                    }
+                };
+            }
+            FileReply::ok()
+        }
+    };
+    SelectedPositionedTerminal::Reply(terminal)
+}
 
 // ---------------------------------------------------------------------------
 // prim_file:pread/3
@@ -47,48 +287,18 @@ use crate::iolist::flatten_iolist;
 /// `prim_file:pread(Fd, Offset, Size) -> eof | {ok, Binary} | {error, Reason}`.
 ///
 /// OTP reference: `prim_file:pread/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn pread3(
     fd_term: &Term,
     offset_term: &Term,
     size_term: &Term,
 ) -> Result<NativeOutcome, Exception> {
-    // Offset may exceed the i61 immediate range (boxed bignum); OTP accepts a
-    // large integer offset (ADR 0013). Size stays Int-only: a read size beyond
-    // i61 is an unallocatable >1 EB request that both OTP (system_limit) and
-    // DREAM reject -- never a real value.
-    // A malformed Offset/Size is the VALUE {error, badarg}, not a raise -- OTP's
-    // prim_file:pread/3 catches badarg (see badarg_value). A *negative* integer
-    // offset is NOT badarg: it casts to a large u64 and the pread(2) syscall
-    // returns EINVAL -> {error, einval}, matching position/2 (probed OTP 29.0.5:
-    // prim_file:pread(Fd, -1, 2) -> {error, einval}).
-    let Some(offset) = crate::signed_offset_arg(offset_term) else {
-        return Ok(NativeOutcome::Return(badarg_value()));
-    };
-    let offset = offset as u64;
-    let size: usize = match size_term.view() {
-        ReprView::Int(n) if n >= 0 => n as usize,
-        _ => return Ok(NativeOutcome::Return(badarg_value())),
-    };
-
-    let handle = crate::handles::extract_handle(fd_term)?;
-    let Some(file) = clone_file(handle)? else {
-        return Ok(NativeOutcome::Return(closed_einval_term()));
-    };
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| blocking_pread_once(&file, offset, size),
-            build_pread_once_term,
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| blocking_pread_once(&file, offset, size),
-            build_selected_pread_once,
-        )
-    }
+    let handle = crate::handles::extract_handle_owned(fd_term)?;
+    dispatch_positioned(SelectedPositionedRequest::PreadOne {
+        handle,
+        offset: positioned_number(offset_term),
+        size: positioned_number(size_term),
+    })
 }
 
 /// Single positioned read: `pread(2)` at `offset`, up to `size` bytes.
@@ -96,16 +306,24 @@ pub(crate) fn pread3(
 /// Returns `eof` when zero bytes are read (at or past EOF),
 /// `{ok, Binary}` for a partial or full read, `{error, Reason}` on I/O error.
 /// Retries on `EINTR`.
-fn blocking_pread_once(file: &File, offset: u64, size: usize) -> Result<PreadItem, Atom> {
+fn blocking_pread_once_cancellable(
+    file: &File,
+    offset: u64,
+    size: usize,
+    token: &dreamvm_resources::CancelToken,
+) -> Result<PreadItem, Atom> {
     use rustix::io::{Errno, pread};
     use std::os::unix::io::AsFd;
 
     if size == 0 {
-        return Ok(PreadItem::Bin(vec![]));
+        return Ok(PreadItem::Eof);
     }
 
     let mut buf = vec![0u8; size];
     loop {
+        if token.is_cancelled() {
+            return Err(Atom::known("closed"));
+        }
         match pread(file.as_fd(), &mut buf[..], offset) {
             Ok(0) => return Ok(PreadItem::Eof),
             Ok(n) => {
@@ -118,23 +336,6 @@ fn blocking_pread_once(file: &File, offset: u64, size: usize) -> Result<PreadIte
     }
 }
 
-fn build_pread_once_term(result: Result<PreadItem, Atom>) -> Term {
-    match result {
-        Ok(PreadItem::Eof) => atom_eof(),
-        Ok(PreadItem::Bin(bytes)) => ok_binary(bytes),
-        Err(reason) => error_term(reason),
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-fn build_selected_pread_once(result: Result<PreadItem, Atom>) -> crate::trap::FileReply {
-    match result {
-        Ok(PreadItem::Eof) => crate::trap::FileReply::atom("eof"),
-        Ok(PreadItem::Bin(bytes)) => crate::reply::selected_ok_binary(bytes),
-        Err(reason) => crate::trap::FileReply::error(reason),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // prim_file:pread/2
 // ---------------------------------------------------------------------------
@@ -144,37 +345,41 @@ fn build_selected_pread_once(result: Result<PreadItem, Atom>) -> crate::trap::Fi
 /// Each `{Offset, Size}` pair is read independently; individual EOF becomes
 /// the atom `eof` in the result list; the first I/O error aborts the call.
 /// OTP reference: `prim_file:pread/2` (`pread_list/3`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn pread2(fd_term: &Term, loc_nums_term: &Term) -> Result<NativeOutcome, Exception> {
-    // Parse the [{Offset, Size}] list eagerly to catch shape errors before the
-    // async task runs. A bad shape is the VALUE {error, badarg}, not a raise --
-    // OTP's prim_file:pread/2 catches badarg (see badarg_value).
-    let Some(pairs) = parse_loc_nums(loc_nums_term) else {
-        return Ok(NativeOutcome::Return(badarg_value()));
-    };
+    let handle = crate::handles::extract_handle_owned(fd_term)?;
+    let (pairs, terminal) = parse_pread_plan(loc_nums_term);
+    dispatch_positioned(SelectedPositionedRequest::PreadMany {
+        handle,
+        pairs,
+        terminal,
+    })
+}
 
-    let handle = crate::handles::extract_handle(fd_term)?;
-    let Some(file) = clone_file(handle)? else {
-        return Ok(NativeOutcome::Return(closed_einval_term()));
-    };
-
-    // Split I/O from term construction: the blocking op yields raw read data
-    // (`Vec<PreadItem>`), and the `{ok, [eof | Bin]}` list spine is consed at
-    // resume via `build_pread_list_term` -- in-slot, on the resuming process's
-    // young `Region`, so the cons spine is GC-reclaimable instead of the
-    // off-slot immortal `Box`-RAII form a worker-thread build would strand.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| blocking_pread_list_data(&file, &pairs),
-            build_pread_list_term,
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| blocking_pread_list_data(&file, &pairs),
-            build_selected_pread_list,
-        )
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn parse_pread_plan(
+    term: &Term,
+) -> (
+    Vec<(SelectedPosition, SelectedPosition)>,
+    Option<SelectedListTerminal>,
+) {
+    let mut pairs = Vec::new();
+    let mut cursor = term;
+    loop {
+        match cursor.view() {
+            ReprView::Nil => return (pairs, None),
+            ReprView::Cons(head, tail) => {
+                let ReprView::Tuple(fields) = head.view() else {
+                    return (pairs, Some(SelectedListTerminal::FunctionClause));
+                };
+                if fields.len() != 2 {
+                    return (pairs, Some(SelectedListTerminal::FunctionClause));
+                }
+                pairs.push((positioned_number(&fields[0]), positioned_number(&fields[1])));
+                cursor = tail;
+            }
+            _ => return (pairs, Some(SelectedListTerminal::FunctionClause)),
+        }
     }
 }
 
@@ -184,113 +389,6 @@ enum PreadItem {
     Bin(Vec<u8>),
 }
 
-/// Parse `[{Offset :: non_neg_integer(), Size :: non_neg_integer()}]`.
-///
-/// Returns `None` on any shape error; the caller turns that into the VALUE
-/// `{error, badarg}` rather than raising (OTP's `catch error:badarg` guard).
-fn parse_loc_nums(term: &Term) -> Option<Vec<(u64, usize)>> {
-    let mut pairs = Vec::new();
-    let mut cur = term;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(cell_h, cell_t) => {
-                let ReprView::Tuple(elems) = cell_h.view() else {
-                    return None;
-                };
-                if elems.len() != 2 {
-                    return None;
-                }
-                let offset = crate::unsigned_offset_arg(&elems[0])?;
-                let size = match elems[1].view() {
-                    ReprView::Int(n) if n >= 0 => n as usize,
-                    _ => return None,
-                };
-                pairs.push((offset, size));
-                cur = cell_t;
-            }
-            _ => return None,
-        }
-    }
-    Some(pairs)
-}
-
-/// Execute the pread list on the blocking pool, returning RAW read data.
-///
-/// Each pair is read independently; individual eof becomes [`PreadItem::Eof`];
-/// the first I/O error aborts with the posix reason `Atom`. NO `Term` is built
-/// here: the `{ok, [eof | Bin]}` term (whose list spine would leak off-slot
-/// under the moving collector) is consed in-slot at resume by
-/// [`build_pread_list_term`]. OTP `pread_list/3`.
-fn blocking_pread_list_data(file: &File, pairs: &[(u64, usize)]) -> Result<Vec<PreadItem>, Atom> {
-    use rustix::io::{Errno, pread};
-    use std::os::unix::io::AsFd;
-
-    let mut results: Vec<PreadItem> = Vec::with_capacity(pairs.len());
-
-    for &(offset, size) in pairs {
-        if size == 0 {
-            results.push(PreadItem::Bin(vec![]));
-            continue;
-        }
-        let mut buf = vec![0u8; size];
-        let read_result = loop {
-            match pread(file.as_fd(), &mut buf[..], offset) {
-                Ok(0) => break Ok(None), // eof
-                Ok(n) => {
-                    buf.truncate(n);
-                    break Ok(Some(buf));
-                }
-                Err(Errno::INTR) => continue,
-                Err(e) => break Err(e),
-            }
-        };
-        match read_result {
-            Ok(None) => results.push(PreadItem::Eof),
-            Ok(Some(data)) => results.push(PreadItem::Bin(data)),
-            Err(e) => return Err(errno_to_atom(e)),
-        }
-    }
-
-    Ok(results)
-}
-
-/// Build `{ok, [eof | Binary]}` / `{error, Reason}` from the raw `pread/2`
-/// data. Runs at resume (in-slot), so the list spine conses on the resuming
-/// process's `Region`.
-fn build_pread_list_term(data: Result<Vec<PreadItem>, Atom>) -> Term {
-    match data {
-        Ok(items) => {
-            let results: Vec<Term> = items
-                .into_iter()
-                .map(|item| match item {
-                    PreadItem::Eof => atom_eof(),
-                    PreadItem::Bin(bytes) => Term::binary(bytes),
-                })
-                .collect();
-            Term::tuple(vec![
-                Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
-                proper_list(results),
-            ])
-        }
-        Err(reason) => error_term(reason),
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-fn build_selected_pread_list(data: Result<Vec<PreadItem>, Atom>) -> crate::trap::FileReply {
-    match data {
-        Ok(items) => {
-            let items = items.into_iter().map(|item| match item {
-                PreadItem::Eof => crate::trap::FileReply::atom("eof"),
-                PreadItem::Bin(bytes) => crate::trap::FileReply::binary(bytes),
-            });
-            crate::trap::FileReply::ok_value(crate::trap::FileReply::list(items))
-        }
-        Err(reason) => crate::trap::FileReply::error(reason),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // prim_file:pwrite/3
 // ---------------------------------------------------------------------------
@@ -298,43 +396,21 @@ fn build_selected_pread_list(data: Result<Vec<PreadItem>, Atom>) -> crate::trap:
 /// `prim_file:pwrite(Fd, Offset, IOData) -> ok | {error, Reason}`.
 ///
 /// OTP reference: `prim_file:pwrite/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn pwrite3(
     fd_term: &Term,
     offset_term: &Term,
     data_term: &Term,
 ) -> Result<NativeOutcome, Exception> {
-    // A malformed Offset/Data is the VALUE {error, badarg}, not a raise -- OTP's
-    // prim_file:pwrite/3 catches badarg (see badarg_value). A *negative* integer
-    // offset is NOT badarg: it casts to a large u64 and the pwrite(2) syscall
-    // returns EINVAL -> {error, einval} (probed OTP 29.0.5:
-    // prim_file:pwrite(Fd, -1, <<"x">>) -> {error, einval}).
-    let Some(offset) = crate::signed_offset_arg(offset_term) else {
-        return Ok(NativeOutcome::Return(badarg_value()));
-    };
-    let offset = offset as u64;
     let Some(data) = flatten_iolist(data_term) else {
         return Ok(NativeOutcome::Return(badarg_value()));
     };
-
-    let handle = crate::handles::extract_handle(fd_term)?;
-    let Some(file) = clone_file(handle)? else {
-        return Ok(NativeOutcome::Return(closed_einval_term()));
-    };
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| blocking_pwrite_loop(&file, offset, &data),
-            build_pwrite_term,
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| blocking_pwrite_loop(&file, offset, &data),
-            build_selected_pwrite,
-        )
-    }
+    let handle = crate::handles::extract_handle_owned(fd_term)?;
+    dispatch_positioned(SelectedPositionedRequest::PwriteOne {
+        handle,
+        offset: positioned_number(offset_term),
+        data,
+    })
 }
 
 /// Blocking pwrite loop: retries short writes until all bytes are written.
@@ -343,12 +419,20 @@ pub(crate) fn pwrite3(
 /// `{continue, BytesWritten, Remainder}` on short writes; `pwrite_plain` loops.
 /// DREAM consolidates the loop here so the blocking task captures the whole
 /// operation in one spawn.
-fn blocking_pwrite_loop(file: &File, mut offset: u64, data: &[u8]) -> Result<(), Atom> {
+fn blocking_pwrite_loop_cancellable(
+    file: &File,
+    mut offset: u64,
+    data: &[u8],
+    token: &dreamvm_resources::CancelToken,
+) -> Result<(), Atom> {
     use rustix::io::pwrite;
     use std::os::unix::io::AsFd;
 
     let mut written = 0usize;
     while written < data.len() {
+        if token.is_cancelled() {
+            return Err(Atom::known("closed"));
+        }
         match pwrite(file.as_fd(), &data[written..], offset) {
             Ok(0) => {
                 // Zero-byte pwrite on a non-empty slice should not happen on
@@ -365,21 +449,6 @@ fn blocking_pwrite_loop(file: &File, mut offset: u64, data: &[u8]) -> Result<(),
     Ok(())
 }
 
-fn build_pwrite_term(result: Result<(), Atom>) -> Term {
-    match result {
-        Ok(()) => atom_ok(),
-        Err(reason) => error_term(reason),
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-fn build_selected_pwrite(result: Result<(), Atom>) -> crate::trap::FileReply {
-    match result {
-        Ok(()) => crate::trap::FileReply::ok(),
-        Err(reason) => crate::trap::FileReply::error(reason),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // prim_file:pwrite/2
 // ---------------------------------------------------------------------------
@@ -389,116 +458,43 @@ fn build_selected_pwrite(result: Result<(), Atom>) -> crate::trap::FileReply {
 /// Failure shape: `{error, {SuccessCount, Reason}}` where `SuccessCount` is
 /// the number of pairs that succeeded before the failure. OTP reference:
 /// `prim_file:pwrite/2` (`pwrite_list/3`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn pwrite2(fd_term: &Term, loc_bytes_term: &Term) -> Result<NativeOutcome, Exception> {
-    // A bad [{Offset, IOData}] shape is the VALUE {error, badarg}, not a raise
-    // -- OTP's prim_file:pwrite/2 catches badarg (see badarg_value).
-    let Some(pairs) = parse_loc_bytes(loc_bytes_term) else {
-        return Ok(NativeOutcome::Return(badarg_value()));
-    };
-
-    let handle = crate::handles::extract_handle(fd_term)?;
-    let Some(file) = clone_file(handle)? else {
-        return Ok(NativeOutcome::Return(closed_pwrite2_einval_term()));
-    };
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| blocking_pwrite_list(&file, &pairs),
-            build_pwrite_list_term,
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| blocking_pwrite_list(&file, &pairs),
-            build_selected_pwrite_list,
-        )
-    }
+    let handle = crate::handles::extract_handle_owned(fd_term)?;
+    let (pairs, terminal) = parse_pwrite_plan(loc_bytes_term);
+    dispatch_positioned(SelectedPositionedRequest::PwriteMany {
+        handle,
+        pairs,
+        terminal,
+    })
 }
 
-/// Parse `[{Offset, IOData}]`, flattening IOData eagerly.
-///
-/// Returns `None` on any shape error; the caller turns that into the VALUE
-/// `{error, badarg}` rather than raising (OTP's `catch error:badarg` guard).
-fn parse_loc_bytes(term: &Term) -> Option<Vec<(u64, Vec<u8>)>> {
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn parse_pwrite_plan(
+    term: &Term,
+) -> (
+    Vec<(SelectedPosition, Vec<u8>)>,
+    Option<SelectedListTerminal>,
+) {
     let mut pairs = Vec::new();
-    let mut cur = term;
+    let mut cursor = term;
     loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(cell_h, cell_t) => {
-                let ReprView::Tuple(elems) = cell_h.view() else {
-                    return None;
+        match cursor.view() {
+            ReprView::Nil => return (pairs, None),
+            ReprView::Cons(head, tail) => {
+                let ReprView::Tuple(fields) = head.view() else {
+                    return (pairs, Some(SelectedListTerminal::FunctionClause));
                 };
-                if elems.len() != 2 {
-                    return None;
+                if fields.len() != 2 {
+                    return (pairs, Some(SelectedListTerminal::FunctionClause));
                 }
-                let offset = crate::unsigned_offset_arg(&elems[0])?;
-                let data = flatten_iolist(&elems[1])?;
-                pairs.push((offset, data));
-                cur = cell_t;
+                let Some(data) = flatten_iolist(&fields[1]) else {
+                    return (pairs, Some(SelectedListTerminal::Badarg));
+                };
+                pairs.push((positioned_number(&fields[0]), data));
+                cursor = tail;
             }
-            _ => return None,
-        }
-    }
-    Some(pairs)
-}
-
-/// Execute the pwrite list: each pair in order; first error aborts with
-/// `{error, {SuccessCount, Reason}}`. OTP `pwrite_list/3`.
-fn blocking_pwrite_list(file: &File, pairs: &[(u64, Vec<u8>)]) -> Result<(), (usize, Atom)> {
-    use rustix::io::pwrite;
-    use std::os::unix::io::AsFd;
-
-    for (successes, (base_offset, data)) in pairs.iter().enumerate() {
-        let mut written = 0usize;
-        let mut offset = *base_offset;
-        let result = loop {
-            if written >= data.len() {
-                break Ok(());
-            }
-            match pwrite(file.as_fd(), &data[written..], offset) {
-                Ok(0) => {
-                    break Err(Atom::from_utf8(b"enospc").expect("posix atom"));
-                }
-                Ok(n) => {
-                    written += n;
-                    offset += n as u64;
-                }
-                Err(e) => break Err(errno_to_atom(e)),
-            }
-        };
-        if let Err(reason) = result {
-            return Err((successes, reason));
-        }
-    }
-    Ok(())
-}
-
-fn build_pwrite_list_term(result: Result<(), (usize, Atom)>) -> Term {
-    match result {
-        Ok(()) => atom_ok(),
-        Err((successes, reason)) => {
-            let inner = Term::tuple(vec![Term::from(successes as i64), Term::atom(reason)]);
-            Term::tuple(vec![
-                Term::atom(Atom::from_utf8(b"error").expect("static atom")),
-                inner,
-            ])
-        }
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-fn build_selected_pwrite_list(result: Result<(), (usize, Atom)>) -> crate::trap::FileReply {
-    match result {
-        Ok(()) => crate::trap::FileReply::ok(),
-        Err((successes, reason)) => {
-            let detail = crate::trap::FileReply::tuple([
-                crate::trap::FileReply::integer(successes),
-                crate::trap::FileReply::Atom(reason),
-            ]);
-            crate::trap::FileReply::tuple([crate::trap::FileReply::atom("error"), detail])
+            _ => return (pairs, Some(SelectedListTerminal::FunctionClause)),
         }
     }
 }
@@ -758,10 +754,6 @@ fn clone_file(handle: &crate::handles::PrimFileHandle) -> Result<Option<File>, E
 // Term constructors
 // ---------------------------------------------------------------------------
 
-fn atom_ok() -> Term {
-    Term::atom(Atom::from_utf8(b"ok").expect("static atom"))
-}
-
 fn atom_eof() -> Term {
     Term::atom(Atom::from_utf8(b"eof").expect("static atom"))
 }
@@ -770,22 +762,6 @@ fn atom_eof() -> Term {
 /// pread/pwrite forms (see `clone_file`).
 fn closed_einval_term() -> Term {
     error_term(Atom::from_utf8(b"einval").expect("static atom"))
-}
-
-/// `{error, {0, einval}}`: the closed-descriptor shape for `pwrite/2`.
-///
-/// OTP `pwrite_list/3` wraps the NIF's `{error, einval}` as
-/// `{error, {SuccessCount, einval}}`; on a closed handle the first pair fails,
-/// so `SuccessCount` is 0.
-fn closed_pwrite2_einval_term() -> Term {
-    let inner = Term::tuple(vec![
-        Term::from(0i64),
-        Term::atom(Atom::from_utf8(b"einval").expect("static atom")),
-    ]);
-    Term::tuple(vec![
-        Term::atom(Atom::from_utf8(b"error").expect("static atom")),
-        inner,
-    ])
 }
 
 fn error_term(reason: Atom) -> Term {
@@ -804,28 +780,13 @@ fn badarg_value() -> Term {
     error_term(Atom::from_utf8(b"badarg").expect("static atom"))
 }
 
-fn ok_binary(bytes: Vec<u8>) -> Term {
-    Term::tuple(vec![
-        Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
-        Term::binary(bytes),
-    ])
-}
-
-fn proper_list(items: Vec<Term>) -> Term {
-    let mut acc = Term::nil();
-    for it in items.into_iter().rev() {
-        acc = Term::cons(it, acc);
-    }
-    acc
-}
-
 use crate::errno::errno_to_atom;
 
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use std::sync::OnceLock;
 
@@ -1213,6 +1174,14 @@ mod tests {
             Term::nil(),
         );
         let result = unwrap_bif(pwrite2(&fd, &loc_bytes).expect("no raise"));
-        assert_eq!(result, closed_pwrite2_einval_term());
+        let expected = crate::trap::FileReply::tuple([
+            crate::trap::FileReply::atom("error"),
+            crate::trap::FileReply::tuple([
+                crate::trap::FileReply::integer(0),
+                crate::trap::FileReply::atom("einval"),
+            ]),
+        ])
+        .into_term();
+        assert_eq!(result, expected);
     }
 }

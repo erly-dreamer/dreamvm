@@ -46,14 +46,12 @@ use dreamvm_resources::async_bif;
 use dreamvm_resources::cancel::CancelToken;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::OffHeapTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::ResourceRef;
 use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{
-    BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, ResourceRef, TermBuilder,
-};
-#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
 use erly_symbols::Atom;
-#[cfg(feature = "term-heap-kernel-migration")]
 use num_bigint::BigInt;
 
 /// Process-independent semantic graph for one selected file reply.
@@ -61,18 +59,17 @@ use num_bigint::BigInt;
 /// Blocking workers return this host-owned description rather than building a
 /// process-local `Term`. The selected resume recipe consumes it under the
 /// exact destination's term builder.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 pub(crate) enum FileReply {
     Atom(Atom),
     Integer(BigInt),
     Binary(Vec<u8>),
+    #[cfg(feature = "term-heap-kernel-migration")]
     Resource(ResourceRef),
     Tuple(Vec<Self>),
     List(Vec<Self>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl FileReply {
     pub(crate) fn atom(name: &str) -> Self {
         Self::Atom(Atom::from_utf8(name.as_bytes()).expect("file reply atom"))
@@ -86,6 +83,7 @@ impl FileReply {
         Self::Binary(bytes)
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn resource(resource: ResourceRef) -> Self {
         Self::Resource(resource)
     }
@@ -110,10 +108,12 @@ impl FileReply {
         Self::tuple([Self::atom("error"), Self::Atom(reason)])
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn error_named(reason: &str) -> Self {
         Self::tuple([Self::atom("error"), Self::atom(reason)])
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn charlist(bytes: &[u8]) -> Self {
         let codepoints: Vec<Self> = match std::str::from_utf8(bytes) {
             Ok(value) => value
@@ -128,11 +128,12 @@ impl FileReply {
         Self::List(codepoints)
     }
 
-    fn into_term(self) -> Term {
+    pub(crate) fn into_term(self) -> Term {
         match self {
             Self::Atom(atom) => Term::atom(atom),
             Self::Integer(value) => Term::from(value),
             Self::Binary(bytes) => Term::binary(bytes),
+            #[cfg(feature = "term-heap-kernel-migration")]
             Self::Resource(resource) => Term::resource(resource),
             Self::Tuple(fields) => Term::tuple(fields.into_iter().map(Self::into_term).collect()),
             Self::List(items) => items
@@ -142,7 +143,8 @@ impl FileReply {
         }
     }
 
-    fn build<'build>(
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn build<'build>(
         self,
         builder: &mut TermBuilder<'build>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
@@ -174,8 +176,14 @@ impl FileReply {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum FileTrapTerminal {
+    Return(FileReply),
+    RaiseFunctionClause,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 struct FileResumeRecipe {
-    reply: FileReply,
+    terminal: FileTrapTerminal,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -189,12 +197,26 @@ impl ResumeRecipe for FileResumeRecipe {
         self: Box<Self>,
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
-        context.return_term(|builder, roots| {
-            debug_assert!(roots.is_empty());
-            let result = self.reply.build(builder)?;
-            builder.select_result(result)
-        })
+        match self.terminal {
+            FileTrapTerminal::Return(reply) => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                let result = reply.build(builder)?;
+                builder.select_result(result)
+            }),
+            FileTrapTerminal::RaiseFunctionClause => {
+                context.raise_term(dreamvm_error::Class::Error, |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let reason = builder.atom(Atom::known("function_clause"))?;
+                    builder.select_result(reason)
+                })
+            }
+        }
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn file_resume_recipe(terminal: FileTrapTerminal) -> Box<dyn ResumeRecipe + Send> {
+    Box::new(FileResumeRecipe { terminal })
 }
 
 /// Offload a blocking prim_file op to a worker behind a cancellable trap.
@@ -235,12 +257,8 @@ where
     dreamvm_resources::native_trap::trap_blocking_resume_with(
         op,
         |reply| Ok(reply.into_term()),
-        |reply| Box::new(FileResumeRecipe { reply }),
-        || {
-            Box::new(FileResumeRecipe {
-                reply: closed_reply(),
-            })
-        },
+        |reply| file_resume_recipe(FileTrapTerminal::Return(reply)),
+        || file_resume_recipe(FileTrapTerminal::Return(closed_reply())),
     )
 }
 
@@ -272,6 +290,19 @@ where
     )
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub(crate) fn trap_io_cancellable_try_build<F, T, B>(
+    op: F,
+    build: B,
+) -> Result<NativeOutcome, Exception>
+where
+    T: Send + 'static,
+    F: FnOnce(CancelToken) -> T + Send + 'static,
+    B: FnOnce(T) -> Result<Term, Exception> + Send + 'static,
+{
+    dreamvm_resources::native_trap::trap_blocking_with(op, build, file_closed_dead)
+}
+
 /// Selected cancellable trap with a host result and semantic reply builder.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn trap_io_cancellable_build<F, T, B>(
@@ -287,12 +318,8 @@ where
     dreamvm_resources::native_trap::trap_blocking_resume_with(
         op,
         move |data| Ok(off_slot(data).into_term()),
-        move |data| Box::new(FileResumeRecipe { reply: build(data) }),
-        || {
-            Box::new(FileResumeRecipe {
-                reply: closed_reply(),
-            })
-        },
+        move |data| file_resume_recipe(FileTrapTerminal::Return(build(data))),
+        || file_resume_recipe(FileTrapTerminal::Return(closed_reply())),
     )
 }
 

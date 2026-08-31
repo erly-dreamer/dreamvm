@@ -1,0 +1,97 @@
+//! Positioned raw-file semantics match the pinned OTP in both compositions.
+
+mod support;
+
+use support::{
+    assert_result_lines_match, otp_root, result_lines, run_dream_escript, run_otp_escript,
+};
+
+const DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main([Dir]) ->
+    Path = filename:join(Dir, "positioned.bin"),
+    ok = file:write_file(Path, <<"abcdef">>),
+    {ok, Fd} = file:open(Path, [raw, binary, read, write]),
+
+    emit(pread3, call(fun() -> prim_file:pread(Fd, 1, 3) end)),
+    emit(pread2, call(fun() -> prim_file:pread(Fd, [{0, 0}, {99, 2}]) end)),
+    emit(pwrite3, call(fun() -> prim_file:pwrite(Fd, 1, [<<"X">>, [89]]) end)),
+    emit(pwrite2, call(fun() -> prim_file:pwrite(Fd, [{3, <<"Z">>}, {4, [49]}]) end)),
+    emit(file_pread, call(fun() -> file:pread(Fd, 0, 6) end)),
+    emit(file_pwrite, call(fun() -> file:pwrite(Fd, 5, <<"Q">>) end)),
+
+    emit(pread_atom, call(fun() -> prim_file:pread(Fd, nope, 1) end)),
+    emit(pread_float, call(fun() -> prim_file:pread(Fd, 1.0, 1) end)),
+    emit(pread_negative, call(fun() -> prim_file:pread(Fd, -1, 1) end)),
+    emit(pread_big, call(fun() -> prim_file:pread(Fd, 1 bsl 100, 1) end)),
+    emit(pwrite_bad_iolist, call(fun() -> prim_file:pwrite(Fd, 0, [256]) end)),
+    emit(pwrite_bad_offset, call(fun() -> prim_file:pwrite(Fd, nope, <<"x">>) end)),
+
+    Tag = setelement(1, Fd, wrong_descriptor),
+    Module = setelement(2, Fd, wrong_module),
+    emit(forged_tag, call(fun() -> prim_file:pread(Tag, 0, 1) end)),
+    emit(forged_module, call(fun() -> prim_file:pwrite(Module, 0, <<"x">>) end)),
+
+    Parent = self(),
+    spawn(fun() ->
+        emit(sibling_pread3, call(fun() -> prim_file:pread(Fd, 0, 1) end)),
+        emit(sibling_pread2, call(fun() -> prim_file:pread(Fd, [{0, 1}]) end)),
+        emit(sibling_pwrite3, call(fun() -> prim_file:pwrite(Fd, 0, <<"x">>) end)),
+        emit(sibling_pwrite2, call(fun() -> prim_file:pwrite(Fd, [{0, <<"x">>}]) end)),
+        Parent ! sibling_done
+    end),
+    receive sibling_done -> ok after 5000 -> erlang:error(sibling_timeout) end,
+
+    emit(prefix_badarg,
+         call(fun() -> prim_file:pwrite(Fd, [{0, <<"P">>}, {1, [256]}]) end)),
+    emit(after_badarg, call(fun() -> prim_file:pread(Fd, 0, 2) end)),
+    emit(prefix_function_clause,
+         call(fun() -> prim_file:pwrite(Fd, [{1, <<"R">>}, malformed]) end)),
+    emit(after_function_clause, call(fun() -> prim_file:pread(Fd, 0, 2) end)),
+    emit(prefix_einval,
+         call(fun() -> prim_file:pwrite(Fd, [{2, <<"S">>}, {-1, <<"T">>}]) end)),
+    emit(after_einval, call(fun() -> prim_file:pread(Fd, 0, 4) end)),
+
+    ok = prim_file:close(Fd),
+    emit(closed_empty_pread, call(fun() -> prim_file:pread(Fd, []) end)),
+    emit(closed_empty_pwrite, call(fun() -> prim_file:pwrite(Fd, []) end)),
+    emit(closed_pread, call(fun() -> prim_file:pread(Fd, [{0, 1}]) end)),
+    emit(closed_pwrite, call(fun() -> prim_file:pwrite(Fd, [{0, <<"x">>}]) end)),
+    emit(final_file, call(fun() -> file:read_file(Path) end)),
+    file:delete(Path),
+    halt(0).
+
+call(Fun) ->
+    try Fun() of
+        Value -> {return, Value}
+    catch
+        Class:Reason -> {exception, Class, Reason}
+    end.
+
+emit(Tag, Value) ->
+    io:format("~p|~0p~n", [Tag, Value]).
+"#;
+
+#[test]
+fn prim_file_pread_pwrite_matches_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = support::executable_tempfile("prim-file-positioned", ".escript", DRIVER);
+    let otp_dir = support::tempdir("prim-file-positioned-otp");
+    let dream_dir = support::tempdir("prim-file-positioned-dream");
+    let otp_arg = otp_dir.to_string_lossy();
+    let dream_arg = dream_dir.to_string_lossy();
+
+    let otp = run_otp_escript(&otp_root, &script, &[otp_arg.as_ref()]);
+    let dream = run_dream_escript(&otp_root, &script, &[dream_arg.as_ref()]);
+    let expected = result_lines(&otp);
+    let actual = result_lines(&dream);
+
+    assert_eq!(
+        expected.len(),
+        29,
+        "OTP positioned-I/O oracle incomplete:\n{otp}"
+    );
+    assert_result_lines_match(&actual, &expected, &dream, "prim_file positioned I/O");
+}

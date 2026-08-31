@@ -108,6 +108,8 @@ mod pread_pwrite;
 mod read_line;
 mod read_pos;
 mod reply;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected;
 mod sendfile;
 mod sync_datasync;
 mod trap;

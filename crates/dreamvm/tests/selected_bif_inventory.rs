@@ -25,7 +25,7 @@ fn selected_facade_retains_the_exact_lexical_stateless_inventory() {
                 .entry_view(BifRef::new(index as u32))
                 .expect("every inventory index has an inspection row");
             assert_eq!(entry.capability, None);
-            if matches!(entry.module, "jiffy" | "zstd") {
+            if matches!(entry.module, "jiffy" | "prim_file" | "zstd") {
                 assert_eq!(entry.native_impl, format!("dreamvm-bif-{}", entry.module));
                 assert_eq!(
                     entry.cost_metadata.authoring_surface,
@@ -62,6 +62,10 @@ fn selected_facade_retains_the_exact_lexical_stateless_inventory() {
             ("persistent_term", "info", 0),
             ("persistent_term", "put", 2),
             ("persistent_term", "put_new", 2),
+            ("prim_file", "pread", 2),
+            ("prim_file", "pread", 3),
+            ("prim_file", "pwrite", 2),
+            ("prim_file", "pwrite", 3),
             ("zstd", "compress_close_nif", 1),
             ("zstd", "compress_reset_nif", 1),
             ("zstd", "compress_stream_nif", 3),

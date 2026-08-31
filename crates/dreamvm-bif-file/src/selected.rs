@@ -1,0 +1,654 @@
+//! Process-owned `prim_file` positioned-I/O continuations.
+
+use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
+use dreamvm_error::{
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
+    YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
+};
+use dreamvm_resources::async_bif::owning_pid_attribution;
+use dreamvm_resources::native_trap::{BlockingSubmitError, trap_blocking_resume_future_with};
+use dreamvm_term::{Pid, RegionSetNumber};
+use erly_symbols::Atom;
+use num_traits::ToPrimitive as _;
+
+use crate::handles::{SelectedHandleFailure, selected_handle_from_resource};
+use crate::pread_pwrite::{
+    SelectedListTerminal, SelectedPosition, SelectedPositionedRequest, SelectedPositionedTerminal,
+    run_selected_positioned,
+};
+use crate::trap::{FileReply, FileTrapTerminal, file_resume_recipe};
+
+const BYTE_SLICE: usize = 64 * 1024;
+const LIST_SLICE: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    PreadOne,
+    PreadMany,
+    PwriteOne,
+    PwriteMany,
+}
+
+impl Operation {
+    const fn arity(self) -> usize {
+        match self {
+            Self::PreadOne | Self::PwriteOne => 3,
+            Self::PreadMany | Self::PwriteMany => 2,
+        }
+    }
+}
+
+struct PositionedSeed {
+    operation: Operation,
+    owner: Option<Pid>,
+}
+
+impl PositionedSeed {
+    fn start(operation: Operation) -> YieldingBifStart {
+        YieldingBifStart::new(Self {
+            operation,
+            owner: owning_pid_attribution(),
+        })
+    }
+}
+
+impl YieldingBifSeed for PositionedSeed {
+    fn root_seed_count(&self) -> usize {
+        self.operation.arity()
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index < self.operation.arity()).then_some(YieldingRootSeed::Argument(index))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !snapshots.is_empty() || roots.len() != self.operation.arity() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let byte_collector =
+            (self.operation == Operation::PwriteOne).then(|| ByteCollector::new(roots[2]));
+        Ok(Box::new(PositionedContinuation {
+            operation: self.operation,
+            owner: self.owner,
+            roots: roots.to_vec().into_boxed_slice(),
+            handle: None,
+            byte_collector,
+            scalar_bytes: None,
+            pread_pairs: Vec::new(),
+            pwrite_pairs: Vec::new(),
+            current_offset: None,
+            list_terminal: None,
+            finished: false,
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BytePiece {
+    Value(YieldingRootId),
+    Binary {
+        root: YieldingRootId,
+        offset: usize,
+        len: usize,
+    },
+}
+
+struct ByteCollector {
+    stack: Vec<BytePiece>,
+    bytes: Vec<u8>,
+}
+
+enum ByteCollection {
+    Pending,
+    Complete(Vec<u8>),
+    Invalid,
+}
+
+impl ByteCollector {
+    fn new(root: YieldingRootId) -> Self {
+        Self {
+            stack: vec![BytePiece::Value(root)],
+            bytes: Vec::new(),
+        }
+    }
+
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<ByteCollection, YieldingResumeFailure> {
+        let mut budget = BYTE_SLICE;
+        while budget != 0 {
+            let Some(piece) = self.stack.pop() else {
+                return Ok(ByteCollection::Complete(std::mem::take(&mut self.bytes)));
+            };
+            match piece {
+                BytePiece::Binary { root, offset, len } => {
+                    let copy = len.min(budget);
+                    self.bytes
+                        .try_reserve_exact(copy)
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    let start = self.bytes.len();
+                    self.bytes.resize(start + copy, 0);
+                    if !context.copy_binary_window(root, offset, &mut self.bytes[start..])? {
+                        self.bytes.truncate(start);
+                        return Ok(ByteCollection::Invalid);
+                    }
+                    budget -= copy;
+                    if copy == len {
+                        context.release_root(root)?;
+                    } else {
+                        self.stack.push(BytePiece::Binary {
+                            root,
+                            offset: offset + copy,
+                            len: len - copy,
+                        });
+                    }
+                }
+                BytePiece::Value(root) => {
+                    if let Some(len) = context.binary_len(root)? {
+                        self.stack.push(BytePiece::Binary {
+                            root,
+                            offset: 0,
+                            len,
+                        });
+                        continue;
+                    }
+                    if let Some(byte) = context.small_integer(root)? {
+                        let Ok(byte) = u8::try_from(byte) else {
+                            context.release_root(root)?;
+                            return Ok(ByteCollection::Invalid);
+                        };
+                        self.bytes
+                            .try_reserve(1)
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                        self.bytes.push(byte);
+                        context.release_root(root)?;
+                        budget -= 1;
+                        continue;
+                    }
+                    match context.pop_list_root(root)? {
+                        YieldingListCell::Cons { head } => {
+                            self.stack
+                                .try_reserve(2)
+                                .map_err(|_| YieldingResumeFailure::Allocation)?;
+                            self.stack.push(BytePiece::Value(root));
+                            self.stack.push(BytePiece::Value(head));
+                            budget -= 1;
+                        }
+                        YieldingListCell::Nil => {
+                            context.release_root(root)?;
+                            budget -= 1;
+                        }
+                        YieldingListCell::Improper => {
+                            context.release_root(root)?;
+                            return Ok(ByteCollection::Invalid);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ByteCollection::Pending)
+    }
+
+    fn release_pending(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<(), YieldingResumeFailure> {
+        for piece in self.stack.drain(..) {
+            let root = match piece {
+                BytePiece::Value(root) | BytePiece::Binary { root, .. } => root,
+            };
+            context.release_root(root)?;
+        }
+        Ok(())
+    }
+}
+
+struct PositionedContinuation {
+    operation: Operation,
+    owner: Option<Pid>,
+    roots: Box<[YieldingRootId]>,
+    handle: Option<std::sync::Arc<crate::handles::PrimFileHandle>>,
+    byte_collector: Option<ByteCollector>,
+    scalar_bytes: Option<Vec<u8>>,
+    pread_pairs: Vec<(SelectedPosition, SelectedPosition)>,
+    pwrite_pairs: Vec<(SelectedPosition, Vec<u8>)>,
+    current_offset: Option<YieldingRootId>,
+    list_terminal: Option<SelectedListTerminal>,
+    finished: bool,
+}
+
+fn position(
+    context: &mut YieldingResumeContext<'_>,
+    root: YieldingRootId,
+) -> Result<SelectedPosition, YieldingResumeFailure> {
+    let value = match context.number(root)? {
+        Some(RegionSetNumber::Small(value)) => u64::try_from(value)
+            .map(SelectedPosition::Value)
+            .unwrap_or(SelectedPosition::Einval),
+        Some(RegionSetNumber::BigInt(value)) => value
+            .to_u64()
+            .map(SelectedPosition::Value)
+            .unwrap_or(SelectedPosition::Einval),
+        Some(RegionSetNumber::Float(_)) => SelectedPosition::Einval,
+        None => SelectedPosition::Badarg,
+    };
+    context.release_root(root)?;
+    Ok(value)
+}
+
+fn descriptor(
+    context: &mut YieldingResumeContext<'_>,
+    root: YieldingRootId,
+    owner: Option<&Pid>,
+) -> Result<
+    Result<std::sync::Arc<crate::handles::PrimFileHandle>, SelectedHandleFailure>,
+    YieldingResumeFailure,
+> {
+    if context.tuple_arity(root)? != Some(3) {
+        context.release_root(root)?;
+        return Ok(Err(SelectedHandleFailure::FunctionClause));
+    }
+    let tag = context.retain_tuple_element(root, 0)?;
+    let module = context.retain_tuple_element(root, 1)?;
+    let data = context.retain_tuple_element(root, 2)?;
+    let valid = context
+        .atom_identity(tag)?
+        .is_some_and(|atom| atom.as_str() == "file_descriptor");
+    let reference = if valid {
+        context.resource_ref(data)?
+    } else {
+        None
+    };
+    context.release_root(tag)?;
+    context.release_root(module)?;
+    context.release_root(data)?;
+    context.release_root(root)?;
+    let Some(reference) = reference else {
+        return Ok(Err(SelectedHandleFailure::FunctionClause));
+    };
+    Ok(selected_handle_from_resource(&reference, owner))
+}
+
+fn finish_reply(
+    context: &mut YieldingResumeContext<'_>,
+    reply: FileReply,
+) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    context.return_term(&[], move |builder, roots| {
+        debug_assert!(roots.is_empty());
+        let result = reply.build(builder)?;
+        builder.select_result(result)
+    })?;
+    Ok(YieldingBifStep::Complete { reductions: 1 })
+}
+
+fn finish_function_clause(
+    context: &mut YieldingResumeContext<'_>,
+) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    context.raise_error(&[], |builder, roots| {
+        debug_assert!(roots.is_empty());
+        let reason = builder.atom(Atom::known("function_clause"))?;
+        builder.select_result(reason)
+    })?;
+    Ok(YieldingBifStep::Complete { reductions: 1 })
+}
+
+fn handle_failure(
+    context: &mut YieldingResumeContext<'_>,
+    failure: SelectedHandleFailure,
+) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    match failure {
+        SelectedHandleFailure::FunctionClause => finish_function_clause(context),
+        SelectedHandleFailure::NotController => {
+            context.raise_error(&[], |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let reason = builder.atom(Atom::known("not_on_controlling_process"))?;
+                builder.select_result(reason)
+            })?;
+            Ok(YieldingBifStep::Complete { reductions: 1 })
+        }
+    }
+}
+
+fn resume_recipe(
+    terminal: SelectedPositionedTerminal,
+) -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+    match terminal {
+        SelectedPositionedTerminal::Reply(reply) => {
+            file_resume_recipe(FileTrapTerminal::Return(reply))
+        }
+        SelectedPositionedTerminal::FunctionClause => {
+            file_resume_recipe(FileTrapTerminal::RaiseFunctionClause)
+        }
+    }
+}
+
+impl PositionedContinuation {
+    fn ensure_handle(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
+        if self.handle.is_some() {
+            return Ok(None);
+        }
+        match descriptor(context, self.roots[0], self.owner.as_ref())? {
+            Ok(handle) => self.handle = Some(handle),
+            Err(failure) => return Ok(Some(handle_failure(context, failure)?)),
+        }
+        Ok(None)
+    }
+
+    fn collect_scalar_bytes(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
+        let Some(collector) = self.byte_collector.as_mut() else {
+            return Ok(None);
+        };
+        match collector.resume(context)? {
+            ByteCollection::Pending => Ok(Some(YieldingBifStep::Yielded { reductions: 1 })),
+            ByteCollection::Invalid => {
+                collector.release_pending(context)?;
+                Ok(Some(finish_reply(
+                    context,
+                    FileReply::error(Atom::known("badarg")),
+                )?))
+            }
+            ByteCollection::Complete(bytes) => {
+                self.scalar_bytes = Some(bytes);
+                self.byte_collector = None;
+                Ok(None)
+            }
+        }
+    }
+
+    fn parse_pread_list(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
+        let cursor = self.roots[1];
+        for _ in 0..LIST_SLICE {
+            match context.pop_list_root(cursor)? {
+                YieldingListCell::Nil => {
+                    context.release_root(cursor)?;
+                    self.finished = true;
+                    return Ok(None);
+                }
+                YieldingListCell::Improper => {
+                    context.release_root(cursor)?;
+                    self.list_terminal = Some(SelectedListTerminal::FunctionClause);
+                    self.finished = true;
+                    return Ok(None);
+                }
+                YieldingListCell::Cons { head } => {
+                    if context.tuple_arity(head)? != Some(2) {
+                        context.release_root(head)?;
+                        context.release_root(cursor)?;
+                        self.list_terminal = Some(SelectedListTerminal::FunctionClause);
+                        self.finished = true;
+                        return Ok(None);
+                    }
+                    let offset = context.retain_tuple_element(head, 0)?;
+                    let size = context.retain_tuple_element(head, 1)?;
+                    context.release_root(head)?;
+                    let offset = position(context, offset)?;
+                    let size = position(context, size)?;
+                    self.pread_pairs.push((offset, size));
+                }
+            }
+        }
+        Ok(Some(YieldingBifStep::Yielded { reductions: 1 }))
+    }
+
+    fn parse_pwrite_list(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
+        if let Some(collector) = self.byte_collector.as_mut() {
+            return match collector.resume(context)? {
+                ByteCollection::Pending => Ok(Some(YieldingBifStep::Yielded { reductions: 1 })),
+                ByteCollection::Invalid => {
+                    collector.release_pending(context)?;
+                    if let Some(offset) = self.current_offset.take() {
+                        context.release_root(offset)?;
+                    }
+                    self.list_terminal = Some(SelectedListTerminal::Badarg);
+                    self.finished = true;
+                    Ok(None)
+                }
+                ByteCollection::Complete(bytes) => {
+                    self.byte_collector = None;
+                    let root = self
+                        .current_offset
+                        .take()
+                        .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                    let offset = position(context, root)?;
+                    self.pwrite_pairs.push((offset, bytes));
+                    Ok(Some(YieldingBifStep::Yielded { reductions: 1 }))
+                }
+            };
+        }
+
+        let cursor = self.roots[1];
+        match context.pop_list_root(cursor)? {
+            YieldingListCell::Nil => {
+                context.release_root(cursor)?;
+                self.finished = true;
+                Ok(None)
+            }
+            YieldingListCell::Improper => {
+                context.release_root(cursor)?;
+                self.list_terminal = Some(SelectedListTerminal::FunctionClause);
+                self.finished = true;
+                Ok(None)
+            }
+            YieldingListCell::Cons { head } => {
+                if context.tuple_arity(head)? != Some(2) {
+                    context.release_root(head)?;
+                    context.release_root(cursor)?;
+                    self.list_terminal = Some(SelectedListTerminal::FunctionClause);
+                    self.finished = true;
+                    return Ok(None);
+                }
+                let offset = context.retain_tuple_element(head, 0)?;
+                let data = context.retain_tuple_element(head, 1)?;
+                context.release_root(head)?;
+                self.current_offset = Some(offset);
+                self.byte_collector = Some(ByteCollector::new(data));
+                Ok(Some(YieldingBifStep::Yielded { reductions: 1 }))
+            }
+        }
+    }
+
+    fn submit(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        request: SelectedPositionedRequest,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match trap_blocking_resume_future_with(
+            move |token| run_selected_positioned(request, token),
+            resume_recipe,
+            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+        ) {
+            Ok(future) => Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 1,
+            }),
+            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
+                context.raise_error(&[], |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let reason = builder.atom(Atom::known("system_limit"))?;
+                    builder.select_result(reason)
+                })?;
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+        }
+    }
+
+    fn run(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.operation == Operation::PwriteOne
+            && let Some(step) = self.collect_scalar_bytes(context)?
+        {
+            return Ok(step);
+        }
+        if let Some(step) = self.ensure_handle(context)? {
+            return Ok(step);
+        }
+
+        let handle = self
+            .handle
+            .as_ref()
+            .cloned()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        match self.operation {
+            Operation::PreadOne => {
+                let offset = position(context, self.roots[1])?;
+                let size = position(context, self.roots[2])?;
+                self.submit(
+                    context,
+                    SelectedPositionedRequest::PreadOne {
+                        handle,
+                        offset,
+                        size,
+                    },
+                )
+            }
+            Operation::PwriteOne => {
+                let offset = position(context, self.roots[1])?;
+                let data = self
+                    .scalar_bytes
+                    .take()
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                self.submit(
+                    context,
+                    SelectedPositionedRequest::PwriteOne {
+                        handle,
+                        offset,
+                        data,
+                    },
+                )
+            }
+            Operation::PreadMany => {
+                if !self.finished
+                    && let Some(step) = self.parse_pread_list(context)?
+                {
+                    return Ok(step);
+                }
+                if self.pread_pairs.is_empty()
+                    && self.list_terminal == Some(SelectedListTerminal::FunctionClause)
+                {
+                    return finish_function_clause(context);
+                }
+                let pairs = std::mem::take(&mut self.pread_pairs);
+                let terminal = self.list_terminal.take();
+                self.submit(
+                    context,
+                    SelectedPositionedRequest::PreadMany {
+                        handle,
+                        pairs,
+                        terminal,
+                    },
+                )
+            }
+            Operation::PwriteMany => {
+                if !self.finished
+                    && let Some(step) = self.parse_pwrite_list(context)?
+                {
+                    return Ok(step);
+                }
+                if self.pwrite_pairs.is_empty()
+                    && let Some(terminal) = self.list_terminal
+                {
+                    return match terminal {
+                        SelectedListTerminal::Badarg => {
+                            finish_reply(context, FileReply::error(Atom::known("badarg")))
+                        }
+                        SelectedListTerminal::FunctionClause => finish_function_clause(context),
+                    };
+                }
+                let pairs = std::mem::take(&mut self.pwrite_pairs);
+                let terminal = self.list_terminal.take();
+                self.submit(
+                    context,
+                    SelectedPositionedRequest::PwriteMany {
+                        handle,
+                        pairs,
+                        terminal,
+                    },
+                )
+            }
+        }
+    }
+}
+
+impl YieldingBifContinuation for PositionedContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        self.run(context)
+    }
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "pread",
+    arity = 3,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn pread3_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(PositionedSeed::start(Operation::PreadOne))
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "pread",
+    arity = 2,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn pread2_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(PositionedSeed::start(Operation::PreadMany))
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "pwrite",
+    arity = 3,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn pwrite3_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(PositionedSeed::start(Operation::PwriteOne))
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "pwrite",
+    arity = 2,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn pwrite2_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(PositionedSeed::start(Operation::PwriteMany))
+}

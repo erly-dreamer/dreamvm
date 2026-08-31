@@ -645,11 +645,45 @@ pub(crate) fn extract_handle(term: &Term) -> Result<&PrimFileHandle, Exception> 
     Ok(handle)
 }
 
-fn extract_handle_owned(term: &Term) -> Result<Arc<PrimFileHandle>, Exception> {
+pub(crate) fn extract_handle_owned(term: &Term) -> Result<Arc<PrimFileHandle>, Exception> {
     let handle = Arc::downcast::<PrimFileHandle>(extract_handle_resource(term)?.clone_any_arc())
         .map_err(|_| Exception::function_clause_no_interner())?;
     handle.require_controller()?;
     Ok(handle)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedHandleFailure {
+    FunctionClause,
+    NotController,
+}
+
+/// Recover one selected raw-file owner from its projected resource identity.
+///
+/// The caller has already checked the enclosing `#file_descriptor{}` tuple.
+/// Controller identity is compared with the pid captured when the yielding
+/// continuation was admitted, rather than consulting thread-local scheduler
+/// state after a later resume.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_handle_from_resource(
+    reference: &ResourceRef,
+    owner: Option<&Pid>,
+) -> Result<Arc<PrimFileHandle>, SelectedHandleFailure> {
+    if reference.type_name() != std::any::type_name::<PrimFileHandle>() {
+        return Err(SelectedHandleFailure::FunctionClause);
+    }
+    let handle = Arc::downcast::<PrimFileHandle>(reference.clone_any_arc())
+        .map_err(|_| SelectedHandleFailure::FunctionClause)?;
+    match (handle.controller.as_ref(), owner) {
+        (None, _) => Ok(handle),
+        (Some(expected), Some(actual))
+            if expected.exact_local_identity_key() == actual.exact_local_identity_key() =>
+        {
+            Ok(handle)
+        }
+        (Some(_), _) => Err(SelectedHandleFailure::NotController),
+    }
 }
 
 fn extract_handle_resource(term: &Term) -> Result<&ResourceRef, Exception> {
@@ -665,13 +699,9 @@ fn extract_handle_resource(term: &Term) -> Result<&ResourceRef, Exception> {
     if tag.atom().as_str() != "file_descriptor" {
         return Err(Exception::function_clause_no_interner());
     }
-    // element 2 must be `prim_file` (DREAM's module name in the fd).
-    let ReprView::Atom(module) = elems[1].view() else {
-        return Err(Exception::function_clause_no_interner());
-    };
-    if module.atom().as_str() != "prim_file" {
-        return Err(Exception::function_clause_no_interner());
-    }
+    // OTP's `get_fd_data/1` matches the record tag and extracts `data`; it
+    // deliberately does not constrain the record's module field. The opaque
+    // resource type below remains the actual authority check.
     let ReprView::Resource(res_ref) = elems[2].view() else {
         return Err(Exception::function_clause_no_interner());
     };

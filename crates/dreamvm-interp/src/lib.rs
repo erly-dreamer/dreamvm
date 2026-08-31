@@ -37052,80 +37052,84 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
         }
 
-        // Async file BIFs (pread/pwrite) return `NativeOutcome::Trap` and cannot
-        // go through the sync-only `dispatch_file_bif` -> `finish_intercept_value`
-        // path.  We intercept them here and handle Trap correctly.
-        //
-        // `file:pwrite/2` -- delegates to `prim_file:pwrite/2`.
-        // `file:pwrite/3` -- delegates to `prim_file:pwrite/3`.
-        // `file:pread/3`  -- delegates to `prim_file:pread/3`.
-        // `file:pread/2`  -- delegates to `prim_file:pread/2`.
-        //
-        // All four are async because positioned I/O can block; we route them
-        // through the BIF table so the scheduler's trap/resume machinery
-        // handles them correctly.
-        let async_prim_name = match (func_name, arity) {
-            ("pwrite", 2) | ("pwrite", 3) => Some("pwrite"),
-            ("pread", 2) | ("pread", 3) => Some("pread"),
-            _ => None,
-        };
-        // Only the raw-mode fd (`#file_descriptor{module = prim_file}`) is served
-        // by the `prim_file` BIF.  A non-raw open returns the io-server device
-        // *pid*; `file.erl` routes `pread`/`pwrite` on a pid through
-        // `file_request(Pid, {pread|pwrite, ...})` to that device, which DREAM
-        // serves via the `erly-file-host-core` streaming device.  Intercepting a
-        // pid here and handing it to `prim_file:pread/pwrite` wrongly yielded
-        // `{error, badarg}` (the BIF rejects the non-fd term).  Match OTP's
-        // `file.erl` clause split: only intercept the `#file_descriptor{}` case
-        // and fall through to interpreted `file.erl` for the pid case.
-        // OTP source: `lib/kernel/src/file.erl` `pread/3` / `pwrite/3` clauses.
-        let async_prim_name = async_prim_name.filter(|_| is_prim_file_descriptor_term(&args[0]));
-        if let Some(prim_fn) = async_prim_name {
-            // Delegate to `prim_file:fn/arity` via the BIF table.
-            // The fd arg (args[0]) is already a `{file_descriptor, prim_file, Resource}`
-            // from `file:open/2`; prim_file BIFs accept this shape directly.
-            let bif_ref = bif_table.lookup("prim_file", prim_fn, arity)?;
-            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-            return Some(match self.dispatch_bif(bif_ref, &args) {
-                NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
-                NativeOutcome::Yielding(continuation) => {
-                    self.bif_yielding_step(continuation, is_tail)
-                }
-                NativeOutcome::Trap(future) => {
-                    let resume_ip = if is_tail {
-                        // Tail call: pop the caller's frame; resume there.
-                        match self.process.call_stack.pop() {
-                            Some(frame) => {
-                                self.process.y_top = frame.caller_y_top;
-                                self.process.restore_stack_words(frame.caller_stack_words);
-                                if let Some(cm) = frame.return_module {
-                                    drop(self.cur_module.replace(cm));
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            // Async file BIFs (pread/pwrite) return `NativeOutcome::Trap` and cannot
+            // go through the sync-only `dispatch_file_bif` -> `finish_intercept_value`
+            // path.  We intercept them here and handle Trap correctly.
+            //
+            // `file:pwrite/2` -- delegates to `prim_file:pwrite/2`.
+            // `file:pwrite/3` -- delegates to `prim_file:pwrite/3`.
+            // `file:pread/3`  -- delegates to `prim_file:pread/3`.
+            // `file:pread/2`  -- delegates to `prim_file:pread/2`.
+            //
+            // All four are async because positioned I/O can block; we route them
+            // through the BIF table so the scheduler's trap/resume machinery
+            // handles them correctly.
+            let async_prim_name = match (func_name, arity) {
+                ("pwrite", 2) | ("pwrite", 3) => Some("pwrite"),
+                ("pread", 2) | ("pread", 3) => Some("pread"),
+                _ => None,
+            };
+            // Only the raw-mode fd (`#file_descriptor{module = prim_file}`) is served
+            // by the `prim_file` BIF.  A non-raw open returns the io-server device
+            // *pid*; `file.erl` routes `pread`/`pwrite` on a pid through
+            // `file_request(Pid, {pread|pwrite, ...})` to that device, which DREAM
+            // serves via the `erly-file-host-core` streaming device.  Intercepting a
+            // pid here and handing it to `prim_file:pread/pwrite` wrongly yielded
+            // `{error, badarg}` (the BIF rejects the non-fd term).  Match OTP's
+            // `file.erl` clause split: only intercept the `#file_descriptor{}` case
+            // and fall through to interpreted `file.erl` for the pid case.
+            // OTP source: `lib/kernel/src/file.erl` `pread/3` / `pwrite/3` clauses.
+            let async_prim_name =
+                async_prim_name.filter(|_| is_prim_file_descriptor_term(&args[0]));
+            if let Some(prim_fn) = async_prim_name {
+                // Delegate to `prim_file:fn/arity` via the BIF table.
+                // The fd arg (args[0]) is already a `{file_descriptor, prim_file, Resource}`
+                // from `file:open/2`; prim_file BIFs accept this shape directly.
+                let bif_ref = bif_table.lookup("prim_file", prim_fn, arity)?;
+                trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                return Some(match self.dispatch_bif(bif_ref, &args) {
+                    NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
+                    NativeOutcome::Yielding(continuation) => {
+                        self.bif_yielding_step(continuation, is_tail)
+                    }
+                    NativeOutcome::Trap(future) => {
+                        let resume_ip = if is_tail {
+                            // Tail call: pop the caller's frame; resume there.
+                            match self.process.call_stack.pop() {
+                                Some(frame) => {
+                                    self.process.y_top = frame.caller_y_top;
+                                    self.process.restore_stack_words(frame.caller_stack_words);
+                                    if let Some(cm) = frame.return_module {
+                                        drop(self.cur_module.replace(cm));
+                                    }
+                                    frame.return_ip
                                 }
-                                frame.return_ip
+                                None => {
+                                    return Some(Err(InterpError::UnsupportedInstruction {
+                                        opcode: 0,
+                                        name: "file_async_bif_trap_from_top_level_tail",
+                                    }));
+                                }
                             }
-                            None => {
-                                return Some(Err(InterpError::UnsupportedInstruction {
-                                    opcode: 0,
-                                    name: "file_async_bif_trap_from_top_level_tail",
-                                }));
-                            }
-                        }
-                    } else {
-                        self.process.ip + 1
-                    };
-                    Err(InterpError::Trapped {
-                        resume_ip,
-                        future: DebugFuture(future),
-                    })
-                }
-                NativeOutcome::AwaitMailbox(_) => {
-                    unreachable!("file:pread/pwrite BIFs do not await")
-                }
-                NativeOutcome::ApplyFunCall { .. } => {
-                    unreachable!("file:pread/pwrite BIFs are not HO BIFs")
-                }
-                NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
-            });
+                        } else {
+                            self.process.ip + 1
+                        };
+                        Err(InterpError::Trapped {
+                            resume_ip,
+                            future: DebugFuture(future),
+                        })
+                    }
+                    NativeOutcome::AwaitMailbox(_) => {
+                        unreachable!("file:pread/pwrite BIFs do not await")
+                    }
+                    NativeOutcome::ApplyFunCall { .. } => {
+                        unreachable!("file:pread/pwrite BIFs are not HO BIFs")
+                    }
+                    NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
+                });
+            }
         }
 
         // -------------------------------------------------------------------

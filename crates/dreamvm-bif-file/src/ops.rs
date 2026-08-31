@@ -1612,6 +1612,7 @@ pub fn bif_prim_file_ipread_s32bu_p32bu_3_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:pread/3`.
 ///
 /// `prim_file:pread(Fd, Offset, Size) -> eof | {ok, Binary} | {error, Reason}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_prim_file_pread_3_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 3 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1629,6 +1630,7 @@ pub fn bif_prim_file_pread_3_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:pread/2`.
 ///
 /// `prim_file:pread(Fd, LocNums) -> {ok, [eof | Binary]} | {error, Reason}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_prim_file_pread_2_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 2 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1646,6 +1648,7 @@ pub fn bif_prim_file_pread_2_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:pwrite/3`.
 ///
 /// `prim_file:pwrite(Fd, Offset, IOData) -> ok | {error, Reason}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_prim_file_pwrite_3_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 3 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1663,6 +1666,7 @@ pub fn bif_prim_file_pwrite_3_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:pwrite/2`.
 ///
 /// `prim_file:pwrite(Fd, LocBytes) -> ok | {error, {N, Reason}}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_prim_file_pwrite_2_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 2 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
