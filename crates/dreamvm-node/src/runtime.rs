@@ -674,13 +674,16 @@ impl DistributionRuntime {
                     crate::driver::flush_dist_link_exits(&mut self.node, batch).await;
                 }
                 WorkerDistOp::RelationshipNoprocs(batch) => {
-                    crate::driver::flush_dist_relationship_noprocs(&mut self.node, batch).await;
+                    let inbox = scheduler.dist_inbox_sender();
+                    crate::driver::flush_dist_relationship_noprocs(&mut self.node, batch, &inbox)
+                        .await;
                 }
                 WorkerDistOp::Unlinks(batch) => {
                     crate::driver::flush_dist_unlinks(&mut self.node, batch).await;
                 }
                 WorkerDistOp::NoprocReplies(batch) => {
-                    crate::driver::flush_dist_noproc_replies(&mut self.node, batch).await;
+                    let inbox = scheduler.dist_inbox_sender();
+                    crate::driver::flush_dist_noproc_replies(&mut self.node, batch, &inbox).await;
                 }
             }
         }
@@ -756,13 +759,16 @@ impl DistributionRuntime {
                     crate::driver::flush_dist_link_exits(&mut self.node, batch).await;
                 }
                 WorkerDistOp::RelationshipNoprocs(batch) => {
-                    crate::driver::flush_dist_relationship_noprocs(&mut self.node, batch).await;
+                    let inbox = scheduler.dist_inbox_sender();
+                    crate::driver::flush_dist_relationship_noprocs(&mut self.node, batch, &inbox)
+                        .await;
                 }
                 WorkerDistOp::Unlinks(batch) => {
                     crate::driver::flush_dist_unlinks(&mut self.node, batch).await;
                 }
                 WorkerDistOp::NoprocReplies(batch) => {
-                    crate::driver::flush_dist_noproc_replies(&mut self.node, batch).await;
+                    let inbox = scheduler.dist_inbox_sender();
+                    crate::driver::flush_dist_noproc_replies(&mut self.node, batch, &inbox).await;
                 }
             }
         }

@@ -66,6 +66,8 @@ use dreamvm_distribution::{DistClient, DistError, DistServer, DistTlsConfig};
 use dreamvm_process::{ProcessTable, SpawnOpts};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::Ref as DreamRef;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 use dreamvm_term::{ExternalNodeLease, NodeIdentityReservation, Pid as DreamPid, VmIdentityDomain};
@@ -73,6 +75,8 @@ use dreamvm_term::{ExternalNodeLease, NodeIdentityReservation, Pid as DreamPid, 
 use erly_erldist::{PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget};
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_etf::Term as EtfTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_symbols::Ref as ErlRef;
 use erly_symbols::{NodeName, Pid as ErlPid};
 
 mod common;
@@ -918,6 +922,96 @@ async fn tls_busy_dist_port_parks_then_resumes() {
         "draining the selected TLS peer below the low watermark must resume the sender"
     );
     let _ = peer.close().await;
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_full_output_rejects_after_retiring_queued_noproc_relationships() {
+    let (_daemon, epmd_addr) = start_epmd();
+    let certs = TlsCertFiles::generate("noproc-full-output");
+    let tls = DistTlsConfig::mutual_auth(&certs.cert_pem, &certs.key_pem, &certs.ca_pem);
+    let atom_table = Arc::new(AtomTable::default());
+
+    let mut server = DistServer::with_epmd(
+        "dream_tls_noproc_acc@127.0.0.1",
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        epmd_addr,
+    )
+    .expect("valid acceptor node name")
+    .with_tls(tls.clone());
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("TLS bind + EPMD registration must succeed");
+    let client = DistClient::with_epmd(
+        "dream_tls_noproc_init@127.0.0.1",
+        COOKIE,
+        atom_table,
+        epmd_addr,
+    )
+    .expect("valid initiator node name")
+    .with_tls(tls);
+    let dialer = tokio::spawn(async move {
+        client
+            .connect_peer(&NodeName::parse("dream_tls_noproc_acc@127.0.0.1").unwrap())
+            .await
+            .expect("TLS initiator handshake must complete")
+    });
+    let (_peer_node, accepted) = server
+        .accept_peer(&mut listener)
+        .await
+        .expect("TLS acceptor handshake must complete");
+    let _stalled_acceptor = accepted;
+    let mut peer = dialer.await.expect("dialer task must not panic");
+
+    let local = DreamPid::external(ErlPid::new(
+        "dream_tls_noproc_init@127.0.0.1".parse().unwrap(),
+        31,
+        0,
+        0,
+    ));
+    let remote = ErlPid::new("dream_tls_noproc_acc@127.0.0.1".parse().unwrap(), 32, 0, 0);
+    let remote_identity = DreamPid::external(remote.clone());
+    peer.send_exit2_preencoded(
+        &local,
+        &remote_identity,
+        EtfTerm::Binary(vec![0xB9; 24 * 1024 * 1024]),
+        None,
+    )
+    .await
+    .expect("the first TLS control frame may overshoot the bounded queue");
+    assert!(
+        peer.pending_write_bytes() >= 16 * 1024 * 1024,
+        "the non-reading TLS peer must retain a queue at the transport cap"
+    );
+
+    peer.dist_links.insert(local.clone(), remote.clone());
+    let link_error = peer
+        .send_queued_link_noproc(&local, &remote_identity)
+        .await
+        .expect_err("the saturated TLS queue rejects the link noproc frame");
+    assert!(matches!(
+        link_error,
+        DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. })
+    ));
+    assert!(!peer.dist_links.contains(&local, &remote));
+
+    let monitor_ref = DreamRef::external(
+        ErlRef::new("dream_tls_noproc_acc@127.0.0.1".parse().unwrap(), 0, &[33]).unwrap(),
+    );
+    peer.dist_monitors
+        .insert(monitor_ref.to_erly(), local, remote);
+    let monitor_error = peer
+        .send_queued_monitor_noproc(&monitor_ref)
+        .await
+        .expect_err("the saturated TLS queue rejects the monitor noproc frame");
+    assert!(matches!(
+        monitor_error,
+        DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. })
+    ));
+    assert!(peer.dist_monitors.is_empty());
 }
 
 // ---------------------------------------------------------------------------

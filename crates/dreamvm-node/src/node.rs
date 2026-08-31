@@ -5468,8 +5468,7 @@ mod tests {
             .expect("DreamNode::start must succeed for a valid node name")
     }
 
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
-    async fn attach_selected_test_peer(
+    async fn attach_test_peer(
         node: &mut DreamNode,
         peer: &str,
         creation: u32,
@@ -5613,10 +5612,8 @@ mod tests {
 
         let atoms = atom_table();
         let mut node = dream_node(&atoms);
-        let (peer_a, mut remote_a) =
-            attach_selected_test_peer(&mut node, "owned-exit-a@127.0.0.1", 2).await;
-        let (peer_b, mut remote_b) =
-            attach_selected_test_peer(&mut node, "owned-exit-b@127.0.0.1", 3).await;
+        let (peer_a, mut remote_a) = attach_test_peer(&mut node, "owned-exit-a@127.0.0.1", 2).await;
+        let (peer_b, mut remote_b) = attach_test_peer(&mut node, "owned-exit-b@127.0.0.1", 3).await;
         let local = DreamPid::external(ErlPid::new(
             Atom::known("dream@localhost"),
             91,
@@ -6403,6 +6400,29 @@ mod tests {
         assert_eq!(node.connection_count(), 0);
         assert!(NodeIdentityReservation::exact(peer_node, 112).is_ok());
         drop(peer_connection);
+    }
+
+    #[tokio::test]
+    async fn uncertain_control_reply_failure_retires_peer_and_enqueues_nodedown() {
+        use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
+
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let (peer, remote) = attach_test_peer(&mut node, "uncertain-control@127.0.0.1", 113).await;
+        let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
+
+        node.fail_uncertain_connection(&peer, &tx);
+
+        assert_eq!(node.connection_count(), 0);
+        assert!(matches!(
+            rx.drain().as_slice(),
+            [DistEvent::NodeDown {
+                node: down,
+                cause: DistInboxNodeDownCause::ConnectionClosed,
+                ..
+            }] if down == &peer
+        ));
+        drop(remote);
     }
 
     /// `disconnect_and_fanout` on a peer that is not in the pool is a no-op:

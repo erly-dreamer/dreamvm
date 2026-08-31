@@ -4938,6 +4938,68 @@ mod tests {
         assert!(peer.dist_monitors.is_empty());
     }
 
+    #[tokio::test]
+    async fn full_plaintext_output_rejects_after_retiring_queued_noproc_relationships() {
+        let (mut peer, stalled_server) = connected_test_peer().await;
+        let _stalled_server = stalled_server;
+        let local = DreamPid::external(ErlPid::new("client@127.0.0.1".parse().unwrap(), 71, 0, 1));
+        let remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 72, 0, 2);
+        let remote_identity = DreamPid::external(remote.clone());
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        peer.send_exit2(
+            &local,
+            &remote_identity,
+            &Term::binary(vec![0xA7; 24 * 1024 * 1024]),
+        )
+        .await
+        .expect("the first control frame may overshoot the bounded queue");
+        #[cfg(feature = "term-heap-kernel-migration")]
+        peer.send_exit2_preencoded(
+            &local,
+            &remote_identity,
+            EtfTerm::Binary(vec![0xA7; 24 * 1024 * 1024]),
+            None,
+        )
+        .await
+        .expect("the first control frame may overshoot the bounded queue");
+        assert!(
+            peer.pending_write_bytes() >= 16 * 1024 * 1024,
+            "the non-reading peer must retain a queue at the transport cap"
+        );
+
+        peer.dist_links.insert(local.clone(), remote.clone());
+        let link_error = peer
+            .send_queued_link_noproc(&local, &remote_identity)
+            .await
+            .expect_err("the saturated queue rejects the noproc frame");
+        assert!(matches!(
+            link_error,
+            DistError::Connection(erly_erldist_tokio::DistTokioError::WriteBufferFull { .. })
+        ));
+        assert!(
+            !peer.dist_links.contains(&local, &remote),
+            "the exact queued link is retired before the uncertain write"
+        );
+
+        let monitor_ref =
+            DreamRef::external(ErlRef::new("server@127.0.0.1".parse().unwrap(), 2, &[73]).unwrap());
+        peer.dist_monitors
+            .insert(monitor_ref.to_erly(), local, remote);
+        let monitor_error = peer
+            .send_queued_monitor_noproc(&monitor_ref)
+            .await
+            .expect_err("the saturated queue rejects the monitor noproc frame");
+        assert!(matches!(
+            monitor_error,
+            DistError::Connection(erly_erldist_tokio::DistTokioError::WriteBufferFull { .. })
+        ));
+        assert!(
+            peer.dist_monitors.is_empty(),
+            "the exact queued monitor is retired before the uncertain write"
+        );
+    }
+
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[tokio::test]
     async fn spawn_reply_links_bind_before_exit_and_abandon_with_exact_reason() {

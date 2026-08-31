@@ -19,7 +19,7 @@ use dreamvm_process::{
     PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest,
     PendingDistUnlink,
 };
-use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient};
+use dreamvm_resources::{DistEvent, DistInboxSender, DistMonitorObject, DistMonitorRecipient};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::{OwnedBatchDrain, SelectedEtfExitEnvelope, SelectedEtfExitReason};
 use dreamvm_sched::{NoprocReply, RunResult, Scheduler};
@@ -3235,15 +3235,23 @@ pub(crate) async fn flush_dist_exits(node: &mut DreamNode, pending: Vec<PendingD
 /// relationships remain for the following actual-reason fanout.
 async fn flush_pending_dist_relationship_noprocs(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler.dist_outbox().take_relationship_noprocs();
-    flush_dist_relationship_noprocs(node, pending).await;
+    let inbox = scheduler.dist_inbox_sender();
+    flush_dist_relationship_noprocs(node, pending, &inbox).await;
 }
 
 /// Resolve relationship setup races collected from any scheduler worker.
 pub(crate) async fn flush_dist_relationship_noprocs(
     node: &mut DreamNode,
     pending: Vec<PendingDistRelationshipNoproc>,
+    inbox: &DistInboxSender,
 ) {
     for entry in pending {
+        let peer_node = match &entry {
+            PendingDistRelationshipNoproc::Link { remote, .. } => remote.node_atom(),
+            PendingDistRelationshipNoproc::Monitor { watcher, .. }
+            | PendingDistRelationshipNoproc::MonitorName { watcher, .. } => watcher.node_atom(),
+        };
+        let peer_node = NodeName::parse(peer_node.as_str()).ok();
         let result = match &entry {
             PendingDistRelationshipNoproc::Link { local, remote } => {
                 node.send_queued_link_noproc(local, remote).await
@@ -3260,11 +3268,14 @@ pub(crate) async fn flush_dist_relationship_noprocs(
             } => node.send_queued_monitor_noproc(watcher, ref_).await,
         };
         if let Err(error) = result {
+            if let Some(peer_node) = peer_node.as_ref() {
+                node.fail_uncertain_connection(peer_node, inbox);
+            }
             tracing::debug!(
                 target: "dreamvm_node::dist_exit",
                 relationship = ?entry,
                 %error,
-                "queued distribution relationship noproc transport failed"
+                "queued distribution relationship noproc transport failed; peer retired"
             );
         }
     }
@@ -3369,11 +3380,16 @@ pub(crate) async fn flush_dist_unlinks(node: &mut DreamNode, pending: Vec<Pendin
 /// watched-dead branch of the inbound `DOP_MONITOR_P` handler.
 async fn flush_pending_dist_noproc_replies(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler.take_pending_dist_replies();
-    flush_dist_noproc_replies(node, pending).await;
+    let inbox = scheduler.dist_inbox_sender();
+    flush_dist_noproc_replies(node, pending, &inbox).await;
 }
 
 /// Send immediate inbound-monitor failures collected from any scheduler.
-pub(crate) async fn flush_dist_noproc_replies(node: &mut DreamNode, pending: Vec<NoprocReply>) {
+pub(crate) async fn flush_dist_noproc_replies(
+    node: &mut DreamNode,
+    pending: Vec<NoprocReply>,
+    inbox: &DistInboxSender,
+) {
     if pending.is_empty() {
         return;
     }
@@ -3396,11 +3412,12 @@ pub(crate) async fn flush_dist_noproc_replies(node: &mut DreamNode, pending: Vec
                 );
             }
             Err(e) => {
+                node.fail_uncertain_connection(&reply.peer_node, inbox);
                 tracing::debug!(
                     target: "dreamvm_node::dist_noproc_reply",
                     peer_node = %reply.peer_node,
                     error = %e,
-                    "noproc MONITOR_P_EXIT: transport error, reply dropped"
+                    "noproc MONITOR_P_EXIT: transport error, peer retired"
                 );
             }
         }
