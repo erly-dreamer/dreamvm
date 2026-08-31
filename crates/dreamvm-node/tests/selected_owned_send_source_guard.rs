@@ -55,7 +55,6 @@ fn selected_node_closes_every_feature_split_composition_layer() {
         "dreamvm-bif-os-mon",
         "dreamvm-bif-traits",
         "dreamvm-code-server",
-        "dreamvm-distribution",
         "dreamvm-etf",
         "dreamvm-ets",
         "dreamvm-fiber",
